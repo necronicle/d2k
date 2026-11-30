@@ -38,6 +38,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 
+#include "d2k_contract.h"
 #include "d2k_sched.h"
 #include "dns_journal.inc"
 #ifdef D2K_TRUSTED_DOH
@@ -1061,6 +1062,26 @@ int main(int argc, char **argv) {
         d2k_link_close(fd);
         d2k_catalog_free(&cat);
         return 1;
+    }
+    /* КОНТРАКТЫ ПРИБОРА (§20, поле 30.11.2026): файл рядом с каталогом,
+       права 0600. Полный подписанный путь живёт только здесь и в памяти
+       планировщика; в журнал идёт лишь число записей (см. d2k_sched). */
+    {
+        char cpath[512];
+        const char *slash = strrchr(catpath, '/');
+        size_t dir = slash ? (size_t)(slash - catpath + 1) : 0;
+        if (dir + sizeof "volume-contract" <= sizeof cpath) {
+            memcpy(cpath, catpath, dir);
+            memcpy(cpath + dir, "volume-contract", sizeof "volume-contract");
+            FILE *cf = fopen(cpath, "r");
+            if (cf) {
+                static char cbuf[D2K_CONTRACT_PATH_MAX * 8 + 2048];
+                size_t got = fread(cbuf, 1, sizeof cbuf - 1, cf);
+                cbuf[got] = '\0';
+                fclose(cf);
+                d2k_sched_contracts_set(s, cbuf, (int64_t)time(NULL));
+            }
+        }
     }
     char family_path[512];
     const char *family_slash=strrchr(catpath,'/');

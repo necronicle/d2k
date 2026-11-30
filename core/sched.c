@@ -76,6 +76,7 @@
 #endif
 
 #include "d2k_compose.h"
+#include "d2k_contract.h"
 #include "../runtime/d2k_rst_trace.h"
 #include "d2k_compose_internal.h"
 #include "d2k_hello.h"
@@ -1198,7 +1199,7 @@ typedef struct {
     size_t     vol_wire;
     uint16_t   vol_port;
     char       vol_ip[INET6_ADDRSTRLEN];
-    char       vol_path[512];
+    char       vol_path[1024];
     char       doh_path[512];
     int        dns_dot;
     uint8_t    dns_plain;
@@ -1212,7 +1213,7 @@ typedef struct {
     unsigned   doh_failure_query;
     int        doh_transport_failed;
     int        doh_synthesis_owned;
-    char       measure_path[512]; /* selected before worker start, never guessed from ciphertext */
+    char       measure_path[1024]; /* selected before worker start, never guessed from ciphertext */
     /* ВТОРОЙ УЖЕ НАБЛЮДАВШИЙСЯ ПУБЛИЧНЫЙ ПУТЬ ЭТОГО ИМЕНИ (задача 26): на него
        уходит ОДИН повтор замера, когда по measure_path мерить было нечем
        (завершённый ответ меньше измеряемой полосы). Хост, отдающий 403/401 на
@@ -1221,7 +1222,8 @@ typedef struct {
        памяти планировщика, из уже виденного по этой цели. Пусто — другого
        НАБЛЮДАВШЕГОСЯ пути нет, и выдумывать его нечем. Выбирается до пуска
        потока, вместе с measure_path: память планировщика — не его дело. */
-    char       measure_alt[512];
+    char       measure_alt[1024];
+    int        measure_contract; /* путь пришёл от прибора: в журнал не пишется */
     int        ech_offer;
     int        ech_trial; /* failed baseline permits hypotheses, not a DPI verdict */
     int        ech_grease;     /* ECH offer оказался GREASE: обычный путь по имени */
@@ -1838,6 +1840,12 @@ struct d2k_sched {
        только упомянут в чужом HTML: такой путь спрашивается первым и не
        вытесняется упоминанием (задача 26). */
     struct { d2k_resource ref; int64_t expires_ms; int proven; } resources[8];
+    /* КОНТРАКТЫ ПРИКЛАДНОГО РЕСУРСА (§20, поле 30.11.2026): подписанный URL
+       клиента скрыт TLS; полный путь с query может дать только явно
+       подключённый прибор. Четыре записи — по числу одновременных целей. */
+#define D2K_SCHED_CONTRACTS 8
+    d2k_contract contracts[D2K_SCHED_CONTRACTS];
+    int n_contracts;
     size_t resource_next;
     /* Ячейка — размером со вход задачи: датапат снимает TCP-приветствие до
        4096 байт, и с провода v20 длинное ECH-приветствие доходит целиком. */
@@ -3751,8 +3759,10 @@ static void worker_volume(d2k_sched *s, task *t, d2k_hello trig) {
             t->measure_alt[0] && strcmp(t->measure_alt, t->measure_path)) {
             say(s, "по %s по %s мерить было нечем (завершённый ответ %llu байт); "
                    "повторяю замер по уже наблюдавшемуся %s",
-                t->name, t->measure_path[0] ? t->measure_path : "/",
-                (unsigned long long)t->vol_measured.rx_short_bytes, t->measure_alt);
+                t->name, t->measure_contract ? "<контракт прибора>" :
+                    (t->measure_path[0] ? t->measure_path : "/"),
+                (unsigned long long)t->vol_measured.rx_short_bytes,
+                t->measure_contract ? "<тот же контракт>" : t->measure_alt);
             d2k_vol_result alt = d2k_sched_vol_path_hook(t->ip, t->port, t->name,
                 t->port == 80, tls12, trig.len, s->measure_mark, t->measure_alt);
             volume_account(s, t, alt.probes);
@@ -3791,7 +3801,8 @@ static void worker_volume(d2k_sched *s, task *t, d2k_hello trig) {
             strcmp(t->vol_measured.measured_path, t->measure_path)) {
             say(s, "по %s обрыв доказан по %s, а не по «/» — тем же путём идут "
                    "зонд кандидата и следующий замер",
-                t->name, t->vol_measured.measured_path);
+                t->name, t->measure_contract ? "<контракт прибора>"
+                                             : t->vol_measured.measured_path);
             snprintf(t->measure_path, sizeof t->measure_path, "%s",
                      t->vol_measured.measured_path);
             snprintf(t->vol_path, sizeof t->vol_path, "%s", t->measure_path);
@@ -9419,9 +9430,53 @@ static int public_resource_peer(const task *t) {
         !(ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127);
 }
 
+/* Загрузить контракты прибора из текста: по строке на ресурс, ошибки строк
+   отбрасываются (см. d2k_contract.h). Вызывается при старте и при смене
+   файла; старый набор заменяется целиком. */
+int d2k_sched_contracts_set(d2k_sched *s, const char *text, int64_t now_unix) {
+    if (!s) return 0;
+    s->n_contracts = 0;
+    const char *p = text;
+    while (p && *p && s->n_contracts < D2K_SCHED_CONTRACTS) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char line[D2K_CONTRACT_PATH_MAX + 320];
+        if (len && len < sizeof line) {
+            memcpy(line, p, len); line[len] = '\0';
+            d2k_contract c;
+            if (d2k_contract_parse(line, now_unix, &c))
+                s->contracts[s->n_contracts++] = c;
+        }
+        p = nl ? nl + 1 : NULL;
+    }
+    char msg[160];
+    snprintf(msg, sizeof msg, "контрактов прикладных ресурсов: %d", s->n_contracts);
+    say(s, "%s", msg);
+    return s->n_contracts;
+}
+
 static void select_resource_path(d2k_sched *s, task *t) {
     if ((t->transport != 6 && t->transport != 17) || t->port != 443 || t->by_addr ||
         !public_resource_peer(t)) return;
+    /* КОНТРАКТ ПРИБОРА (§20, поле 30.11.2026) — ВПЕРЕДИ ПРИВЯЗКИ И ПАМЯТИ.
+       Подписанный HLS-сегмент (717 символов query) клиент держит у себя, TLS
+       его не отдаёт; полный путь приходит только от явно подключённого
+       прибора. Это единственный путь, на котором у цели вообще есть тело,
+       поэтому он идёт первым. В журнал попадают длина и хэш, не значения. */
+    for (int ci = 0; ci < s->n_contracts; ci++) {
+        if (!d2k_contract_matches(&s->contracts[ci], t->ip, t->port, t->name,
+                                  s->now_ms / 1000)) continue;
+        snprintf(t->measure_path, sizeof t->measure_path, "%s", s->contracts[ci].path);
+        t->measure_alt[0] = '\0';
+        t->measure_contract = 1;
+        unsigned h = 2166136261u;
+        for (const char *pc = t->measure_path; *pc; pc++) {
+            h ^= (unsigned char)*pc; h *= 16777619u;
+        }
+        say(s, "по %s замер пойдёт по контракту прибора: путь %zu символов с подписью, "
+               "fnv1a %08x, тот же диапазон", t->name, strlen(t->measure_path), h);
+        return;
+    }
     /* Confirmed witness survives restart; never borrow proof across family
        or TLS shape. A live HTML hint contains no protocol proof at all. */
     const d2k_cat_binding *best = NULL;

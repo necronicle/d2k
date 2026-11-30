@@ -117,7 +117,7 @@ typedef struct {
      * TX-лестница сюда не пишет: она накачивает СВОЙ объём запросами «HEAD /»
      * и про путь ресурса не говорит ничего — её обрыв (verdict) к пути не
      * привязан. */
-    char     measured_path[512];
+    char     measured_path[1024];
     int      rx_direct_complete; /* identity response fully received with matching certificate */
     uint64_t rx_partial_bytes; /* first framed partial RX body; not a paired verdict */
     uint64_t rx_partial_wire_bytes; /* first incomplete TLS record progress; separate domain */

@@ -418,6 +418,9 @@ uint64_t d2k_sched_plain_dns_revision(const d2k_sched *);
 int d2k_sched_dns_save_pending(const d2k_sched *, uint64_t saved_catalog_revision);
 void d2k_sched_plain_dns_saved(d2k_sched *,uint64_t revision);
 d2k_sched *d2k_sched_new(d2k_catalog *cat, int link_fd, uint32_t mark);
+/* Контракты прикладных ресурсов от прибора (§20): текст, по строке на ресурс.
+   Возвращает число принятых записей; старый набор заменяется целиком. */
+int d2k_sched_contracts_set(d2k_sched *s, const char *text, int64_t now_unix);
 /* Absolute state path; the controller publishes measured, expiring leases. */
 void d2k_sched_family_path(d2k_sched *,const char *);
 typedef d2k_ver_result (*d2k_sched_family_probe_fn)(int,const char *,uint16_t,
