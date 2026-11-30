@@ -1464,7 +1464,15 @@ static d2k_ver_result verify_probe13_internal(int use_fd, const char *ip, uint16
     memset(&r, 0, sizeof r);
     r.fd = -1;
     r.name_ok = -1;   /* не смотрели — «сказать нечего», а не «нет» (§2.4) */
-    if (path && !(explicit_fetch ? fetch_target_ok(path) : d2k_resource_path_ok(path))) {
+    /* КОНТРАКТНЫЙ ПУТЬ (поле 30.11.2026): подписанный сегмент несёт query, и
+       общий валидатор его не пропускает намеренно. Сюда он приходит только
+       вместе с диапазоном — тогда проверяется контрактным правилом (короче
+       1024, строгий набор символов, без переходов каталога). Иначе зонд
+       отвергал бы единственный путь, на котором у цели есть тело. */
+    int path_ok = explicit_fetch ? fetch_target_ok(path)
+                  : (d2k_resource_path_ok(path) ||
+                     (range_len > 0 && d2k_resource_contract_ok(path)));
+    if (path && !path_ok) {
         if (use_fd >= 0) close(use_fd);
         r.local_refusal = 1;
         snprintf(r.reason, sizeof r.reason, "%s", explicit_fetch ?
