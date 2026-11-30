@@ -1229,7 +1229,8 @@ static void request_page_budget(read_fn rd, write_fn wr, void *sess,
                                 const char *initial_path,
                                 int deadline_ms, int tls12,
                                 const budget_io *io, unsigned budget,
-                                d2k_ver_result *r, char *err, size_t errcap, int explicit_fetch);
+                                d2k_ver_result *r, char *err, size_t errcap, int explicit_fetch,
+                                int range_len);
 /* Без проверки бюджета — прежнее чтение одного ответа (тесты разбора). */
 static void request_complete_page(read_fn rd, write_fn wr, void *sess,
                                   const char *host, int encoding,
@@ -1243,7 +1244,7 @@ static void request_complete_page(read_fn rd, write_fn wr, void *sess,
                                   int deadline_ms, int tls12,
                                   d2k_ver_result *r, char *err, size_t errcap) {
     request_page_budget(rd, wr, sess, host, encoding, initial_path, deadline_ms, tls12,
-                        NULL, 0, r, err, errcap, 0);
+                        NULL, 0, r, err, errcap, 0, 0);
 }
 
 static void request_page_budget(read_fn rd, write_fn wr, void *sess,
@@ -1251,7 +1252,8 @@ static void request_page_budget(read_fn rd, write_fn wr, void *sess,
                                 const char *initial_path,
                                 int deadline_ms, int tls12,
                                 const budget_io *io, unsigned budget,
-                                d2k_ver_result *r, char *err, size_t errcap, int explicit_fetch) {
+                                d2k_ver_result *r, char *err, size_t errcap, int explicit_fetch,
+                                int range_len) {
     char path[FETCH_TARGET_MAX + 1] = "/";
     if (initial_path) {
         if (!fetch_target_ok(initial_path)) {
@@ -1265,10 +1267,16 @@ static void request_page_budget(read_fn rd, write_fn wr, void *sess,
                                   encoding == 2 ? "gzip, deflate" : "identity";
     for (int redirects = 0; redirects <= 3; redirects++) {
         char req[FETCH_TARGET_MAX + 1024];
-        int n = snprintf(req, sizeof req,
-                         "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\n"
-                         "Accept: */*\r\nAccept-Encoding: %s\r\nConnection: keep-alive\r\n\r\n",
-                         path, host, accept_encoding);
+        int n = range_len > 0
+            ? snprintf(req, sizeof req,
+                       "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\n"
+                       "Accept: */*\r\nAccept-Encoding: %s\r\nRange: bytes=0-%d\r\n"
+                       "Connection: keep-alive\r\n\r\n",
+                       path, host, accept_encoding, range_len - 1)
+            : snprintf(req, sizeof req,
+                       "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\n"
+                       "Accept: */*\r\nAccept-Encoding: %s\r\nConnection: keep-alive\r\n\r\n",
+                       path, host, accept_encoding);
         if (n <= 0 || (size_t)n >= sizeof req) {
             snprintf(r->reason, sizeof r->reason, "запрос не собрался: путь/имя слишком длинные");
             return;
@@ -1405,7 +1413,7 @@ static d2k_ver_result verify_probe13_internal(int use_fd, const char *ip, uint16
                                         const char *sni, int deadline_ms,
                                         size_t hello_wire, int encoding, uint32_t mark,
                                         const char *path, const d2k_ech_config *ech,
-                                        int explicit_fetch) {
+                                        int explicit_fetch, int range_len) {
     d2k_ver_result r;
     memset(&r, 0, sizeof r);
     r.fd = -1;
@@ -1467,7 +1475,8 @@ static d2k_ver_result verify_probe13_internal(int use_fd, const char *ip, uint16
     r.negotiated_tls=d2k_tls_version(t);
     uint64_t wire_before=d2k_tls_rx_wire_bytes(t);
     request_page_budget(read13, write13, t, host, encoding, path,
-                        deadline_ms, 0, &io, g_verify_budget, &r, err, sizeof err, explicit_fetch);
+                        deadline_ms, 0, &io, g_verify_budget, &r, err, sizeof err, explicit_fetch,
+                        range_len);
     r.rx_tls_wire_bytes=d2k_tls_rx_wire_bytes(t)-wire_before;
     r.rx_tls_record_missing=d2k_tls_rx_record_missing(t);
     long dp = d2k_verify_packets_hook(r.fd);
@@ -1483,7 +1492,7 @@ static d2k_ver_result verify_probe13_on(int use_fd, const char *ip, uint16_t por
     const char *sni, int deadline_ms, size_t hello_wire, int encoding,
     uint32_t mark, const char *path) {
     return verify_probe13_internal(use_fd, ip, port, sni, deadline_ms,
-                                   hello_wire, encoding, mark, path, NULL, 0);
+                                   hello_wire, encoding, mark, path, NULL, 0, 0);
 }
 
 static void ech_http_denial(d2k_ver_result *r) {
@@ -1508,7 +1517,7 @@ d2k_ver_result d2k_verify_probe_ech_on(int use_fd, const char *ip, uint16_t port
         return r;
     }
     d2k_ver_result r = verify_probe13_internal(use_fd, ip, port, origin, deadline_ms,
-                                               hello_wire, 0, mark, path, config, 0);
+                                               hello_wire, 0, mark, path, config, 0, 0);
     ech_http_denial(&r);
     return r;
 }
@@ -1717,7 +1726,7 @@ static d2k_ver_result verify_probe12_internal(int use_fd, const char *ip, uint16
         request_doh(read12, write12, t, host, path, deadline_ms, 1, &r, err, sizeof err);
     } else {
         request_page_budget(read12, write12, t, host, encoding, path,
-                            deadline_ms, 1, &io, g_verify_budget, &r, err, sizeof err, explicit_fetch);
+                            deadline_ms, 1, &io, g_verify_budget, &r, err, sizeof err, explicit_fetch, 0);
     }
     r.rx_tls_wire_bytes=d2k_tls12_rx_wire_bytes(t)-wire_before;
     r.rx_tls_record_missing=d2k_tls12_rx_record_missing(t);
@@ -1830,13 +1839,29 @@ d2k_ver_result d2k_verify_probe_path_on(int use_fd, const char *ip, uint16_t por
                                        hello_wire, encoding, mark, path);
 }
 
+d2k_ver_result d2k_verify_probe_path_range_on(int use_fd, const char *ip, uint16_t port,
+    const char *sni, int deadline_ms, size_t hello_wire, int tls12,
+    int encoding, uint32_t mark, const char *path, int range_len) {
+    if (encoding < 0 || encoding > 2 || range_len < 0) {
+        d2k_ver_result r = {0}; r.fd = -1; r.name_ok = -1;
+        if (use_fd >= 0) close(use_fd);
+        snprintf(r.reason, sizeof r.reason, "неподдерживаемое сжатие или диапазон");
+        return r;
+    }
+    if (tls12)
+        return verify_probe12_internal(use_fd, ip, port, sni, deadline_ms,
+                                        hello_wire, encoding, mark, path, 0, 0);
+    return verify_probe13_internal(use_fd, ip, port, sni, deadline_ms,
+                                   hello_wire, encoding, mark, path, NULL, 0, range_len);
+}
+
 d2k_ver_result d2k_verify_fetch_tcp_on(int use_fd, const char *ip, uint16_t port,
     const char *sni, int deadline_ms, size_t hello_wire, int tls12,
     uint32_t mark, const char *path) {
     return tls12 ? verify_probe12_internal(use_fd, ip, port, sni, deadline_ms,
                                             hello_wire, 0, mark, path, 1, 0)
                  : verify_probe13_internal(use_fd, ip, port, sni, deadline_ms,
-                                            hello_wire, 0, mark, path, NULL, 1);
+                                            hello_wire, 0, mark, path, NULL, 1, 0);
 }
 
 void d2k_verify_close(d2k_ver_result *r) {
@@ -2376,7 +2401,7 @@ static d2k_ver_result verify_https_owned(const d2k_tls_io *transport,const d2k_t
     uint64_t before=legacy?d2k_tls12_rx_wire_bytes(tls12):d2k_tls_rx_wire_bytes(tls);
     https_watch watch={.tls=legacy?(void *)tls12:(void *)tls,.legacy=legacy,.observer=observer,.context=context};
     request_page_budget(https_read,https_write,&watch,host,encoding,path,timeout,legacy,NULL,0,
-        &r,err,sizeof err,1);
+        &r,err,sizeof err,1, 0);
     r.rx_tls_wire_bytes=(legacy?d2k_tls12_rx_wire_bytes(tls12):d2k_tls_rx_wire_bytes(tls))-before;
     r.rx_tls_record_missing=legacy?d2k_tls12_rx_record_missing(tls12):d2k_tls_rx_record_missing(tls);
     if(https_notify(&watch,D2K_HTTPS_EXCHANGE_END,NULL,0,&r)) {
@@ -2667,7 +2692,7 @@ static d2k_ver_result verify_authenticated_page_on(int fd,const char *ip,uint16_
     } else if(session.http_version==1) {
         budget_io counters={fd_packets,fd_peer_spoke,&r.fd};
         request_page_budget(session.io.read,session.io.write,session.io.context,authority,0,"/",
-            timeout,0,&counters,0,&r,err,sizeof err,0);
+            timeout,0,&counters,0,&r,err,sizeof err,0, 0);
     } else if(session.http_version==2) {
         static const uint8_t preface[]="PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
         static const uint8_t settings[]={0,1,0,0,0,0,0,2,0,0,0,0};

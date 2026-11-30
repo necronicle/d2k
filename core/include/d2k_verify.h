@@ -239,6 +239,9 @@ extern d2k_verify_packets_fn d2k_verify_packets_hook;
 /* Same verifier and protocol, with a public stylesheet witness instead of /.
  * NULL preserves /. No arbitrary URI, credentials, query strings or redirects
  * to a different host are accepted. mark must be set before connect(). */
+d2k_ver_result d2k_verify_probe_path_range_on(int use_fd, const char *ip, uint16_t port,
+    const char *sni, int deadline_ms, size_t hello_wire, int tls12,
+    int encoding, uint32_t mark, const char *path, int range_len);
 d2k_ver_result d2k_verify_probe_path_on(int use_fd, const char *ip, uint16_t port,
     const char *sni, int deadline_ms, size_t hello_wire, int tls12,
     int encoding, uint32_t mark, const char *path);

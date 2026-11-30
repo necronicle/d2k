@@ -36,9 +36,20 @@ static inline int d2k_resource_word(const char *s, size_t n, const char *word) {
 static inline int d2k_resource_space(unsigned char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f';
 }
+/* РЕСУРС ДЛЯ ЗОНДА — ПУТЬ ИЗ НАШЕГО ЖЕ ОТВЕТА, А НЕ СПИСОК И НЕ РАСШИРЕНИЕ.
+ * Поле 30.11.2026, SoundCloud: у CDN-хоста «/» отдаёт завершённый 403 на 9
+ * байт, а настоящий ресурс того же имени — медиа, и ссылка на него приходит
+ * тем же ответом. Требование «только .css» выбрасывало её: зонд оставался без
+ * ресурса, обрыв не измерялся, исход — непроверенный с отсрочкой. Расширение
+ * файла не доказывает ни публичности, ни отсутствия токена; это делает
+ * проверка ниже: только наш ответ (§3.2 п.5 — источник наблюдения этого
+ * роутера), строгий набор символов, без query, без «..» и «//», с именем
+ * последнего сегмента. Медиа и скрипт так же публичны, как stylesheet, и
+ * бывают крупнее любого из них. */
 static inline int d2k_resource_path_ok(const char *path) {
     size_t n = path ? strlen(path) : 0;
     if (!n || n >= 512 || path[0] != '/' || path[1] == '/' ||
+        path[n - 1] == '/' || strstr(path, "//") ||
         strstr(path, "/../") || strstr(path, "/./")) return 0;
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)path[i];
@@ -46,7 +57,35 @@ static inline int d2k_resource_path_ok(const char *path) {
               (c >= '0' && c <= '9') || c == '/' || c == '.' ||
               c == '-' || c == '_')) return 0;
     }
-    return n >= 4 && d2k_resource_word(path + n - 4, 4, ".css");
+    /* Имя последнего сегмента: «/» и «/dir/» ресурсом не являются. */
+    const char *seg = strrchr(path, '/');
+    return seg && seg[1] && seg[1] != '.';
+}
+
+/* КОНТРАКТНЫЙ ПУТЬ (поле 30.11.2026): подписанный сегмент HLS — 717 символов
+ * query, и общий d2k_resource_path_ok его не пропускает намеренно. Здесь
+ * отдельная проверка для пути, который пришёл от ЯВНО ПОДКЛЮЧЁННОГО прибора
+ * (§20): полный исходный путь с query, байт в байт, без обрезания подписи.
+ * Общий валидатор не ослабляется. Путь с query не пишется в журнал, каталог и
+ * знание: наружу идут хост, длина и хэш. */
+static inline int d2k_resource_contract_ok(const char *path) {
+    size_t n = path ? strlen(path) : 0;
+    if (!n || n >= 1024 || path[0] != '/' || path[1] == '/' ||
+        strstr(path, "/../") || strstr(path, "/./")) return 0;
+    int query = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)path[i];
+        if (c == '?') { query = 1; continue; }
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '/' || c == '.' || c == '-' ||
+            c == '_' || c == '~') continue;
+        /* Значения подписи: только те, что стоят в URL без перекодирования. */
+        if (query && (c == '&' || c == '=' || c == '%' || c == '+' || c == ':' ||
+                      c == '@' || c == '!' || c == '$' || c == '\'' || c == '(' ||
+                      c == ')' || c == '*' || c == ',' || c == ';')) continue;
+        return 0;
+    }
+    return 1;
 }
 static inline void d2k_resource_add(d2k_resource_scan *s, const char *url) {
     const char *host = NULL;

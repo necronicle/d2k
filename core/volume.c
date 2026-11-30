@@ -614,12 +614,22 @@ static int resource_retry_path(const d2k_ver_result *a, const char *sni,
    так же пустым приходил gzip-контроль сошедшейся пары. Об обрыве такой ответ
    не говорит ничего; один повтор того же вопроса по названной причине, не
    перебор. */
+/* ДЛИНА ДИАПАЗОНА — ИЗ НАШЕЙ ПОЛОСЫ ОБРЫВА, А НЕ ИЗ ЧУЖОГО ТРАФИКА: два
+   размера полосы (24 КБ при 12 КБ) заведомо перекрывают её, и столько же
+   просит клиент своим Range. Медиа-хосты часто отдают только диапазоны:
+   без Range такой ресурс не измеряется вовсе. */
+#define D2K_VOL_RANGE_BYTES (2 * D2K_VOL_MIN_KB * 1024)
+static int vol_range_len(const char *path) {
+    return path && path[0] && strcmp(path, "/") ? D2K_VOL_RANGE_BYTES : 0;
+}
+
 static d2k_ver_result rx_probe(d2k_vol_result *res, const char *ip, uint16_t port, const char *sni,
                                size_t hello_wire, int tls12, int encoding,
                                uint32_t mark, const char *path) {
     res->probes++;
-    d2k_ver_result r = d2k_verify_probe_path_on(-1, ip, port, sni, 6000,
-                                                  hello_wire, tls12, encoding, mark, path);
+    d2k_ver_result r = d2k_verify_probe_path_range_on(-1, ip, port, sni, 6000,
+                                                  hello_wire, tls12, encoding, mark, path,
+                                                  vol_range_len(path));
     /* Тот же шум — и ответ, вставший раньше полосы (поле 17.10.2026, LR-rx8-1:
        «HTTP 200, тело 4497/0, complete=0»): ни обрыва в полосе, ни отрицания. */
     int early = r.status >= 200 && r.status < 300 && !r.body_complete &&
@@ -630,8 +640,9 @@ static d2k_ver_result rx_probe(d2k_vol_result *res, const char *ip, uint16_t por
         d2k_verify_close(&r);
         nap_ms(RESPONSE_PROBE_GAP_MS);
         res->probes++;
-        r = d2k_verify_probe_path_on(-1, ip, port, sni, 6000,
-                                     hello_wire, tls12, encoding, mark, path);
+        r = d2k_verify_probe_path_range_on(-1, ip, port, sni, 6000,
+                                     hello_wire, tls12, encoding, mark, path,
+                                     vol_range_len(path));
     }
     return r;
 }

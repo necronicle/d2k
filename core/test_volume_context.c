@@ -249,6 +249,18 @@ d2k_ver_result d2k_verify_probe_baseline(const char *ip, uint16_t port,
     baseline_calls++;
     return r;
 }
+
+/* Диапазон (поле 30.11.2026): зонд ресурса обязан спросить Range, иначе
+   медиа-хост, который отдаёт только диапазоны, не измеряется. Заглушка
+   запоминает запрошенную длину и передаёт управление прежнему сценарию. */
+static int last_range;
+d2k_ver_result d2k_verify_probe_path_range_on(int fd, const char *ip, uint16_t port,
+    const char *sni, int deadline_ms, size_t hello_wire, int tls12,
+    int encoding, uint32_t mark, const char *path, int range_len) {
+    last_range = range_len;
+    return d2k_verify_probe_path_on(fd, ip, port, sni, deadline_ms, hello_wire,
+                                    tls12, encoding, mark, path);
+}
 void d2k_verify_close(d2k_ver_result *r) { CHECK(r->fd == -1); }
 
 d2k_ver_result d2k_verify_probe_path_on(int fd, const char *ip, uint16_t port,
@@ -611,6 +623,39 @@ int main(void) {
         /* Подсказка завершённого ответа по-прежнему уходит планировщику. */
         CHECK(hinted.n_resources == (size_t)code);
     }
+    /* ПОЛЕ 30.11.2026, SoundCloud: у CDN-хоста «/» отдаёт завершённый 403 на
+       9 байт, а настоящий ресурс того же имени — медиа с Range. Ссылка на
+       него приходит тем же ответом, но это не .css, и прежний валидатор
+       d2k_resource_path_ok её выбрасывал: зонд оставался без ресурса, обрыв
+       не измерялся, исход — inconclusive с отсрочкой. Ресурс для зонда —
+       публичный путь ИЗ НАШЕГО ЖЕ ответа, а не список и не токен; расширение
+       файла здесь ничего не доказывает и не запрещает. */
+    short_then_hint = 1; expected_gzip_call = 3;
+    hint_host = "context.test"; hint_for_path = "/media/clip.m4a";
+    cut_path = hint_for_path; hint_status = 403;
+    baseline_calls = 0; last_path = NULL;
+    d2k_vol_result media = {0};
+    probe_response_volume(&media, "127.0.0.1", 443, "context.test", 0, 1536, 0x2f, NULL);
+    CHECK(media.rx_cut && media.rx_at_kb == 15);
+    CHECK(!strcmp(media.measured_path, "/media/clip.m4a"));
+    CHECK(!media.rx_short);
+    CHECK(last_range == 2 * D2K_VOL_MIN_KB * 1024); /* ресурс спрашивается диапазоном */
+    /* Контрактный путь: подписанный сегмент с длинной query принимается,
+       а обрезание подписи, чужие символы и переходы каталога — нет. */
+    {
+        char signed_path[1024];
+        size_t k = 0;
+        k += (size_t)snprintf(signed_path + k, sizeof signed_path - k, "/hls/seg-00001.ts?");
+        while (k < 700) signed_path[k++] = 'A';
+        snprintf(signed_path + k, sizeof signed_path - k, "&Signature=abc%%2Fdef~ghi&Expires=1");
+        CHECK(d2k_resource_contract_ok(signed_path));
+        CHECK(!d2k_resource_path_ok(signed_path)); /* общий валидатор строг */
+        CHECK(!d2k_resource_contract_ok("/hls/seg.ts?bad=<x>"));
+        CHECK(!d2k_resource_contract_ok("/hls/../etc/passwd"));
+        CHECK(!d2k_resource_contract_ok("/hls/seg.ts?q=\n"));
+    }
+    hint_for_path = "/css/soehne-web.css"; cut_path = hint_for_path;
+
     /* Повтор не дошёл до TLS — он не сказал ничего, и непроверенный бюджет
        первого ответа остаётся в силе: ложного «обрыв не воспроизвёлся» здесь
        быть не должно. */

@@ -250,7 +250,7 @@ static int budget_checks(void) {
         d2k_ver_result r = {0}; char err[200] = "";
         r.level = D2K_VER_HANDSHAKE;
         request_page_budget(ka_read, ka_write, &k, "cdn.discordapp.com", 2, NULL,
-                            60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0);
+                            60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0, 0);
         int want = fake_first ? D2K_BUDGET_PASSED : D2K_BUDGET_CUT;
         if (r.level != D2K_VER_APPLICATION || r.status != 403 || r.budget != want ||
             r.budget_need != 50 || (fake_first && r.budget_packets < 50) ||
@@ -273,7 +273,7 @@ static int budget_checks(void) {
         d2k_ver_result r = {0}; char err[200] = "";
         r.level = D2K_VER_HANDSHAKE;
         request_page_budget(ka_read, ka_write, &k, "gateway.discord.gg", 2, NULL,
-                            60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0);
+                            60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0, 0);
         if (r.budget != (cut ? D2K_BUDGET_CUT : D2K_BUDGET_PASSED) ||
             r.budget_requests < (cut ? 9u : 20u)) {
             fprintf(stderr, "budget 404 cut=%d: budget %d pk %u req %u [%s]\n", cut, r.budget,
@@ -302,7 +302,7 @@ static int budget_checks(void) {
         budget_io io = { ka_packets, ka_spoke, &k };
         d2k_ver_result r = {0}; char err[200] = "";
         request_page_budget(ka_read, ka_write, &k, "example.com", 2, NULL,
-                            60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0);
+                            60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0, 0);
         if (r.level != D2K_VER_APPLICATION || r.budget != D2K_BUDGET_NOT_APPLICABLE ||
             r.budget_requests != 1 || !strstr(r.budget_note, "keep-alive")) {
             fprintf(stderr, "budget conn-close: level %d budget %d req %u [%s]\n",
@@ -316,7 +316,7 @@ static int budget_checks(void) {
         budget_io io = { ka_packets, ka_spoke, &k };
         d2k_ver_result r = {0}; char err[200] = "";
         request_page_budget(ka_read, ka_write, &k, "example.com", 2, NULL,
-                            60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0);
+                            60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0, 0);
         if (r.level != D2K_VER_APPLICATION || r.budget != D2K_BUDGET_NOT_APPLICABLE ||
             r.budget_requests != 4) {
             fprintf(stderr, "budget server close: level %d budget %d req %u [%s]\n",
@@ -331,7 +331,7 @@ static int budget_checks(void) {
         budget_io io = { ka_packets, ka_spoke, &k };
         d2k_ver_result r = {0}; char err[200] = "";
         request_page_budget(ka_read, ka_write, &k, "example.com", 2, NULL,
-                            60, 0, &io, 0, &r, err, sizeof err, 0);
+                            60, 0, &io, 0, &r, err, sizeof err, 0, 0);
         if (r.budget != D2K_BUDGET_NOT_CHECKED || k.answered != 1) {
             fprintf(stderr, "budget off: budget %d answered %d\n", r.budget, k.answered); fails++;
         }
@@ -346,7 +346,7 @@ static int budget_checks(void) {
         budget_io io = { ka_packets, ka_spoke, &k };
         d2k_ver_result r = {0}; char err[200] = "";
         request_page_budget(ka_read, ka_write, &k, "example.com", 0, NULL,
-                            60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0);
+                            60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0, 0);
         if (r.budget != D2K_BUDGET_PASSED || r.budget_requests != 1 || k.answered != 1) {
             fprintf(stderr, "budget big: budget %d req %u\n", r.budget, r.budget_requests); fails++;
         }
@@ -360,7 +360,7 @@ static int budget_checks(void) {
         budget_io io = { ka_packets, ka_spoke, &k };
         d2k_ver_result r = {0}; char err[200] = "";
         request_page_budget(ka_read, ka_write, &k, "example.com", 2, NULL,
-                            60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0);
+                            60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0, 0);
         if (r.level != D2K_VER_APPLICATION || r.budget != D2K_BUDGET_NOT_APPLICABLE) {
             fprintf(stderr, "budget non-silence kind=%d: budget %d [%s]\n", kind, r.budget,
                     r.budget_note); fails++;
@@ -374,7 +374,7 @@ static int budget_checks(void) {
         budget_io io = { ka_packets, ka_spoke, &k };
         d2k_ver_result r = {0}; char err[200] = "";
         request_page_budget(ka_read, ka_write, &k, "example.com", 2, NULL,
-                            60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0);
+                            60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0, 0);
         if (r.budget != D2K_BUDGET_NOT_APPLICABLE || !r.budget_uncountable) {
             fprintf(stderr, "budget uncountable: budget %d flag %d\n", r.budget,
                     r.budget_uncountable); fails++;
