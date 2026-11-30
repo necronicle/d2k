@@ -473,7 +473,8 @@ static int read_status_buf(uint8_t *buf, size_t capacity,
                           char *location, size_t location_cap,
                           d2k_resource *resources, size_t *n_resources,
                           d2k_http_reply_result *http_reply, int *local_limit,
-                          int *conn_close, body_capture *capture, char *err, size_t errcap);
+                          int *conn_close, body_capture *capture, char *err, size_t errcap,
+                          d2k_ver_result *out);
 static int read_status_buf(uint8_t *buf, size_t capacity,
                           read_fn rd, void *sess, int wait_ms,
                           int *cloudflare_challenge, uint64_t *body_bytes,
@@ -483,7 +484,8 @@ static int read_status_buf(uint8_t *buf, size_t capacity,
                           char *location, size_t location_cap,
                           d2k_resource *resources, size_t *n_resources,
                           d2k_http_reply_result *http_reply, int *local_limit,
-                          int *conn_close, body_capture *capture, char *err, size_t errcap) {
+                          int *conn_close, body_capture *capture, char *err, size_t errcap,
+                          d2k_ver_result *out) {
     size_t used = 0;
     if (local_limit) { *local_limit = 0; }
     if (conn_close) { *conn_close = 0; }
@@ -566,6 +568,49 @@ static int read_status_buf(uint8_t *buf, size_t capacity,
                                 while (tail>v && (line[tail-1]==' ' || line[tail-1]=='\t'))tail--;
                                 capture->content_type_count++;
                                 capture->dns_content_type=span_eq_ascii_ci(line+v,tail-v,"application/dns-message");
+                            }
+                        } else if (span_eq_ascii_ci(line, kn, "content-range")) {
+                            /* bytes START-END/TOTAL (RFC 9110 §14.4). Ответ 206
+                               обязан назвать диапазон: без него частичное тело
+                               не отличить от полного короткого. Неоднозначный
+                               заголовок не даёт опоры — поля остаются нулями. */
+                            uint64_t a0 = 0, a1 = 0, a2 = 0;
+                            int ok = 1, dg;
+                            size_t k = v;
+                            if (!(ln > k + 5 && span_eq_ascii_ci(line + k, 5, "bytes"))) ok = 0;
+                            else {
+                                k += 5;
+                                while (k < ln && (line[k] == ' ' || line[k] == '\t')) k++;
+                                for (int idx = 0; idx < 2 && ok; idx++) {
+                                    uint64_t x = 0; dg = 0;
+                                    while (k < ln && line[k] >= '0' && line[k] <= '9') {
+                                        if (x > (UINT64_MAX - (uint64_t)(line[k] - '0')) / 10) { ok = 0; break; }
+                                        x = x * 10 + (uint64_t)(line[k] - '0'); k++; dg++;
+                                    }
+                                    if (!dg) { ok = 0; break; }
+                                    if (idx == 0) a0 = x; else a1 = x;
+                                    while (k < ln && (line[k] == ' ' || line[k] == '\t')) k++;
+                                    if (idx == 0) {
+                                        if (k >= ln || line[k] != '-') { ok = 0; break; }
+                                        k++;
+                                    }
+                                }
+                                if (ok && k < ln && line[k] == '/') {
+                                    k++; dg = 0;
+                                    while (k < ln && line[k] >= '0' && line[k] <= '9') {
+                                        a2 = a2 * 10 + (uint64_t)(line[k] - '0'); k++; dg++;
+                                    }
+                                    if (!dg) ok = 0;
+                                }
+                                while (k < ln && (line[k] == ' ' || line[k] == '\t')) k++;
+                                if (k != ln) ok = 0;
+                                if (ok && a1 < a0) ok = 0;
+                            }
+                            if (ok && out) {
+                                out->has_content_range = 1;
+                                out->range_start = a0;
+                                out->range_end = a1;
+                                out->range_total = a2;
                             }
                         } else if (span_eq_ascii_ci(line, kn, "content-length")) {
                             uint64_t x = 0; size_t digits = 0;
@@ -731,7 +776,8 @@ static int read_status_rd(read_fn rd, void *sess, int wait_ms,
                           char *location, size_t location_cap,
                           d2k_resource *resources, size_t *n_resources,
                           d2k_http_reply_result *http_reply, int *local_limit,
-                          int *conn_close, body_capture *capture, char *err, size_t errcap) {
+                          int *conn_close, body_capture *capture, char *err, size_t errcap,
+                          d2k_ver_result *out) {
     /* Буфер на куче: заголовки Meta ~8,4 КБ не влезали в прежние 8 КБ на
        стеке (задача 44). Тело читается теми же 8192 байтами с начала. */
     size_t capacity = D2K_VERIFY_HEADER_LIMIT + 1;
@@ -747,7 +793,7 @@ static int read_status_rd(read_fn rd, void *sess, int wait_ms,
         cloudflare_challenge, body_bytes, body_expected, body_complete,
         body_has_length, body_chunked, body_framing_valid, body_encoding,
         location, location_cap, resources, n_resources, http_reply,
-        local_limit, conn_close, capture, err, errcap);
+        local_limit, conn_close, capture, err, errcap, out);
     free(buf);
     return code_out;
 }
@@ -758,7 +804,7 @@ void d2k_http_read_response(d2k_http_read_fn rd, void *ctx, int wait_ms,
     r->status = read_status_rd(rd, ctx, wait_ms, NULL, &r->body_bytes,
         NULL, &r->complete, NULL, NULL, NULL, NULL,
         r->location, sizeof r->location, NULL, NULL, &r->reply,
-        &r->local_limit, &r->connection_close, NULL, err, cap);
+        &r->local_limit, &r->connection_close, NULL, err, cap, NULL);
 }
 
 d2k_ver_result d2k_verify_probe(const char *ip, uint16_t port, const char *sni,
@@ -969,7 +1015,7 @@ static void budget_tcp(read_fn rd, write_fn wr, void *sess, const budget_io *io,
         if (wrote == 0) {
             code = read_status_rd(read_eof, &er, deadline_ms, &chal, &got, &expected, &complete,
                                   &a, &b, &c, &enc, NULL, 0, NULL, NULL, &hr, &ll, &cc,
-                                  NULL, err, sizeof err);
+                                  NULL, err, sizeof err, NULL);
         }
         if (wrote != 0 || !code || !complete) {
             long now = io->packets(io->ctx);
@@ -1132,7 +1178,7 @@ static void request_doh_question(read_fn rd, write_fn wr, void *sess, const char
         &r->body_expected, &r->body_complete, &r->body_has_length,
         &r->body_chunked, &r->body_framing_valid, &r->body_encoding,
         r->location, sizeof r->location, NULL, NULL, &http_reply,
-        &r->local_limit, &r->conn_close, &capture, err, errcap);
+        &r->local_limit, &r->conn_close, &capture, err, errcap, NULL);
     r->http_outcome = http_reply.outcome;
     snprintf(r->http_evidence, sizeof r->http_evidence, "%s", http_reply.evidence);
     r->doh_transport_failed=io.interrupted && !r->body_complete;
@@ -1293,7 +1339,7 @@ static void request_page_budget(read_fn rd, write_fn wr, void *sess,
                                   &r->body_has_length, &r->body_chunked,
                                   &r->body_framing_valid, &r->body_encoding, r->location,
                                   sizeof r->location, r->resources, &r->n_resources,
-                                  &http_reply, &r->local_limit, &r->conn_close, NULL, err, errcap);
+                                  &http_reply, &r->local_limit, &r->conn_close, NULL, err, errcap, r);
         r->status = code;
         r->http_outcome = http_reply.outcome;
         snprintf(r->http_evidence, sizeof r->http_evidence, "%s", http_reply.evidence);

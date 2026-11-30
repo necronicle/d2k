@@ -92,6 +92,11 @@ typedef struct {
     int      body_chunked;   /* применён Transfer-Encoding: chunked */
     int      body_framing_valid; /* разбор framing однозначен, даже если тело оборвалось */
     int      body_encoding;  /* 0 identity/нет, 1 gzip, 2 другое/несколько */
+    /* ДИАПАЗОН ОТВЕТА (поле 30.11.2026). Ответ 206 обязан назвать свой
+       диапазон: без него частичное тело нельзя отличить от полного короткого,
+       и объёмный замер не вправе делать вывод ни в одну сторону. */
+    int      has_content_range;
+    uint64_t range_start, range_end, range_total;
     char     location[512];  /* Location ответа; другая цель не посещается этим зондом */
     int      cloudflare_challenge; /* получен cf-mitigated: challenge */
     d2k_http_outcome http_outcome;

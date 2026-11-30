@@ -664,6 +664,19 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
                                    char *retry, size_t retry_cap) {
     if (!res || !ip || !sni || !sni[0] || port == 80) { return 0; }
     d2k_ver_result a = rx_probe(res, ip, port, sni, hello_wire, tls12, 0, mark, path);
+    /* ДИАПАЗОН БЕЗ ОПОРЫ (поле 30.11.2026): ответ 206 обязан назвать свой
+       диапазон. Без Content-Range или со стартом не с 0 частичное тело не
+       отличить от полного короткого — вывод в любую сторону был бы выдумкой,
+       поэтому исход честно непроверенный, а не обрыв и не «проходит». */
+    if (a.status == 206 && (!a.has_content_range || a.range_start != 0)) {
+        res->rx_unmeasured = 1;
+        snprintf(res->rx_reason, sizeof res->rx_reason,
+                 "206 без опоры: Content-Range %s, старт %llu — диапазон не назван",
+                 a.has_content_range ? "есть" : "нет",
+                 (unsigned long long)a.range_start);
+        d2k_verify_close(&a);
+        return 0;
+    }
     res->rx_tls_unavailable = a.level == D2K_VER_TRANSPORT && a.status == 0;
     if (a.body_complete && a.status >= 200 && a.status < 300 &&
         a.http_outcome != D2K_HTTP_BLOCKED && a.http_outcome != D2K_HTTP_LEGAL_DENIAL) {
