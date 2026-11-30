@@ -1143,7 +1143,7 @@ static void test_inbound_rst_matrix(enum inbound_path path) {
         uint64_t dropped_before = d2k_session_rst_dropped(s);
         uint64_t suspects_before = d2k_session_suspects(s);
         size_t exchanges_before = count_kind(s, D2K_JRN_EXCHANGE);
-        d2k_result r;
+        d2k_result r = {0};
         if (i == REDIRECT || i == LATE_FIN || i == REUSED_TUPLE) {
             const char *http = i == REDIRECT
                 ? "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"

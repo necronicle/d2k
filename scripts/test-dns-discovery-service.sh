@@ -39,7 +39,7 @@ wait_running() { return 0; }
 pid_stamp() { return 0; }
 CT_PID="$RUN/controller.pid" BIN=/fixture/d2kc SOCK="$RUN/control" DIR="$task_tmp"
 LIVE="$RUN/live.json" LOG="$RUN" RUNTIME_DIR="$RUN" STATE_DIR="$task_tmp/state"
-PROBE_MARK=46 MEASURE_MARK=47 D2K_PREFLIGHT=0 NEWCHAIN=0 SHADOW=0 EXP_CONTROL=0 SYNTHESIS_ONLY=0
+PROBE_MARK=46 MEASURE_MARK=47 D2K_PREFLIGHT=0 NEWCHAIN=0 SHADOW=0 EXP_CONTROL=0 SYNTHESIS_ONLY=0 MODE=apply
 spawn_controller
 python3 - "$RUN" <<'PY'
 import pathlib,sys

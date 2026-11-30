@@ -19,6 +19,7 @@ prev=; for arg in "$@"; do
 done
 `, { mode: 0o755 });
   const harness = `
+D2K_DIR=$TEST_DIR/d2k
 . "$TEST_DIR/init"
 PATH=$TEST_DIR/bin:$PATH
 DIR=$TEST_DIR/d2k; RUN=$DIR/run; LOG=$DIR/log; STATE_DIR=$DIR/state
@@ -37,6 +38,7 @@ pid_stamp() { :; }
 load_modules() { :; }; fastnat_off() { :; }; flowoffload_off() { :; }
 legacy_http_stop() { :; }; late_chains_down() { :; }; rst_rules_down() { :; }
 fw_up() { :; }; fw_down() { :; }; fw_installed() { :; }
+spawn_datapath() { return 0; }
 awk() { printf '123\n'; }
 start_engine
 start_panel

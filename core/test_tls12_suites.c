@@ -148,7 +148,7 @@ static void test_records(void) {
         CHECK(send_sealed(t,REC_APPDATA,plain,0,err,sizeof err)==0);
         size_t empty_len=m.len;
         CHECK(empty_len<=sizeof empty_record);
-        memcpy(empty_record,m.bytes,empty_len);
+        memcpy(empty_record,m.bytes,empty_len<=sizeof empty_record?empty_len:sizeof empty_record);
         CHECK(send_sealed(t,REC_APPDATA,plain,1,err,sizeof err)==0);
         memmove(m.bytes+empty_len,m.bytes,m.len);
         memcpy(m.bytes,empty_record,empty_len);

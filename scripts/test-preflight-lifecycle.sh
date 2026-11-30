@@ -14,6 +14,7 @@ fastnat_restore() { :; }
 flowoffload_restore() { :; }
 late_chains_down() { :; }
 rst_rules_down() { :; }
+record_reply_rules_down() { :; }
 say() { :; }
 FAIL_FW=0
 : > "$RUN/preflight-active"
@@ -36,6 +37,7 @@ printf '%s\n' 'response lifecycle: owners stop before release rules; cleanup fai
 awk '/^reapply\(\)/,/^}/' "${DNS_TEST_SERVICE:-files/S99d2k}" > "$task_tmp/reapply"
 . "$task_tmp/reapply"
 preflight_validate() { :; }
+record_shift_validate() { :; }
 watch_validate() { :; }
 running() { return 0; }
 fw_installed() { return "$missing"; }
