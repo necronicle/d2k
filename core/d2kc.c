@@ -1117,6 +1117,14 @@ int main(int argc, char **argv) {
     d2k_raw_set_segment_max(d2k_arm_segment(greeting.send_maxlen));
 
     d2k_sched_set_say(s, sched_say, NULL);
+    /* Контракты загружаются раньше, чем появляется приёмник журнала, поэтому
+       сообщение о них подаётся здесь: иначе факт загрузки в поле не виден. */
+    if (d2k_sched_contracts_count(s) > 0) {
+        char cmsg[96];
+        snprintf(cmsg, sizeof cmsg, "контрактов прикладных ресурсов: %d",
+                 d2k_sched_contracts_count(s));
+        sched_say(NULL, cmsg);
+    }
 
     /* Зонд HTTPS — с меткой зондов контроллера: через очередь, с уже
        подтверждённым планом имени, без нового обнаружения. */

@@ -8335,6 +8335,10 @@ int d2k_sched_write_live(d2k_sched *s, const char *path, const char *catalog_pat
         fputs("\"mem_avail_mb\": null, \"mem_total_mb\": null, ", f);
     if (s->ct_valid) fprintf(f, "\"conntrack_pct\": %d, ", ct_pct(s));
     else fputs("\"conntrack_pct\": null, ", f);
+    /* Контракты прибора (§20): видно из поля, загружен ли файл и сколько в нём
+       записей. Без этого окно с контрактом ничего не доказывает: сам путь в
+       журнал не пишется (подпись), а факт загрузки обязан быть виден. */
+    fprintf(f, "\"contracts\": %d, ", s->n_contracts);
     if (s->limiter) {
         char why[96];
         limiter_text(s->limiter, why, sizeof why);
@@ -9470,6 +9474,10 @@ int d2k_sched_contracts_set(d2k_sched *s, const char *text, int64_t now_unix) {
     snprintf(msg, sizeof msg, "контрактов прикладных ресурсов: %d", s->n_contracts);
     say(s, "%s", msg);
     return s->n_contracts;
+}
+
+int d2k_sched_contracts_count(const d2k_sched *s) {
+    return s ? s->n_contracts : 0;
 }
 
 static void select_resource_path(d2k_sched *s, task *t) {

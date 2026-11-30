@@ -5900,7 +5900,7 @@ admission_only_run:
                 CHECK(strstr(body, "\"measurements\": {\"active\": 2, \"limit\": 2, "
                                    "\"queued\": 1, \"cores\": null, \"free_pct\": null, "
                                    "\"mem_avail_mb\": null, \"mem_total_mb\": null, "
-                                   "\"conntrack_pct\": null, \"limited_by\": null}") != NULL,
+                                   "\"conntrack_pct\": null, \"contracts\": 0, \"limited_by\": null}") != NULL,
                       "без данных о процессоре live JSON не показывает прежний предел 2");
                 unlink(live_path);
             }
@@ -6033,7 +6033,7 @@ admission_only_run:
             (void)live_meas(s, m, sizeof m);
             CHECK(strstr(m, "\"active\": 64, \"limit\": 64, \"queued\": 0, \"cores\": 4, "
                             "\"free_pct\": 90, \"mem_avail_mb\": 400, \"mem_total_mb\": 512, "
-                            "\"conntrack_pct\": 10, \"limited_by\": \"слоты\"}") != NULL,
+                            "\"conntrack_pct\": 10, \"contracts\": 0, \"limited_by\": \"слоты\"}") != NULL,
                   "aimd: live JSON не показывает ресурсы и причину предела");
             /* Память: 20 МБ доступно из 512 — меньше пола запаса (32 МБ). */
             mem_avail_kb_v = 20u * 1024;
