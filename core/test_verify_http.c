@@ -24,6 +24,43 @@ static int fixture_write(void *ctx, const uint8_t *buf, size_t n,
     return 0;
 }
 
+
+/* ДИАПАЗОН (поле 30.11.2026): ответ 206 обязан назвать свой диапазон.
+   Разбор «bytes START-END/TOTAL» проверяется на настоящем ридере. */
+static int range_checks(void) {
+    int fails = 0;
+    struct { const char *resp; int has; uint64_t start, end, total; } cases[] = {
+        {"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-32767/202369\r\n"
+         "Content-Length: 4\r\n\r\nbody", 1, 0, 32767, 202369},
+        {"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 16384-32767/202369\r\n"
+         "Content-Length: 4\r\n\r\nbody", 1, 16384, 32767, 202369},
+        {"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes */202369\r\n"
+         "Content-Length: 4\r\n\r\nbody", 0, 0, 0, 0},
+        {"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-1/9\r\n"
+         "Content-Length: 4\r\n\r\nbody", 0, 0, 0, 0},
+        {"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nbody", 0, 0, 0, 0},
+        {"HTTP/1.1 200 OK\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\n\r\nbody",
+         1, 0, 3, 4},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        fixture f = {0};
+        f.reply = cases[i].resp; f.fragment = 64;
+        d2k_ver_result r = {0};
+        char err[200] = "";
+        request_page_budget(fixture_read, fixture_write, &f, "example.com", 0, NULL,
+                            200, 0, NULL, 0, &r, err, sizeof err, 0, 0);
+        if (r.has_content_range != cases[i].has ||
+            r.range_start != cases[i].start || r.range_end != cases[i].end ||
+            r.range_total != cases[i].total) {
+            fprintf(stderr, "content-range case %zu: has=%d %llu-%llu/%llu\n", i,
+                    r.has_content_range, (unsigned long long)r.range_start,
+                    (unsigned long long)r.range_end, (unsigned long long)r.range_total);
+            fails++;
+        }
+    }
+    return fails;
+}
+
 static char fetch_request[10000];
 static int fetch_capture(void *ctx, const uint8_t *buf, size_t n, char *err, size_t cap) {
     (void)ctx; (void)err; (void)cap;
@@ -784,6 +821,7 @@ int main(void) {
     }
     fails += budget_checks();
     fails += read_body_checks();
+    fails += range_checks();
     if (fails) return 1;
     puts("Production HTTP reader: 76 fragments + 4 stylesheet + 4 ECH + long-header (TCP 4+limit, H3 3) + 6 failure-reason + 15 flow-budget (TCP 11, QUIC 4) checks passed without sockets");
     return 0;
