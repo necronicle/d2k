@@ -173,6 +173,17 @@ int main(void) {
                 1000, 0, &truncated_result, truncated_err, sizeof truncated_err);
     CHECK(truncated_result.level != D2K_VER_APPLICATION && !truncated_result.body_complete,
           "truncated HTTP body accepted as DoH proof");
+    CHECK(truncated_result.doh_transport_failed && !truncated_result.dns_reply_rejected,
+          "truncated HTTP body was not distinguished from a rejected DNS reply");
+
+    const uint8_t empty[]="HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 0\r\n\r\n";
+    doh_fixture empty_fixture={.response=empty,.len=sizeof empty-1,.fragment=7};
+    d2k_ver_result empty_result={.fd=-1,.level=D2K_VER_HANDSHAKE};
+    request_doh(doh_read,doh_write,&empty_fixture,"example.com","/dns-query",
+        1000,0,&empty_result,truncated_err,sizeof truncated_err);
+    CHECK(empty_result.body_complete && empty_result.dns_reply_rejected &&
+          !empty_result.doh_transport_failed && strstr(empty_result.reason,"пустой ответ DNS"),
+          "empty DNS reply counted as a transport interruption");
 
     d2k_ver_result no_target = d2k_verify_doh_on(-1, NULL, 443,
         "tenant.gateway.example.test", 10, 0, 0, 0, "/dns-query");

@@ -344,3 +344,13 @@ size_t d2k_nl_verdict_mark(uint8_t *o, size_t cap, uint16_t queue, uint32_t seq,
     if (n) wh32(o, (uint32_t)n);
     return n;
 }
+
+size_t d2k_nl_verdict_payload_mark(uint8_t *o,size_t cap,uint16_t queue,
+    uint32_t seq,uint32_t id,const uint8_t *payload,size_t len,uint32_t mark) {
+    size_t n=d2k_nl_verdict_payload(o,cap,queue,seq,id,D2K_NF_ACCEPT,payload,len);
+    if(!n)return 0;
+    uint8_t value[4];wn32(value,mark);
+    n=put_attr(o,cap,n,D2K_NFQA_MARK,value,sizeof value);
+    if(n)wh32(o,(uint32_t)n);
+    return n;
+}

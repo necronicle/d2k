@@ -53,7 +53,11 @@
 /* Version 20: explicit outgoing program after owned preflight handover. */
 /* Version 21: explicit TCP emission order and fresh TLS fake repeats. */
 #define D2K_EXEC_EMISSION_ORDER 21
-#define D2K_EXEC_VERSION D2K_EXEC_EMISSION_ORDER
+/* Version 22 adds an explicit, length-changing TLS record boundary. */
+#define D2K_EXEC_TLS_RECORD_BOUNDARY 22
+#define D2K_EXEC_VERSION D2K_EXEC_TLS_RECORD_BOUNDARY
+#define D2K_RECORD_BOUNDARY_SNI 0x8000u
+#define D2K_RECORD_BOUNDARY_VALUE 0x7fffu
 #define D2K_PLAN_PROTO_HTTP 4
 /* Shared result capacity for measured and live packet programs. */
 #define D2K_WIRE_BATCH_MAX 26
@@ -321,6 +325,12 @@ uint8_t d2k_plan_flow_needs(const d2k_plan *p);
 int d2k_plan_stream_offset(const d2k_plan *p, uint32_t *offset);
 /* Additional measured request partition; first-input actions remain intact. */
 int d2k_plan_after_split(const d2k_plan *,uint32_t *,uint32_t *,uint32_t *);
+/* One exact TLS handshake record boundary, or zero for ordinary plans. */
+int d2k_plan_record_boundary(const d2k_plan *, uint16_t *offset);
+/* Resolve a measured SNI-relative boundary from this flow's parsed ClientHello.
+ * Returns 1 on success, 0 when absent, -1 when this form cannot use the plan. */
+int d2k_plan_record_boundary_at(const d2k_plan *,size_t sni_off,size_t sni_len,
+    uint16_t *offset);
 
 /* САМАЯ ДЛИННАЯ ПОСЫЛКА, которую план объявляет САМ, в байтах на проводе —
  * вместе с заголовками и опциями, то есть ровно то число, которое увидит

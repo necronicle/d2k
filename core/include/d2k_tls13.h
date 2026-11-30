@@ -63,6 +63,15 @@ int d2k_tls_connect_io(const d2k_tls_io *,const char *,int,size_t,
 int d2k_tls_connect_form(int fd, const d2k_tls_io *io, const char *sni,
     const uint8_t *form, size_t form_len, int deadline_ms, d2k_tls **out,
     char *err, size_t errcap);
+/* One owned probe input: the captured layout with fresh connection fields.
+ * The same prepared input is used by the path experiment and TLS continuation. */
+typedef struct d2k_tls_form_probe d2k_tls_form_probe;
+d2k_tls_form_probe *d2k_tls_form_probe_new(const uint8_t *form,size_t length,
+    char *err,size_t cap);
+const uint8_t *d2k_tls_form_probe_hello(const d2k_tls_form_probe *,size_t *length);
+int d2k_tls_connect_form_probe(const d2k_tls_io *,const d2k_tls_form_probe *,
+    const char *sni,int deadline_ms,d2k_tls **out,char *err,size_t cap);
+void d2k_tls_form_probe_free(d2k_tls_form_probe *);
 /* Группа key_share, выбранная сервером в режиме формы; 0 — неизвестно. */
 int d2k_tls_group(const d2k_tls *);
 /* Исход последнего чтения сокета в этом потоке: 0, ETIMEDOUT, -1 (FIN), errno. */

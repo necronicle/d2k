@@ -13,52 +13,7 @@
 #include <sys/un.h>
 #include <fcntl.h>
 
-#include "d2k_ctl.h"
-
-#define HDR 6u
-
-/* Кольцо исходящих — обоснование размера у поля out в struct d2k_ctl. */
-#define D2K_CTL_OUT_RING 65536u
-
-struct d2k_ctl {
-    int      lfd;
-    int      pfd;
-    void (*disconnect_hook)(void *);
-    void *disconnect_ctx;
-    char     path[108];
-
-    /* КОЛЬЦО ИСХОДЯЩИХ КАДРОВ, а не место под один.
-     *
-     * Здесь был буфер ровно на один недописанный кадр: пока хвост не ушёл,
-     * каждое новое событие терялось. Оправдание было «очередь значит память
-     * без предела» — оно неверно: у кольца фиксированного размера предел
-     * ничуть не хуже, просто больше.
-     *
-     * Цена той экономии, замерено на роутере владельца 13.09.2026: датапат
-     * потерял 173 уведомления за одно окно сводки, и ровно из-за этого
-     * контроллер 269 раз сказал «зонд прошёл, а применения этого плана к его
-     * потоку не было — не засчитано». То есть двести шестьдесят девять раз
-     * НАЙДЕННЫЙ рабочий обход выбрасывался, потому что доказательство его
-     * применения не доехало по каналу.
-     *
-     * Размер выведен из этого же замера: всплеск в 173 кадра при обменном
-     * кадре в 26 байт, приветствии с именем до 280 и снимке формы до двух
-     * килобайт даёт от 4,5 до 48 КиБ. 64 КиБ покрывают наблюдённый всплеск
-     * целиком; на роутере это +3 % к RSS датапата (2,1 МиБ).
-     *
-     * Кадр кладётся ЦЕЛИКОМ или не кладётся вовсе: половина кадра в потоке
-     * рассинхронизировала бы разбор у контроллера навсегда. */
-    uint8_t  out[D2K_CTL_OUT_RING];
-    size_t   out_head;   /* куда писать следующий байт */
-    size_t   out_used;   /* сколько байт ждут отправки */
-
-    /* Приёмный буфер: команда может прийти по кускам. */
-    uint8_t  in[D2K_CTL_FRAME_MAX + HDR];
-    size_t   in_len;
-
-    uint64_t dropped;
-    uint64_t sent;
-};
+#include "ctl_internal.h"
 
 static void say(char *err, size_t cap, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
@@ -224,26 +179,26 @@ void d2k_ctl_flush(d2k_ctl *c) {
     }
 }
 
-void d2k_ctl_event(d2k_ctl *c, uint16_t type, const uint8_t *body, size_t len) {
+d2k_ctl_event_result d2k_ctl_event(d2k_ctl *c, uint16_t type, const uint8_t *body, size_t len) {
     if (!c || c->pfd < 0 || len > D2K_CTL_FRAME_MAX - 2) {
         if (c) {
             d2k_ctl_note_dropped(c, 1);
         }
-        return;
+        return !c || c->pfd < 0 ? D2K_CTL_EVENT_NO_PEER : D2K_CTL_EVENT_TOO_LARGE;
     }
     /* Сперва освобождаем место тем, что уже можно дописать. */
     d2k_ctl_flush(c);
 
     size_t plen = 2 + len;
-    size_t need = HDR + len;
+    size_t need = D2K_CTL_FRAME_HEADER + len;
     if (need > D2K_CTL_OUT_RING - c->out_used) {
         /* Места нет даже после дописывания — кадр теряется ЦЕЛИКОМ и
            считается. Половина кадра сломала бы разбор у контроллера. */
         d2k_ctl_note_dropped(c, 1);
-        return;
+        return D2K_CTL_EVENT_OUT_FULL;
     }
 
-    uint8_t hdr[HDR];
+    uint8_t hdr[D2K_CTL_FRAME_HEADER];
     hdr[0] = (uint8_t)(plen >> 24);
     hdr[1] = (uint8_t)(plen >> 16);
     hdr[2] = (uint8_t)(plen >> 8);
@@ -251,7 +206,7 @@ void d2k_ctl_event(d2k_ctl *c, uint16_t type, const uint8_t *body, size_t len) {
     hdr[4] = (uint8_t)(type >> 8);
     hdr[5] = (uint8_t)type;
 
-    for (size_t i = 0; i < HDR; i++) {
+    for (size_t i = 0; i < D2K_CTL_FRAME_HEADER; i++) {
         c->out[c->out_head] = hdr[i];
         c->out_head = (c->out_head + 1) % D2K_CTL_OUT_RING;
     }
@@ -262,6 +217,8 @@ void d2k_ctl_event(d2k_ctl *c, uint16_t type, const uint8_t *body, size_t len) {
     c->out_used += need;
     c->sent++;
     d2k_ctl_flush(c);
+    if (c->pfd < 0) return D2K_CTL_EVENT_DISCONNECTED;
+    return c->out_used ? D2K_CTL_EVENT_QUEUED : D2K_CTL_EVENT_WRITTEN;
 }
 
 int d2k_ctl_poll(d2k_ctl *c,
@@ -288,7 +245,7 @@ int d2k_ctl_poll(d2k_ctl *c,
 
     int done = 0;
     size_t off = 0;
-    while (c->in_len - off >= HDR) {
+    while (c->in_len - off >= D2K_CTL_FRAME_HEADER) {
         const uint8_t *h = c->in + off;
         uint32_t plen = (uint32_t)h[0] << 24 | (uint32_t)h[1] << 16 |
                         (uint32_t)h[2] << 8 | h[3];
@@ -299,14 +256,14 @@ int d2k_ctl_poll(d2k_ctl *c,
             drop_peer(c);
             return -1;
         }
-        if (c->in_len - off < HDR - 2 + plen) {
+        if (c->in_len - off < D2K_CTL_FRAME_HEADER - 2 + plen) {
             break;   /* кадр ещё не целиком */
         }
         uint16_t type = (uint16_t)((uint16_t)h[4] << 8 | h[5]);
         if (cb) {
-            cb(ctx, type, h + HDR, plen - 2);
+            cb(ctx, type, h + D2K_CTL_FRAME_HEADER, plen - 2);
         }
-        off += HDR - 2 + plen;
+        off += D2K_CTL_FRAME_HEADER - 2 + plen;
         done++;
     }
     if (off > 0) {

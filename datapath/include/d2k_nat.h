@@ -48,6 +48,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "d2k_ctq.h"
 
 /* Путь к таблице соединений. Параметром — ради теста: подменить файл проще и
    честнее, чем подделывать ядро. */
@@ -72,6 +73,13 @@ int d2k_nat_outside(const char *path, uint8_t proto,
 int d2k_nat_outside_family(const char *path, uint8_t proto,
     const uint8_t *src, uint16_t sport, const uint8_t *dst, uint16_t dport,
     uint8_t family, uint8_t *out_src, uint16_t *out_sport);
+
+/* A length-changing stream needs a unique established TCP binding. Missing,
+ * ambiguous or unreadable conntrack data cannot establish ownership. */
+typedef int (*d2k_nat_reply_fn)(const char *path, const d2k_ct_tuple *client,
+                                d2k_ct_tuple *reply);
+int d2k_nat_tcp_reply(const char *path, const d2k_ct_tuple *client, d2k_ct_tuple *reply);
+extern d2k_nat_reply_fn d2k_nat_reply_hook;
 
 /* Точка подмены справки о трансляции — для тестов.
  *

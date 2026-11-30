@@ -374,56 +374,47 @@ static void count_ordinary_health_reports(void *ctx, const char *line) {
     if (strstr(line, "проверка DoH по фактическому пути роутера прошла")) ++*count;
 }
 
-static void configured_dns_with_force_rule(const char *configuration,const char *addresses,const char *owner) {
+static void configured_dns_health(const char *configuration,const char *addresses) {
     write_file(configuration,"upstream https://dns.owner.test/private-query\n");
     write_file(addresses,"dns.owner.test 192.0.2.18 443\n");
-    write_file(owner,"owner.test\n");
-    for (int observed=0;observed<=1;observed++) {
-        d2k_catalog catalog={0};
-        d2k_sched *s=d2k_sched_new(&catalog,-1,0x2d);
-        assert(s);
-        unsigned healthy_reports=0;
-        d2k_sched_set_say(s,count_ordinary_health_reports,&healthy_reports);
-        s->clock_seen=1;s->now_ms=1000;s->meas_limit=0;
-        assert(d2k_sched_force_load(s,owner)==1);
-        assert(d2k_sched_doh_discover(s,configuration,addresses)==1);
-        if (observed)
-            force_remember(s,"dns.owner.test","192.0.2.18",443,6,4,0);
-        unsigned before=started;
-        force_tick(s);
-        doh_health_tick(s);
-        task *t=dns_task_of(s,&s->doh[0]);
-        assert(t && t->state==T_WATCHING && started==before+1);
+    d2k_catalog catalog={0};
+    d2k_sched *s=d2k_sched_new(&catalog,-1,0x2d);
+    assert(s);
+    unsigned healthy_reports=0;
+    d2k_sched_set_say(s,count_ordinary_health_reports,&healthy_reports);
+    s->clock_seen=1;s->now_ms=1000;s->meas_limit=0;
+    assert(d2k_sched_doh_discover(s,configuration,addresses)==1);
+    unsigned before=started;
+    doh_health_tick(s);
+    task *t=dns_task_of(s,&s->doh[0]);
+    assert(t && t->state==T_WATCHING && started==before+1);
+    t->state=T_DOH_HEALTH;t->res_ready=1;
+    t->ver=(d2k_ver_result){.fd=-1,.level=D2K_VER_APPLICATION,.budget=D2K_BUDGET_PASSED,
+        .body_complete=1,.peer_authenticated=1,.doh_replies=20};
+    assert(doh_health_complete(s,t));
+    assert(t->state==T_WATCHING && !s->doh[0].recovery && s->doh[0].health_ok==1);
+    assert(!queued_pick(s));
+    s->now_ms=s->doh[0].next_ms;
+    doh_health_tick(s);
+    assert(started==before+2);
+    t->state=T_DOH_HEALTH;t->res_ready=1;
+    t->ver=(d2k_ver_result){.fd=-1,.level=D2K_VER_HANDSHAKE,.peer_authenticated=1,
+        .budget=D2K_BUDGET_CUT,.budget_requests=5,.doh_replies=4,.doh_http_version=2};
+    assert(doh_health_complete(s,t));
+    doh_health_tick(s);
+    assert(s->doh[0].recovery && queued_pick(s)==t && queued_measurements(s)==1);
+    assert(t->dns_expected_http==2 && t->port==443 && !strcmp(t->ip,"192.0.2.18"));
+    assert(!strcmp(t->doh_path,"/private-query"));
+    assert(healthy_reports==1);
+    /* Deliver two ordinary-route health results after the incident. */
+    for (unsigned i=0;i<2;i++) {
         t->state=T_DOH_HEALTH;t->res_ready=1;
         t->ver=(d2k_ver_result){.fd=-1,.level=D2K_VER_APPLICATION,.budget=D2K_BUDGET_PASSED,
-            .body_complete=1,.peer_authenticated=1,.doh_replies=20};
+            .body_complete=1,.peer_authenticated=1,.doh_replies=20,.doh_http_version=2};
         assert(doh_health_complete(s,t));
-        force_tick(s);
-        assert(t->state==T_WATCHING && !s->doh[0].recovery && s->doh[0].health_ok==1);
-        assert(!queued_pick(s));
-        s->now_ms=s->doh[0].next_ms;
-        doh_health_tick(s);
-        assert(started==before+2);
-        t->state=T_DOH_HEALTH;t->res_ready=1;
-        t->ver=(d2k_ver_result){.fd=-1,.level=D2K_VER_HANDSHAKE,.peer_authenticated=1,
-            .budget=D2K_BUDGET_CUT,.budget_requests=5,.doh_replies=4,.doh_http_version=2};
-        assert(doh_health_complete(s,t));
-        force_tick(s);
-        doh_health_tick(s);
-        assert(s->doh[0].recovery && queued_pick(s)==t && queued_measurements(s)==1);
-        assert(t->dns_expected_http==2 && t->port==443 && !strcmp(t->ip,"192.0.2.18"));
-        assert(!strcmp(t->doh_path,"/private-query"));
-        assert(healthy_reports==1);
-        /* Deliver two ordinary-route health results after the incident. */
-        for (unsigned i=0;i<2;i++) {
-            t->state=T_DOH_HEALTH;t->res_ready=1;
-            t->ver=(d2k_ver_result){.fd=-1,.level=D2K_VER_APPLICATION,.budget=D2K_BUDGET_PASSED,
-                .body_complete=1,.peer_authenticated=1,.doh_replies=20,.doh_http_version=2};
-            assert(doh_health_complete(s,t));
-            assert(healthy_reports==2 && !s->doh[0].recovery);
-        }
-        d2k_sched_free(s);d2k_catalog_free(&catalog);
+        assert(healthy_reports==2 && !s->doh[0].recovery);
     }
+    d2k_sched_free(s);d2k_catalog_free(&catalog);
 }
 static int no_counters(const d2k_ct_tuple *t,d2k_ct_info *out) {
     (void)t; (void)out; return -1;
@@ -614,8 +605,8 @@ static void journal_driven_dns(void) {
     d2k_ev suspect={.family=4,.transport=6,.client_side=D2K_CLIENT_SIDE_LOW,
         .low_port=50001,.high_port=443};
     assert(inet_pton(AF_INET,"192.0.2.55",suspect.high_ip)==1);
-    assert(force_doh_suspect(s,&suspect,"gw.example.com"));
-    assert(!force_doh_suspect(s,&suspect,"other.example.com"));
+    assert(configured_dns_suspect(s,&suspect,"gw.example.com"));
+    assert(!configured_dns_suspect(s,&suspect,"other.example.com"));
     unsigned before=started;
     d2k_sched_tick(s,1000);d2k_sched_tick(s,6000);
     assert(started==before); /* No timer-initiated DNS work. */
@@ -715,22 +706,19 @@ int main(void) {
     repeat_connection();
     learned_service_address();
     automatic_preflight_lease();
-    char automatic[]="/tmp/d2k-dns-config-XXXXXX",addresses[]="/tmp/d2k-dns-addresses-XXXXXX",owner[]="/tmp/d2k-dns-owner-XXXXXX";
+    char automatic[]="/tmp/d2k-dns-config-XXXXXX",addresses[]="/tmp/d2k-dns-addresses-XXXXXX",saved_catalog[]="/tmp/d2k-dns-catalog-XXXXXX";
     int fd=mkstemp(automatic);assert(fd>=0);close(fd);fd=mkstemp(addresses);assert(fd>=0);close(fd);
-    fd=mkstemp(owner);assert(fd>=0);close(fd);
+    fd=mkstemp(saved_catalog);assert(fd>=0);close(fd);
     char routes[]="/tmp/d2k-dns-routes-XXXXXX";fd=mkstemp(routes);assert(fd>=0);close(fd);
     d2k_catalog catalog={0};d2k_sched *s=d2k_sched_new(&catalog,-1,0x2d);assert(s);
     s->clock_seen=1;s->now_ms=1000;s->meas_limit=0;
-    write_file(owner,"owner.example.test 443 /owner-query 192.0.2.9\n");
-    assert(d2k_sched_doh_load(s,owner)==1);
     write_file(automatic,"dns_server = 127.0.0.1 # https://unlisted.example.test:8443/private/dns-query?account=fixture\n");
     write_file(addresses,"unlisted.example.test 192.0.2.8 8443\n");
-    assert(d2k_sched_doh_discover(s,automatic,addresses)==2);
+    assert(d2k_sched_doh_discover(s,automatic,addresses)==1);
     doh_target *d=doh_find(s,"unlisted.example.test");assert(d && d->port==8443);
     assert(!strcmp(d->path,"/private/dns-query?account=fixture") && !strcmp(d->ip,"192.0.2.8"));
-    assert(doh_find(s,"owner.example.test") && !force_name(s,"unlisted.example.test"));
     d->next_ms=9000;d->health_ok=3;
-    assert(d2k_sched_doh_discover(s,automatic,addresses)==2);
+    assert(d2k_sched_doh_discover(s,automatic,addresses)==1);
     d=doh_find(s,"unlisted.example.test");assert(d->next_ms==9000 && d->health_ok==3);
     d->next_ms=0;doh_health_tick(s);
     task *t=task_of(s,"unlisted.example.test",6,4);
@@ -741,10 +729,10 @@ int main(void) {
     assert(doh_health_complete(s,t));
     assert(t->state==T_QUEUED && d->recovery); /* A marked-only success cannot hide broken real DNS. */
     write_file(automatic,"upstream https://bad..example.test/dns-query\n");
-    assert(d2k_sched_doh_discover(s,automatic,addresses)<0 && s->n_doh==2);
+    assert(d2k_sched_doh_discover(s,automatic,addresses)<0 && s->n_doh==1);
     assert(doh_find(s,"unlisted.example.test"));
     write_file(automatic,"upstream https://waiting.example.test/dns-query\n");
-    assert(d2k_sched_doh_discover(s,automatic,addresses)==2);
+    assert(d2k_sched_doh_discover(s,automatic,addresses)==1);
     d=doh_find(s,"waiting.example.test");assert(d && !d->ip[0]);
     d2k_ev observed={.kind=D2K_EV_HELLO,.family=4,.transport=6,.client_side=D2K_CLIENT_SIDE_LOW,
         .low_port=31000,.high_port=443};
@@ -754,16 +742,16 @@ int main(void) {
     assert(d2k_sched_event(s,&observed)==0 && !d->ip[0]);
     observed.client_side=D2K_CLIENT_SIDE_LOW;
     assert(d2k_sched_event(s,&observed)==0 && !strcmp(d->ip,"192.0.2.42"));
-    assert(d2k_sched_doh_discover(s,automatic,addresses)==2);
+    assert(d2k_sched_doh_discover(s,automatic,addresses)==1);
     d=doh_find(s,"waiting.example.test");assert(!strcmp(d->ip,"192.0.2.42"));
     d->ip[0]=0; /* Remaining unresolved endpoints do not launch fake-address probes. */
     unsigned before=started;doh_health_tick(s);assert(started==before);
-    assert(!doh_find(s,"unlisted.example.test") && doh_find(s,"owner.example.test"));
-    write_file(automatic,"");assert(d2k_sched_doh_discover(s,automatic,addresses)==1);
-    assert(s->n_doh==1 && doh_find(s,"owner.example.test"));
+    assert(!doh_find(s,"unlisted.example.test"));
+    write_file(automatic,"");assert(d2k_sched_doh_discover(s,automatic,addresses)==0);
+    assert(s->n_doh==0);
     write_file(automatic,"upstream https://shared.example.test/first\nupstream https://shared.example.test/second\n");
     write_file(addresses,"shared.example.test 2001:db8::53 443\n");
-    assert(d2k_sched_doh_discover(s,automatic,addresses)==3);
+    assert(d2k_sched_doh_discover(s,automatic,addresses)==2);
     before=started;doh_health_tick(s);assert(started==before+2);
     unsigned paths=0;
     for(size_t i=0;i<s->task_count;i++) {
@@ -775,7 +763,7 @@ int main(void) {
         }
     }
     assert(paths==3 && !doh_find(s,"shared.example.test")); /* TLS name alone cannot select a path. */
-    t=dns_task_of(s,&s->doh[1]);assert(t);
+    t=dns_task_of(s,&s->doh[0]);assert(t);
     char resource[sizeof t->doh_path];snprintf(resource,sizeof resource,"%s",t->doh_path);
     task *other=task_free_slot(s);assert(other);task_reset(s,other);
     strcpy(other->name,"ordinary.example.test");other->state=T_PLANNING;other->transport=6;other->family=4;
@@ -785,31 +773,31 @@ int main(void) {
     t->ver=(d2k_ver_result){.fd=-1,.level=D2K_VER_HANDSHAKE,.peer_authenticated=1,
         .budget=D2K_BUDGET_CUT,.budget_uncountable=1,.budget_requests=2,.doh_replies=1};
     assert(doh_health_complete(s,t));
-    assert(s->doh[1].recovery);
+    assert(s->doh[0].recovery);
     assert(other->state==T_PLANNING && waiting->state==T_QUEUED);
     assert(queued_pick(s)); /* DNS failure does not cancel or monopolize other work. */
     assert(d2k_sched_dns_routes(s,routes)==0);
     FILE *rf=fopen(routes,"r");assert(rf && fgetc(rf)==EOF);fclose(rf); /* The other resource on this tuple has no failed-path evidence. */
     assert(t->state==T_QUEUED && !strcmp(t->doh_path,resource) && !strcmp(t->measure_path,resource));
     write_file(addresses,"shared.example.test not-an-address 443\n");
-    assert(d2k_sched_doh_discover(s,automatic,addresses)<0 && s->n_doh==3);
-    s->doh[2].recovery=1;dns_task_of(s,&s->doh[2])->state=T_QUEUED;
+    assert(d2k_sched_doh_discover(s,automatic,addresses)<0 && s->n_doh==2);
+    s->doh[1].recovery=1;dns_task_of(s,&s->doh[1])->state=T_QUEUED;
     assert(d2k_sched_dns_routes(s,routes)==1);
     rf=fopen(routes,"r");char route[512];assert(rf && fgets(route,sizeof route,rf));fclose(rf);
     assert(!strcmp(route,"shared.example.test 2001:db8::53 443 tcp\n"));
     /* A policy/auth response never opens a path repair search. */
-    t=dns_task_of(s,&s->doh[2]);assert(t);t->state=T_DOH_HEALTH;t->res_ready=1;
+    t=dns_task_of(s,&s->doh[1]);assert(t);t->state=T_DOH_HEALTH;t->res_ready=1;
     t->ver.fd=-1;t->ver.status=403;t->ver.level=D2K_VER_HANDSHAKE;
-    s->doh[2].recovery=0;assert(doh_health_complete(s,t));
-    assert(t->state==T_WATCHING && !s->doh[2].recovery);
+    s->doh[1].recovery=0;assert(doh_health_complete(s,t));
+    assert(t->state==T_WATCHING && !s->doh[1].recovery);
     t->state=T_DOH_HEALTH;t->res_ready=1;
     t->ver=(d2k_ver_result){.fd=-1,.level=D2K_VER_TRANSPORT,.peer_auth_failed=1};
-    s->doh[2].recovery=1;
-    assert(doh_health_complete(s,t) && t->state==T_WATCHING && !s->doh[2].recovery);
-    assert(s->doh[2].health_ok==0);
+    s->doh[1].recovery=1;
+    assert(doh_health_complete(s,t) && t->state==T_WATCHING && !s->doh[1].recovery);
+    assert(s->doh[1].health_ok==0);
     write_file(automatic,"upstream https://durable.example.test/private-query\n");
     write_file(addresses,"durable.example.test 192.0.2.51 443\n");
-    assert(d2k_sched_doh_discover(s,automatic,addresses)==2);
+    assert(d2k_sched_doh_discover(s,automatic,addresses)==1);
     catalog.boxes=calloc(1,sizeof *catalog.boxes);assert(catalog.boxes);catalog.n_boxes=catalog.cap_boxes=1;
     d2k_cat_box *box=catalog.boxes;strcpy(box->id,"dns-proof");
     box->binds=calloc(1,sizeof *box->binds);assert(box->binds);box->n_binds=box->cap_binds=1;
@@ -831,8 +819,8 @@ int main(void) {
     bd->dns_port=443;strcpy(bd->probe_path,"/other");assert(d2k_sched_dns_routes(s,routes)==0);
     strcpy(bd->probe_path,"/private-query");
     /* The catalog round trip and a new scheduler retain exact DNS scope. */
-    char err[160];assert(d2k_catalog_save(&catalog,owner,err,sizeof err)==0);
-    d2k_catalog restored={0};assert(d2k_catalog_load(owner,&restored,err,sizeof err)==0);
+    char err[160];assert(d2k_catalog_save(&catalog,saved_catalog,err,sizeof err)==0);
+    d2k_catalog restored={0};assert(d2k_catalog_load(saved_catalog,&restored,err,sizeof err)==0);
     write_file(addresses,"");
     d2k_sched *again=d2k_sched_new(&restored,-1,0x2d);assert(again);
     assert(d2k_sched_doh_discover(again,automatic,addresses)==1);
@@ -846,7 +834,7 @@ int main(void) {
     assert(started==before+2);
     d2k_sched_free(again);d2k_catalog_free(&restored);
     d2k_sched_free(s);d2k_catalog_free(&catalog);
-    configured_dns_with_force_rule(automatic,addresses,owner);
+    configured_dns_health(automatic,addresses);
     dot_health_and_recovery(automatic,routes);
     plain_health(automatic,routes);
     plain_health_thread(automatic);
@@ -856,6 +844,6 @@ int main(void) {
     plain_exact_trial(automatic,0,17);
     plain_saved_restart(automatic,routes,0);
     plain_saved_restart(automatic,routes,1);
-    unlink(routes);unlink(automatic);unlink(addresses);unlink(owner);
+    unlink(routes);unlink(automatic);unlink(addresses);unlink(saved_catalog);
     puts("DNS scheduler: configured DoH, DoT, DNS/UDP and DNS/TCP health; exact endpoint and atomic refresh");
 }

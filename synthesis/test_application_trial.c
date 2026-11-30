@@ -224,6 +224,15 @@ d2k_ver_result d2k_verify_https_observe_io(const d2k_tls_io *io,const d2k_tls_pr
 refused:
     r.local_refusal=1;return r;
 }
+const uint8_t *d2k_tls_form_probe_hello(const d2k_tls_form_probe *p,size_t *length) {
+    (void)p;(void)length;assert(0);return NULL;
+}
+d2k_ver_result d2k_verify_https_observe_form_probe_io(const d2k_tls_io *io,
+    const d2k_tls_form_probe *p,const char *host,const char *path,int wait,int encoding,
+    d2k_https_observer observer,void *ctx) {
+    (void)io;(void)p;(void)host;(void)path;(void)wait;(void)encoding;(void)observer;(void)ctx;
+    assert(0);return (d2k_ver_result){0};
+}
 d2k_ver_result d2k_verify_doh_probe_io(const d2k_tls_io *io,const d2k_tls_probe_seed *seed,
     const char *host,const char *path,int wait,size_t wire,unsigned budget,long (*packets)(void *),void *ctx) {
     assert(seed);return d2k_verify_doh_io(io,host,path,wait,wire,budget,packets,ctx);

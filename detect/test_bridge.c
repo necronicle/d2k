@@ -284,6 +284,7 @@ static d2k_syn_status synthesis_mode;
 static uint64_t last_generation;
 static int synthesis_calls;
 static int synthesis_open_timeout;
+static volatile sig_atomic_t *synthesis_stop;
 static d2k_syn_status provider_fixture(const d2k_tls_stream *s,const d2k_experiment *e,
     uint64_t generation,d2k_vres *out)
 {
@@ -298,6 +299,7 @@ static d2k_syn_status provider_fixture(const d2k_tls_stream *s,const d2k_experim
         out->synthesis_generation=generation;
     } else if(synthesis_mode==D2K_SYN_DIRECT_RESPONSE)out->protocol_response=1;
     if(synthesis_open_timeout){out->verdict=D2K_V_FLAKY;out->dial_deadline=1;}
+    if(synthesis_stop)*synthesis_stop=1;
     return synthesis_mode;
 }
 static void synthesis_precedes_fallback(void)
@@ -322,6 +324,17 @@ static void synthesis_precedes_fallback(void)
     CHECK(r.verdict==D2K_V_FLAKY && r.dial_deadline && !r.program_len);
     CHECK(classifier_calls==before); /* no fallback after failed OPEN */
     synthesis_open_timeout=0;
+    volatile sig_atomic_t stop=0;
+    synthesis_stop=&stop;
+    synthesis_mode=D2K_SYN_CLOSED;
+    r=d2k_detect_sched_tcp("192.0.2.1",443,hello,none,0x2d,3,0,321,&stop,NULL);
+    CHECK(classifier_calls==before && r.verdict==D2K_V_INCONCLUSIVE && !r.program_len);
+    before=classifier_calls;
+    stop=0;
+    synthesis_mode=D2K_SYN_CANDIDATE;
+    r=d2k_detect_sched_tcp("192.0.2.1",443,hello,none,0x2d,3,0,321,&stop,NULL);
+    CHECK(classifier_calls==before && r.program_len && r.synthesis_generation==last_generation);
+    synthesis_stop=NULL;
     d2k_detect_synthesis_set(NULL);
 }
 int main(void)

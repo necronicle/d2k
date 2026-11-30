@@ -82,7 +82,7 @@ typedef struct {
     char target[256],ip[64],resource[512],ech_origin[256];
     uint16_t port;
     uint8_t family,transport,shape,by_addr;
-    int doh,ech;
+    int doh,ech,record_only;
     unsigned doh_failure_query; /* observed ordinal: question depth, not model evidence */
     d2k_application_control control;
 } d2k_application_request;
@@ -97,6 +97,9 @@ int d2k_sched_application_request(d2k_application_request *);
 typedef int (*d2k_application_synthesis_fn)(const d2k_application_request *,size_t,int,
     uint32_t,const volatile sig_atomic_t *,d2k_vres *);
 extern d2k_application_synthesis_fn d2k_sched_application_synthesis_hook;
+typedef int (*d2k_record_synthesis_fn)(const d2k_application_request *,d2k_hello,int,
+    uint32_t,const volatile sig_atomic_t *,d2k_vres *);
+extern d2k_record_synthesis_fn d2k_sched_https_record_synthesis_hook;
 typedef struct {
     uint64_t generation,search_id;
     const char *target,*ip,*program,*resource;
@@ -282,6 +285,9 @@ extern d2k_sched_ver12hs_fn d2k_sched_ver12hs_hook;
 typedef d2k_ver_result (*d2k_sched_path_ver_fn)(int, const char *, uint16_t,
     const char *, int, size_t, int, int, uint32_t, const char *);
 extern d2k_sched_path_ver_fn d2k_sched_path_ver_hook;
+typedef d2k_ver_result (*d2k_sched_form_ver_fn)(int,const char *,uint16_t,
+    const char *,int,const uint8_t *,size_t,const char *);
+extern d2k_sched_form_ver_fn d2k_sched_form_ver_hook;
 /* QUIC-проверка плана по известному большому ресурсу (задача 39, раунд 1). */
 typedef d2k_ver_result (*d2k_sched_quic_path_ver_fn)(int, const char *, uint16_t,
     const char *, int, size_t, const char *);
@@ -394,9 +400,7 @@ int d2k_sched_meminfo_parse(const char *text, uint64_t *avail_kb, uint64_t *tota
  * датапатом. Владения ни тем, ни другим НЕ берёт: каталог переживает
  * планировщик (его пишет на диск вызывающий, он же решает когда — см.
  * d2k_catalog_save), связь закрывает тот, кто открыл. */
-int d2k_sched_force_load(d2k_sched *s, const char *path);
-int d2k_sched_doh_load(d2k_sched *s, const char *path);
-/* Main-loop only. Merge configured DoH with owner additions and the router's
+/* Main-loop only. Merge configured DNS endpoints with the router's
  * own numeric address observations. Invalid/incomplete files keep the old
  * registry; unresolved identities wait without lookup/provider substitution. */
 int d2k_sched_doh_discover(d2k_sched *,const char *configuration,const char *addresses);

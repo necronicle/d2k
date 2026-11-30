@@ -372,6 +372,13 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
         return -1;
     }
     memset(out, 0, sizeof *out);
+    if (p->record_boundary_offset) {
+        /* A length-changing plan requires ownership of every subsequent TCP
+         * packet in both directions. Until that path is wired, never report
+         * a zero-emission success or let the original escape as a trial. */
+        out->refuse_why = "TLS record boundary requires bidirectional stream ownership";
+        return -1;
+    }
     if (p->preflight && !p->pf_handover_apply) {
         out->refuse_why = "preflight requires the SYN FSM";
         return -1;

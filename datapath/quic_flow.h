@@ -6,7 +6,7 @@
 static int flow_quic_feed(d2k_flow *f, const uint8_t *payload, size_t len,
                           char name[256], int *complete) {
     if (!f->quic_assembly) {
-        f->quic_assembly = &f->storage->quic;
+        f->quic_assembly = &f->storage->udp.quic;
         d2k_quic_assembly_init(f->quic_assembly);
     }
     int named = d2k_quic_assembly_feed(f->quic_assembly, payload, len, name, 256);

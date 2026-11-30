@@ -68,6 +68,7 @@ int main(void) {
         d2k_ver_result r={0};char err[160]={0};
         request_doh_h2_observed(fake_read,fake_write,&f,"dns.example","/dns-query",5,&bio,0,&r,err,sizeof err,observe,&w);
         CHECK(!r.body_complete && !r.doh_replies && !w.last.dns_valid);
+        CHECK(r.doh_transport_failed && !r.dns_reply_rejected);
         CHECK(r.status==200 && r.body_bytes==sizeof doh_query);
         CHECK(strstr(r.reason,"frame header") && strstr(r.reason,"DATA bytes"));
     }
@@ -86,6 +87,7 @@ int main(void) {
         CHECK(r.budget!=D2K_BUDGET_PASSED);
         CHECK(w.last.dns_valid==(mode==0||mode==2));
         CHECK(w.last.timed_out==(mode==1));
+        CHECK(r.doh_transport_failed==(mode==1 || mode==4));
         CHECK(r.local_refusal==(mode==2));
         if(mode==1){CHECK(strstr(w.last.response.reason,"timeout"));CHECK(strstr(r.reason,"timeout"));}
         if(mode==3){CHECK(strstr(w.last.response.reason,"invalid response"));CHECK(strstr(r.reason,"invalid response"));}
@@ -130,6 +132,7 @@ int main(void) {
         d2k_ver_result r={0};char err[160]={0};
         request_doh_h2(fake_read,fake_write,&f,"dns.example","/dns-query",5,&bio,0,&r,err,sizeof err);
         CHECK(r.dns_session_ended && r.doh_replies==1);
+        CHECK(!r.doh_transport_failed);
         CHECK(r.level==D2K_VER_HANDSHAKE && r.budget==D2K_BUDGET_NOT_APPLICABLE);
     }
     /* Duration alone and 19 valid replies followed by an invalid reply fail. */

@@ -91,6 +91,7 @@ CHAIN_WCLR=D2K_WCLR
 # создаёт цепочки и переход в них — после исключений, перед очередью.
 CHAIN_LATE_OUT=D2K_LATE_OUT
 CHAIN_LATE_IN=D2K_LATE_IN
+CHAIN_RSH_ACT=D2K_RSH_ACT
 
 # Значения по умолчанию; конфигурация их перекрывает.
 QUEUE_NUM=2000
@@ -116,6 +117,13 @@ PF_TOKEN_MARK=0x33
 PF_CONN_BIT=0x08000000
 PF_RELEASE_BIT=0x04000000
 CHAIN_PFCLR=D2K_PFCLR
+# A changed TLS record adds five TCP bytes. Only its conntrack flow stays in
+# NFQUEUE; the same bit on skb is the one-packet activation/translation token.
+RSH_CONN_BIT=0x10000000
+# Record-shift is part of the service, not an owner option. The capability is
+# established after the config is read and may be withdrawn internally when the
+# platform cannot execute it (observe mode, nftables, mark collision); a value
+# left in an old config cannot switch it off.
 # Наблюдаем весь TCP/UDP трафик, а не только привычный HTTPS-порт. Протокол
 # определяется разбором первых пакетов в d2kd; ограничение портом 443 теряло
 # QUIC/DoT/нестандартные TLS и адресные потоки до того, как ядро могло выбрать
@@ -123,6 +131,33 @@ CHAIN_PFCLR=D2K_PFCLR
 # потока, а не охват портов.
 PORTS=0:65535
 CONNBYTES=0:8
+# ОКНО TCP ПРИ ГРАНИЦАХ TLS-ЗАПИСЕЙ (ступень 4, поле 29.11.2026). Обучение
+# идёт по ПЕРВОМУ потоку цели, у которой плана ещё нет. При TLS 1.2 с длинной
+# цепочкой рукопожатие сервера занимает пять сегментов и отдельный билет
+# сессии: прикладные данные ответа начинаются в 9-м пакете, запрос клиента —
+# в 9-м пакете своей стороны. Окно 0:8 в обе стороны кончается на рукопожатии,
+# и сброс после начала ответа события не даёт (поле 29.11: два обрыва на
+# 19 176 байтах, снимок приветствия есть, поиска нет; то же на стенде при
+# сегментах сервера по 238 байт).
+#
+# ДВЕНАДЦАТЬ, А НЕ ШЕСТЬДЕСЯТ ЧЕТЫРЕ (замер цены 29.11.2026). Широкое окно
+# действует на каждый TCP-поток всех устройств сети: 0:64 стоило −15…−19 %
+# скорости одного длинного потока и занятости процессора 75 % вместо 22 %
+# (PRICE-20261129.md), поэтому 64 объявленным бюджетом быть перестало.
+# 12 — не запас «на всякий случай», а сумма двух измеренных величин: пол 9
+# (первый кусок ответа при MSS 250, стенд и поле) плюс три пакета на повторы
+# рукожатия. Насколько 250 далеко от живого интернета: измерение PMTU 2026
+# (RIPE Atlas) даёт 1500 B у 80.5 % путей, 1492 B у 11.7 %, 1480 B у 1.5 %,
+# 99 % IPv4-путей не ниже 1420 B, а IPv6 чаще 1280 B; распределение MSS
+# (APNIC, 435 млн замеров) не опускается ниже кластера 1220 (IPv6 с MTU 1280).
+# При MSS 1220-1460 рукопожатие — один-два сегмента, первый кусок ответа
+# приходит 4-6-м пакетом, то есть у 12 остаётся запас примерно вдвое. Если
+# канал всё же режет мельче MSS ≈ 180, запись останется за окном и журнал
+# прямо скажет «нет прикладных данных» — неизвестное не выдаётся за отсутствие
+# обрыва.
+# Ускоритель держит поток на процессоре столько же (d2k-ppe-deoffload.sh:
+# D2K_PPE_RECORD_CONNSKIP = 2×12+8). UDP (QUIC, голос) своим окном не меняется.
+TCP_RECORD_CONNBYTES=0:12
 # Opt-in until full field parity. Reserves connmark 0x40000000 and nfmark 0x20000000.
 TCP_WATCH=0
 # ГОЛОС ДИСКОРДА — порты боевого профиля discord_udp z2k (и эталона bol-van
@@ -187,6 +222,11 @@ STATS_SEC=900
 
 # shellcheck disable=SC1090  # путь к конфигурации задан выше и постоянен
 [ -r "$CONF" ] && . "$CONF"
+
+# The owner config cannot switch the record-shift mechanism off: it is part of
+# the service. record_shift_validate() may still withdraw the capability when
+# this platform cannot execute it; that is an internal fact, not a user option.
+D2K_RECORD_SHIFT=1
 
 # ПРАВИЛА — nftables НА OpenWrt, iptables НА Keenetic. В OpenWrt 25.12 пакетов
 # iptables нет вовсе (07.10.2026: ни iptables-nft, ни -zz-legacy для aarch64,
@@ -498,13 +538,22 @@ wait_running() {
 # идёт через POSTROUTING и FORWARD, собственные зонды — через OUTPUT и INPUT:
 # зонд идёт С САМОГО роутера, и транзитные цепочки его не видят.
 
+# Окно TCP в обе стороны: обычное или окно обучающего потока при границах
+# записей. Читается в момент постановки и проверки правил, после
+# record_shift_validate, — одно значение для очереди и для поздних правил.
+tcp_window() {
+    if [ "${D2K_RECORD_SHIFT:-0}" = 1 ]; then echo "$TCP_RECORD_CONNBYTES"
+    else echo "$CONNBYTES"; fi
+}
+
 late_rst_from() {
-    local late_rst_upper
-    case "$CONNBYTES" in
+    local late_rst_upper window
+    window=$(tcp_window)
+    case "$window" in
         0:*) ;;
         *) return 1 ;;
     esac
-    late_rst_upper=${CONNBYTES#0:}
+    late_rst_upper=${window#0:}
     case "$late_rst_upper" in ''|*[!0-9]*) return 1 ;; esac
     [ "$late_rst_upper" -le 65535 ] || return 1
     echo $((late_rst_upper + 1))
@@ -814,6 +863,56 @@ preflight_queue_rules() {
     "$wt" -t mangle "$op" "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL -m connmark --mark "$PF_CONN_BIT/$PF_CONN_BIT" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
     "$wt" -t mangle "$op" "$CHAIN_IN" -p tcp -m conntrack --ctdir REPLY -m connmark --mark "$PF_CONN_BIT/$PF_CONN_BIT" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
 }
+record_shift_rules() {
+    local wt op direction chain ctdir
+    wt=$1; op=$2
+    [ "${D2K_RECORD_SHIFT:-0}" = 1 ] || return 0
+    "$wt" -t mangle "$op" "$CHAIN_RSH_ACT" -j CONNMARK --set-xmark "$RSH_CONN_BIT/$RSH_CONN_BIT" || return 1
+    "$wt" -t mangle "$op" "$CHAIN_RSH_ACT" -j MARK --set-xmark "0/$RSH_CONN_BIT" || return 1
+    "$wt" -t mangle "$op" "$CHAIN_RSH_ACT" -j ACCEPT || return 1
+    "$wt" -t mangle "$op" "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL -m mark --mark "$RSH_CONN_BIT/$RSH_CONN_BIT" -j "$CHAIN_RSH_ACT" || return 1
+    # raw PREROUTING already translated this reply. Clear its packet bit
+    # before normal routing continues, without subtracting the TLS header twice.
+    "$wt" -t mangle "$op" "$CHAIN_IN" -p tcp -m mark --mark "$RSH_CONN_BIT/$RSH_CONN_BIT" -j "$CHAIN_RSH_ACT" || return 1
+    for direction in "$CHAIN_OUT:ORIGINAL" "$CHAIN_IN:REPLY"; do
+        chain=${direction%:*}; ctdir=${direction#*:}
+        "$wt" -t mangle "$op" "$chain" -p tcp -m conntrack --ctdir "$ctdir" -m connmark --mark "$RSH_CONN_BIT/$RSH_CONN_BIT" -j MARK --set-xmark "$RSH_CONN_BIT/$RSH_CONN_BIT" || return 1
+        # No queue-bypass for a shifted connection: passing untranslated ACKs
+        # after d2kd exits would corrupt this one established stream.
+        "$wt" -t mangle "$op" "$chain" -p tcp -m conntrack --ctdir "$ctdir" -m connmark --mark "$RSH_CONN_BIT/$RSH_CONN_BIT" -j NFQUEUE --queue-num "$((QUEUE_NUM ^ 32768))" || return 1
+    done
+}
+record_shift_validate() {
+    local pm
+    [ "$((RSH_CONN_BIT))" = 268435456 ] || return 1
+    [ "${D2K_RECORD_SHIFT:-0}" = 1 ] || return 0
+    if [ "$MODE" != apply ]; then
+        D2K_RECORD_SHIFT=0
+        return 0
+    fi
+    if [ "$FW_BACKEND" != iptables ]; then
+        D2K_RECORD_SHIFT=0
+        say "TLS record boundary выключен: ранние правила ответов для nft не поддержаны"
+        return 0
+    fi
+    for pm in "$MARK" "$PROBE_MARK" "$MEASURE_MARK" "$HTTPUP_MARK" \
+              "$PF_MARK" "$PF_RELEASE_MARK" "$PF_TOKEN_MARK" \
+              "$PF_CONN_BIT" "$PF_RELEASE_BIT" 0x20000000 0x40000000; do
+        if [ "$((pm & RSH_CONN_BIT))" != 0 ]; then
+            D2K_RECORD_SHIFT=0
+            say "TLS record boundary выключен: конфликт служебной метки"
+            return 0
+        fi
+    done
+    if [ -n "${KEENETIC_POLICY:-}" ]; then
+        pm=$(policy_mark "$KEENETIC_POLICY")
+        case "$pm" in ''|*[!0-9a-fA-F]*) return 0 ;; esac
+        if [ "$((0x$pm & RSH_CONN_BIT))" != 0 ]; then
+            D2K_RECORD_SHIFT=0
+            say "TLS record boundary выключен: метка политики заняла бит потока"
+        fi
+    fi
+}
 preflight_nat_rule() {
     [ "${D2K_PREFLIGHT:-0}" = 1 ] && [ "$1" = iptables ] || return 0
     "$1" -t nat "$2" POSTROUTING -p tcp -m mark --mark "$PF_MARK" -j MASQUERADE
@@ -854,8 +953,9 @@ fw_family_up() (
     fw_tool=$1
     loopback=127.0.0.0/8
     [ "$fw_tool" != ip6tables ] || loopback=::1/128
-    local late_from
+    local late_from tcp_win
     late_from=$(late_rst_from) || return 1
+    tcp_win=$(tcp_window) || return 1
 
     # Код 3 — таблица mangle этого семейства непригодна вовсе (нет утилиты,
     # нет таблицы): для IPv6 это не отказ, а работа только по IPv4.
@@ -868,6 +968,7 @@ fw_family_up() (
     fi
     "$fw_tool" -t mangle -N "$CHAIN_IN"  2>/dev/null || return 1
     "$fw_tool" -t mangle -N "$CHAIN_DNS_FAMILY" 2>/dev/null || return 1
+    [ "${D2K_RECORD_SHIFT:-0}" != 1 ] || "$fw_tool" -t mangle -N "$CHAIN_RSH_ACT" || return 1
     if [ "${LATE_WATCH:-0}" = 1 ]; then
         # d2kd мог создать их сам (уборка на старте) — уже есть, ладно.
         "$fw_tool" -t mangle -N "$CHAIN_LATE_OUT" 2>/dev/null || "$fw_tool" -t mangle -n -L "$CHAIN_LATE_OUT" >/dev/null 2>&1 || return 1
@@ -897,6 +998,8 @@ fw_family_up() (
         "$fw_tool" -t mangle -A "$CHAIN_OUT" -p tcp -d "$GATE_IP" --dport "$GATE_PORT" -j RETURN || return 1
         "$fw_tool" -t mangle -A "$CHAIN_IN" -p tcp -s "$GATE_IP" --sport "$GATE_PORT" -j RETURN || return 1
     fi
+
+    record_shift_rules "$fw_tool" -A || return 1
 
 
     if preflight_family "$fw_tool"; then
@@ -948,7 +1051,7 @@ fw_family_up() (
     # что и TCP: без --queue-bypass там остановка датапата обрывает весь QUIC
     # в сети, а не просто перестаёт его обрабатывать.
     "$fw_tool" -t mangle -A "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL -m multiport --dports "$PORTS" \
-        -m connbytes --connbytes "$CONNBYTES" --connbytes-dir original \
+        -m connbytes --connbytes "$tcp_win" --connbytes-dir original \
         --connbytes-mode packets \
         -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
     # Если браузер сам сбрасывает зависший ответ после окна первых пакетов,
@@ -959,9 +1062,9 @@ fw_family_up() (
         -m connbytes --connbytes "$late_from": --connbytes-dir original --connbytes-mode packets \
         --tcp-flags RST RST -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
     # Поздний RST — редкий, узкий сигнал для ответа, оборванного уже после
-    # TLS app-data. Его надо видеть и ПОСЛЕ окна первых восьми пакетов, но не
-    # ставить весь ответ в очередь. Правило ограничено трафиком за пределом
-    # прежнего окна; ранние RST по-прежнему ловит обычная очередь ниже.
+    # TLS app-data. Обычное окно TCP — 0:8. При включённых границах записей
+    # окно TCP — 0:12, поздние правила начинаются с 13-го пакета.
+    # Это правило ставит в очередь поздние RST. Ранние RST ловит очередь ниже.
     "$fw_tool" -t mangle -A "$CHAIN_IN" -p tcp -m conntrack --ctdir REPLY -m multiport --sports "$PORTS" \
         -m connbytes --connbytes "$late_from": --connbytes-dir reply --connbytes-mode packets \
         --tcp-flags RST RST -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
@@ -986,12 +1089,12 @@ fw_family_up() (
         -m connbytes --connbytes "$late_from": --connbytes-dir reply --connbytes-mode packets \
         -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
     "$fw_tool" -t mangle -A "$CHAIN_IN" -p tcp -m conntrack --ctdir REPLY -m multiport --sports "$PORTS" \
-        -m connbytes --connbytes "$CONNBYTES" --connbytes-dir reply \
+        -m connbytes --connbytes "$tcp_win" --connbytes-dir reply \
         --connbytes-mode packets \
         -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
 
     # То же самое для UDP (задача 4: датапат видит QUIC поверх UDP 443).
-    # CONNBYTES с тем же порогом, что у TCP, — не для симметрии ради
+    # CONNBYTES с тем же порогом, что у обычного TCP-окна, — не для симметрии ради
     # симметрии: D2K_HELLO_WINDOW в session.c ограничивает разбор QUIC
     # ровно тем же числом первых датаграмм потока, так что очередь ничего не
     # выигрывает, продолжая получать пакеты сверх этого окна.
@@ -1110,6 +1213,10 @@ fw_up_unlocked() {
             ;;
         *) return 1 ;;
     esac
+    # fw_family_up уже поставил правила record_shift_rules -A в рабочих семействах.
+    if [ "${D2K_RECORD_SHIFT:-0}" = 1 ]; then
+        { mkdir -p "$RUN" && : > "$RUN/record-shift-active"; } || return 1
+    fi
     ppe_up
     dns_family_sync_unlocked || say "правила IPv4 fallback не синхронизировались; DNS оставлен без изменения"
 }
@@ -1166,6 +1273,10 @@ fw_family_down() (
     if "$fw_tool" -t mangle -n -L "$CHAIN_PFCLR" >/dev/null 2>&1; then
         "$fw_tool" -t mangle -F "$CHAIN_PFCLR" 2>/dev/null
         "$fw_tool" -t mangle -X "$CHAIN_PFCLR" 2>/dev/null
+    fi
+    if "$fw_tool" -t mangle -n -L "$CHAIN_RSH_ACT" >/dev/null 2>&1; then
+        "$fw_tool" -t mangle -F "$CHAIN_RSH_ACT" 2>/dev/null
+        "$fw_tool" -t mangle -X "$CHAIN_RSH_ACT" 2>/dev/null
     fi
     running "$DP_PID" || late_chains_drop "$fw_tool"
 )
@@ -1265,8 +1376,26 @@ fw_iptables_down() {
     for fw_tool in iptables ip6tables; do
         command -v "$fw_tool" >/dev/null 2>&1 && fw_family_down "$fw_tool"
     done
-    rm -f "$FW_V4ONLY"
+    rm -f "$FW_V4ONLY" "$RUN/record-shift-active"
     return "$dns_shutdown_rc"
+}
+
+record_reply_rules_down() {
+    for fw_tool in iptables ip6tables; do
+        command -v "$fw_tool" >/dev/null 2>&1 || continue
+        "$fw_tool" -t raw -n -L D2K_RSH_PRE >/dev/null 2>&1 || continue
+        "$fw_tool" -t raw -F D2K_RSH_PRE 2>/dev/null || return 1
+        while "$fw_tool" -t raw -D PREROUTING -j D2K_RSH_PRE 2>/dev/null; do :; done
+        "$fw_tool" -t raw -X D2K_RSH_PRE 2>/dev/null || return 1
+    done
+}
+
+record_reply_rules_installed() {
+    for fw_tool in iptables ip6tables; do
+        command -v "$fw_tool" >/dev/null 2>&1 || continue
+        "$fw_tool" -t raw -n -L D2K_RSH_PRE >/dev/null 2>&1 && return 0
+    done
+    return 1
 }
 
 # --- nftables (OpenWrt) ----------------------------------------------------
@@ -1314,7 +1443,7 @@ nft_count() {
 }
 
 nft_ruleset() (
-    late=$(late_rst_from) || exit 1
+    late=$(D2K_RECORD_SHIFT=0 late_rst_from) || exit 1
     late=$(nft_count "$late:")
     win=$(nft_count "$CONNBYTES")
     ports=$(nft_list "$PORTS")
@@ -1590,6 +1719,7 @@ ppe_ensure() {
     [ "$FW_BACKEND" = iptables ] || return 0
     command -v d2k_ppe_ensure >/dev/null 2>&1 || return 0
     running "$DP_PID" || return 0
+    record_shift_validate || return 1
     fw_lock_acquire || return 1
     d2k_ppe_ensure
     rc=$?
@@ -1924,20 +2054,7 @@ dns_excl_apply() { # [fresh] — цепочки только что собран
         done < "$dx_state"
     fi
     while read -r dx_h dx_ip dx_p; do
-        if [ -r "$STATE_DIR/doh-targets" ] &&
-           awk -v h="$dx_h" -v p="$dx_p" '$1==h && $2==p {f=1} END {exit !f}' "$STATE_DIR/doh-targets"; then
-            # Keep the owner's explicit admission while retaining its
-            # address observation for automatic health and cold recovery.
-            dns_excl_rule -D "$dx_ip" "$dx_p" || return 1
-            for dx_protocol in tcp udp; do
-                if [ -r "${DNS_ROUTES_INPUT:-$RUN/dns-routes}" ] &&
-                   awk -v a="$dx_ip" -v p="$dx_p" -v proto="$dx_protocol" 'NF==4 && $2==a && $3==p && $4==proto {f=1} END {exit !f}' "${DNS_ROUTES_INPUT:-$RUN/dns-routes}"; then
-                    dns_local_route_rule -A "$dx_ip" "$dx_p" "$dx_protocol" || return 1
-                fi
-            done
-        else
-            dns_excl_rule -A "$dx_ip" "$dx_p" || return 1
-        fi
+        dns_excl_rule -A "$dx_ip" "$dx_p" || return 1
     done < "$dx_new"
     mv -f "$dx_new" "$dx_state"
 }
@@ -1974,6 +2091,7 @@ dns_excl_sync() {
 
 fw_up() {
     preflight_validate || return 1
+    record_shift_validate || return 1
     watch_validate || return 1
     local rc
     fw_lock_acquire || return 1
@@ -2029,6 +2147,7 @@ fw_family_installed() (
     local late_from
     preflight_control_rules "$fw_tool" -C || return 1
     preflight_queue_rules "$fw_tool" -C || return 1
+    record_shift_rules "$fw_tool" -C || return 1
     [ "${2:-}" = mangle-only ] || preflight_nat_rule "$fw_tool" -C || return 1
     watch_rules "$fw_tool" -C || return 1
     watch_release_rules "$fw_tool" -C || return 1
@@ -2073,12 +2192,14 @@ fw_family_installed() (
         "$fw_tool" -t mangle -C "$CHAIN_IN" -p tcp -s "$GATE_IP" --sport "$GATE_PORT" -j RETURN 2>/dev/null || return 1
     fi
     for proto in tcp udp; do
+        win=$CONNBYTES
+        if [ "$proto" = tcp ]; then win=$(tcp_window) || return 1; fi
         "$fw_tool" -t mangle -C "$CHAIN_OUT" -p "$proto" -m conntrack --ctdir ORIGINAL -m multiport --dports "$PORTS" \
-            -m connbytes --connbytes "$CONNBYTES" --connbytes-dir original \
+            -m connbytes --connbytes "$win" --connbytes-dir original \
             --connbytes-mode packets -j NFQUEUE --queue-num "$QUEUE_NUM" \
             --queue-bypass 2>/dev/null || return 1
         "$fw_tool" -t mangle -C "$CHAIN_IN" -p "$proto" -m conntrack --ctdir REPLY -m multiport --sports "$PORTS" \
-            -m connbytes --connbytes "$CONNBYTES" --connbytes-dir reply \
+            -m connbytes --connbytes "$win" --connbytes-dir reply \
             --connbytes-mode packets -j NFQUEUE --queue-num "$QUEUE_NUM" \
             --queue-bypass 2>/dev/null || return 1
     done
@@ -2115,6 +2236,7 @@ fw_family_installed() (
 fw_installed() {
     local D2K_PREFLIGHT_V6=0
     preflight_validate || return 1
+    record_shift_validate || return 1
     if preflight_ipv6_available; then
         [ -f "$RUN/preflight-v6-active" ] || return 1
         D2K_PREFLIGHT_V6=1
@@ -2429,6 +2551,7 @@ start_engine() {
     else
         rm -f "$RUN/preflight-active"
     fi
+    record_shift_validate || die "недопустимая метка TLS record boundary"
     load_modules
     D2K_PREFLIGHT_V6=0
     if preflight_ipv6_available; then
@@ -2439,7 +2562,7 @@ start_engine() {
     case $? in
         0) ;;
         1) die_with_log "датапат не запустился" "$LOG/d2kd.log" ;;
-        *) engine_stop; die "очередь $QUEUE_NUM не привязалась — правила не ставлю" ;;
+        *) engine_stop; die "очередь $QUEUE_NUM или управляющий сокет не готовы — правила не ставлю" ;;
     esac
 
     fw_up || { engine_stop; die "не поставить правила"; }
@@ -2492,12 +2615,16 @@ start_engine() {
     say "движок запущен: очередь $QUEUE_NUM, режим $MODE"
 }
 
-# Датапат с теми же ключами, что при полном запуске, и ожидание привязки
-# очереди. 0 — работает, 1 — не запустился, 2 — очередь не привязалась.
+# Датапат с теми же ключами, что при полном запуске. До контроллера нужны
+# и привязанная очередь, и его управляющий сокет: очередь появляется раньше.
+# 0 — работает, 1 — не запустился, 2 — очередь или сокет не готовы.
 spawn_datapath() {
     dpmode=observe
     [ "$MODE" = "apply" ] && dpmode=apply
     set -- --health-file "$RUNTIME_DIR/d2kd.health" --dns-family-file "$STATE_DIR/ipv4-fallback"
+    if [ "$dpmode" = apply ] && [ "${D2K_RECORD_SHIFT:-0}" = 1 ]; then
+        set -- "$@" --record-shift-bit "$RSH_CONN_BIT"
+    fi
     [ "${D2K_PREFLIGHT:-0}" != 1 ] || set -- "$@" --preflight --provider-ips "$STATE_DIR/provider-ips"
     [ "${D2K_PREFLIGHT_V6:-0}" != 1 ] || set -- "$@" --preflight-ipv6
     [ "${TCP_WATCH:-0}" != 1 ] || set -- "$@" --watch-release-bit 0x20000000
@@ -2513,13 +2640,13 @@ spawn_datapath() {
         --flows "$FLOWS" --control "$SOCK" --stats "$legacy_stats" \
         "$@" --log "$LOG/d2kd.log" || return 1
 
-    # Ждём привязки очереди, а не спим наугад: правила, поставленные до
-    # привязки, отправляют пакеты в никуда.
+    # Очередь привязывается до открытия управляющего сокета. Контроллер,
+    # запущенный между этими событиями, сразу завершился бы с ENOENT.
     i=0
     while :; do
         bound=$(awk -v q="$QUEUE_NUM" '$1==q{print $2}' \
             /proc/net/netfilter/nfnetlink_queue 2>/dev/null)
-        if [ -n "$bound" ] && [ "$bound" != "0" ]; then
+        if [ -n "$bound" ] && [ "$bound" != "0" ] && [ -S "$SOCK" ]; then
             pid_stamp "$DP_PID"
             return 0
         fi
@@ -2536,7 +2663,7 @@ spawn_datapath() {
 # роутере, файл оставался нулевым при исправно работающем движке.
 spawn_controller() {
     # Controller, datapath and firewall share the same response-probe switch.
-    export D2K_PREFLIGHT D2K_PREFLIGHT_V6
+    export D2K_PREFLIGHT D2K_PREFLIGHT_V6 D2K_RECORD_SHIFT
     rm -f "$CT_PID.start"
     if [ "${NEWCHAIN:-0}" = 1 ] && { [ "${SHADOW:-0}" != 1 ] || [ "${EXP_CONTROL:-0}" != 1 ]; }; then
         svc_log "контроллер не запущен: NEWCHAIN=1 требует SHADOW=1 и EXP_CONTROL=1"
@@ -2549,8 +2676,10 @@ spawn_controller() {
     set --
     if [ "${SYNTHESIS_ONLY:-0}" = 1 ]; then
         set -- --synthesis-only
-    elif [ "${SYNTHESIS_HTTPS:-0}" = 1 ]; then
-        set -- --synthesis-https
+    # The normal apply service learns the plans its datapath can execute. The
+    # record questions are part of that service, not an owner option.
+    elif [ "$MODE" = apply ] && [ "${D2K_RECORD_SHIFT:-0}" = 1 ]; then
+        set -- --synthesis-record
     fi
     if [ "${SHADOW:-0}" = 1 ] && [ "${EXP_CONTROL:-0}" = 1 ]; then
         set -- "$@" --shadow-queue "$RUNTIME_DIR/shadow.queue"
@@ -2560,7 +2689,7 @@ spawn_controller() {
     fi
     spawn_daemon -S -b -m -p "$CT_PID" -x "$BIN" -- \
         --control "$SOCK" --catalog "$DIR/state/catalog.json" --live "$LIVE" --mark "$PROBE_MARK" \
-        --measure-mark "$MEASURE_MARK" --doh-targets "$STATE_DIR/doh-targets" --force-targets "$STATE_DIR/force-targets" \
+        --measure-mark "$MEASURE_MARK" \
         --dns-upstreams "$RUN/dns-upstreams" --dns-addresses "$RUN/dns-excl" --dns-routes "$RUN/dns-routes" \
         --health-file "$RUNTIME_DIR/d2kc.health" --log "$LOG/d2kc.log" "$@" || return 1
     wait_running "$CT_PID" d2kc || return 2
@@ -2881,12 +3010,14 @@ engine_stop() {
     stop_pidfile "$HL_PID" || return 1
     stop_pidfile "$SH_PID" || return 1
     # Keep release rules present until no process can emit NF_REPEAT.
-    if [ -f "$RUN/tcp-watch-active" ] || [ -f "$RUN/preflight-active" ]; then
+    if [ -f "$RUN/tcp-watch-active" ] || [ -f "$RUN/preflight-active" ] ||
+       [ -f "$RUN/record-shift-active" ] || record_reply_rules_installed; then
         stop_pidfile "$CT_PID" || return 1
         stop_pidfile "$DP_PID" || return 1
     fi
     local stop_fw_rc=0
     fw_down || stop_fw_rc=1
+    record_reply_rules_down || stop_fw_rc=1
     rm -f "$RUN/tcp-watch-active" "$RUN/preflight-active" "$RUN/preflight-v6-active"
     legacy_http_stop
     fastnat_restore
@@ -3103,6 +3234,7 @@ fw_recover_partial() (
                     $1 == "-A" && $2 == chain {
                         n++
                         if (index($0, "-m conntrack") && index($0, "-j NFQUEUE") &&
+                            !index($0, "0x10000000") &&
                             index($0, "--queue-num " queue) && !index($0, " -m comment ")) {
                             print n; exit
                         }
@@ -3128,6 +3260,7 @@ fw_recover_partial() (
 # Руками она тоже годится.
 reapply() {
     preflight_validate || return 1
+    record_shift_validate || return 1
     watch_validate || return 1
     # Мёртвый движок здесь не поднимается: после штатной остановки это было
     # бы воскрешением, а упавший демон поднимает recover по намерению.

@@ -76,6 +76,7 @@
 #endif
 
 #include "d2k_compose.h"
+#include "../runtime/d2k_rst_trace.h"
 #include "d2k_compose_internal.h"
 #include "d2k_hello.h"
 #include "d2k_quic.h"
@@ -493,6 +494,15 @@ d2k_sched_mark_fn d2k_sched_mark_hook = mark_default;
 d2k_sched_vol_fn  d2k_sched_vol_hook  = d2k_volume_probe;
 d2k_sched_vol_path_fn d2k_sched_vol_path_hook = d2k_volume_probe_path;
 d2k_sched_path_ver_fn d2k_sched_path_ver_hook = d2k_verify_probe_path_on;
+static d2k_ver_result form_ver_unavailable(int fd,const char *ip,uint16_t port,
+    const char *name,int deadline,const uint8_t *form,size_t length,const char *path) {
+    (void)ip;(void)port;(void)name;(void)deadline;(void)form;(void)length;(void)path;
+    if(fd>=0)close(fd);
+    d2k_ver_result result={0};result.fd=-1;result.local_refusal=1;
+    snprintf(result.reason,sizeof result.reason,"form verifier is not installed");
+    return result;
+}
+d2k_sched_form_ver_fn d2k_sched_form_ver_hook = form_ver_unavailable;
 d2k_sched_quic_path_ver_fn d2k_sched_quic_path_ver_hook = d2k_verify_probe_quic_path_on;
 /* Socket-write diagnostics (core/verdict.c) are not packet-runtime proof.
  * d2kc installs detect's shared executor explicitly. Library users must do
@@ -1184,6 +1194,7 @@ typedef struct {
     uint8_t    dns_expected_http;
     int        doh_checked, doh_trial;
     unsigned   doh_failure_query;
+    int        doh_transport_failed;
     int        doh_synthesis_owned;
     char       measure_path[512]; /* selected before worker start, never guessed from ciphertext */
     /* ВТОРОЙ УЖЕ НАБЛЮДАВШИЙСЯ ПУБЛИЧНЫЙ ПУТЬ ЭТОГО ИМЕНИ (задача 26): на него
@@ -1678,7 +1689,6 @@ typedef struct {
     uint16_t port;
     int64_t next_ms;
     unsigned health_ok;
-    unsigned sources;
     unsigned recovery; /* Failed configured DNS context; not a DPI fact. */
     unsigned journal_pending;
     int dot;
@@ -1693,11 +1703,6 @@ typedef struct {
     uint8_t request[D2K_TRIAL_ID_LEN];
     int64_t retry_at;
 } plain_endpoint;
-typedef struct {
-    char name[256], ip[INET6_ADDRSTRLEN];
-    uint16_t port;
-    uint8_t family, transport, shape;
-} force_target;
 typedef struct {
     uint8_t address[16], family, client[16], client_family;
     uint32_t path;
@@ -1734,10 +1739,6 @@ struct d2k_sched {
     int synthesis_only;
     d2k_shadow_writer shadow;
     d2k_shadow_recent shadow_recent;
-    char force_suffixes[128][256];
-    size_t n_force;
-    force_target forced[SCHED_SEEN];
-    size_t n_forced, force_next;
     d2k_diag_memory memory; /* argument counters protected by mu */
     uint64_t discord_voice_hellos, discord_discovery_replies;
     doh_target doh[8];
@@ -1767,6 +1768,7 @@ struct d2k_sched {
        секунду, а сроки здесь считаются секундами. */
     int64_t      now_ms;
     uint64_t     event_sequence;
+    d2k_rst_trace_budget rst_input, rst_decision;
     int64_t      stun_cleanup_ms;
     int          stun_cleanup_seen;
 
@@ -2094,7 +2096,6 @@ static void question_retire(d2k_sched *s, task *t) {
     t->prop_sport_be = 0;
 }
 
-static int force_name(const d2k_sched *s,const char *name);
 static uint64_t fnv1a(const char *s);
 static void tried_add(task *t,uint32_t h);
 static d2k_verification_status synthesis_report(d2k_sched *s,task *t,int notify) {
@@ -2134,12 +2135,6 @@ static d2k_verification_status synthesis_report(d2k_sched *s,task *t,int notify)
             }
             d2k_verification_status result=t->synthesis_owner?
                 d2k_verification_accept(t->synthesis_owner,&e):D2K_VF_UNKNOWN;
-            /* An owned measured rejection is reusable as an exclusion, not
-               as execution evidence for another generation. UNKNOWN/local
-               refusal must remain eligible for a real experiment. */
-            if(force_name(s,t->name) &&
-               (result==D2K_VF_NOT_MET || result==D2K_VF_APP_NOT_MET))
-                tried_add(t,(uint32_t)fnv1a(e.program));
             if(result!=D2K_VF_DUPLICATE) {
                 t->synthesis_result=result;
                 memcpy(t->synthesis_result_trial,e.trial_id,sizeof e.trial_id);
@@ -2223,6 +2218,24 @@ static void say(d2k_sched *s, const char *fmt, ...) {
     s->say_fn(s->say_ctx, line);
 }
 
+static void controller_rst_log(d2k_sched *s, const d2k_ev *ev, int input,
+                               const char *reason, int state) {
+    if (!s->say_fn || ev->transport != 6 ||
+        (ev->code != D2K_SUSPECT_RST_AFTER_APP && ev->code != D2K_SUSPECT_RST &&
+         ev->code != D2K_SUSPECT_RST_CUT)) return;
+    uint64_t ms = s->now_ms > 0 ? (uint64_t)s->now_ms : 0;
+    unsigned suppressed;
+    if (!d2k_rst_trace_take(input ? &s->rst_input : &s->rst_decision, ms, &suppressed)) return;
+    unsigned family = ev->family == 6 ? 6 : 4;
+    uint32_t tag = d2k_rst_trace_tag(family, ev->low_ip, ev->high_ip,
+                                     ev->low_port, ev->high_port);
+    int saved_errno = errno;
+    say(s, "rst-trace stage=controller reason=%s flow=%08x ms=%llu suppressed=%u code=%u planned=%u shape=%u state=%d",
+        reason, (unsigned)tag, (unsigned long long)ms, suppressed,
+        ev->code, ev->planned, ev->client_shape, state);
+    errno = saved_errno;
+}
+
 /* say(), но повтор того же ключа в пределах SCHED_QUIET_MS молчит. Кольцо
    вытесняет старое: в худшем случае объяснение прозвучит лишний раз. */
 static void say_quiet(d2k_sched *s, const char *key, const char *fmt, ...) {
@@ -2274,7 +2287,7 @@ int d2k_sched_set_newchain(d2k_sched *s,const char *path) {
 int d2k_sched_set_synthesis_only(d2k_sched *s,int enabled) {
     if(!s || (enabled && (!s->shadow.path[0] || !s->newchain.path[0])))return -1;
     /* §4.3 needs an observed form. Owner traffic is admitted by
-       synthesis_owner after its SHAPE, never by a fabricated startup task. */
+       synthesis_configured_dns after its SHAPE, never by a fabricated startup task. */
     s->synthesis_only=!!enabled;
     return 0;
 }
@@ -3078,76 +3091,6 @@ static doh_target *doh_find(d2k_sched *s, const char *host) {
     return found;
 }
 
-/* Explicit operator policy only: no built-in domain or address list. */
-static int force_name(const d2k_sched *s, const char *name) {
-    if(!name)return 0;
-    size_t n=strlen(name);if(n && name[n-1]=='.')n--;
-    for(size_t i=0;i<s->n_force;i++) {
-        size_t k=strlen(s->force_suffixes[i]);
-        if(n>=k && (n==k || name[n-k-1]=='.') &&
-           !strncasecmp(name+n-k,s->force_suffixes[i],k))return 1;
-    }
-    return 0;
-}
-int d2k_sched_force_load(d2k_sched *s,const char *path) {
-    FILE *f=fopen(path,"r");if(!f)return errno==ENOENT?0:-1;
-    char names[128][256],line[1024];size_t n=0;
-    while(fgets(line,sizeof line,f)) {
-        char *comment=strchr(line,'#');if(comment)*comment=0;
-        char *a=line;while(isspace((unsigned char)*a))a++;
-        size_t z=strlen(a);while(z && isspace((unsigned char)a[z-1]))a[--z]=0;
-        if(!z)continue;
-        if(z && a[z-1]=='.')a[--z]=0;
-        if(!z || z>253 || n==128)goto bad;
-        size_t label=0;
-        for(size_t j=0;j<=z;j++) {
-            unsigned char ch=(unsigned char)a[j];
-            if(!ch || ch=='.') {
-                if(!label || label>63 || a[j-1]=='-')goto bad;
-                label=0;
-            } else {
-                if(!((ch>='A'&&ch<='Z') || (ch>='a'&&ch<='z') ||
-                     (ch>='0'&&ch<='9') || (ch=='-' && label)))goto bad;
-                label++;
-            }
-        }
-        snprintf(names[n++],sizeof names[0],"%s",a);
-    }
-    if(ferror(f))goto bad;
-    fclose(f);memcpy(s->force_suffixes,names,n*sizeof names[0]);s->n_force=n;
-    return (int)n;
-bad:
-    fclose(f);return -1;
-}
-
-static int doh_path_ok(const char *path) {
-    if(!path || path[0]!='/' || path[1]=='/')return 0;
-    for(const unsigned char *p=(const unsigned char *)path;*p;p++)
-        if(*p<=32 || *p>=127 || *p=='#' || *p=='\\')return 0;
-    return 1;
-}
-
-int d2k_sched_doh_load(d2k_sched *s, const char *path) {
-    FILE *f=fopen(path,"r");
-    if (!f) return errno==ENOENT ? 0 : -1;
-    doh_target targets[8]; size_t n=0; char line[1024],extra; unsigned port;
-    while (fgets(line,sizeof line,f)) {
-        if (line[0]=='#' || line[0]=='\n') continue;
-        if (n==8) { fclose(f); return -1; }
-        doh_target *d=&targets[n]; memset(d,0,sizeof *d);
-        uint8_t addr[16];
-        if (sscanf(line,"%255s %u %511s %45s %c",d->host,&port,d->path,d->ip,&extra)!=4 ||
-            port==0 || port>65535 || !doh_path_ok(d->path) ||
-            (inet_pton(AF_INET,d->ip,addr)!=1 && inet_pton(AF_INET6,d->ip,addr)!=1)) {
-            fclose(f); return -1;
-        }
-        d->port=(uint16_t)port; d->sources=1; n++;
-    }
-    if (ferror(f)) { fclose(f); return -1; }
-    fclose(f); memcpy(s->doh,targets,n*sizeof *targets); s->n_doh=n;
-    return (int)n;
-}
-
 static int newer_target_binding(const d2k_catalog *cat, const d2k_cat_binding *bd);
 static int stamp_plan_id(char *text,const uint8_t id[D2K_PLAN_ID_LEN]);
 static void preflight_dns_reconcile(d2k_sched *,const uint8_t *,uint8_t,
@@ -3157,7 +3100,7 @@ static void preflight_dns_reconcile(d2k_sched *,const uint8_t *,uint8_t,
 static int cooldown_blocks(d2k_sched *s, const char *name, uint8_t transport,
                            uint8_t family, uint8_t signal_code, const d2k_ev *event,
                            int64_t *remaining_ms) {
-    if (force_name(s,name) || (transport==6 && doh_find(s,name))) return 0;
+    if (transport==6 && doh_find(s,name)) return 0;
     target_cooldown *c = cooldown_find(s, name, transport, family);
     if (!c) { return 0; }
     if (s->now_ms >= c->until_ms) { return 0; }
@@ -4041,7 +3984,52 @@ static int doh_measured_cut(const d2k_ver_result *r) {
 }
 
 d2k_application_synthesis_fn d2k_sched_application_synthesis_hook;
+d2k_record_synthesis_fn d2k_sched_https_record_synthesis_hook;
 static d2k_ver_result verify_encrypted_dns(const task *,int,size_t,int,uint32_t,int);
+
+static int worker_doh_note_transport_failure(d2k_sched *s,task *t,const d2k_ver_result *dns) {
+    if(t->dns_dot || t->stop || !dns->doh_transport_failed || dns->local_refusal ||
+       dns->local_limit || dns->unsupported || dns->peer_auth_failed ||
+       dns->dns_reply_rejected || dns->dns_session_ended ||
+       (dns->status && dns->status!=200))return 0;
+
+    t->doh_transport_failed=1;
+    t->doh_trial=1;
+    t->vol.rx_direct_complete=0;
+    say(s,"по %s DoH: отказ транспорта опроса (%s)",t->name,dns->reason);
+    return 1;
+}
+
+static int worker_https_record_synthesis(d2k_sched *s,task *t,d2k_hello trigger) {
+    if(!d2k_sched_https_record_synthesis_hook || !t->rx_volume_only ||
+       !t->vol.rx_cut || t->stop || t->transport!=6 || t->by_addr ||
+       t->ech_offer || t->doh_path[0] ||
+       (t->asked_shape!=D2K_SHAPE_MODERN && t->asked_shape!=D2K_SHAPE_LEGACY))return 0;
+    d2k_application_request request;
+    if(d2k_sched_application_request(&request)!=1)return 0;
+    /* worker_volume measured '/' when no resource was named. Repeat that
+       exact request in the owned application experiment. */
+    if(!request.resource[0])snprintf(request.resource,sizeof request.resource,"/");
+    if(request.resource[0]!='/')return 0;
+    request.record_only=1;
+    d2k_vres result={0};
+    int handled=d2k_sched_https_record_synthesis_hook(&request,trigger,
+        SCHED_VERIFY_STEP_MS,s->measure_mark,&t->stop,&result);
+    pthread_mutex_lock(&s->mu);
+    ask_settle(t,result.probes);
+    if(!handled || !result.synthesis_generation || !result.program_len ||
+       !strstr(result.program,"\nrecord-boundary ")) {
+        if (result.reason[0]) {
+            say(s, "по %s ступень 4: %s", t->name, result.reason);
+        }
+        pthread_mutex_unlock(&s->mu);
+        return 0;
+    }
+    t->res=result;t->res_ready=1;
+    pthread_mutex_unlock(&s->mu);
+    ssize_t ignored=write(s->wake[1],"w",1);(void)ignored;
+    return 1;
+}
 static int worker_doh_synthesis(d2k_sched *s,task *t,d2k_hello trigger) {
     if(!d2k_sched_application_synthesis_hook || !t->doh_failure_query || !t->doh_path[0] ||
        t->stop || t->transport!=6 || t->by_addr || t->ech_offer ||
@@ -4061,7 +4049,8 @@ next_application_question:
         d2k_ver_result direct=verify_encrypted_dns(t,-1,trigger.len,0,s->measure_mark,0);
         d2k_verify_budget_set(0);
         if(result.probes<INT_MAX)result.probes++;
-        int ok=!t->stop && dns_application_proved(&direct) && direct.status==200 &&
+        int transport_failed=worker_doh_note_transport_failure(s,t,&direct);
+        int ok=!t->stop && !transport_failed && dns_application_proved(&direct) && direct.status==200 &&
             direct.doh_replies==direct.budget_requests && !dns_non_path_failure(&direct) &&
             !direct.cloudflare_challenge;
         result.verdict=ok?D2K_V_CLEAR:D2K_V_INCONCLUSIVE;
@@ -4070,7 +4059,8 @@ next_application_question:
             t->doh_trial=0;t->vol.rx_cut=0;t->vol.rx_direct_complete=1;
             if(t->vol.verdict==D2K_VOL_CUT)t->vol.verdict=D2K_VOL_SHORT;
         }
-        snprintf(result.reason,sizeof result.reason,"DoH direct confirmation: %.350s",direct.reason);
+        snprintf(result.reason,sizeof result.reason,"%s: %.300s",
+            transport_failed?"DoH: отказ транспорта опроса":"DoH direct confirmation",direct.reason);
         unsigned deeper=!t->stop && direct.peer_authenticated && !dns_non_path_failure(&direct) &&
             doh_measured_cut(&direct) &&
             direct.budget_requests>request.doh_failure_query &&
@@ -4176,19 +4166,22 @@ static int worker_protocol_response(d2k_sched *s,task *t,d2k_hello trigger,d2k_v
     d2k_ver_result dns=verify_encrypted_dns(t,-1,trigger.len,
         d2k_hello_shape(trigger.bytes,trigger.len)==D2K_SHAPE_LEGACY,s->measure_mark,0);
     d2k_verify_budget_set(0);
-    if(worker_doh_repeat_cut(s,t,trigger,&dns)) {
+    int repeated=worker_doh_repeat_cut(s,t,trigger,&dns);
+    int transport_failed=worker_doh_note_transport_failure(s,t,&dns);
+    if(repeated) {
         t->doh_checked=1;t->doh_trial=1;
         d2k_verify_close(&dns);
         if(worker_doh_synthesis(s,t,trigger))return 1;
         return worker_volume_cut(s,t);
     }
     int local=dns_non_path_failure(&dns);
-    int ok=!t->stop && !local && dns_application_proved(&dns);
-    t->doh_checked=1;t->doh_trial=!ok && !local &&
-        (dns.budget==D2K_BUDGET_CUT || dns.status==0 || (dns.status==200 && !dns.body_complete));
+    int ok=!t->stop && !transport_failed && !local && dns_application_proved(&dns);
+    t->doh_checked=1;t->doh_trial=transport_failed || (!ok && !local &&
+        (dns.budget==D2K_BUDGET_CUT || dns.status==0 || (dns.status==200 && !dns.body_complete)));
     t->vol.rx_direct_complete=ok;
     if(ok)r->verdict=D2K_V_CLEAR;
-    snprintf(r->reason,sizeof r->reason,"прямая проверка DoH после TLS-ответа: %.300s",dns.reason);
+    snprintf(r->reason,sizeof r->reason,"%s: %.300s",
+        transport_failed?"DoH: отказ транспорта опроса":"прямая проверка DoH после TLS-ответа",dns.reason);
     d2k_verify_close(&dns);
     return 0;
 }
@@ -4451,6 +4444,12 @@ static void *worker_run(void *vp) {
         } else if (encrypted_dns_task(t)) {
             vr=verify_encrypted_dns(t,a_use_fd,trig.len,
                 d2k_hello_shape(t->trig,t->trig_len)==D2K_SHAPE_LEGACY,0,0);
+        } else if (t->transport==6 && t->synthesis_generation &&
+                   t->next_plan>0 && t->next_plan<=t->n_plans &&
+                   strstr(t->plans[t->next_plan-1],"\nrecord-boundary ")) {
+            vr=d2k_sched_form_ver_hook(a_use_fd,t->ip,t->port,t->name,
+                SCHED_VERIFY_STEP_MS,t->trig,t->trig_len,
+                t->measure_path[0]?t->measure_path:"/");
         } else if (t->transport == 6 && t->measure_path[0]) {
 
             int encoding = t->rx_phase == 2 ? 1 : 0;
@@ -4697,23 +4696,23 @@ static void *worker_run(void *vp) {
         d2k_ver_result dns=verify_encrypted_dns(t,-1,trig.len,
             d2k_hello_shape(trig.bytes,trig.len)==D2K_SHAPE_LEGACY,s->measure_mark,0);
         d2k_verify_budget_set(0);
-        int local=dns_non_path_failure(&dns);
-        int ok=dns_application_proved(&dns) && !local;
         t->doh_checked=1;
-        t->doh_trial=!ok && !local && (dns.budget==D2K_BUDGET_CUT || dns.status==0 || (dns.status==200 && !dns.body_complete));
         say(s,"по %s DoH-запрос: %s",t->name,dns.reason);
-        if(worker_doh_repeat_cut(s,t,trig,&dns)) {
+        int repeated=worker_doh_repeat_cut(s,t,trig,&dns);
+        int transport_failed=worker_doh_note_transport_failure(s,t,&dns);
+        if(repeated) {
+            t->doh_trial=1;
             d2k_verify_close(&dns);
             if(worker_doh_synthesis(s,t,trig))return NULL;
             (void)worker_volume_cut(s,t);
             return NULL;
         }
-        local=dns_non_path_failure(&dns);
-        ok=!t->stop && !local && dns_application_proved(&dns);
-        t->doh_trial=!ok && !local && (dns.budget==D2K_BUDGET_CUT || dns.status==0 ||
-                                     (dns.status==200 && !dns.body_complete));
+        int local=dns_non_path_failure(&dns);
+        int ok=!t->stop && !transport_failed && !local && dns_application_proved(&dns);
+        t->doh_trial=transport_failed || (!ok && !local &&
+            (dns.budget==D2K_BUDGET_CUT || dns.status==0 || (dns.status==200 && !dns.body_complete)));
 
-        if (ok || local || !t->doh_trial) {
+        if (!t->doh_trial) {
             pthread_mutex_lock(&s->mu);
             memset(&t->res,0,sizeof t->res);
             t->res.verdict=ok ? D2K_V_CLEAR : D2K_V_INCONCLUSIVE;
@@ -4749,15 +4748,17 @@ static void *worker_run(void *vp) {
     /* ECH здесь — только повтор байтов клиента без свидетеля: объём меряется
        обычным приветствием внешнего имени, а это другой вопрос (выше). */
     int volume_first = t->transport == 6 && !t->skip_volume_once && !t->ech_offer &&
+                       !t->doh_transport_failed &&
                        (t->rx_volume_only || t->family_reuse == 1);
     int volume_after = t->transport == 6 && !t->skip_volume_once && !t->ech_offer &&
-                       !volume_first;
+                       !t->doh_transport_failed && !volume_first;
     /* Обрыв ответа, доказанный прошлым прогоном этой задачи и не
        переспрашиваемый (повтор снимком, «отвеченное не переспрашивается»). */
     int volume_carried = t->transport == 6 && t->skip_volume_once &&
                          (t->vol.verdict == D2K_VOL_CUT || t->vol.rx_cut);
     if (volume_first) {
         worker_volume(s, t, trig);
+        if (worker_https_record_synthesis(s, t, trig)) { return NULL; }
         if (worker_volume_cut(s, t)) { return NULL; }
         if (t->rx_volume_only || (t->family_reuse == 1 && t->vol.rx_tls_unavailable)) {
             pthread_mutex_lock(&s->mu);
@@ -5669,7 +5670,8 @@ static int rst_guard_wanted(const task *t) {
 static int plan_arm_rst_guard(char *text, size_t cap) {
     static const char line[] = "guard rst_alien\n";
     size_t n = strlen(text);
-    if (strstr(text, "guard ")) { return 0; }
+    /* A TLS record transformation has a standalone wire grammar. */
+    if (strstr(text, "\nrecord-boundary ") || strstr(text, "guard ")) { return 0; }
     if (n + sizeof line > cap) { return 0; }
     memcpy(text + n, line, sizeof line);
     return 1;
@@ -5809,7 +5811,7 @@ static void quic_deny_install(d2k_sched *s, task *t, int64_t now_ms);
 static void wake_loop(d2k_sched *s);
 static int family_probe_start(d2k_sched *s,task *t,int64_t now_ms) {
     if(!s->family_path[0]||t->family!=6||t->transport!=6||t->by_addr||
-       t->ech_offer||!t->name[0]||!t->port)return 0;
+       t->ech_offer||t->doh_transport_failed||!t->name[0]||!t->port)return 0;
     t->family_ipv4_count=t->family_ipv4_next=0;
     for(size_t i=0;i<sizeof s->family_a/sizeof s->family_a[0] && t->family_ipv4_count<2;i++) {
         const family_dns_a *r=&s->family_a[i];
@@ -5888,7 +5890,11 @@ static int family_policy_publish(d2k_sched *s,task *t,int64_t now_ms) {
 static void task_fail(d2k_sched *s, task *t, int64_t now_ms) {
     t->partial_valid = 0; /* поиск кончился — его частичный обход ему и принадлежал */
     join_worker(t);
-    search_report(s, t, now_ms, "failed", NULL, "кандидаты кончились, ни один не подтверждён зондом");
+    if (t->doh_transport_failed)
+        search_report(s, t, now_ms, "inconclusive", NULL,
+                      "DoH: отказ транспорта опроса, нет подтверждения кандидата");
+    else
+        search_report(s, t, now_ms, "failed", NULL, "кандидаты кончились, ни один не подтверждён зондом");
     contact_close(t);
     if (t->transport == 17 && t->stall_cut) {
         t->stall_cut = 0;
@@ -5919,11 +5925,6 @@ static void task_fail(d2k_sched *s, task *t, int64_t now_ms) {
     s->sync_pending = 1;
     t->state = T_RESTING;
     t->rest_until_ms = now_ms + SCHED_REST_MS;
-    if(force_name(s,t->name)) {
-        t->rest_until_ms=now_ms;
-        say(s,"принудительный поиск: %s — опыт не подтверждён (%s); отсрочка отключена",t->name,t->res.reason);
-        wake_loop(s);
-    }
     t->n_plans = 0;
     t->next_plan = 0;
     t->fb_queue = 0;
@@ -6573,7 +6574,8 @@ static int install_next(d2k_sched *s, task *t) {
            другой план — проверено тестом планировщика (26 падений:
            «подтверждён не тот свой план»). Защита же не часть программы
            воздействия, а решение о ЧУЖОМ входящем пакете. */
-        if (rst_guard_wanted(t)) { (void)plan_arm_rst_guard(wire, sizeof wire); }
+        if (rst_guard_wanted(t))
+            (void)plan_arm_rst_guard(wire, sizeof wire);
         if (stamp_plan_id(wire, t->ver_plan_id) != 0) {
             say(s, "по %s кандидат без идентичности опыта не устанавливаю", t->name);
             return -2;
@@ -6707,8 +6709,6 @@ static int install_next(d2k_sched *s, task *t) {
                                                    err, sizeof err);
         }
         if (set_rc == 0) {
-            if(force_name(s,t->name))
-                say(s,"принудительный поиск: %s — кандидат %s, отдельный поток зонда; ожидаю исполнение и прикладной результат",t->name,t->plans[t->next_plan?t->next_plan-1:0]);
             t->trial_installed = 1;
             t->trial_shape = (uint8_t)(addr_udp(t) ? 0 : probe_shape(t));
             t->trial_shape_seq = s->quic_shape_seq[t->family == 6];
@@ -7572,13 +7572,6 @@ static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
             r->program_len < sizeof t->plans[0] &&
             r->program[r->program_len] == '\0' &&
             !memchr(r->program, '\0', r->program_len)) {
-            if(force_name(s,t->name)) {
-                uint32_t h=(uint32_t)fnv1a(r->program);
-                for(size_t i=0;i<t->n_tried;i++)if(t->tried[i]==h) {
-                    say(s,"принудительный поиск: %s — измеренно отвергнутый кандидат %08x повторно не устанавливаю; требуется следующий вопрос",t->name,(unsigned)h);
-                    return;
-                }
-            }
             uint8_t *tlv = malloc(D2K_PLAN_TLV_MAX);
             size_t len = 0;
             d2k_plan *plan = NULL;
@@ -7611,12 +7604,18 @@ static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
                             t->measure_path[0]?t->measure_path:"/";
                         int volume=is_late_volume_suspicion(t->trigger_code) ||
                             t->vol.rx_cut || t->vol.verdict==D2K_VOL_CUT;
+                        /* A record candidate is checked below against the
+                           measured cut using a complete response on its own
+                           form. appget does not repeat HTTP/2 stream 1, so
+                           the generic repeat budget cannot be claimed. */
+                        if(strstr(t->plans[0],"\nrecord-boundary "))volume=0;
                         t->synthesis_owner=d2k_verification_new(&identity,volume);
                     }
 
                     t->arm_hash = fnv1a(r->program);
                     snprintf(t->arm_path, sizeof t->arm_path, "%s",
                              r->arm_path[0] ? r->arm_path : "synthesis");
+                    if(r->reason[0])say(s,"по %s вопрос из замера: %s",t->name,r->reason);
                 }
             }
             d2k_plan_free(plan); free(tlv);
@@ -7933,9 +7932,9 @@ static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
            здесь запасной список берётся ЯВНО, по этому условию, а не через
            устаревший флаг владения (его закрыл 423507f, задача 37). */
         if (t->n_plans == 0 && t->transport == 6 && v == D2K_V_OPAQUE) {
+            t->owned_fallback = 1;
             say(s, "по %s замер владеет поиском, блок доказан, а выразимого планом приёма нет — "
                    "беру внутренние гипотезы оригинала (запасной список)", t->name);
-            t->owned_fallback = 1;
             (void)refill_from_fallback(s, t);
         }
         return;
@@ -9762,7 +9761,7 @@ static void plan_news_tick(d2k_sched *s, int64_t now_ms) {
     }
     for (size_t i = 0; i < SCHED_COOLDOWN_SLOTS; i++) {
         target_cooldown *c = &s->cooldowns[i];
-        if (!c->used || !c->exhausted || c->challenge || force_name(s,c->name)) { continue; }
+        if (!c->used || !c->exhausted || c->challenge) { continue; }
         if (c->transport != 6 || !c->ip[0]) { continue; }
         if (c->plan_gen == s->plan_gen) { continue; }
         /* У цели УЖЕ есть подтверждённая привязка — датапат её прикрывает, и
@@ -10768,7 +10767,7 @@ static int make_response_queue_room(d2k_sched *s, task *incoming) {
         if (waiting==incoming || waiting->state!=T_QUEUED ||
             waiting->search_started || waiting->probes || waiting->hot_event ||
             can_measure_silent_tls(waiting) || dns_task_registered(s,waiting) ||
-            force_name(s,waiting->name) || family_recovery_eligible(s,waiting)) continue;
+            family_recovery_eligible(s,waiting)) continue;
         /* Keep the oldest waiting evidence within this class. */
         if (!victim || queued_before(victim,waiting)) victim=waiting;
     }
@@ -10798,7 +10797,7 @@ static int launch_or_queue(d2k_sched *s, task *t) {
        suspicion even while another measurement runs — a raised limit must
        not turn a traffic burst into a burst of SYN/Initial. */
     int start_gap = s->clock_seen && s->measure_start_seen &&
-                    s->now_ms - s->last_measure_start_ms < SCHED_START_GAP_MS && !force_name(s,t->name);
+                    s->now_ms - s->last_measure_start_ms < SCHED_START_GAP_MS;
     if (active >= s->meas_limit || start_gap) {
         if (queued_measurements(s) >= SCHED_MAX_QUEUED_MEASUREMENTS &&
             !make_response_queue_room(s,t)) {
@@ -11442,26 +11441,13 @@ static void raw_confirm(d2k_sched *s, task *t, int64_t now_ms) {
    живёт дольше кольца (этап 49). */
 /* Client suspicion never starts configured DNS recovery. The router journal
    starts that work, including for a flow with no observable TLS name. */
-static int force_doh_suspect(d2k_sched *s,const d2k_ev *ev,const char *name) {
+static int configured_dns_suspect(d2k_sched *s,const d2k_ev *ev,const char *name) {
     if(ev->transport!=6)return 0;
     char ip[INET6_ADDRSTRLEN];uint16_t port;server_of(ev,ip,sizeof ip,&port);
     for(size_t i=0;i<s->n_doh;i++) {
         const doh_target *d=&s->doh[i];
         if(d->port==port && (name && name[0] ? !strcasecmp(name,d->host) :
             d->ip[0] && !strcmp(ip,d->ip)))return 1;
-    }
-    if(!s->n_force)return 0;
-    for(size_t i=0;i<s->task_count;i++) {
-        task *t=s->tasks[i];
-        if(t->state==T_FREE || t->transport!=6 || !force_name(s,t->name) ||
-           t->family!=(ev->family?ev->family:4) || t->port!=port || strcmp(t->ip,ip) ||
-           (name && name[0] && strcasecmp(name,t->name)))continue;
-        /* A queued/active endpoint already owns this work. Falling through
-           would select a different address's watcher by name. */
-        if(t->state!=T_WATCHING)return 1;
-        if(!encrypted_dns_task(t))continue;
-        /* Configured DNS recovery is initiated by the router journal only. */
-        return 1;
     }
     return 0;
 }
@@ -11495,9 +11481,9 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         if(length<sizeof record.host && !shadow_server(shadow_client,ev,&record)) {
             memcpy(record.host,shadow_client->name,length+1);
             record.form_key=shadow_client->form_key;
-            doh_target *owner_doh=doh_find(s,record.host);
-            record.priority=owner_doh || force_name(s,record.host)?2:record.degradation?1:0;
-            if(owner_doh)snprintf(record.doh_path,sizeof record.doh_path,"%s",owner_doh->path);
+            doh_target *configured_dns=doh_find(s,record.host);
+            record.priority=configured_dns?2:record.degradation?1:0;
+            if(configured_dns)snprintf(record.doh_path,sizeof record.doh_path,"%s",configured_dns->path);
             for(size_t i=0;i<s->shadow_recent.count;i++) {
                 const d2k_shadow_record *h=&s->shadow_recent.entries[i];
                 if(h->port==record.port && !strcmp(h->ip,record.ip) && h->time<=record.time &&
@@ -11527,12 +11513,21 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
                     (unsigned long long)s->shadow.dropped);
         }
     }
-    if(s->synthesis_only)return 0;
+    if(s->synthesis_only) {
+        controller_rst_log(s, ev, 0, "synthesis-only", -1);
+        return 0;
+    }
     /* Подозрение о потоке под исполненным планом — к этому плану (этап 36),
        до любых ветвлений: и по имени, и по адресу. */
     plan_obs_note(s, ev, name[0] ? name : NULL, 0);
-    if(d2k_newchain_protects(&s->newchain,name,ev->transport,ev->family?ev->family:4,shadow_shape))return 0;
-    if(force_doh_suspect(s,ev,name))return 0;
+    if(d2k_newchain_protects(&s->newchain,name,ev->transport,ev->family?ev->family:4,shadow_shape)) {
+        controller_rst_log(s, ev, 0, "synthesis-owned", -1);
+        return 0;
+    }
+    if(configured_dns_suspect(s,ev,name)) {
+        controller_rst_log(s, ev, 0, "doh-handled", -1);
+        return 0;
+    }
     /* Имени нет: UDP (QUIC/голос) — всегда цель по адресу; TCP — только
        если датапат видел TLS-приветствие без SNI на этом потоке (этап 11):
        поток без приветствия вовсе остаётся неизвестным. */
@@ -11577,15 +11572,19 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
            протокола (форма RAW, этап 12) получает опыт по адресу — только из
            собственных решений этого адреса и только на продолжении клиента. */
         if (ev->client_shape == D2K_LINK_SHAPE_RAW) { raw_suspect(s, ev); }
+        controller_rst_log(s, ev, 0,
+                           ev->client_shape == D2K_LINK_SHAPE_RAW ? "raw-handled" : "no-target", -1);
         return 0;
     }
     if (is_telegram_tunnel_domain(name)) {
+        controller_rst_log(s, ev, 0, "tunnel-owned", -1);
         say(s, "по %s замер не запускаю: домен обслуживается Telegram VPS-туннелем",
             name);
         return 0;
     }
 
     if (!strcasecmp(name, SCHED_DECOY)) {
+        controller_rst_log(s, ev, 0, "own-decoy", -1);
         /* СВОЯ ПРИМАНКА — НЕ ЦЕЛЬ. Её выбирают как имя, которое проходит;
            приветствие с ней — фальшивка или контроль D2K (наш или второго
            D2K за роутером, поле 14.10.2026), а не сайт человека. Поиск по
@@ -11600,10 +11599,11 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
        подозрения уровня рукопожатия (RST/повтор/молчание) и только если сам
        поток подозрения шёл без плана: деградация подтверждённой цели (план
        применён) и обрыв объёма/позднее закрытие сюда не попадают. */
-    if (ev->transport == 6 && !doh_find(s,name) && !force_name(s,name) && ev->planned != D2K_LINK_PLANNED_YES &&
+    if (ev->transport == 6 && !doh_find(s,name) && ev->planned != D2K_LINK_PLANNED_YES &&
         (ev->code == D2K_SUSPECT_RST || ev->code == D2K_SUSPECT_REPEAT ||
          ev->code == D2K_SUSPECT_SILENT) &&
         clean_handshake_recent(s, name, 6, ev->family ? ev->family : 4)) {
+        controller_rst_log(s, ev, 0, "recent-clean-handshake", -1);
         char quiet_key[300];
         snprintf(quiet_key, sizeof quiet_key, "clean-hs %s", name);
         say_quiet(s, quiet_key,
@@ -11619,7 +11619,8 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         uint16_t srv_port = 0;
         server_of(ev, srv, sizeof srv, &srv_port);
         dead_address *d = dead_find(s, name, ev->transport, ev->family, srv);
-        if (d && !doh_find(s,name) && !force_name(s,name) && s->now_ms < d->until_ms) {
+        if (d && !doh_find(s,name) && s->now_ms < d->until_ms) {
+            controller_rst_log(s, ev, 0, "address-cooldown", -1);
             char quiet_key[300];
             snprintf(quiet_key, sizeof quiet_key, "dead %s %s", name, srv);
             say_quiet(s, quiet_key, "по %s (TCP) замер отложен после блока адреса %s ещё примерно %lld мин",
@@ -11628,6 +11629,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         }
     }
     if (cooldown_blocks(s, name, ev->transport, ev->family, ev->code, ev, &cooldown_left_ms)) {
+        controller_rst_log(s, ev, 0, "cooldown", -1);
         target_cooldown *cool = cooldown_find(s, name, ev->transport, ev->family);
         const char *reason = cool && cool->denied ? "юридического отказа сервиса" :
                              cool && cool->challenge ? "антибот-ответа" :
@@ -11644,16 +11646,6 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         return 0;
     }
     task *t = task_of(s, name, ev->transport, ev->family);
-    if(force_name(s,name)) {
-        char ip[INET6_ADDRSTRLEN];uint16_t port;server_of(ev,ip,sizeof ip,&port);
-        t=NULL;
-        for(size_t i=0;i<s->task_count;i++) {
-            task *candidate=s->tasks[i];
-            if(candidate->state!=T_FREE && candidate->transport==ev->transport &&
-               candidate->family==(ev->family?ev->family:4) && candidate->port==port &&
-               !strcasecmp(candidate->name,name) && !strcmp(candidate->ip,ip)) {t=candidate;break;}
-        }
-    }
     int ordinary_tcp_rst = ev->transport == 6 && ev->code == D2K_SUSPECT_RST;
     const int late_app_rst = is_late_volume_suspicion(ev->code);
     if (t && t->state == T_VOICE_TRIAL && voice_trial_owned(t) &&
@@ -11713,10 +11705,11 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
        Почему план не применён, отвечает журнал датапата, а не новый замер.
        Только TCP: у QUIC неприменённый разрез CRYPTO проверяется снимком
        пачки, и это делает ветка наблюдателя. */
-    if (!t && !by_addr && ev->transport == 6 && !doh_find(s,name) && !force_name(s,name) && ev->planned == D2K_LINK_PLANNED_NO) {
+    if (!t && !by_addr && ev->transport == 6 && !doh_find(s,name) && ev->planned == D2K_LINK_PLANNED_NO) {
         const d2k_cat_binding *bd = binding_covering(s, name, 6, ev->family ? ev->family : 4,
                                                      ev->client_shape);
         if (bd) {
+            controller_rst_log(s, ev, 0, "confirmed-plan-not-applied", -1);
             char quiet_key[300];
             snprintf(quiet_key, sizeof quiet_key, "unplanned %u %s", ev->transport, name);
             say_quiet(s, quiet_key, "по %s план %s уже подтверждён, а к этому потоку датапат "
@@ -11737,6 +11730,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     if (!t || t->state == T_WATCHING) {
         healthy_proof *hp = proof_covers(s, ev, name);
         if (hp) {
+            controller_rst_log(s, ev, 0, "healthy-proof", -1);
             hp->skipped++;
             char quiet_key[300];
             snprintf(quiet_key, sizeof quiet_key, "proven %u %s", ev->transport, name);
@@ -11775,7 +11769,10 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
                 t->trigger_planned = D2K_LINK_PLANNED_YES;
         }
         if (late_app_rst) {
-            if (t->state != T_WATCHING) { return 0; }
+            if (t->state != T_WATCHING) {
+                controller_rst_log(s, ev, 0, "existing-task", t->state);
+                return 0;
+            }
             /* ПОЗДНЕЕ ЗАКРЫТИЕ НА ПОТОКЕ БЕЗ ПЛАНА У ПОДТВЕРЖДЁННОЙ ЦЕЛИ — НЕ
                УЛИКА (issue #5, station-drivers.com, 19.10.2026). Соединение
                браузера, открытое до того, как план доехал, режется на объёме
@@ -11795,7 +11792,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
             }
         }
     }
-    if(t && t->state==T_RESTING && doh_find(s,name) && !force_name(s,name)){task_reset(s,t);t=NULL;}
+    if(t && t->state==T_RESTING && doh_find(s,name)){task_reset(s,t);t=NULL;}
     if (t) {
         /* Поиск уже идёт — но примета всё равно наша: отпечаток растёт по мере
            того, как коробка себя проявляет, и первое подозрение редко
@@ -11805,7 +11802,10 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
             d2k_cat_signal sig = signal_of(ev);
             fp_add(&t->fp, &sig);
         }
-        if (t->state != T_WATCHING) { return 0; }
+        if (t->state != T_WATCHING) {
+            controller_rst_log(s, ev, 0, "existing-task", t->state);
+            return 0;
+        }
         /* A watcher has already confirmed a plan. A failure on a planned
            flow must start remeasurement from THIS event: datapath emits at
            most one suspicion per flow, so waiting for a second loses the
@@ -11817,7 +11817,8 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
            подтверждения, при том что клиент тут же получал 200 четыре раза
            подряд, и наблюдение снималось зря. Ноль в поле — «не сказано»
            (старая служба), и по нему поведение остаётся прежним. */
-        if (ev->planned == D2K_LINK_PLANNED_NO && !doh_find(s,name) && !force_name(s,name)) {
+        if (ev->planned == D2K_LINK_PLANNED_NO && !doh_find(s,name)) {
+            controller_rst_log(s, ev, 0, "watch-plan-not-applied", t->state);
             /* No application is not necessarily an old flow: a different
                TLS version deliberately does not match the confirmed plan.
                Ask for bytes, not another network measurement. */
@@ -11860,6 +11861,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         if (t) { task_done(s, t); }
     }
     if (!t) {
+        controller_rst_log(s, ev, 0, "no-task-slot", -1);
         return 0; /* мест нет — подозрение придёт снова, датапат не молчит */
     }
     task_reset(s, t);
@@ -11901,8 +11903,9 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
             }
         }
     }
-    if (!doh_find(s,t->name) && !force_name(s,t->name) && t->trigger_planned == D2K_LINK_PLANNED_NO &&
+    if (!doh_find(s,t->name) && t->trigger_planned == D2K_LINK_PLANNED_NO &&
         installed_family_ready(s, t, 0, 0)) {
+        controller_rst_log(s, ev, 0, "installed-family", -1);
         say(s, "по %s отдельный поиск не запускаю: совместимое семейство уже установлено; "
                "новый поток наследует его план (форма %u, IPv%u)",
             t->name, (unsigned)t->trigger_shape, (unsigned)t->family);
@@ -11947,7 +11950,10 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         say(s, "по %s одиночный обычный RST — запускаю прямую проверку; обход появится только при подтверждённой блокировке",
             t->name);
     }
-    return launch_or_queue(s, t);
+    int launched = launch_or_queue(s, t);
+    controller_rst_log(s, ev, 0, launched ? "admitted" :
+                       t->state == T_QUEUED ? "queued" : "not-started", t->state);
+    return launched;
 }
 
 static int on_suspect(d2k_sched *s, const d2k_ev *ev) {
@@ -12812,6 +12818,16 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
         trial_retire(s,t);ver_close(t);t->state=T_PLANNING;return;
     }
 
+    if(t->synthesis_generation && t->next_plan>0 && t->next_plan<=t->n_plans &&
+       strstr(t->plans[t->next_plan-1],"\nrecord-boundary ") &&
+       (t->ver.status!=200 || !t->ver.body_complete ||
+        (t->vol.rx_cut && t->vol.rx_at_kb>0 &&
+         t->ver.body_bytes<=(uint64_t)t->vol.rx_at_kb*1024u))) {
+        say(s,"по %s TLS-граница не подтвердилась: HTTP %d, полный ответ %d, тело %llu байт, измеренный обрыв %d КБ",
+            t->name,t->ver.status,t->ver.body_complete,
+            (unsigned long long)t->ver.body_bytes,t->vol.rx_at_kb);
+        trial_retire(s,t);ver_close(t);t->state=T_PLANNING;return;
+    }
     if(t->synthesis_generation && synthesis_report(s,t,0)!=D2K_VF_OBSERVED) {
         say(s,"по %s синтезированный кандидат не подтверждён своим испытанием приложения "
               "(проверка %d, владелец %d, HTTP %d, полный ответ %d, применение %d): %s",
@@ -14395,99 +14411,18 @@ static void gate_tick(d2k_sched *s,task *t,int64_t now_ms) {
     task_done(s,t);
 }
 
-/* Save only observed/configured service associations. They are not SNI
-   attributed to an unnamed client, nor evidence that a plan succeeded. */
-static void force_remember(d2k_sched *s,const char *name,const char *ip,
-                           uint16_t port,uint8_t transport,uint8_t family,uint8_t shape) {
-    if(!force_name(s,name) || !port || !ip[0])return;
-    for(size_t i=0;i<s->n_forced;i++) {
-        force_target *f=&s->forced[i];
-        if(f->transport==transport && f->family==family && f->port==port &&
-           !strcasecmp(f->name,name) && !strcmp(f->ip,ip)) {if(shape)f->shape=shape;return;}
-    }
-    size_t k=s->n_forced<SCHED_SEEN?s->n_forced++:s->force_next++%SCHED_SEEN;
-    force_target *f=&s->forced[k];memset(f,0,sizeof *f);
-    snprintf(f->name,sizeof f->name,"%s",name);
-    snprintf(f->ip,sizeof f->ip,"%s",ip);
-    f->port=port;f->transport=transport;f->family=family;f->shape=shape;
-}
-static void force_retry(d2k_sched *s,task *t) {
-    /* A new owned experiment keeps negative hypotheses/measurements, never
-       a candidate's ACK, wire execution or application success. */
-    task *old=malloc(sizeof *old);if(!old)return;
-    memcpy(old,t,sizeof *old);
-    memset(&t->run_cache,0,sizeof t->run_cache); /* transfer, do not free */
-    task_reset(s,t);
-#define KEEP(x) memcpy(&t->x,&old->x,sizeof t->x)
-    KEEP(name);KEEP(ip);KEEP(port);KEEP(transport);KEEP(family);KEEP(by_addr);
-    KEEP(trigger_shape);KEEP(trigger_code);KEEP(trig);KEEP(trig_len);KEEP(trig_snapped);
-    KEEP(ctrl);KEEP(ctrl_len);KEEP(tried);KEEP(n_tried);KEEP(tried_full);KEEP(own_tried);KEEP(n_own_tried);
-    KEEP(arm_refuted);KEEP(n_arm_refuted);KEEP(measured_props);KEEP(fp);
-    KEEP(seed);KEEP(seed_input);KEEP(vol);KEEP(doh_failure_query);KEEP(doh_path);KEEP(dns_dot);KEEP(dns_expected_http);
-    KEEP(dns_question);KEEP(dns_qtype);
-    KEEP(run_cache);KEEP(client_opts);KEEP(client_opts_len);KEEP(client_opts_known);
-    KEEP(trigger_flow);KEEP(trigger_planned);
-#undef KEEP
-    t->seed_use=1;t->own_first=3;
-    free(old);
-    say(s,"принудительный поиск: %s — предыдущий опыт не подтвердил обход; следующий полный замер, испытанные кандидаты и измерения сохранены",t->name);
-    (void)launch_or_queue(s,t);
-}
-static task *force_task_of(d2k_sched *s,const force_target *f) {
-    for(size_t i=0;i<s->task_count;i++) {
-        task *t=s->tasks[i];
-        if(t->state!=T_FREE && t->transport==f->transport && t->family==f->family &&
-           t->port==f->port && !strcasecmp(t->name,f->name) && !strcmp(t->ip,f->ip))return t;
-    }
-    return NULL;
-}
-/* Configured encrypted resolvers are handled by the journal event path. */
-static void force_tick(d2k_sched *s) {
-    for(size_t i=0;i<s->n_forced;i++) {
-        force_target f=s->forced[i];
-        if(!force_name(s,f.name) || d2k_newchain_protects(&s->newchain,f.name,f.transport,f.family,f.shape))continue;
-        task *t=force_task_of(s,&f);
-        if(f.transport==6 && doh_find(s,f.name))continue;
-        if(t && t->state==T_RESTING){force_retry(s,t);continue;}
-        if(t)continue;
-        t=task_free_slot(s);if(!t)return;
-        task_reset(s,t);snprintf(t->name,sizeof t->name,"%s",f.name);
-        snprintf(t->ip,sizeof t->ip,"%s",f.ip);
-        t->transport=f.transport;t->family=f.family;t->port=f.port;t->trigger_shape=f.shape;
-        t->fp.method=D2K_FP_METHOD;
-        say(s,"принудительный поиск: %s (%s:%u) — первый поток/повтор без подтверждённого обхода, подозрение не требуется",f.name,f.ip,(unsigned)f.port);
-        (void)launch_or_queue(s,t);
-    }
-}
-static void force_event(d2k_sched *s,const d2k_ev *ev) {
-    if(!s->n_force)return;
-    char ip[INET6_ADDRSTRLEN];uint16_t port;server_of(ev,ip,sizeof ip,&port);
-    uint8_t family=ev->family?ev->family:4;
-    if(ev->name[0]) {
-        force_remember(s,ev->name,ip,port,ev->transport,family,ev->client_shape);
-    } else {
-        /* Configured DoH addresses also work before an SNI has been seen. */
-        for(size_t i=0;i<s->n_doh;i++) {
-            const doh_target *d=&s->doh[i];
-            if(!d->plain && ev->transport==6 && port==d->port && !strcmp(ip,d->ip))
-                force_remember(s,d->host,ip,port,6,family,0);
-        }
-    }
-    force_tick(s);
-}
-
-static void synthesis_owner(d2k_sched *s,const d2k_ev *ev) {
+static void synthesis_configured_dns(d2k_sched *s,const d2k_ev *ev) {
     shadow_flow_state *w=shadow_flow(s,ev);
     if(ev->transport!=6 || !w || !w->name[0])return;
     if(!w->hello_len || w->snapshot_queued)return; /* wait for this flow's bytes/options */
     if(d2k_newchain_protects(&s->newchain,w->name,6,w->tuple.family,w->client_shape))return;
     doh_target *d=doh_find(s,w->name);
-    if(!d && !force_name(s,w->name))return;
+    if(!d)return;
     d2k_shadow_record r={.time=(uint64_t)time(NULL),.family=w->tuple.family,.priority=2};
     if(shadow_server(w,ev,&r))return;
-    if(d && (d->port!=r.port || strcmp(d->ip,r.ip)))return;
+    if(d->port!=r.port || strcmp(d->ip,r.ip))return;
     strcpy(r.host,w->name);r.protocol=w->client_shape==D2K_SHAPE_LEGACY?1:2;
-    if(d)snprintf(r.doh_path,sizeof r.doh_path,"%s",d->path);
+    snprintf(r.doh_path,sizeof r.doh_path,"%s",d->path);
     if(shadow_submit(s,w,&r)==1) {w->snapshot=0;w->snapshot_queued=1;}
 }
 
@@ -14513,6 +14448,7 @@ static int plain_trial_event(task *t,const d2k_ev *event) {
 
 int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
     if (!s || !ev) { return -1; }
+    if (ev->kind == D2K_EV_SUSPECT) controller_rst_log(s, ev, 1, "input", -1);
     if (ev->kind == D2K_EV_HELLO && is_voice_class(ev->name, ev->transport))
         s->discord_voice_hellos++;
     if (ev->kind == D2K_EV_EXCHANGE && ev->transport == 17 && ev->code == D2K_UDP_PROOF_VOICE_DISCOVERY)
@@ -14528,7 +14464,7 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
     }
     if(s->synthesis_only) {
         switch(ev->kind) {
-        case D2K_EV_HELLO: shadow_begin(s,ev);synthesis_owner(s,ev);break;
+        case D2K_EV_HELLO: shadow_begin(s,ev);synthesis_configured_dns(s,ev);break;
         case D2K_EV_FLOW: shadow_begin(s,ev);break;
         case D2K_EV_CLIENT_TCP: {
             shadow_flow_state *w=shadow_flow(s,ev);
@@ -14538,7 +14474,7 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
             }
             break;
         }
-        case D2K_EV_SHAPE: shadow_shape(s,ev);synthesis_owner(s,ev);break;
+        case D2K_EV_SHAPE: shadow_shape(s,ev);synthesis_configured_dns(s,ev);break;
         case D2K_EV_EXCHANGE: shadow_clean(s,ev);break;
         case D2K_EV_SUSPECT: return on_suspect_as(s,ev,shadow_flow(s,ev)?shadow_flow(s,ev)->name:NULL,0);
         default: break;
@@ -14571,7 +14507,6 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
         dns_observe_hello(s,ev);
         shadow_begin(s,ev);
         remember(s, ev);
-        force_event(s,ev);
         return 0;
     case D2K_EV_RAW_MEASURE:
         raw_measure_result(s,ev);return 0;
@@ -14757,8 +14692,6 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
         return 0;
     case D2K_EV_FLOW:
         shadow_begin(s,ev);
-        /* Explicit operator targets are the sole admission exception below. */
-        force_event(s,ev);
         /* ПОЯВЛЕНИЕ ПОТОКА БЕЗ ПРОТОКОЛА (этап 42) — только наблюдение
            счётчиков, пассивно. Факт существования не подозрение: ни поиска,
            ни записи неизвестной цели, ни команд датапату. Имени у такого
@@ -14784,7 +14717,7 @@ static void own_first_continue(d2k_sched *s, task *t) {
        (plan_news_recheck). Не подтвердился — замер по этой цели только что
        был, и повторять его по своему же поводу значит гонять зонды без
        спроса. Цель остаётся отдыхать, как и была. */
-    if (t->plan_retry && !force_name(s,t->name)) {
+    if (t->plan_retry) {
         /* ИСПЫТАННОЕ — В ПАМЯТЬ ОСТЫВАНИЯ (ревью 24.10.2026, замечание 3).
            Без этого провалившийся план не считался пробованным: поколение
            знания растёт на подтверждении ЛЮБОЙ другой цели, сверка
@@ -15051,13 +14984,6 @@ static void quic_yield_tick(d2k_sched *s,int64_t now_ms) {
 }
 
 static task *queued_pick(d2k_sched *s) {
-    task *forced=NULL;
-    for(size_t i=0;i<s->task_count;i++) {
-        task *t=s->tasks[i];
-        if(t->state==T_QUEUED && force_name(s,t->name) &&
-           (!forced || queued_before(t,forced)))forced=t;
-    }
-    if(forced)return forced;
     int tcp_first=0;
     for(size_t i=0;i<s->task_count;i++)if(s->tasks[i]->quic_parked)tcp_first=1;
     if(tcp_first){
@@ -15094,7 +15020,7 @@ static int queued_release(d2k_sched *s, int64_t now_ms) {
                     now_ms - s->last_measure_start_ms < SCHED_START_GAP_MS;
     if (active >= s->meas_limit) return 0;
     task *t = queued_pick(s);
-    if (!t || (start_gap && !force_name(s,t->name))) return 0;
+    if (!t || start_gap) return 0;
     s->last_measure_start_ms = now_ms;
     s->measure_start_seen = 1;
     long long waited_s = (long long)((now_ms - t->queued_ms + 500) / 1000);
@@ -15335,7 +15261,6 @@ static int doh_health_complete(d2k_sched *s,task *t) {
     snprintf(doh_resource,sizeof doh_resource,"%s",t->doh_path);
     snprintf(name,sizeof name,"%s",t->name);snprintf(ip,sizeof ip,"%s",t->ip);
     say(s,"по %s проверка %s по фактическому пути роутера не прошла (%s) — сразу повторяю замер",name,protocol,why);
-    if(force_name(s,t->name)) { force_retry(s,t);return 1; }
     task_reset(s,t);snprintf(t->name,sizeof t->name,"%s",name);snprintf(t->ip,sizeof t->ip,"%s",ip);
     t->transport=6;t->port=port;t->family=family;t->dns_dot=dot;
     t->trigger_shape=shape;t->dns_expected_http=http;t->fp.method=D2K_FP_METHOD;
@@ -15480,7 +15405,6 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
         s->stun_cleanup_ms = now_ms;
     }
     measure_limit_update(s, res_sample(s, now_ms));
-    force_tick(s);
     plain_dns_reconcile(s);
     dns_journal_pending_tick(s);
 
@@ -15555,7 +15479,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
         if(t->state==T_DOH_HEALTH){moved+=doh_health_complete(s,t);continue;}
         if(t->state==T_DNS_PLAIN_TRIAL){plain_trial_tick(s,t);continue;}
         if (t->state == T_RESTING) {
-            if (!force_name(s,t->name) && now_ms >= t->rest_until_ms) { task_done(s, t); moved++; }
+            if (now_ms >= t->rest_until_ms) { task_done(s, t); moved++; }
             continue;
         }
         if (t->started_ms == 0) { t->started_ms = now_ms; }
@@ -15896,6 +15820,8 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
             pthread_mutex_unlock(&s->mu);
             if (!ready) { continue; }
             join_worker(t);
+            if (t->doh_trial && r.verdict == D2K_V_CLEAR)
+                r.verdict = D2K_V_INCONCLUSIVE;
             /* A progressing measurement may legitimately exceed the task
                lifetime. Its completed result starts the next phase, whose
                verification must not inherit an already expired deadline.
@@ -15998,7 +15924,8 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
             /* Ответ базы годится одному полному прогону (задача 32). */
             int base_answer = t->own_first == 1;
             if (!base_answer) { t->seed_use = 0; t->seed.valid = 0; }
-            if (t->trigger_planned == D2K_LINK_PLANNED_NO && installed_family_ready(s, t, 0, 0)) {
+            if (t->trigger_planned == D2K_LINK_PLANNED_NO && !t->doh_transport_failed &&
+                installed_family_ready(s, t, 0, 0)) {
                 say(s, "по %s снимок подтвердил совместимое установленное семейство; "
                        "отдельный поиск прекращаю без перебора", t->name);
                 task_done(s, t); moved++; continue;
@@ -16041,7 +15968,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     say(s, "по %s исходящая лестница оборвалась около %d КБ; "
                            "входящий замер ничего не измерил и этот обрыв не отменяет — "
                            "продолжаю поиск", t->name, t->vol.at_kb);
-                } else if (!t->vol.rx_cut) {
+                } else if (!t->vol.rx_cut && !t->doh_transport_failed) {
                     if (t->vol.rx_tls_unavailable && rx_saved_bootstrap(s, t, 0)) {
                         moved++;
                         continue;
@@ -16353,6 +16280,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                            "следующем подозрении, своими планами первыми", t->name);
                 } else {
                     search_report(s, t, now_ms, "inconclusive", "none",
+                                  encrypted_dns_task(t) && r.reason[0] ? r.reason :
                                   t->vol.rx_unmeasured
                                       ? "прикладная проверка не получила полного HTTP-ответа"
                                       : "замер не подтвердил блокировку: подбор не открыт");
@@ -16384,9 +16312,13 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     t->n_plans = known;
                     t->next_plan = 0;
                     t->state = T_PLANNING;
-                    say(s, "по %s прямой замер подтвердил блокировку (%s: %s) за %d зондов "
-                           "замера — сначала проверяю %zu готовых планов узнанной коробки",
-                        t->name, verdict_name(r.verdict), r.reason, r.probes, known);
+                    if (t->doh_transport_failed && !t->group_block_proven)
+                        say(s, "по %s после отказа транспорта DoH проверяю %zu готовых планов",
+                            t->name, known);
+                    else
+                        say(s, "по %s прямой замер подтвердил блокировку (%s: %s) за %d зондов "
+                               "замера — сначала проверяю %zu готовых планов узнанной коробки",
+                            t->name, verdict_name(r.verdict), r.reason, r.probes, known);
                     say_question_trace(s, t, &r);
                     moved++;
                     continue;
@@ -16589,8 +16521,11 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                 say(s, "по %s проверка DNS остановлена: %s", t->name, t->ver.reason);
                 doh_target *target=dns_target_of(s,t);
                 if (target) target->recovery=0;
-                trial_retire(s,t);
-                task_done(s,t);
+                if (t->doh_transport_failed) task_fail(s,t,now_ms);
+                else {
+                    trial_retire(s,t);
+                    task_done(s,t);
+                }
                 moved++;
                 continue;
             }

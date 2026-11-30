@@ -17,6 +17,7 @@
 #include "d2k_ctq.h"
 #include "d2k_crypto.h"
 #include "d2k_plantlv.h"
+#include "d2k_hello.h"
 
 static int fails;
 static size_t hold_released;
@@ -231,6 +232,24 @@ static size_t build_hello(uint8_t *out) {
     return o;
 }
 
+static size_t build_hello_pre_sni(uint8_t *out, size_t extra) {
+    size_t len=build_hello(out);
+    if(!extra)return len;
+    size_t q=5+4+2+32;
+    q+=1+out[q];
+    q+=2+((size_t)out[q]<<8|out[q+1]);
+    q+=1+out[q];
+    size_t ext_len_at=q,ext_start=q+2;
+    memmove(out+ext_start+extra,out+ext_start,len-ext_start);
+    out[ext_start]=0x0a;out[ext_start+1]=0x0a;
+    wr16(out+ext_start+2,(uint16_t)(extra-4));
+    memset(out+ext_start+4,0,extra-4);
+    wr16(out+ext_len_at,(uint16_t)(((size_t)out[ext_len_at]<<8|out[ext_len_at+1])+extra));
+    wr16(out+3,(uint16_t)(((size_t)out[3]<<8|out[4])+extra));
+    wr16(out+7,(uint16_t)(((size_t)out[7]<<8|out[8])+extra));
+    return len+extra;
+}
+
 /* То же приветствие, но БЕЗ server_name; из расширений только
    supported_versions — форма MODERN, имени нет. */
 static size_t build_hello_nosni(uint8_t *out) {
@@ -322,6 +341,245 @@ static size_t build_rev_pkt(uint8_t *o, uint16_t client_port, uint8_t flags,
     return build_rev_pkt_ttl(o, client_port, flags, pay, paylen, 64);
 }
 
+static int record_snat_mapping(const char *path, const d2k_ct_tuple *orig,
+                               d2k_ct_tuple *reply) {
+    (void)path;
+    if (orig->proto != 6 || orig->family != 4) return -1;
+    *reply = *orig;
+    memcpy(reply->src,orig->dst,4);
+    memcpy(reply->sport_be,orig->dport_be,2);
+    memcpy(reply->dst,(uint8_t[]){198,51,100,1},4);
+    wr16(reply->dport_be,35555);
+    return 0;
+}
+
+static d2k_plan *load_record_plan(void) {
+    const char *text = "d2k-plan 1 22\nproto tcp tls\nrecord-boundary 20\norder forward\n";
+    uint8_t tlv[256];
+    size_t len = 0;
+    char err[160];
+    d2k_plan *plan = NULL;
+    CHECK(!d2k_plan_text_to_tlv(text, tlv, sizeof tlv, &len, err, sizeof err) &&
+          !d2k_plan_load(tlv, len, &plan, err, sizeof err), "load record plan fixture");
+    return plan;
+}
+
+static void test_record_endpoint_hold(void) {
+    d2k_session *s = d2k_session_new(8, 8);
+    d2k_plan *plan = load_record_plan();
+    const uint8_t dst[] = {1, 2, 3, 4};
+    const uint16_t ports[] = {443, 8443, 8443};
+    uint8_t hello[512], pkt[1024], buf[8192];
+    const size_t hl = build_hello(hello) - 1;
+    d2k_tls_info tls;
+    d2k_tls_parse(hello, hl, &tls);
+    CHECK(tls.is_client_hello && !tls.have_record_end, "hold fixture is a partial ClientHello");
+    CHECK(s && plan, "record hold fixture");
+    if (!s || !plan) {
+        d2k_plan_free(plan);
+        d2k_session_free(s);
+        return;
+    }
+    CHECK(!d2k_plantab_set_endpoint(d2k_session_plans(s), dst, 4, htons(8443), 1,
+          plan, D2K_PLAN_SHAPE_MODERN), "install record plan on TCP port 8443");
+    d2k_session_set_record_shift(s, 1);
+    for (size_t i = 0; i < sizeof ports / sizeof *ports; i++) {
+        d2k_result r;
+        const uint16_t sport = (uint16_t)(44331 + i);
+        size_t n = build_pkt(pkt, sport, 0x02, NULL, 0);
+        wr16(pkt + 22, ports[i]);
+        pkt[19] += i == 2;
+        d2k_session_packet(s, pkt, n, 1000, buf, sizeof buf, &r);
+        n = build_pkt(pkt, sport, 0x18, hello, hl);
+        wr16(pkt + 22, ports[i]);
+        pkt[19] += i == 2;
+        wr32(pkt + 24, 1001);
+        CHECK(d2k_session_hold_candidate(s, pkt, n) == (i == 1),
+              i == 1 ? "hold first partial ClientHello for exact TCP service" :
+                       "pass partial ClientHello for a different TCP service");
+    }
+    d2k_session_free(s);
+}
+
+static void test_record_guard_diagnostics(void) {
+    const struct {
+        const char *note;
+        size_t cap;
+        uint32_t seq;
+        uint8_t flags;
+        int enabled, partial, saw_syn;
+    } cases[] = {
+        {"TLS record boundary has no TCP route payload cap", 0, 1001, 0x18, 1, 0, 1},
+        {"TLS record boundary needs the complete TLS record", 1400, 1001, 0x18, 1, 1, 1},
+        {"TLS record boundary input does not start at SYN + 1", 1400, 1002, 0x18, 1, 0, 1},
+        {"TLS record boundary has incompatible TCP flags", 1400, 1001, 0x50, 1, 0, 1},
+        {"TLS record boundary needs the TCP ACK flag", 1400, 1001, 0x08, 1, 0, 1},
+        {"TLS record boundary is disabled", 1400, 1001, 0x18, 0, 0, 1},
+        {"TLS record boundary has no observed client SYN", 1400, 1001, 0x18, 1, 0, 0},
+    };
+    uint8_t hello[512], pkt[1024], buf[8192];
+    const size_t hl = build_hello(hello);
+    const uint16_t port = 44335;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        d2k_plan *plan = load_record_plan();
+        d2k_session *s = d2k_session_new(8, 8);
+        CHECK(s && plan, "record guard fixture");
+        if (!s || !plan) {
+            d2k_plan_free(plan);
+            d2k_session_free(s);
+            return;
+        }
+        d2k_session_set_plan(s, plan);
+        d2k_session_set_record_shift(s, cases[i].enabled);
+        d2k_result r;
+        if (cases[i].saw_syn) {
+            size_t n = build_pkt(pkt, port, 0x02, NULL, 0);
+            d2k_session_packet(s, pkt, n, 1000, buf, sizeof buf, &r);
+        }
+        size_t n = build_pkt(pkt, port, cases[i].flags, hello, hl - cases[i].partial);
+        wr32(pkt + 24, cases[i].seq);
+        d2k_session_packet_mtu(s, pkt, n, 2000, cases[i].cap, buf, sizeof buf, &r);
+        CHECK(!r.applied && !r.record_shift_new && r.verdict == D2K_VERDICT_ACCEPT,
+              "record guard leaves original packet accepted");
+        CHECK(r.skipped && !strcmp(r.skipped, cases[i].note), cases[i].note);
+        const d2k_journal *journal = d2k_session_journal(s);
+        int logged = 0;
+        for (size_t j = 0; j < d2k_journal_count(journal); j++) {
+            const d2k_jrn_entry *e = d2k_journal_at(journal, j);
+            if (e && e->kind == D2K_JRN_PLAN_REFUSED &&
+                e->code == D2K_REFUSE_NOT_APPLIED && !e->name_len && e->note &&
+                !strcmp(e->note, cases[i].note)) logged++;
+        }
+        CHECK(logged == 1, cases[i].note);
+        d2k_session_free(s);
+    }
+}
+
+static void test_record_sni_relative_layouts(void) {
+    const char *text="d2k-plan 1 22\nproto tcp tls\nrecord-boundary sni+1\norder forward\n";
+    uint8_t tlv[256],hello[512],pkt[1024],buf[8192];
+    size_t tlv_len=0;char err[160];
+    CHECK(!d2k_plan_text_to_tlv(text,tlv,sizeof tlv,&tlv_len,err,sizeof err),
+          "relative record plan compiled");
+    d2k_nat_reply_fn saved_lookup=d2k_nat_reply_hook;
+    d2k_nat_reply_hook=record_snat_mapping;
+    for(size_t shift=0;shift<=16;shift+=16) {
+        d2k_plan *plan=NULL;
+        CHECK(!d2k_plan_load(tlv,tlv_len,&plan,err,sizeof err),
+              "relative record plan loaded");
+        if(!plan)continue;
+        size_t hl=build_hello_pre_sni(hello,shift),off=0,name_len=0;
+        CHECK(!d2k_hello_sni(hello,hl,&off,&name_len) && name_len>1,
+              "relative record layout has parsed SNI");
+        d2k_session *s=d2k_session_new(8,8);
+        CHECK(s!=NULL,"relative record session allocated");
+        if(!s){d2k_plan_free(plan);continue;}
+        d2k_session_set_record_shift(s,1);
+        d2k_session_set_plan(s,plan);
+        uint16_t port=(uint16_t)(44341+shift);
+        d2k_result r;
+        size_t n=build_pkt(pkt,port,0x02,NULL,0);
+        d2k_session_packet(s,pkt,n,1000,buf,sizeof buf,&r);
+        n=build_rev_pkt(pkt,port,0x12,NULL,0);
+        d2k_session_packet(s,pkt,n,2000,buf,sizeof buf,&r);
+        n=build_pkt(pkt,port,0x18,hello,hl);wr32(pkt+24,1001);
+        d2k_session_packet_mtu(s,pkt,n,3000,1400,buf,sizeof buf,&r);
+        CHECK(r.record_shift_new && r.applied &&
+              r.record_shift_map.split_seq==1001+off+1 &&
+              buf[40+off+1]==0x16,
+              "one measured SNI-relative plan shifts both ClientHello layouts");
+        d2k_session_free(s);
+    }
+    d2k_nat_reply_hook=saved_lookup;
+}
+
+static void test_record_shift_session_ownership(void) {
+    const char *text="d2k-plan 1 22\nproto tcp tls\nrecord-boundary 20\norder forward\n";
+    uint8_t tlv[256],hello[512],pkt[1024],buf[8192],wire[1024];
+    size_t tlv_len=0,wire_len=0;char err[160];const char *why=NULL;
+    CHECK(!d2k_plan_text_to_tlv(text,tlv,sizeof tlv,&tlv_len,err,sizeof err),
+          "record shift session plan compiled");
+    if(!tlv_len)return;
+    d2k_plan *plan=NULL;
+    CHECK(!d2k_plan_load(tlv,tlv_len,&plan,err,sizeof err),
+          "record shift session plan loaded");
+    if(!plan)return;
+    d2k_session *s=d2k_session_new(8,8);
+    CHECK(s!=NULL,"record shift session allocated");
+    if(!s){d2k_plan_free(plan);return;}
+    d2k_nat_reply_fn saved_lookup = d2k_nat_reply_hook;
+    d2k_nat_reply_hook = record_snat_mapping;
+    d2k_session_set_record_shift(s,1);
+    d2k_session_set_plan(s,plan);
+    d2k_result r;const uint16_t port=44321;
+    size_t n=build_pkt(pkt,port,0x02,NULL,0);
+    d2k_session_packet(s,pkt,n,1000,buf,sizeof buf,&r);
+    n=build_rev_pkt(pkt,port,0x12,NULL,0);
+    d2k_session_packet(s,pkt,n,2000,buf,sizeof buf,&r);
+    size_t hl=build_hello(hello);
+    n=build_pkt(pkt,port,0x18,hello,hl);wr32(pkt+24,1001);
+    d2k_session_packet_mtu(s,pkt,n,3000,1400,buf,sizeof buf,&r);
+    CHECK(r.record_shift_new && r.record_shift_len==n+5 &&
+          r.applied && r.verdict==D2K_VERDICT_ACCEPT && !r.n_out,
+          "one complete ClientHello prepares one NFQUEUE replacement");
+    CHECK(buf[40+20]==0x16 && buf[40+24]==(uint8_t)(hl-20),
+          "NFQUEUE replacement carries second TLS header");
+    int boundary_logged=0;
+    const d2k_journal *journal=d2k_session_journal(s);
+    for(size_t i=0;i<d2k_journal_count(journal);i++) {
+        const d2k_jrn_entry *e=d2k_journal_at(journal,i);
+        if(e && e->kind==D2K_JRN_PLAN_APPLIED && e->num==20 &&
+           e->note && strstr(e->note,"TLS record boundary"))boundary_logged=1;
+    }
+    CHECK(boundary_logged,"record shift application logs the selected boundary");
+    CHECK(d2k_session_record_shift_commit(s,&r)==1,
+          "map becomes active only after first replacement verdict");
+    n=build_pkt(pkt,port,0x18,(const uint8_t *)"NEXT",4);
+    wr32(pkt+24,1001+(uint32_t)hl);
+    int reply=-1;
+    CHECK(d2k_session_record_shift_packet(s,pkt,n,wire,sizeof wire,
+          &wire_len,&reply,&why)==1 && !reply && wire_len==n &&
+          rd32(wire+24)==1001+hl+5,
+          "subsequent client data uses server-side coordinate");
+    n=build_rev_pkt(pkt,port,0x10,NULL,0);
+    wr32(pkt+28,1001+(uint32_t)hl+5+4);
+    CHECK(d2k_session_record_shift_packet(s,pkt,n,wire,sizeof wire,
+          &wire_len,&reply,&why)==1 && reply && rd32(wire+28)==1001+hl+4,
+          "reverse ACK returns to original client coordinate");
+    memcpy(pkt + 16, (uint8_t[]){198,51,100,1}, 4);
+    wr16(pkt + 22, 35555);
+    CHECK(d2k_session_record_shift_packet(s,pkt,n,wire,sizeof wire,
+          &wire_len,&reply,&why)==1 && reply && rd32(wire+28)==1001+hl+4 &&
+          !memcmp(wire+16,pkt+16,4) && !memcmp(wire+22,pkt+22,2),
+          "before DNAT the external address and port identify the original TCP sequence map");
+    d2k_session_observe_record_reply(s, wire, wire_len, 3200);
+    CHECK(d2k_session_flows_tcp(s) == 1, "pre-DNAT reply observation stays on its client flow");
+    wr16(pkt + 22, 35556);
+    CHECK(d2k_session_record_shift_packet(s,pkt,n,wire,sizeof wire,
+          &wire_len,&reply,&why)==0, "adjacent external port is a different flow");
+    n=build_rev_pkt(pkt,port,0x11,NULL,0);
+    wr32(pkt+28,1001+(uint32_t)hl+9);
+    CHECK(d2k_session_record_shift_packet(s,pkt,n,wire,sizeof wire,
+          &wire_len,&reply,&why)==1,"server FIN translated");
+    d2k_session_observe_tcp(s,wire,wire_len,3500);
+    n=build_pkt(pkt,port,0x10,NULL,0);
+    wr32(pkt+24,1001+(uint32_t)hl+4);
+    CHECK(d2k_session_record_shift_packet(s,pkt,n,wire,sizeof wire,
+          &wire_len,&reply,&why)==1 && rd32(wire+24)==1001+hl+9,
+          "final client ACK still translated after server FIN");
+    n=build_pkt(pkt,port,0x02,NULL,0);
+    d2k_session_packet(s,pkt,n,4000,buf,sizeof buf,&r);
+    CHECK(d2k_session_record_shift_packet(s,pkt,n,wire,sizeof wire,
+          &wire_len,&reply,&why)==0,"new SYN discards the old map");
+    n=build_rev_pkt(pkt,port,0x10,NULL,0);
+    memcpy(pkt + 16, (uint8_t[]){198,51,100,1}, 4);
+    wr16(pkt + 22, 35555);
+    CHECK(d2k_session_record_shift_packet(s,pkt,n,wire,sizeof wire,
+          &wire_len,&reply,&why)==0, "new SYN discards the previous external binding");
+    d2k_nat_reply_hook = saved_lookup;
+    d2k_session_free(s);
+}
+
 static size_t build_rev_pkt_ttl(uint8_t *o, uint16_t client_port, uint8_t flags,
                                 const uint8_t *pay, size_t paylen, uint8_t ttl) {
     size_t total = 20 + 20 + paylen;
@@ -345,6 +603,12 @@ static size_t build_rev_pkt_ttl(uint8_t *o, uint16_t client_port, uint8_t flags,
         memcpy(o + 40, pay, paylen);
     }
     return total;
+}
+
+static size_t cut_seq(uint8_t *pkt, size_t n, uint32_t seq, uint32_t ack) {
+    wr32(pkt + 24, seq);
+    wr32(pkt + 28, ack);
+    return n;
 }
 
 /* --- ПРОМАХ CONNTRACK: ОДИН ОТВЕТ ЕЩЁ НЕ ОТВЕТ ----------------------------
@@ -575,6 +839,25 @@ static void test_suspect_tells_planned(void) {
     }
 }
 
+static void test_acked_hello_reset_without_tls_reply(void) {
+    d2k_session *s = d2k_session_new(64, 64);
+    CHECK(s != NULL, "early reset session");
+    if (!s) return;
+    uint8_t hello[512], pkt[1024], buf[8192];
+    d2k_result result;
+    size_t len = build_hello(hello);
+    size_t n = build_pkt(pkt, 47802, 0x18, hello, len);
+    d2k_session_packet(s, pkt, n, 1000, buf, sizeof buf, &result);
+    n = build_rev_pkt(pkt, 47802, 0x10, NULL, 0);
+    d2k_session_packet(s, pkt, n, 2000, buf, sizeof buf, &result);
+    CHECK(!last_suspect(s), "TCP ACK alone triggered a suspicion");
+    n = build_rev_pkt(pkt, 47802, 0x14, NULL, 0);
+    d2k_session_packet(s, pkt, n, 3000, buf, sizeof buf, &result);
+    const d2k_jrn_entry *event = last_suspect(s);
+    CHECK(event && event->code == D2K_SUSPECT_RST, "TCP ACK masked reset before TLS response");
+    d2k_session_free(s);
+}
+
 /* Поздний RST после TLS app-data — лишь триггер узкой проверки объёма.
    Он не должен сливаться с ранним RST «в ответ на ClientHello»: сервер уже
    прислал прикладные данные, поэтому причиной поиска может стать только
@@ -661,13 +944,17 @@ static void test_late_rst_after_tls_appdata(void) {
     CHECK(d2k_plan_load(plan_guard, sizeof plan_guard, &guard, err, sizeof err) == 0,
           "guarded late-RST plan failed");
     d2k_session_set_plan(s, guard);
-    n = build_pkt(pkt, 47804, 0x18, hello, hlen);
+    n = build_pkt(pkt, 47804, 0x02, NULL, 0);
+    d2k_session_packet(s, pkt, n, 3300, buf, sizeof buf, &r);
+    n = build_rev_pkt_ttl(pkt, 47804, 0x12, NULL, 0, 53);
+    d2k_session_packet(s, pkt, n, 3350, buf, sizeof buf, &r);
+    n = cut_seq(pkt, build_pkt(pkt, 47804, 0x18, hello, hlen), 1001, 5001);
     d2k_session_packet(s, pkt, n, 3400, buf, sizeof buf, &r);
-    n = build_rev_pkt(pkt, 47804, 0x18, appdata, sizeof appdata);
-    pkt[8] = 53;
+    n = cut_seq(pkt, build_rev_pkt_ttl(pkt, 47804, 0x18, appdata, sizeof appdata, 53),
+                5001, 1001 + (uint32_t)hlen);
     d2k_session_packet(s, pkt, n, 3500, buf, sizeof buf, &r);
-    n = build_rev_pkt(pkt, 47804, 0x14, NULL, 0);
-    pkt[8] = 127;
+    n = cut_seq(pkt, build_rev_pkt_ttl(pkt, 47804, 0x14, NULL, 0, 127),
+                5002 + sizeof appdata, 1001 + (uint32_t)hlen);
     d2k_session_packet(s, pkt, n, 3600, buf, sizeof buf, &r);
     e = last_suspect(s);
     CHECK(r.verdict == D2K_VERDICT_DROP && e && e->code == D2K_SUSPECT_RST_AFTER_APP,
@@ -724,10 +1011,497 @@ static void test_late_rst_after_tls_appdata(void) {
  * RX-замер в контроллере, с повторяемостью); обычное закрытие, на которое
  * сервер ответил своим FIN, и закрытие после одного рукопожатия — не
  * подозрение. */
-static size_t cut_seq(uint8_t *pkt, size_t n, uint32_t seq, uint32_t ack) {
-    wr32(pkt + 24, seq);
-    wr32(pkt + 28, ack);
-    return n;
+enum inbound_path { INBOUND_IPV4, INBOUND_SNAT, INBOUND_IPV6 };
+
+static const char *const inbound_path_names[] = {"IPv4", "внешний SNAT-кортеж", "IPv6"};
+
+struct inbound_tcp {
+    uint32_t client_next, server_next;
+    uint64_t now;
+    uint8_t server_ttl;
+    enum inbound_path path;
+};
+
+static d2k_result inbound_packet(d2k_session *s, struct inbound_tcp *tcp,
+                                 int from_server, uint8_t flags, uint8_t ttl,
+                                 const uint8_t *payload, size_t len) {
+    uint8_t pkt[1024], buf[8192];
+    d2k_result r;
+    const uint16_t port = tcp->path == INBOUND_SNAT ? 35555 : 47806;
+    uint32_t *seq = from_server ? &tcp->server_next : &tcp->client_next;
+    uint32_t ack = flags & 0x10 ? (from_server ? tcp->client_next : tcp->server_next) : 0;
+    size_t n = from_server ? build_rev_pkt_ttl(pkt, port, flags, payload, len, ttl)
+                           : build_pkt(pkt, port, flags, payload, len);
+    cut_seq(pkt, n, *seq, ack);
+    if (tcp->path == INBOUND_SNAT) {
+        const uint8_t outside[] = {198, 51, 100, 1};
+        memcpy(pkt + (from_server ? 16 : 12), outside, sizeof outside);
+    } else if (tcp->path == INBOUND_IPV6) {
+        const uint8_t client[16] = {0x20, 0x01, 0x0d, 0xb8, [15] = 1};
+        const uint8_t server[16] = {0x20, 0x01, 0x0d, 0xb8, [15] = 2};
+        memmove(pkt + 40, pkt + 20, n - 20);
+        memset(pkt, 0, 40);
+        pkt[0] = 0x60;
+        wr16(pkt + 4, (uint16_t)(n - 20));
+        pkt[6] = 6;
+        pkt[7] = from_server ? ttl : 64;
+        memcpy(pkt + 8, from_server ? server : client, sizeof client);
+        memcpy(pkt + 24, from_server ? client : server, sizeof server);
+        n += 20;
+    }
+    d2k_session_packet(s, pkt, n, ++tcp->now, buf, sizeof buf, &r);
+    *seq += (uint32_t)len + ((flags & 0x03) != 0);
+    return r;
+}
+
+/* TLS 1.2 record shapes as seen by the datapath. The handshake flight and
+   Finished are fixtures, with no endpoint TLS state machine in this test. */
+static int inbound_wait_for_response(d2k_session *s, struct inbound_tcp *tcp) {
+    uint8_t hello[512];
+    size_t hlen = build_hello(hello);
+    wr16(hello + 46, 0xc02f); /* sole cipher suite in build_hello */
+    const uint8_t server_hello[47] = {
+        22, 3, 3, 0, 42, 2, 0, 0, 38, 3, 3, [44] = 0xc0, [45] = 0x2f
+    };
+    const uint8_t finished[51] = {20, 3, 3, 0, 1, 1, 22, 3, 3, 0, 40};
+    const uint8_t request[37] = {23, 3, 3, 0, 32};
+    uint8_t ttl = tcp->server_ttl;
+    inbound_packet(s, tcp, 0, 0x02, 0, NULL, 0);
+    inbound_packet(s, tcp, 1, 0x12, ttl, NULL, 0);
+    d2k_result r = inbound_packet(s, tcp, 0, 0x18, 0, hello, hlen);
+    if (!r.applied) return 0;
+    for (size_t i = 0; i < r.n_out + 1; ++i)
+        d2k_session_sent(s, ++tcp->now, &r.key, r.execution_id);
+    inbound_packet(s, tcp, 1, 0x18, ttl, server_hello, sizeof server_hello);
+    inbound_packet(s, tcp, 0, 0x18, 0, finished, sizeof finished);
+    inbound_packet(s, tcp, 1, 0x18, ttl, finished, sizeof finished);
+    r = inbound_packet(s, tcp, 0, 0x18, 0, request, sizeof request);
+    const d2k_jrn_entry *e = last_exchange(s);
+    return r.verdict == D2K_VERDICT_ACCEPT && !r.n_out && e && e->d_server_hello;
+}
+
+/* Wrap the HTTP payload in a complete TLS 1.2 AES-GCM application record.
+   The test key is local to this fixture. The engine sees ciphertext only. */
+static size_t inbound_http_record(uint8_t *out, const char *http) {
+    const uint8_t key[16] = {0};
+    const uint8_t nonce[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    uint8_t aad[13] = {0, 0, 0, 0, 0, 0, 0, 1, 23, 3, 3};
+    size_t len = strlen(http);
+    wr16(aad + 11, (uint16_t)len);
+    memcpy(out, aad + 8, 3);
+    wr16(out + 3, (uint16_t)(8 + len + 16));
+    memcpy(out + 5, nonce + 4, 8);
+    if (d2k_aes128_gcm_encrypt(key, nonce, aad, sizeof aad, (const uint8_t *)http,
+                               len, out + 13, out + 13 + len) != 0) return 0;
+    return 13 + len + 16;
+}
+
+static void test_inbound_rst_matrix(enum inbound_path path) {
+    enum { EARLY_ALIEN, SERVER_RST, REDIRECT, LATE_FIN, SAME_TTL_ALIEN, REUSED_TUPLE,
+           FUTURE_SEQ, MATCHING_RST, REAL_RST, FUTURE_ACK, STALE_SEQ, TTL_ONLY,
+           NO_ACK_FLAG, INCOMPLETE, UNSEEN_SERVER_DATA, UNSEEN_CLIENT_DATA };
+    const char *const names[] = {
+        "1 ранний чужой RST, другой TTL", "2 серверный RST",
+        "3 редирект 302", "4 серверный FIN после полного ответа",
+        "5 чужой RST, TTL сервера", "6 новый SYN на том же кортеже",
+        "5а SEQ за наблюдённым краем", "5б согласованные SEQ и ACK, сервер продолжает",
+        "7 настоящий сброс, SEQ и ACK согласованы", "8 ACK за наблюдённым краем",
+        "9 SEQ до подтверждённых байтов", "10 отличается только TTL",
+        "11 поле ACK без флага ACK", "12 неполное наблюдение",
+        "13 настоящий RST после ненаблюдённых данных сервера",
+        "14 настоящий RST после ненаблюдённых данных клиента"
+    };
+    int have_server_rst = 0;
+    d2k_verdict server_verdict = D2K_VERDICT_ACCEPT;
+    uint64_t server_drops = 0, server_suspects = 0;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        if (path != INBOUND_IPV4 && i != SERVER_RST && i != REDIRECT && i != LATE_FIN)
+            continue;
+        int before = fails;
+        d2k_session *s = d2k_session_new(64, 64);
+        d2k_plan *guard = NULL;
+        char err[160];
+        CHECK(s, "матрица входящих: создание сессии");
+        if (!s) continue;
+        if (d2k_plan_load(plan_guard, sizeof plan_guard, &guard, err, sizeof err) != 0) {
+            CHECK(0, err);
+            d2k_session_free(s);
+            continue;
+        }
+        d2k_session_set_plan(s, guard);
+        struct inbound_tcp tcp = {999, 4999, 1000, 64, path};
+        if (i == MATCHING_RST || i == REAL_RST)
+            tcp.client_next = tcp.server_next = UINT32_MAX - 49;
+        if (i == NO_ACK_FLAG)
+            tcp.client_next = UINT32_MAX - 1000; /* Zero is ahead of the client's end. */
+        if (!inbound_wait_for_response(s, &tcp)) {
+            CHECK(0, "матрица входящих: план или наблюдение ServerHello отсутствует");
+            d2k_session_free(s);
+            continue;
+        }
+
+        uint64_t dropped_before = d2k_session_rst_dropped(s);
+        uint64_t suspects_before = d2k_session_suspects(s);
+        size_t exchanges_before = count_kind(s, D2K_JRN_EXCHANGE);
+        d2k_result r;
+        if (i == REDIRECT || i == LATE_FIN || i == REUSED_TUPLE) {
+            const char *http = i == REDIRECT
+                ? "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"
+                : "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+            uint8_t record[128];
+            size_t len = inbound_http_record(record, http);
+            CHECK(len > 0, "матрица входящих: шифрование ответа");
+            if (!len) {
+                d2k_session_free(s);
+                continue;
+            }
+            r = inbound_packet(s, &tcp, 1, 0x18, tcp.server_ttl, record, len);
+            CHECK(r.verdict == D2K_VERDICT_ACCEPT && !r.n_out &&
+                  count_kind(s, D2K_JRN_EXCHANGE) == exchanges_before + 1,
+                  "прикладной ответ должен пройти и дать запись об обмене");
+            inbound_packet(s, &tcp, 0, 0x10, 0, NULL, 0); /* ACK всего ответа */
+        }
+        if (i == LATE_FIN)
+            r = inbound_packet(s, &tcp, 1, 0x11, tcp.server_ttl, NULL, 0);
+        if (i == REUSED_TUPLE) {
+            /* Leave the old flow present. A new SYN changes both ISNs and
+               the server TTL, so stale app-data and TTL give different outcomes. */
+            const d2k_jrn_entry *old = last_exchange(s);
+            uint64_t incarnation = old ? old->flow_incarnation : 0;
+            tcp = (struct inbound_tcp){9000, 19000, tcp.now, 52, path};
+            CHECK(inbound_wait_for_response(s, &tcp) && d2k_session_applied(s) == 2,
+                  "6 новый SYN: рукопожатие и план должны относиться к новой попытке");
+            const d2k_jrn_entry *fresh = last_exchange(s);
+            CHECK(incarnation && fresh && fresh->flow_incarnation &&
+                  fresh->flow_incarnation != incarnation,
+                  "6 новый SYN: в журнале нужна новая идентичность потока");
+        }
+        if (i != REDIRECT && i != LATE_FIN) {
+            uint8_t ttl = (i == EARLY_ALIEN || i == TTL_ONLY) ? 127 : tcp.server_ttl;
+            if (i == STALE_SEQ)
+                inbound_packet(s, &tcp, 0, 0x10, 0, NULL, 0);
+            if (i == INCOMPLETE) {
+                tcp.server_next++; /* A client ACK exposes an unseen server byte. */
+                inbound_packet(s, &tcp, 0, 0x10, 0, NULL, 0);
+            }
+            struct inbound_tcp reset = tcp;
+            if (i == EARLY_ALIEN || i == FUTURE_SEQ)
+                reset.server_next += 0x40000000u;
+            if (i == FUTURE_ACK)
+                reset.client_next++;
+            if (i == STALE_SEQ)
+                reset.server_next--;
+            /* Beyond the queue window the endpoints advance, but the
+               datapath sees neither the data nor ACKs for it before the RST. */
+            if (i == UNSEEN_SERVER_DATA)
+                reset.server_next += 1024;
+            if (i == UNSEEN_CLIENT_DATA)
+                reset.client_next += 512;
+            r = inbound_packet(s, &reset, 1, i == NO_ACK_FLAG ? 0x04 : 0x14,
+                               ttl, NULL, 0);
+            tcp.now = reset.now;
+        }
+        if (i == SAME_TTL_ALIEN || i == MATCHING_RST) {
+            CHECK(r.verdict == D2K_VERDICT_ACCEPT && !r.n_out &&
+                  d2k_session_rst_dropped(s) == dropped_before &&
+                  d2k_session_suspects(s) == suspects_before,
+                  "согласованный RST проходит без подозрения до следующего пакета");
+            uint8_t record[128];
+            size_t len = inbound_http_record(record, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+            CHECK(len > 0, "5 чужой RST: шифрование ответа настоящего сервера");
+            if (len) inbound_packet(s, &tcp, 1, 0x18, tcp.server_ttl, record, len);
+        }
+
+        uint64_t drops = d2k_session_rst_dropped(s) - dropped_before;
+        uint64_t suspects = d2k_session_suspects(s) - suspects_before;
+        const d2k_jrn_entry *event = last_suspect(s);
+        if (i == EARLY_ALIEN) {
+            CHECK(r.verdict == D2K_VERDICT_DROP && !r.n_out && drops == 1,
+                  "1 ранний чужой RST с другим TTL и невозможным SEQ должен быть снят");
+        } else if (i == SAME_TTL_ALIEN) {
+            /* RED: allow later corroboration without demanding a drop at
+               the time of the still-unattributed RST. */
+            CHECK(have_server_rst && (r.verdict != server_verdict ||
+                  drops != server_drops || suspects != server_suspects),
+                  "5 чужой RST с TTL сервера неотличим от настоящего по вердикту и счётчикам");
+        } else if (i == STALE_SEQ || i == TTL_ONLY) {
+            CHECK(r.verdict == D2K_VERDICT_DROP && !r.n_out && drops == 1 && suspects == 1,
+                  "RST с устаревшим SEQ или отличающимся TTL должен быть снят и отмечен");
+        } else if (i == MATCHING_RST) {
+            CHECK(!drops && suspects == 1 && event && event->code == D2K_SUSPECT_RST_AFTER_APP,
+                  "сервер продолжил обмен после пропущенного согласованного RST");
+        } else if (i == FUTURE_SEQ || i == FUTURE_ACK || i == INCOMPLETE ||
+                   i == UNSEEN_SERVER_DATA || i == UNSEEN_CLIENT_DATA) {
+            CHECK(r.verdict == D2K_VERDICT_ACCEPT && !r.n_out && !drops && suspects == 1,
+                  "выход за наблюдённый край или неполное наблюдение: подозрение без снятия");
+        } else {
+            CHECK(r.verdict == D2K_VERDICT_ACCEPT && !r.n_out && !drops,
+                  "штатный входящий пакет должен пройти без снятия и подмены");
+            CHECK(!suspects && !event, "штатный входящий пакет вызвал подозрение");
+            if (i == SERVER_RST) {
+                have_server_rst = 1;
+                server_verdict = r.verdict;
+                server_drops = drops;
+                server_suspects = suspects;
+            }
+        }
+        printf("матрица входящих, %s, %s: %s (verdict=%s, drops=%llu, suspects=%llu, code=%u)\n",
+               inbound_path_names[path], names[i], fails == before ? "OK" : "RED",
+               r.verdict == D2K_VERDICT_ACCEPT ? "ACCEPT" :
+               r.verdict == D2K_VERDICT_DROP ? "DROP" : "OTHER",
+               (unsigned long long)drops, (unsigned long long)suspects,
+               event ? (unsigned)event->code : 0);
+        d2k_session_free(s);
+    }
+}
+
+static void test_inbound_early_response_matrix(void) {
+    uint8_t record[128];
+    const size_t len = inbound_http_record(record, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+    CHECK(len, "ранний ответ: шифрование записи");
+    if (!len) return;
+
+    for (enum inbound_path path = INBOUND_IPV4; path <= INBOUND_IPV6; ++path) {
+        int before = fails;
+        d2k_session *s = d2k_session_new(64, 64);
+        d2k_plan *guard = NULL;
+        char err[160];
+        CHECK(s, "ранний ответ: создание сессии");
+        if (!s) continue;
+        if (d2k_plan_load(plan_guard, sizeof plan_guard, &guard, err, sizeof err) != 0) {
+            CHECK(0, err);
+            d2k_session_free(s);
+            continue;
+        }
+        d2k_session_set_plan(s, guard);
+
+        /* For SNAT, observe the original LAN flow as well as the fixture
+           at the external capture point. They must have distinct keys. */
+        struct inbound_tcp lan = {999, 4999, 1000, 64, INBOUND_IPV4};
+        d2k_key lan_key = {0};
+        if (path == INBOUND_SNAT) {
+            int ready = inbound_wait_for_response(s, &lan);
+            CHECK(ready, "ранний ответ: рукопожатие на внутреннем кортеже");
+            if (!ready) {
+                d2k_session_free(s);
+                continue;
+            }
+            lan_key = last_exchange(s)->key;
+        }
+
+        struct inbound_tcp tcp = {999, 4999, lan.now, 64, path};
+        uint32_t server_start = tcp.server_next + 1; /* SYN consumes one byte. */
+        int ready = inbound_wait_for_response(s, &tcp);
+        CHECK(ready, "ранний ответ: рукопожатие на проверяемом кортеже");
+        if (!ready) {
+            d2k_session_free(s);
+            continue;
+        }
+
+        /* A legitimate server flight may arrive immediately after the request.
+           It starts at RCV.NXT and fits the unscaled client window (64240). */
+        const d2k_jrn_entry *e = last_exchange(s);
+        const d2k_key key = e->key;
+        const uint64_t incarnation = e->flow_incarnation;
+        size_t exchanges = count_kind(s, D2K_JRN_EXCHANGE);
+        uint64_t suspects = d2k_session_suspects(s);
+        /* EXCHANGE.num counts every server byte observed after the hello:
+           the handshake flight already counted by the fixture plus this
+           record. Derive it from the observed sequence span, exactly as the
+           data matrix does, instead of assuming the record is the first
+           payload. */
+        uint32_t expected_bytes = tcp.server_next - server_start + (uint32_t)len;
+        d2k_result r = inbound_packet(s, &tcp, 1, 0x18, tcp.server_ttl, record, len);
+        e = last_exchange(s);
+        CHECK(r.verdict == D2K_VERDICT_ACCEPT && !r.n_out,
+              "ранний ответ в окне должен пройти");
+        CHECK(count_kind(s, D2K_JRN_EXCHANGE) == exchanges + 1 && e && e->num == expected_bytes &&
+              e->flow_incarnation == incarnation && d2k_key_equal(&e->key, &key),
+              "ранний ответ должен дать одну запись обмена для своего потока");
+        CHECK(d2k_session_suspects(s) == suspects,
+              "штатный ранний ответ вызвал подозрение");
+        if (path == INBOUND_SNAT) {
+            const uint8_t server[] = {1, 2, 3, 4}, outside[] = {198, 51, 100, 1};
+            const uint8_t https_port[] = {0x01, 0xbb}, nat_port[] = {0x8a, 0xe3};
+            d2k_key external;
+            d2k_key_make(&external, 6, server, outside, https_port, nat_port);
+            CHECK(e && d2k_key_equal(&e->key, &external) && !d2k_key_equal(&e->key, &lan_key),
+                  "запись обмена снаружи SNAT должна содержать внешний адрес и порт");
+        }
+        printf("штатный ранний ответ, %s: %s\n",
+               inbound_path_names[path], fails == before ? "OK" : "RED");
+
+        if (path == INBOUND_IPV4) {
+            before = fails;
+            inbound_packet(s, &tcp, 0, 0x10, 0, NULL, 0);
+            /* A client retries its unanswered close in the previous connection. */
+            struct inbound_tcp retry = tcp;
+            inbound_packet(s, &tcp, 0, 0x11, 0, NULL, 0);
+            retry.now = tcp.now;
+            inbound_packet(s, &retry, 0, 0x11, 0, NULL, 0);
+            const d2k_jrn_entry *old = last_suspect(s);
+            CHECK(d2k_session_suspects(s) == suspects + 1 && old &&
+                  old->code == D2K_SUSPECT_FIN_RETRY && old->flow_incarnation == incarnation,
+                  "повтор FIN должен дать подозрение только для старого соединения");
+            suspects = d2k_session_suspects(s);
+
+            tcp = (struct inbound_tcp){9000, 19000, retry.now, 64, path};
+            ready = inbound_wait_for_response(s, &tcp);
+            CHECK(ready, "повтор кортежа: новое рукопожатие");
+            if (ready) {
+                uint64_t fresh = last_exchange(s)->flow_incarnation;
+                exchanges = count_kind(s, D2K_JRN_EXCHANGE);
+                r = inbound_packet(s, &tcp, 1, 0x18, tcp.server_ttl, record, len);
+                e = last_exchange(s);
+                CHECK(r.verdict == D2K_VERDICT_ACCEPT && !r.n_out && fresh &&
+                      fresh != incarnation && e && e->flow_incarnation == fresh &&
+                      d2k_key_equal(&e->key, &key) &&
+                      count_kind(s, D2K_JRN_EXCHANGE) == exchanges + 1,
+                      "повтор кортежа: ответ должен относиться к новой попытке");
+                CHECK(d2k_session_suspects(s) == suspects,
+                      "повтор кортежа: новая попытка унаследовала подозрение");
+            }
+            printf("штатный ответ на повторно использованном кортеже: %s\n",
+                   fails == before ? "OK" : "RED");
+        }
+        d2k_session_free(s);
+    }
+}
+
+static void test_inbound_data_matrix(void) {
+    enum { IN_WINDOW, OUTSIDE_WINDOW, PREVIOUS_CONNECTION };
+    const char *const names[] = {
+        "в окне до недостающих байтов", "за окном", "сегмент прошлой попытки"
+    };
+    const uint32_t window = 64240; /* Advertised by build_pkt, no window scaling. */
+    const uint8_t appdata_bit = 1u << (23 - 20);
+    uint8_t record[128], other[128];
+    size_t len = inbound_http_record(record, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+    size_t other_len = inbound_http_record(other, "HTTP/1.1 204 No Content\r\n\r\n");
+    CHECK(len && other_len, "матрица данных: подготовка TLS-записей");
+    if (!len || !other_len) return;
+
+    for (enum inbound_path path = INBOUND_IPV4; path <= INBOUND_IPV6; ++path) {
+        for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) {
+            if (i == PREVIOUS_CONNECTION && path != INBOUND_IPV4) continue;
+            printf("матрица данных, %s, %s\n", inbound_path_names[path], names[i]);
+            d2k_session *s = d2k_session_new(64, 64);
+            d2k_plan *guard = NULL;
+            char err[160];
+            CHECK(s, "матрица данных: создание сессии");
+            if (!s) continue;
+            if (d2k_plan_load(plan_guard, sizeof plan_guard, &guard, err, sizeof err) != 0) {
+                CHECK(0, err);
+                d2k_session_free(s);
+                continue;
+            }
+            d2k_session_set_plan(s, guard);
+
+            struct inbound_tcp tcp = {999, 4999, 1000, 64, path};
+            struct inbound_tcp previous = tcp;
+            uint64_t previous_incarnation = 0;
+            d2k_key previous_key = {0};
+            if (path == INBOUND_SNAT || i == PREVIOUS_CONNECTION) {
+                /* The LAN and WAN fixtures for SNAT have the same ISNs.
+                   On tuple reuse the old response instead belongs to older ISNs. */
+                previous.path = INBOUND_IPV4;
+                if (i == PREVIOUS_CONNECTION) {
+                    previous.client_next += window;
+                    previous.server_next += window;
+                }
+                int ready = inbound_wait_for_response(s, &previous);
+                CHECK(ready, "матрица данных: рукопожатие контрольного потока");
+                if (!ready) {
+                    d2k_session_free(s);
+                    continue;
+                }
+                previous_key = last_exchange(s)->key;
+                previous_incarnation = last_exchange(s)->flow_incarnation;
+                struct inbound_tcp delivered = previous;
+                size_t exchanges = count_kind(s, D2K_JRN_EXCHANGE);
+                d2k_result r = inbound_packet(s, &delivered, 1, 0x18, delivered.server_ttl,
+                                              other, other_len);
+                const d2k_jrn_entry *e = last_exchange(s);
+                int recorded = r.verdict == D2K_VERDICT_ACCEPT && !r.n_out &&
+                    count_kind(s, D2K_JRN_EXCHANGE) == exchanges + 1 &&
+                    e->at_ns == delivered.now && e->flow_incarnation == previous_incarnation &&
+                    d2k_key_equal(&e->key, &previous_key) && (e->d_tos & appdata_bit);
+                CHECK(recorded, "матрица данных: контрольный ответ учтён на своём кортеже");
+                printf("  учёт контрольного ответа: %s\n", recorded ? "OK" : "RED");
+                inbound_packet(s, &delivered, 0, 0x10, 0, NULL, 0);
+                tcp.now = delivered.now;
+            }
+
+            uint32_t server_start = tcp.server_next + 1; /* SYN consumes one byte. */
+            size_t exchanges = count_kind(s, D2K_JRN_EXCHANGE);
+            int ready = inbound_wait_for_response(s, &tcp);
+            CHECK(ready && count_kind(s, D2K_JRN_EXCHANGE) == exchanges + 1,
+                  "матрица данных: текущее рукопожатие дало свою запись");
+            if (!ready) {
+                d2k_session_free(s);
+                continue;
+            }
+            const d2k_jrn_entry *e = last_exchange(s);
+            const d2k_key key = e->key;
+            uint64_t incarnation = e->flow_incarnation;
+            if (path == INBOUND_SNAT) {
+                const uint8_t server[] = {1, 2, 3, 4}, outside[] = {198, 51, 100, 1};
+                const uint8_t https_port[] = {0x01, 0xbb}, nat_port[] = {0x8a, 0xe3};
+                d2k_key external;
+                d2k_key_make(&external, 6, server, outside, https_port, nat_port);
+                int separate = d2k_key_equal(&key, &external) && !d2k_key_equal(&key, &previous_key);
+                CHECK(separate, "SNAT: рукопожатие учтено по внешнему адресу и порту");
+                printf("  внешний ключ SNAT: %s\n", separate ? "OK" : "RED");
+            }
+            if (i == PREVIOUS_CONNECTION) {
+                int fresh = incarnation && incarnation != previous_incarnation &&
+                    d2k_key_equal(&key, &previous_key) && !(e->d_tos & appdata_bit);
+                CHECK(fresh, "повтор кортежа: новая попытка начинается без старых данных");
+                printf("  новое поколение без старых данных: %s\n", fresh ? "OK" : "RED");
+            }
+            exchanges = count_kind(s, D2K_JRN_EXCHANGE);
+            uint64_t counted = d2k_session_exchanges(s);
+            if (i != IN_WINDOW) {
+                int before = fails;
+                struct inbound_tcp early = i == PREVIOUS_CONNECTION ? previous : tcp;
+                if (i == OUTSIDE_WINDOW) early.server_next += window;
+                early.now = tcp.now;
+                d2k_result r = inbound_packet(s, &early, 1, 0x18, early.server_ttl,
+                                              other, other_len);
+                tcp.now = early.now;
+                size_t added = count_kind(s, D2K_JRN_EXCHANGE) - exchanges;
+                CHECK(!added && d2k_session_exchanges(s) == counted,
+                      "матрица данных: несогласованный сегмент не доказательство ответа");
+                printf("  без учёта сегмента: %s (verdict=%d, новых записей=%zu)\n",
+                       fails == before ? "OK" : "RED", (int)r.verdict, added);
+                exchanges += added;
+                counted = d2k_session_exchanges(s);
+            }
+
+            int before = fails;
+            uint64_t suspects = d2k_session_suspects(s);
+            uint32_t expected_bytes = tcp.server_next - server_start + (uint32_t)len;
+            if (i == IN_WINDOW) {
+                /* A complete record arrives before the bytes at RCV.NXT. */
+                tcp.server_next += (uint32_t)len;
+            }
+            d2k_result r = inbound_packet(s, &tcp, 1, 0x18, tcp.server_ttl, record, len);
+            e = last_exchange(s);
+            size_t added = count_kind(s, D2K_JRN_EXCHANGE) - exchanges;
+            CHECK(r.verdict == D2K_VERDICT_ACCEPT && !r.n_out,
+                  "матрица данных: допустимый сегмент должен пройти");
+            CHECK(added == 1 && d2k_session_exchanges(s) == counted + 1 &&
+                  e->at_ns == tcp.now && e->num == expected_bytes &&
+                  e->flow_incarnation == incarnation && d2k_key_equal(&e->key, &key) &&
+                  (e->d_tos & appdata_bit),
+                  "матрица данных: запись ответа должна относиться к допустимому сегменту");
+            CHECK(d2k_session_suspects(s) == suspects,
+                  "матрица данных: допустимый сегмент не должен вызвать подозрение");
+            printf("  учёт допустимого сегмента: %s (verdict=%d, новых записей=%zu, байт=%u, ожидалось=%u)\n",
+                   fails == before ? "OK" : "RED", (int)r.verdict, added, e->num, expected_bytes);
+            d2k_session_free(s);
+        }
+    }
 }
 
 /* isn — начальный номер СЕРВЕРА (данные идут с isn + 1); t0 — время SYN,
@@ -2255,6 +3029,10 @@ static void test_dns_flow(int permanent) {
 }
 
 int main(void) {
+    test_record_endpoint_hold();
+    test_record_guard_diagnostics();
+    test_record_shift_session_ownership();
+    test_record_sni_relative_layouts();
     /* First, as test_nat_stub.h requires: the host conntrack table (Linux,
        Docker) must not decide whether the measured trial executes. */
     D2K_TEST_NAT_NO_TABLE();
@@ -2313,7 +3091,13 @@ int main(void) {
     test_flow_name_reaches_result();
     test_suspect_tells_planned();
     test_exchange_carries_execution();
+    test_acked_hello_reset_without_tls_reply();
     test_late_rst_after_tls_appdata();
+    test_inbound_rst_matrix(INBOUND_IPV4);
+    test_inbound_rst_matrix(INBOUND_SNAT);
+    test_inbound_rst_matrix(INBOUND_IPV6);
+    test_inbound_early_response_matrix();
+    test_inbound_data_matrix();
     test_silent_cut_fin_retry();
     test_silent_cut_round1();
     d2k_session *s = d2k_session_new(64, 32);
@@ -2485,9 +3269,7 @@ int main(void) {
         d2k_session_free(z);
     }
 
-    /* --- защита от чужого сброса ------------------------------------------
-     * Ориентир берётся из САМОГО потока: TTL первого пакета, пришедшего с той
-     * стороны. Сброс с другим TTL послан не тем, кто до этого отвечал.       */
+    /* --- защита от сброса с несовместимым SEQ ----------------------------- */
     {
         d2k_session *g = d2k_session_new(64, 64);
         d2k_plan *gp = NULL;
@@ -2496,30 +3278,30 @@ int main(void) {
         d2k_session_set_plan(g, gp);
 
         /* Рукопожатие: SYN клиента, затем SYN-ACK сервера с TTL 124 —
-           он и задаёт ориентир для защиты. */
+           он задаёт начальный номер последовательности сервера. */
         n = build_pkt(pkt, 42000, 0x02, NULL, 0);
         d2k_session_packet(g, pkt, n, 900, buf, sizeof buf, &r);
         n = build_rev_pkt_ttl(pkt, 42000, 0x12, NULL, 0, 124);
         d2k_session_packet(g, pkt, n, 1000, buf, sizeof buf, &r);
 
         /* Приветствие: план применяется, защита назначается потоку. */
-        n = build_pkt(pkt, 42000, 0x18, hello, hlen);
+        n = cut_seq(pkt, build_pkt(pkt, 42000, 0x18, hello, hlen), 1001, 5001);
         d2k_session_packet(g, pkt, n, 1100, buf, sizeof buf, &r);
         CHECK(d2k_session_applied(g) == 1, "план с защитой не применился");
 
-        /* Сброс с ЧУЖИМ TTL — снимается. */
-        n = build_rev_pkt_ttl(pkt, 42000, 0x14, NULL, 0, 127);
+        /* SEQ за краем ответа: сброс снимается, поток остаётся. */
+        n = cut_seq(pkt, build_rev_pkt_ttl(pkt, 42000, 0x14, NULL, 0, 127),
+                    5002, 1001 + (uint32_t)hlen);
         d2k_session_packet(g, pkt, n, 1200, buf, sizeof buf, &r);
         CHECK(r.verdict == D2K_VERDICT_DROP, "чужой сброс не снят");
         CHECK(d2k_session_rst_dropped(g) == 1, "снятый сброс не посчитан");
         CHECK(d2k_session_flows(g) > 0,
               "поток удалён вместе со снятым сбросом: сервер ещё отвечает");
 
-        /* Сброс с ТЕМ ЖЕ TTL — настоящий, проходит и закрывает поток.
-           Это и есть цена ошибки в обратную сторону, и она обязана быть
-           маленькой: настоящий сброс мы не трогаем. */
+        /* Сброс с согласованным SEQ проходит и закрывает поток. */
         size_t before_flows = d2k_session_flows(g);
-        n = build_rev_pkt_ttl(pkt, 42000, 0x14, NULL, 0, 124);
+        n = cut_seq(pkt, build_rev_pkt_ttl(pkt, 42000, 0x14, NULL, 0, 124),
+                    5001, 1001 + (uint32_t)hlen);
         d2k_session_packet(g, pkt, n, 1300, buf, sizeof buf, &r);
         CHECK(r.verdict == D2K_VERDICT_ACCEPT, "настоящий сброс снят защитой");
         CHECK(d2k_session_rst_dropped(g) == 1, "настоящий сброс посчитан снятым");

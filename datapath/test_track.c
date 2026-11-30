@@ -40,7 +40,41 @@ static void count_expired(void *ctx, const d2k_flow *f) {
     }
 }
 
+static void test_external_reply_index(void) {
+    enum { count = 160 };
+    d2k_table *table = d2k_track_new(256);
+    CHECK(table != NULL, "reply index fixture allocated");
+    if (!table) return;
+    for (unsigned i = 0; i < count; ++i) {
+        d2k_key owner = mk((uint16_t)(30000+i)), outside = mk((uint16_t)(40000+i));
+        d2k_flow *flow = d2k_track_get(table,&owner,1);
+        CHECK(flow && d2k_track_bind_reply(table,flow,&outside,0), "unique external TCP tuple reserved");
+    }
+    for (unsigned i = 0; i < count; i += 3) {
+        d2k_key k = mk((uint16_t)(30000+i));
+        d2k_track_remove(table,&k);
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        d2k_key owner = mk((uint16_t)(30000+i)), outside = mk((uint16_t)(40000+i));
+        d2k_flow *found = d2k_track_find_reply(table,&outside,0);
+        CHECK(found == d2k_track_find(table,&owner), "reply index survives cluster relocation");
+        CHECK(!d2k_track_find_reply(table,&outside,1), "external key belongs only to its reply direction");
+        if (found) {
+            d2k_track_new_connection(found);
+            CHECK(!d2k_track_find_reply(table,&outside,0), "reused TCP port releases previous binding");
+        }
+    }
+    d2k_key a = mk(30001), b = mk(30002), ext = mk(40001);
+    d2k_flow *one = d2k_track_find(table,&a), *two = d2k_track_find(table,&b);
+    CHECK(d2k_track_bind_reply(table,one,&ext,0) && !d2k_track_bind_reply(table,two,&ext,0),
+          "two active flows cannot claim the same pre-DNAT reply");
+    (void)d2k_track_expire(table,100,1,NULL,NULL);
+    CHECK(!d2k_track_find_reply(table,&ext,0), "expiration removes the reply alias");
+    d2k_track_free(table);
+}
+
 int main(void) {
+    test_external_reply_index();
     CHECK(sizeof(((d2k_flow *)0)->quic_assembly) <= sizeof(void *),
           "unused QUIC assembly must not occupy every flow slot");
     CHECK(sizeof(((d2k_flow *)0)->stun_requests) <= sizeof(void *),
@@ -88,6 +122,11 @@ int main(void) {
     CHECK(d2k_track_count(t) == 1, "повторный запрос завёл дубликат");
     CHECK(f2->first_ns == 1000 && f2->last_ns == 2000,
           "времена первого и последнего касания не обновляются как надо");
+    f2->record_shift_active=1;
+    f2->record_shift.first_seq=1001;
+    d2k_track_new_connection(f2);
+    CHECK(!f2->record_shift_active && !f2->record_shift.first_seq,
+          "new SYN must discard the prior TCP record coordinate map");
 
     /* --- канон: обе стороны соединения дают ОДИН ключ ---------------------
      * Без этого ответное направление завело бы второй поток, и план мог бы
@@ -283,10 +322,10 @@ int main(void) {
                 d2k_flow *fl = d2k_track_get(s, &k, 100);
                 if (fl) {
                     CHECK(!fl->stun_requests, "new flow inherited another history");
-                    fl->stun_requests = fl->storage->stun;
+                    fl->stun_requests = fl->storage->udp.stun;
                     fl->stun_requests[0].started_ns = (uint64_t)idx;
                     CHECK(!fl->quic_assembly, "new flow inherited QUIC state");
-                    fl->quic_assembly = &fl->storage->quic;
+                    fl->quic_assembly = &fl->storage->udp.quic;
                     fl->quic_assembly->largest_pn = (uint64_t)idx;
                     alive[idx] = 1;
                     live++;

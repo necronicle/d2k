@@ -27,14 +27,15 @@ static int observe_query(void *ctx,const d2k_doh_observation *q) {
     return c->observe(c->ctx,&owned);
 }
 static d2k_verification_status application_query(const d2k_synthesis_feedback *id,
-    uint64_t experience,const d2k_experiment *network,const d2k_tls_probe_seed *seed,int timeout,size_t wire,
+    uint64_t experience,const d2k_experiment *network,const d2k_tls_probe_seed *seed,
+    const d2k_tls_form_probe *form,int timeout,size_t wire,
     d2k_application_observer observer,void *ctx,d2k_application_model *model,d2k_ver_result *out) {
     if(!out)return D2K_VF_ERROR;
     memset(out,0,sizeof *out);out->fd=-1;
     int https=model && d2k_application_model_kind(model)==D2K_APPLICATION_HTTPS;
     uint8_t remote[16]={0};
     if(!id || !network || !id->ip || !id->target || !*id->target || !id->resource ||
-       id->resource[0]!='/' || (https?(id->doh || !seed || observer):!id->doh) ||
+       id->resource[0]!='/' || (https?(id->doh || (!seed && !form) || observer):!id->doh) ||
        id->by_addr || (id->shape!=D2K_SHAPE_MODERN && !(https && id->shape==D2K_SHAPE_LEGACY)) ||
        id->transport!=6 || (id->family!=4 && id->family!=6) || timeout<=0 ||
        id->family!=network->family || id->port!=network->port || !experience ||
@@ -59,13 +60,17 @@ static d2k_verification_status application_query(const d2k_synthesis_feedback *i
         d2k_application_owner_free(owner);return D2K_VF_UNKNOWN;
     }
     out->level=D2K_VER_TRANSPORT;
-    if(seed) {
+    if(seed || form) {
         uint8_t *hello=malloc(D2K_TRIGGER_MAX);
         if(!hello){out->local_refusal=1;goto finish;}
         static const uint8_t alpn[]={2,'h','2'};
         static const uint8_t http_alpn[]={8,'h','t','t','p','/','1','.','1'};
         uint8_t random[32];size_t length=0;
-        if(id->shape==D2K_SHAPE_LEGACY) {
+        if(form) {
+            const uint8_t *prepared=d2k_tls_form_probe_hello(form,&length);
+            if(prepared && length<=D2K_TRIGGER_MAX)memcpy(hello,prepared,length);
+            else length=0;
+        } else if(id->shape==D2K_SHAPE_LEGACY) {
             if(!d2k_tls_probe_seed_random(seed,random))
                 length=d2k_tls12_probe_hello(random,id->target,wire,hello,D2K_TRIGGER_MAX);
         } else length=d2k_tls_probe_hello(seed,id->target,wire,https?http_alpn:alpn,
@@ -82,7 +87,9 @@ static d2k_verification_status application_query(const d2k_synthesis_feedback *i
     }
     d2k_tls_io io=d2k_raw_tls_io(raw);
     application_observer_context observation={owner,id->generation,experience,observer,ctx,model};
-    if(https && id->shape==D2K_SHAPE_LEGACY) {
+    if(https && form)*out=d2k_verify_https_observe_form_probe_io(&io,form,id->target,
+        id->resource,timeout,0,observe_http,&observation);
+    else if(https && id->shape==D2K_SHAPE_LEGACY) {
         uint8_t random[32];
         if(d2k_tls_probe_seed_random(seed,random)){out->local_refusal=1;goto finish;}
         *out=d2k_verify_https12_observe_io(&io,random,id->target,id->resource,timeout,wire,0,observe_http,&observation);
@@ -111,11 +118,21 @@ d2k_verification_status d2k_application_https_learn(const d2k_synthesis_feedback
     if(!history || !out || !seed)return D2K_VF_ERROR;
     *history=d2k_application_model_new_https(id,experience);
     if(!*history){out->local_refusal=1;return D2K_VF_ERROR;}
-    return application_query(id,experience,network,seed,timeout,wire,NULL,NULL,*history,out);
+    return application_query(id,experience,network,seed,NULL,timeout,wire,NULL,NULL,*history,out);
+}
+d2k_verification_status d2k_application_https_learn_form(const d2k_synthesis_feedback *id,
+    uint64_t experience,const d2k_experiment *network,const d2k_tls_form_probe *form,
+    int timeout,size_t wire,d2k_application_model **history,d2k_ver_result *out) {
+    if(history)*history=NULL;
+    if(out){memset(out,0,sizeof *out);out->fd=-1;}
+    if(!history || !out || !form)return D2K_VF_ERROR;
+    *history=d2k_application_model_new_https(id,experience);
+    if(!*history){out->local_refusal=1;return D2K_VF_ERROR;}
+    return application_query(id,experience,network,NULL,form,timeout,wire,NULL,NULL,*history,out);
 }
 d2k_verification_status d2k_application_doh_query(const d2k_synthesis_feedback *id,
     uint64_t experience,const d2k_experiment *network,int timeout,size_t wire,d2k_ver_result *out) {
-    return application_query(id,experience,network,NULL,timeout,wire,NULL,NULL,NULL,out);
+    return application_query(id,experience,network,NULL,NULL,timeout,wire,NULL,NULL,NULL,out);
 }
 d2k_verification_status d2k_application_doh_probe(const d2k_synthesis_feedback *id,
     uint64_t experience,const d2k_experiment *network,const d2k_tls_probe_seed *seed,
@@ -124,7 +141,7 @@ d2k_verification_status d2k_application_doh_probe(const d2k_synthesis_feedback *
         if(out){memset(out,0,sizeof *out);out->fd=-1;out->local_refusal=1;}
         return D2K_VF_ERROR;
     }
-    return application_query(id,experience,network,seed,timeout,wire,NULL,NULL,NULL,out);
+    return application_query(id,experience,network,seed,NULL,timeout,wire,NULL,NULL,NULL,out);
 }
 d2k_verification_status d2k_application_doh_observe(const d2k_synthesis_feedback *id,
     uint64_t experience,const d2k_experiment *network,const d2k_tls_probe_seed *seed,
@@ -133,7 +150,7 @@ d2k_verification_status d2k_application_doh_observe(const d2k_synthesis_feedback
         if(out){memset(out,0,sizeof *out);out->fd=-1;out->local_refusal=1;}
         return D2K_VF_ERROR;
     }
-    return application_query(id,experience,network,seed,timeout,wire,observer,ctx,NULL,out);
+    return application_query(id,experience,network,seed,NULL,timeout,wire,observer,ctx,NULL,out);
 }
 typedef struct {
     d2k_application_model *model;
@@ -158,7 +175,7 @@ d2k_verification_status d2k_application_doh_learn(const d2k_synthesis_feedback *
     *history=d2k_application_model_new(id,experience);
     if(!*history){memset(out,0,sizeof *out);out->fd=-1;out->local_refusal=1;return D2K_VF_ERROR;}
     application_learning l={*history,decide,ctx};
-    return application_query(id,experience,network,seed,timeout,wire,learn_query,&l,*history,out);
+    return application_query(id,experience,network,seed,NULL,timeout,wire,learn_query,&l,*history,out);
 }
 typedef struct {
     const d2k_application_model *reference;

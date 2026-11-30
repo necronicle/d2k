@@ -60,6 +60,9 @@ typedef struct d2k_stream_program d2k_stream_program;
 d2k_stream_program *d2k_stream_prefix_new(const uint8_t *,size_t,size_t,unsigned);
 d2k_stream_program *d2k_stream_prefix_partition_new(const uint8_t *,size_t,size_t,unsigned,
     size_t,const d2k_payload_piece *,size_t);
+/* One ClientHello message split across TLS records at a caller-supplied byte
+ * boundary. This only compiles an experiment; it makes no claim about DPI. */
+d2k_stream_program *d2k_stream_record_boundary_new(const d2k_trigger *,size_t);
 d2k_lower_status d2k_stream_partition_compile(size_t total,const d2k_payload_piece *pieces,
     size_t count,size_t sni_offset,size_t sni_length,d2k_stream_program **out);
 d2k_lower_status d2k_stream_partition_overlap_compile(size_t total,const d2k_payload_piece *pieces,

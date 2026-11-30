@@ -471,8 +471,19 @@ static d2k_vres sched_tcp(const char *ip, uint16_t port,
     if(synthesis_provider) {
         d2k_syn_status status=synthesize_tcp(ip,port,&tr,&opt,&out);
         if(status!=D2K_SYN_CLOSED)return out;
+        if(stop_asked((void *)stop)) {
+            snprintf(out.reason,sizeof out.reason,"замер отменён до резервного поиска");
+            return out;
+        }
         synthesis_probes=out.probes>0?out.probes:0;
-        d2k_sched_progress_note("синтез не нашёл решения в текущей модели; последняя резервная ветка",0,0);
+        char trace[400];
+        snprintf(trace,sizeof trace,"синтез TLS: %d вопросов, без плана: %.220s",
+            synthesis_probes,out.reason[0]?out.reason:"модель исчерпана");
+        d2k_sched_measure_trace(trace);
+        char reason[sizeof out.reason+96];
+        snprintf(reason,sizeof reason,"синтез не подтвердил план: %.180s; последняя резервная ветка",
+            out.reason[0]?out.reason:"модель исчерпана");
+        d2k_sched_progress_note(reason,0,0);
         memset(&out,0,sizeof out);out.owns_search=1;
     }
     opt.run_cache = d2k_sched_measure_cache();

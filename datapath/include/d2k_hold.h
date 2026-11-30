@@ -22,6 +22,7 @@ typedef struct {
     uint32_t seq, ack, dst_be;
     d2k_addr dst;
     uint16_t sport_be;
+    uint16_t dport_be;
     uint8_t flags;
 } d2k_hold_info;
 int d2k_hold_parse(const uint8_t *p, size_t n, d2k_hold_info *v);

@@ -1,9 +1,11 @@
 #define _DARWIN_C_SOURCE
 #define d2k_sched_application_request provider_request
 #define d2k_application_search_new provider_new
+#define d2k_application_search_new_form provider_new_form
 #define d2k_application_search_next provider_next
 #define d2k_application_search_free provider_free
 #define d2k_application_search_matches provider_matches
+#define d2k_application_search_matches_form provider_matches_form
 #define d2k_application_search_feedback provider_feedback
 #define d2k_application_search_history provider_history
 #define d2k_sched_synthesis_take provider_take
@@ -13,12 +15,18 @@
 #define d2k_tls_path_session_next provider_session_next
 #define d2k_tls_path_session_free provider_session_free
 #define d2k_tls_path_session_add_prefix provider_prefix
+#define d2k_link_open provider_link_open
+#define d2k_link_greeting provider_link_greeting
+#define d2k_ct_open provider_ct_open
+#define d2k_detect_synthesis_set provider_set
 #define main controller_main
 #include "d2kc.c"
 #undef main
 #include <assert.h>
 #include <dirent.h>
 static int eligible,created,released,raw_created,response_created;
+static int record_calls,record_late,record_constructor_refusal;
+static int record_effect_error;
 static int response_live,prefix_calls,session_marker;
 static int candidate_mode,match=1,feedback_calls,next_calls,expected_doh=1;
 static void *retained;
@@ -27,6 +35,17 @@ static d2k_synthesis_continuation_feedback retained_feedback;
 static uint64_t retained_generation;
 static uint64_t expected_generation=7;
 static size_t expected_wire=1200;
+static d2k_synthesis_provider selected_provider;
+int provider_link_open(const char *path,char *err,size_t cap) {
+    (void)err;(void)cap;assert(!strcmp(path,"stub"));return open("/dev/null",O_RDONLY);
+}
+int provider_link_greeting(int fd,int wait,d2k_ev *out,char *err,size_t cap) {
+    (void)fd;(void)wait;(void)err;(void)cap;*out=(d2k_ev){.send_maxlen=1500};return 0;
+}
+int provider_ct_open(void) {return -1;}
+void provider_set(d2k_synthesis_provider provider) {
+    selected_provider=provider;stop_asked=SIGTERM;
+}
 void *provider_take(void (*release)(void *),uint64_t *generation) {
     if(!retained || release!=retained_release)return NULL;
     void *out=retained;retained=NULL;*generation=retained_generation;return out;
@@ -47,21 +66,37 @@ int provider_matches(const d2k_application_search *s,const d2k_application_reque
     assert(s==&fixed && r->search_id==42 && e->mark==0x2f && generation==retained_generation && timeout==5000 && wire==expected_wire);
     return match;
 }
+int provider_matches_form(const d2k_application_search *s,const d2k_trigger *form) {
+    assert(s==&fixed);return !form || form->len==167;
+}
 int provider_feedback(d2k_application_search *s,const d2k_synthesis_feedback *e,d2k_verification_status outcome) {
     assert(s==&fixed && e && outcome==D2K_VF_NOT_MET);feedback_calls++;return 1;
 }
 int provider_request(d2k_application_request *out){*out=request;return eligible;}
+ d2k_application_search *provider_new_form(const d2k_application_request *r,
+    const d2k_experiment *e,uint64_t generation,int timeout,const d2k_trigger *form,FILE *archive) {
+    assert(r->record_only && !strcmp(r->resource,"/") && form && form->len==167 &&
+        form->payload[61]=='a' && e->mark==0x2f && generation && timeout==5000 && archive);
+    if(!record_late)assert(generation==7);
+    if(record_constructor_refusal)return NULL;
+    record_calls++;created++;return &fixed;
+}
 d2k_application_search *provider_new(const d2k_application_request *r,
     const d2k_experiment *e,uint64_t generation,int timeout,size_t wire,FILE *archive) {
     assert(r->search_id==42 && r->doh==expected_doh && e->mark==0x2f && generation==expected_generation);
+    assert(!r->record_only || strcmp(r->resource,"/")==0);
     assert(timeout==5000 && wire==expected_wire && archive);created++;
     assert(fputs("fixture\n",archive)>0);return &fixed;
 }
 d2k_syn_status provider_next(d2k_application_search *search,d2k_vres *out) {
+    if(record_effect_error) {
+        assert(search==&fixed);memset(out,0,sizeof *out);out->probes=1;
+        return D2K_SYN_ERROR;
+    }
     assert(search==&fixed);memset(out,0,sizeof *out);out->protocol_response=1;
     out->owns_search=1;out->verdict=D2K_V_INCONCLUSIVE;next_calls++;
     out->probes=next_calls==3?6:8;
-    return candidate_mode?D2K_SYN_CANDIDATE:D2K_SYN_DIRECT_RESPONSE;
+    return record_calls?D2K_SYN_CLOSED:candidate_mode?D2K_SYN_CANDIDATE:D2K_SYN_DIRECT_RESPONSE;
 }
 void provider_free(d2k_application_search *s){if(s){assert(s==&fixed);released++;}}
 d2k_tls_path_session *provider_raw_new(const d2k_tls_stream *s,const d2k_experiment *e,uint64_t g) {
@@ -84,9 +119,20 @@ int provider_prefix(d2k_tls_path_session *s,const uint8_t *bytes,size_t n,size_t
     assert(len==strlen("healthy.example") && !memcmp(bytes+off,"healthy.example",len));
     prefix_calls++;return 1;
 }
-int main(void) {
+static void check_https_override(char *catalog) {
+    assert(!setenv("D2K_SYNTHESIS_HTTPS","1",1));
+    assert(!unsetenv("D2K_SYNTHESIS_RECORD"));
+    char *args[]={"d2kc","--control","stub","--catalog",catalog,"--synthesis-record",NULL};
+    assert(controller_main(6,args)==0);
+    assert(selected_provider==synthesis_https_provider && !d2k_sched_https_record_synthesis_hook);
+}
+int main(int argc,char **argv) {
     char directory[]="/tmp/d2k-app-provider-XXXXXX";assert(mkdtemp(directory));
     char catalog[512];snprintf(catalog,sizeof catalog,"%s/catalog.json",directory);
+    if(argc==2 && !strcmp(argv[1],"--https-override")) {
+        check_https_override(catalog);
+        goto cleanup;
+    }
     synthesis_catalog_path=catalog;
     request=(d2k_application_request){.search_id=42,.doh=1,.transport=6,.shape=D2K_SHAPE_MODERN};
     strcpy(request.resource,"/dns-query");
@@ -162,11 +208,36 @@ int main(void) {
     synthesis_catalog_path="/nonexistent-d2k-parent/catalog.json";
     assert(synthesis_https_provider(&stream,&network,7,result)==D2K_SYN_CLOSED &&
            created==5 && !result->program_len);
+    synthesis_catalog_path=catalog;
+    request.resource[0]=0;
+    trigger->len=167;trigger->payload[61]='a';
+    assert(synthesis_record_provider(&stream,&network,7,result)==D2K_SYN_CLOSED &&
+           record_calls==1 && created==6);
+    record_late=1;request.record_only=1;
+    strcpy(request.ip,"192.0.2.1");strcpy(request.resource,"/");
+    d2k_hello captured={.bytes=trigger->payload,.len=trigger->len};
+    assert(!record_synthesis_dispatch(&request,captured,5000,0x2f,NULL,result));
+    assert(record_calls==2 && created==7);
+    int before=next_calls;
+    record_constructor_refusal=1;
+    assert(synthesis_record_provider(&stream,&network,7,result)==D2K_SYN_CLOSED &&
+           !result->program_len && !result->probes && next_calls==before);
+    record_constructor_refusal=0;
+    synthesis_catalog_path="/nonexistent-d2k-parent/catalog.json";
+    assert(synthesis_record_provider(&stream,&network,7,result)==D2K_SYN_CLOSED &&
+           !result->program_len && !result->probes && next_calls==before);
+    synthesis_catalog_path=catalog;
+    record_effect_error=1;
+    assert(synthesis_record_provider(&stream,&network,7,result)==D2K_SYN_ERROR &&
+           !result->program_len && result->probes==1);
+    free(trigger);free(result);
+    check_https_override(catalog);
+cleanup:;
     DIR *dir=opendir(directory);assert(dir);struct dirent *entry;
     while((entry=readdir(dir)))if(entry->d_name[0]!='.') {
         char path[sizeof directory+sizeof entry->d_name+1];
         snprintf(path,sizeof path,"%s/%s",directory,entry->d_name);
         assert(!unlink(path));
     }
-    closedir(dir);assert(!rmdir(directory));free(trigger);free(result);return 0;
+    closedir(dir);assert(!rmdir(directory));return 0;
 }

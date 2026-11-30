@@ -12,6 +12,9 @@ typedef struct d2k_application_search d2k_application_search;
  * Prior epochs remain owned and are not interpreted as remote reset evidence. */
 d2k_application_search *d2k_application_search_new(const d2k_application_request *,
     const d2k_experiment *,uint64_t,int,size_t,FILE *);
+d2k_application_search *d2k_application_search_new_form(const d2k_application_request *,
+    const d2k_experiment *,uint64_t,int,const d2k_trigger *,FILE *);
+int d2k_application_search_matches_form(const d2k_application_search *,const d2k_trigger *);
 d2k_syn_status d2k_application_search_next(d2k_application_search *,d2k_vres *);
 /* Before next(): load one own historical prefix proposal, copying its bytes.
  * No network IO or promotion. FILE remains caller-owned and may be closed on

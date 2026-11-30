@@ -203,6 +203,10 @@ int d2k_plantab_stream_candidate_family(const d2k_plantab *, const uint8_t *,
     size_t, uint32_t addr_be, uint16_t sport_be, uint8_t family);
 int d2k_plantab_stream_candidate_target(const d2k_plantab *, const uint8_t *,
     size_t, const uint8_t *addr, uint16_t sport_be, uint8_t family);
+/* TCP prefilter. A nonzero destination port enables exact record-boundary
+ * endpoint matching. The ClientHello shape is checked after assembly. */
+int d2k_plantab_stream_candidate_endpoint(const d2k_plantab *, const uint8_t *,
+    size_t, const uint8_t *addr, uint16_t sport_be, uint16_t dport_be, uint8_t family);
 
 /* Полный поток собственного адресного QUIC-зонда. Все порты в сетевом
  * порядке; адреса — четыре байта как в d2k_key. Не смешивать его с ключом

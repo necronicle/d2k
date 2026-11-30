@@ -91,14 +91,20 @@ static int application_history_offer(void *ctx,FILE *file) {
 }
 static d2k_syn_status application_search_provider(const d2k_application_request *request,
     const d2k_tls_stream *stream,const d2k_experiment *experiment,uint64_t generation,d2k_vres *out) {
+    memset(out,0,sizeof *out);out->verdict=D2K_V_INCONCLUSIVE;out->owns_search=1;
+    if(request->record_only && d2k_detect_stopped(experiment->cancel)) {
+        snprintf(out->reason,sizeof out->reason,"application synthesis cancelled before IO");
+        return D2K_SYN_ERROR;
+    }
     uint64_t old_generation=0;
     application_search_owner *old=d2k_sched_synthesis_take(application_search_release,&old_generation);
-    memset(out,0,sizeof *out);out->verdict=D2K_V_INCONCLUSIVE;out->owns_search=1;
     application_search_owner *owner=NULL;
     char *path=NULL;
     if(old) {
         if(!old_generation || !d2k_application_search_matches(old->search,request,
-            experiment,old_generation,stream->read_timeout_ms,stream->trigger->len)) {
+            experiment,old_generation,stream->read_timeout_ms,stream->trigger->len) ||
+            !d2k_application_search_matches_form(old->search,
+                request->record_only?stream->trigger:NULL)) {
             application_search_release(old);
         } else {
             generation=old_generation;owner=old;goto resume;
@@ -115,8 +121,11 @@ static d2k_syn_status application_search_provider(const d2k_application_request 
     if(fd<0)goto fail;
     owner->archive=fdopen(fd,"w+b");
     if(!owner->archive){close(fd);goto fail;}
-    owner->search=d2k_application_search_new(request,experiment,generation,
-        stream->read_timeout_ms,stream->trigger->len,owner->archive);
+    owner->search=request->record_only?
+        d2k_application_search_new_form(request,experiment,generation,
+            stream->read_timeout_ms,stream->trigger,owner->archive):
+        d2k_application_search_new(request,experiment,generation,
+            stream->read_timeout_ms,stream->trigger->len,owner->archive);
     if(!owner->search)goto fail;
     d2k_inference_control history_control={0};
     if(experiment->cancel) {
@@ -127,6 +136,13 @@ static d2k_syn_status application_search_provider(const d2k_application_request 
         owner->search,&history_control,NULL)<0)goto fail;
 resume:;
     d2k_syn_status status=d2k_application_search_next(owner->search,out);
+    if(request->record_only && status==D2K_SYN_CANDIDATE &&
+       !strstr(out->program,"\nrecord-boundary ")) {
+        /* This invocation asks one protocol-framing question after a proven
+           response cut. Other successful partitions belong to their owner. */
+        status=D2K_SYN_CLOSED;
+        out->program_len=0;out->program[0]=0;out->synthesis_generation=0;
+    }
     int total=out->probes;
     out->probes=total>=owner->reported_probes?total-owner->reported_probes:0;
     if(total>owner->reported_probes)owner->reported_probes=total;
@@ -136,6 +152,15 @@ resume:;
     return status;
 fail:
     free(path);application_search_release(owner);
+    if(request->record_only) {
+        if(d2k_detect_stopped(experiment->cancel)) {
+            snprintf(out->reason,sizeof out->reason,"application synthesis cancelled before IO");
+            return D2K_SYN_ERROR;
+        }
+        /* Only the new search/archive was being prepared. No trial ran. */
+        snprintf(out->reason,sizeof out->reason,"cannot prepare owned TLS record trial");
+        return D2K_SYN_CLOSED;
+    }
     snprintf(out->reason,sizeof out->reason,"cannot create owned DoH application search/archive");
     return D2K_SYN_ERROR;
 }
@@ -159,6 +184,27 @@ static int application_synthesis_dispatch(const d2k_application_request *request
     d2k_syn_status status=application_search_provider(request,&stream,&network,generation,out);
     free(trigger);
     return status!=D2K_SYN_CLOSED;
+}
+static int record_synthesis_dispatch(const d2k_application_request *request,d2k_hello hello,
+    int timeout,uint32_t mark,const volatile sig_atomic_t *stop,d2k_vres *out) {
+    d2k_detect_stop cancel={application_stop,(void *)stop};
+    d2k_experiment network={.family=request->family,.port=request->port,
+        .mark=mark,.connect_ms=timeout,.offer_ts=1,.cancel=&cancel};
+    uint64_t generation=0;
+    d2k_trigger *trigger=calloc(1,sizeof *trigger);
+    if(!trigger || !hello.bytes || hello.len<10 || hello.len>sizeof trigger->payload ||
+       d2k_t13_random((uint8_t *)&generation,sizeof generation) || !generation ||
+       inet_pton(request->family==6?AF_INET6:AF_INET,request->ip,network.ip)!=1) {
+        free(trigger);memset(out,0,sizeof *out);out->verdict=D2K_V_INCONCLUSIVE;
+        out->owns_search=1;
+        snprintf(out->reason,sizeof out->reason,"неподдержанная форма позднего TLS-опыта");
+        return 0;
+    }
+    trigger->len=hello.len;memcpy(trigger->payload,hello.bytes,hello.len);
+    size_t whole=trigger->len;
+    d2k_tls_stream stream={trigger,&whole,1,timeout,1};
+    d2k_syn_status status=application_search_provider(request,&stream,&network,generation,out);
+    free(trigger);return status!=D2K_SYN_CLOSED;
 }
 static int synthesis_response_control(d2k_tls_path_session *session,
     const d2k_application_request *request,const d2k_experiment *experiment)
@@ -257,6 +303,22 @@ static d2k_syn_status synthesis_https_provider(const d2k_tls_stream *stream,
         return D2K_SYN_CLOSED;
     }
     return status;
+}
+static d2k_syn_status synthesis_record_provider(const d2k_tls_stream *stream,
+    const d2k_experiment *experiment,uint64_t generation,d2k_vres *out)
+{
+    d2k_application_request request;
+    if(d2k_sched_application_request(&request)!=1 || request.doh || request.ech ||
+       request.by_addr || request.transport!=6 ||
+       (request.shape!=D2K_SHAPE_MODERN && request.shape!=D2K_SHAPE_LEGACY) ||
+       (request.resource[0] && request.resource[0]!='/') ||
+       !memchr(request.resource,0,sizeof request.resource)) {
+        memset(out,0,sizeof *out);out->verdict=D2K_V_INCONCLUSIVE;out->owns_search=1;
+        return D2K_SYN_CLOSED;
+    }
+    if(!request.resource[0])snprintf(request.resource,sizeof request.resource,"/");
+    request.record_only=1;
+    return application_search_provider(&request,stream,experiment,generation,out);
 }
 
 /* Потолок сегмента отправителя замера (detect/raw.c): ставится по пределу
@@ -747,6 +809,7 @@ static void usage(void) {
         "  --mark     метка verifier-зондов; они идут через NFQUEUE (умолчание 0x2d)\n"
         "  --synthesis-only: disable all legacy searches and catalog plans (requires SHADOW+NEWCHAIN)\n"
         "  --synthesis-https: opt in to bounded HTTPS synthesis in the working controller\n"
+        "  --synthesis-record: ask measured TLS record questions in the working controller\n"
         "  --newchain-store PATH: opt-in working bindings from SHADOW (default disabled)\n"
         "  --shadow-queue ограниченная очередь TLS-подозрений для тени (умолчание — выключено)\n"
         "  --dns-upstreams снимок текущих DNS-апстримов; изменения подхватываются автоматически\n"
@@ -862,23 +925,22 @@ int main(int argc, char **argv) {
     uint32_t mark = 0x2d;
     uint32_t measure_mark = 0;
     int have_measure_mark = 0;
-    const char *doh_path = NULL;
     const char *dns_configuration = NULL,*dns_addresses=NULL,*dns_routes=NULL;
-    const char *force_path = NULL;
     const char *shadow_queue = NULL,*newchain_store=NULL;
     const char *synthesis_https_env=getenv("D2K_SYNTHESIS_HTTPS");
+    const char *synthesis_record_env=getenv("D2K_SYNTHESIS_RECORD");
     int synthesis_only=0,synthesis_https=synthesis_https_env && !strcmp(synthesis_https_env,"1");
+    int synthesis_record=synthesis_record_env && !strcmp(synthesis_record_env,"1");
 
     for (int i = 1; i < argc; i++) {
         const char *f = argv[i];
         if(!strcmp(f,"--synthesis-only")) {synthesis_only=1;}
         else if(!strcmp(f,"--synthesis-https")) {synthesis_https=1;}
+        else if(!strcmp(f,"--synthesis-record")) {synthesis_record=1;}
         else if (strcmp(f, "--health-file") == 0 && i + 1 < argc) { health_path = argv[++i]; }
         else if (strcmp(f, "--control") == 0 && i + 1 < argc) { sock = argv[++i]; }
         else if (strcmp(f, "--newchain-store") == 0 && i + 1 < argc) { newchain_store = argv[++i]; }
         else if (strcmp(f, "--shadow-queue") == 0 && i + 1 < argc) { shadow_queue = argv[++i]; }
-        else if (strcmp(f, "--force-targets") == 0 && i + 1 < argc) { force_path = argv[++i]; }
-        else if (strcmp(f, "--doh-targets") == 0 && i + 1 < argc) { doh_path = argv[++i]; }
         else if (strcmp(f,"--dns-upstreams")==0 && i+1<argc) {dns_configuration=argv[++i];}
         else if (strcmp(f,"--dns-addresses")==0 && i+1<argc) {dns_addresses=argv[++i];}
         else if (strcmp(f,"--dns-routes")==0 && i+1<argc) {dns_routes=argv[++i];}
@@ -896,6 +958,8 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+    /* An explicit HTTPS mode takes precedence over the service's record default. */
+    if(synthesis_https)synthesis_record=0;
     if (!sock) { usage(); return 2; }
     if(synthesis_only && (!shadow_queue || !newchain_store)) {
         fprintf(stderr,"d2kc: SYNTHESIS_ONLY requires SHADOW and NEWCHAIN\n");return 2;
@@ -1008,12 +1072,6 @@ int main(int argc, char **argv) {
         d2k_sched_free(s);d2k_link_close(fd);d2k_catalog_free(&cat);return 2;
     }
     d2k_sched_set_measure_mark(s, have_measure_mark ? measure_mark : mark);
-    if (doh_path && d2k_sched_doh_load(s,doh_path)<0) {
-        fprintf(stderr,"d2kc: invalid DoH targets file\n"); return 2;
-    }
-    if (force_path && d2k_sched_force_load(s,force_path)<0) {
-        fprintf(stderr,"d2kc: invalid force targets file\n"); return 2;
-    }
     int dns_reload_error=0;
     if(dns_configuration && d2k_sched_doh_discover(s,dns_configuration,dns_addresses)<0) {
         dns_reload_error=1;
@@ -1126,8 +1184,12 @@ int main(int argc, char **argv) {
     /* Keep research searches out of the restored working controller. An
        experimental result must not delay or short-circuit its measurements. */
     d2k_detect_synthesis_set(synthesis_only ? synthesis_session_provider :
+                             synthesis_record ? synthesis_record_provider :
                              synthesis_https ? synthesis_https_provider : NULL);
     d2k_sched_application_synthesis_hook=synthesis_only ? application_synthesis_dispatch : NULL;
+    d2k_sched_https_record_synthesis_hook=synthesis_record && !synthesis_only ?
+        record_synthesis_dispatch : NULL;
+    d2k_sched_form_ver_hook=d2k_verify_probe_form_on;
     d2k_sched_tcp_hook = d2k_detect_sched_tcp;
     /* Свои подтверждённые планы — до полного замера (задача 32, ТЗ §3.4):
      * базовый вопрос донора отдельно, тем же измерителем. */
@@ -1154,6 +1216,7 @@ int main(int argc, char **argv) {
         fprintf(stderr,"d2kc: SYNTHESIS_ONLY dependencies rejected\n");return 2;
     }
     if(synthesis_only)printf("d2kc: SYNTHESIS_ONLY=1: старый поиск и восстановление каталога отключены; цели владельца — в DIRECT тени\n");
+    else if(synthesis_record)printf("d2kc: SYNTHESIS_RECORD=1: измерительные вопросы TLS-записей включены\n");
     else if(synthesis_https)printf("d2kc: SYNTHESIS_HTTPS=1: HTTPS-опыты включены в рабочем контроллере\n");
     /* Restore acknowledged bindings before admitting client events or old
        catalog work. Five seconds bounds startup on a broken control peer;

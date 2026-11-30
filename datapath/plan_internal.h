@@ -53,7 +53,8 @@ enum {
     REC_AFTER_SPLIT = 0x0113,
     REC_PREFLIGHT = 0x0114,
     REC_PREFLIGHT_RESYN = 0x0115,
-    REC_HANDOVER_APPLY = 0x0116
+    REC_HANDOVER_APPLY = 0x0116,
+    REC_RECORD_BOUNDARY = 0x0117
 };
 
 /* Якоря семантических позиций. */
@@ -141,6 +142,7 @@ struct d2k_plan {
     uint8_t preflight, pf_wscale, pf_pieces, pf_hello_own;
     uint16_t pf_window, pf_data;
     uint8_t pf_handover_apply;
+    uint16_t record_boundary_offset;
     const uint8_t *pf_hello; /* aliases the referenced immutable payload */
     size_t pf_hello_len;
     uint32_t pf_timeout_ms;

@@ -218,6 +218,14 @@ int main(void) {
             }
             CHECK(zero, "идентификатора не давали, а поле не нулевое");
         }
+        d2k_journal_add_applied_note(j,44,&k,id,trial,43,
+            "TLS record boundary from captured ClientHello");
+        const d2k_jrn_entry *e3=d2k_journal_at(j,2);
+        CHECK(e3 && e3->kind==D2K_JRN_PLAN_APPLIED &&
+              !memcmp(e3->plan_id,id,sizeof id) &&
+              e3->num==43 &&
+              e3->note && strstr(e3->note,"captured ClientHello"),
+              "record boundary application lost identity or provenance");
         d2k_journal_free(j);
     }
 

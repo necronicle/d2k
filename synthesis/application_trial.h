@@ -23,6 +23,9 @@ typedef int (*d2k_application_decision)(void *,d2k_application_model *,d2k_appli
 d2k_verification_status d2k_application_https_learn(const d2k_synthesis_feedback *,
     uint64_t,const d2k_experiment *,const d2k_tls_probe_seed *,int,size_t,
     d2k_application_model **,d2k_ver_result *);
+d2k_verification_status d2k_application_https_learn_form(const d2k_synthesis_feedback *,
+    uint64_t,const d2k_experiment *,const d2k_tls_form_probe *,int,size_t,
+    d2k_application_model **,d2k_ver_result *);
 d2k_verification_status d2k_application_doh_learn(const d2k_synthesis_feedback *,
     uint64_t,const d2k_experiment *,const d2k_tls_probe_seed *,int,size_t,
     d2k_application_decision,void *,d2k_application_model **,d2k_ver_result *);

@@ -1,4 +1,5 @@
 #define d2k_verify_doh_on routing_doh_verify
+#define d2k_verify_family_page_on routing_page_verify
 #include "sched.c"
 #include "test_task_slots.h"
 #include <assert.h>
@@ -24,6 +25,7 @@ typedef struct {
 static int application_calls,application_closed,application_direct,direct_checks;
 static d2k_ver_result direct_result;
 static int deeper_script;
+static int page_checks;
 static unsigned last_horizon;
 d2k_ver_result routing_doh_verify(int fd,const char *ip,uint16_t port,const char *name,int timeout,
     size_t wire,int legacy,uint32_t mark,const char *path) {
@@ -33,6 +35,13 @@ d2k_ver_result routing_doh_verify(int fd,const char *ip,uint16_t port,const char
         .status=200,.body_complete=1,.peer_authenticated=1,
         .doh_replies=20,.budget_requests=20,.budget=D2K_BUDGET_PASSED};
     return direct_result;
+}
+d2k_ver_result routing_page_verify(int fd,const char *ip,uint16_t port,const char *name,
+    int wait,size_t wire,int tls12) {
+    assert(fd==-1 && ip && port==443 && name && wait>0 && wire && !tls12);
+    page_checks++;
+    return (d2k_ver_result){.fd=-1,.level=D2K_VER_APPLICATION,.status=200,
+        .peer_authenticated=1,.body_complete=1,.body_framing_valid=1};
 }
 static d2k_vres forbidden_tcp_base(const char *ip,uint16_t port,d2k_hello tr,d2k_hello ctl,
     uint32_t mark,int repeats,uint32_t gap,uint32_t wait,const volatile sig_atomic_t *stop,
@@ -327,6 +336,15 @@ int main(void) {
         assert(t->res.verdict==D2K_V_INCONCLUSIVE && t->res.probes==3);
         assert(read(s->wake[0],&wake,1)==1);
     }
+    deeper_script=direct_checks=application_calls=0;
+    direct_result=(d2k_ver_result){.fd=-1,.level=D2K_VER_HANDSHAKE,.peer_authenticated=1,
+        .doh_transport_failed=1,.budget_uncountable=1,.reason="DoH TLS connection interrupted"};
+    assert(worker_doh_synthesis(s,t,trigger)==1 && t->res_ready);
+    assert(application_calls==1 && direct_checks==1 && page_checks==0);
+    assert(t->res.verdict==D2K_V_INCONCLUSIVE && t->res.probes==3 &&
+        t->doh_transport_failed && t->doh_trial);
+    assert(!t->vol.rx_direct_complete && strstr(t->res.reason,"отказ транспорта опроса"));
+    assert(read(s->wake[0],&wake,1)==1);
     d2k_sched_application_synthesis_hook=NULL;close(s->wake[0]);close(s->wake[1]);
     d2k_verification_free(t->synthesis_owner);t->synthesis_owner=NULL;
     g_progress_sink=(progress_sink){0};assert(!pthread_mutex_destroy(&s->mu));free(t);free(s);

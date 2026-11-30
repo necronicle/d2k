@@ -4,10 +4,35 @@
 #include "appget.c"
 #include <stdio.h>
 
-/* Сессия TLS здесь не нужна: функции разбора её не трогают. */
-long d2k_tls_read(d2k_tls *t, uint8_t *b, size_t c, int w, char *e, size_t ec) { (void)t; (void)b; (void)c; (void)w; (void)e; (void)ec; return -1; }
-int d2k_tls_write(d2k_tls *t, const uint8_t *b, size_t n, char *e, size_t ec) { (void)t; (void)b; (void)n; (void)e; (void)ec; return -1; }
-const char *d2k_tls_alpn(const d2k_tls *t) { (void)t; return ""; }
+/* Script only the TLS stream. The HTTP client uses its normal entry point. */
+struct d2k_tls {
+    const char *alpn;
+    const uint8_t *next;
+    size_t remaining;
+    long terminal;
+};
+
+long d2k_tls_read(d2k_tls *t, uint8_t *buf, size_t cap, int wait, char *err, size_t ec)
+{
+    (void)wait;
+    if (!t->remaining) {
+        if (t->terminal < 0) snprintf(err, ec, "TLS read failed");
+        return t->terminal;
+    }
+    size_t n = t->remaining < cap ? t->remaining : cap;
+    memcpy(buf, t->next, n);
+    t->next += n;
+    t->remaining -= n;
+    return (long)n;
+}
+
+int d2k_tls_write(d2k_tls *t, const uint8_t *b, size_t n, char *e, size_t ec)
+{
+    (void)t; (void)b; (void)n; (void)e; (void)ec;
+    return 0;
+}
+
+const char *d2k_tls_alpn(const d2k_tls *t) { return t->alpn; }
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -16,6 +41,31 @@ static int status_of(const uint8_t *b, size_t n)
 {
     int s = 0;
     return hp_status(b, n, &s) == 0 ? s : -1;
+}
+
+static void test_response_end(void)
+{
+    static const uint8_t h1[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc";
+    for (long terminal = -1; terminal <= 0; terminal++) {
+        d2k_tls tls = {"http/1.1", h1, sizeof h1 - 1, terminal};
+        d2k_app_result r;
+        d2k_app_get(&tls, "a.example", "/", 1000, &r);
+        CHECK(r.status == 200 && r.body_bytes == 3);
+        CHECK(r.state == (terminal == 0 ? D2K_APP_COMPLETE : D2K_APP_CUT));
+    }
+
+    /* END_STREAM belongs to HEADERS even if END_HEADERS is on CONTINUATION.
+       The low bit on CONTINUATION itself has no defined meaning. */
+    uint8_t h2[] = {0,0,1,1,1,0,0,0,1,0x88, 0,0,0,9,4,0,0,0,1};
+    d2k_app_result r;
+    d2k_tls tls = {"h2", h2, sizeof h2, 0};
+    d2k_app_get(&tls, "a.example", "/", 1000, &r);
+    CHECK(r.status == 200 && r.state == D2K_APP_COMPLETE);
+    h2[4] = 0;
+    h2[14] = 5;
+    tls = (d2k_tls){"h2", h2, sizeof h2, 0};
+    d2k_app_get(&tls, "a.example", "/", 1000, &r);
+    CHECK(r.status == 200 && r.state == D2K_APP_CUT);
 }
 
 int main(void)
@@ -41,7 +91,8 @@ int main(void)
     d2k_app_result r;
     d2k_app_get(NULL, "a.example", "/", 10, &r);
     CHECK(r.state == D2K_APP_LOCAL);
+    test_response_end();
     if (fails) return 1;
-    puts("HTTP/2 :status decoding PASS");
+    puts("HTTP/1.1 and HTTP/2 response completion and :status decoding PASS");
     return 0;
 }

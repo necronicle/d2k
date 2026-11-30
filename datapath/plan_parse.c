@@ -42,7 +42,7 @@ static void fail(char *err, size_t errlen, const char *msg) {
  * источник ошибок. */
 struct counts {
     int explicit_order;
-    size_t orders, payloads, poisons, splits, fakes, seqovls, oob, stream_offset,after_split,preflight,pf_resyn,pf_handover;
+    size_t orders, payloads, poisons, splits, fakes, seqovls, oob, stream_offset,after_split,preflight,pf_resyn,pf_handover,record_boundary;
 };
 
 static int scan(const uint8_t *b, size_t len, struct counts *c,
@@ -69,6 +69,16 @@ static int scan(const uint8_t *b, size_t len, struct counts *c,
             fail(err, errlen, "измеренный план требует minexec=3"); return -1;
         }
         switch (typ) {
+        case REC_RECORD_BOUNDARY:
+            if(rd16(b+6)<D2K_EXEC_TLS_RECORD_BOUNDARY || ln!=2 ||
+               ((rd16(b+off)&D2K_RECORD_BOUNDARY_SNI) ?
+                ((rd16(b+off)&D2K_RECORD_BOUNDARY_VALUE)<1 ||
+                 (rd16(b+off)&D2K_RECORD_BOUNDARY_VALUE)>253) :
+                (rd16(b+off)<9 || rd16(b+off)>=D2K_CAPTURE_BYTES)) ||
+               ++c->record_boundary>1) {
+                fail(err,errlen,"invalid TLS record boundary or minexec");return -1;
+            }
+            break;
         case REC_HANDOVER_APPLY:
             if(rd16(b+6)<20 || ln!=1 || b[off]!=1 || ++c->pf_handover>1) {
                 fail(err,errlen,"invalid handover apply or minexec");return -1;
@@ -178,7 +188,7 @@ static int scan(const uint8_t *b, size_t len, struct counts *c,
                 fail(err, errlen, "неизвестный tlsmod"); return -1;
             }
             if (ln == 11 && (b[off + 10] & D2K_TLS_MOD_FRESH) &&
-                (rd16(b + 6) < D2K_EXEC_VERSION || !(b[off + 10] & D2K_TLS_MOD_RND))) {
+                (rd16(b + 6) < D2K_EXEC_EMISSION_ORDER || !(b[off + 10] & D2K_TLS_MOD_RND))) {
                 fail(err, errlen, "fresh требует minexec=21 и rnd"); return -1;
             }
             c->fakes++;
@@ -287,6 +297,14 @@ static int scan(const uint8_t *b, size_t len, struct counts *c,
 /* Ссылки обязаны разрешаться. Ноль означает «ничего» и висячей ссылкой не
  * является: фальшивка без порчи законна. */
 static int check_refs(d2k_plan *p, char *err, size_t errlen) {
+    if(p->record_boundary_offset &&
+       (p->transport!=6 || p->proto!=1 || p->n_splits || p->n_fakes ||
+        p->n_seqovls || p->n_payloads || p->n_poisons || p->order ||
+        p->guards || p->pace_us || p->delay_us || p->segment_size ||
+        p->settle_us || p->after_length || p->preflight || p->qdeny ||
+        p->oob_enabled || p->wire_profile)) {
+        fail(err,errlen,"TLS record boundary requires a standalone TCP/TLS plan");return -1;
+    }
     if(p->after_length && (p->transport!=6 || p->proto!=1 ||
        p->has_stream_offset || !p->input_len || p->input_len>p->after_offset ||
        (p->wire_profile!=D2K_WIRE_DETECT_TCP && p->wire_profile!=D2K_WIRE_TCP_TEMPLATE))) {
@@ -526,6 +544,9 @@ int d2k_plan_load(const uint8_t *buf, size_t len,
         off += 4 + ln;
 
         switch (typ) {
+        case REC_RECORD_BOUNDARY:
+            p->record_boundary_offset=rd16(v);
+            break;
         case REC_PREFLIGHT_RESYN:
             p->pf_resyn_delay_ms=rd16(v);p->pf_resyn_sends=v[2];p->pf_resyn_timeout_ms=rd32(v+3);
             break;
@@ -759,6 +780,25 @@ int d2k_plan_after_split(const d2k_plan *p,uint32_t *offset,uint32_t *length,uin
     if(offset)*offset=p->after_offset;
     if(length)*length=p->after_length;
     if(cut)*cut=p->after_cut;
+    return 1;
+}
+
+int d2k_plan_record_boundary(const d2k_plan *p, uint16_t *offset) {
+    if (!p || !p->record_boundary_offset) return 0;
+    if (offset) *offset = p->record_boundary_offset;
+    return 1;
+}
+int d2k_plan_record_boundary_at(const d2k_plan *p,size_t sni_off,size_t sni_len,
+    uint16_t *offset) {
+    uint16_t encoded=0;
+    if(!d2k_plan_record_boundary(p,&encoded))return 0;
+    if(encoded&D2K_RECORD_BOUNDARY_SNI) {
+        size_t delta=encoded&D2K_RECORD_BOUNDARY_VALUE;
+        if(sni_off<9 || !sni_len || delta>=sni_len ||
+           sni_off>D2K_CAPTURE_BYTES-delta)return -1;
+        encoded=(uint16_t)(sni_off+delta);
+    }
+    if(offset)*offset=encoded;
     return 1;
 }
 

@@ -16,6 +16,9 @@ struct d2k_application_search {
     d2k_detect_stop cancel;
     d2k_synthesis_feedback identity;
     d2k_tls_probe_seed *seed;
+    d2k_tls_form_probe *form;
+    d2k_trigger observed_form;
+    int has_observed_form;
     d2k_trigger trigger;
     size_t whole,wire;
     int timeout,started;
@@ -42,6 +45,11 @@ struct d2k_application_search {
 };
 static size_t application_hello(const d2k_application_search *s,const char *name,
     uint8_t *bytes,size_t capacity) {
+    if(s->form) {
+        size_t length=0;const uint8_t *prepared=d2k_tls_form_probe_hello(s->form,&length);
+        if(!prepared || length>capacity)return 0;
+        memcpy(bytes,prepared,length);return length;
+    }
     if(s->request.shape==D2K_SHAPE_LEGACY) {
         uint8_t random[32];
         return d2k_tls_probe_seed_random(s->seed,random)?0:
@@ -55,6 +63,7 @@ static size_t application_hello(const d2k_application_search *s,const char *name
 }
 int d2k_application_search_history(d2k_application_search *s,FILE *f) {
     if(!s || !f || s->started)return -1;
+    if(s->request.record_only)return 0;
     if(!s->network.offer_ts || d2k_detect_stopped(s->network.cancel))return 0;
     d2k_inference_control control={s->cancel.fn,s->cancel.ctx};
     d2k_application_model *record=NULL;
@@ -167,6 +176,7 @@ int d2k_application_search_remeasure(d2k_application_search *s,const d2k_applica
 static int start_path(d2k_application_search *s,uint64_t experience) {
     if(d2k_application_policy_init(&s->policy,&s->identity,s->baseline,s->seed,
        s->trigger.payload,s->trigger.len,experience,s->timeout,s->wire,s->archive))return -1;
+    s->policy.form=s->form;
     if(s->policy.required_queries<s->request.doh_failure_query)
         s->policy.required_queries=s->request.doh_failure_query;
     if(s->policy.required_queries<s->historical_queries)
@@ -176,6 +186,9 @@ static int start_path(d2k_application_search *s,uint64_t experience) {
     s->network.tls_input=s->trigger.payload;s->network.tls_input_length=s->trigger.len;
     s->network.make_sink=d2k_application_policy_sink;s->network.sink_context=&s->policy;
     d2k_tls_application application=d2k_application_policy_callbacks(&s->policy);
+    application.allow_record_boundary=s->form && s->request.record_only;
+    application.record_only=s->request.record_only;
+    if(application.record_only)application.allow_mixed_order=0;
     s->path=d2k_tls_path_session_new_application(&stream,&s->network,s->identity.generation,&application);
     return s->path?0:-1;
 }
@@ -382,7 +395,8 @@ int d2k_application_search_matches(const d2k_application_search *s,const d2k_app
     return s->identity.generation==generation && s->timeout==timeout && s->wire==wire &&
         a->search_id==r->search_id && a->port==r->port && a->family==r->family &&
         a->transport==r->transport && a->shape==r->shape && a->by_addr==r->by_addr &&
-        a->doh==r->doh && a->ech==r->ech && a->doh_failure_query==r->doh_failure_query &&
+        a->doh==r->doh && a->ech==r->ech && a->record_only==r->record_only &&
+        a->doh_failure_query==r->doh_failure_query &&
         !strncmp(a->target,r->target,sizeof a->target) && !strncmp(a->ip,r->ip,sizeof a->ip) &&
         !strncmp(a->resource,r->resource,sizeof a->resource) &&
         !strncmp(a->ech_origin,r->ech_origin,sizeof a->ech_origin) &&
@@ -394,8 +408,14 @@ int d2k_application_search_matches(const d2k_application_search *s,const d2k_app
         !e->sink && !e->make_sink && !e->tls_input && !e->operations && !e->operation_count &&
         !e->resolve_operation && !e->decode && !e->decode_packet;
 }
-d2k_application_search *d2k_application_search_new(const d2k_application_request *r,
-    const d2k_experiment *network,uint64_t generation,int timeout,size_t wire,FILE *archive) {
+int d2k_application_search_matches_form(const d2k_application_search *s,const d2k_trigger *form) {
+    return s && !!form==s->has_observed_form &&
+        (!form || (form->len==s->observed_form.len &&
+        !memcmp(form->payload,s->observed_form.payload,form->len)));
+}
+static d2k_application_search *search_new(const d2k_application_request *r,
+    const d2k_experiment *network,uint64_t generation,int timeout,size_t wire,
+    const d2k_trigger *form,FILE *archive) {
     uint8_t ip[16]={0};
     if(!r || !network || !generation || !r->search_id || r->ech || r->by_addr ||
        (!r->doh && r->doh_failure_query) ||
@@ -410,6 +430,7 @@ d2k_application_search *d2k_application_search_new(const d2k_application_request
        network->resolve_operation || network->decode || network->decode_packet)return NULL;
     d2k_application_search *s=calloc(1,sizeof *s);if(!s)return NULL;
     s->request=*r;s->timeout=timeout;s->wire=wire;s->archive=archive;
+    if(form){s->observed_form=*form;s->has_observed_form=1;}
     s->network=(d2k_experiment){.family=network->family,.port=network->port,
         .mark=network->mark,.connect_ms=network->connect_ms,.offer_ts=network->offer_ts,
         .reply_capacity=4096};
@@ -422,6 +443,23 @@ d2k_application_search *d2k_application_search_new(const d2k_application_request
     s->status=D2K_SYN_ERROR;s->result.verdict=D2K_V_INCONCLUSIVE;s->result.owns_search=1;
     return s;
 }
+d2k_application_search *d2k_application_search_new(const d2k_application_request *r,
+    const d2k_experiment *network,uint64_t generation,int timeout,size_t wire,FILE *archive) {
+    return search_new(r,network,generation,timeout,wire,NULL,archive);
+}
+d2k_application_search *d2k_application_search_new_form(const d2k_application_request *r,
+    const d2k_experiment *network,uint64_t generation,int timeout,const d2k_trigger *form,
+    FILE *archive) {
+    size_t name_at=0,name_len=0;
+    if(!r || !memchr(r->target,0,sizeof r->target) || !r->target[0] ||
+       !form || !form->len || form->len>sizeof form->payload ||
+       !d2k_hello_complete(form->payload,form->len) ||
+       d2k_hello_shape(form->payload,form->len)!=r->shape ||
+       d2k_hello_sni(form->payload,form->len,&name_at,&name_len) ||
+       name_len!=strlen(r->target) ||
+       memcmp(form->payload+name_at,r->target,name_len))return NULL;
+    return search_new(r,network,generation,timeout,form->len,form,archive);
+}
 d2k_syn_status d2k_application_search_next(d2k_application_search *s,d2k_vres *out) {
     if(!out)return D2K_SYN_ERROR;
     memset(out,0,sizeof *out);out->verdict=D2K_V_INCONCLUSIVE;out->owns_search=1;
@@ -429,6 +467,16 @@ d2k_syn_status d2k_application_search_next(d2k_application_search *s,d2k_vres *o
     if(s->feedback_fault) {
         snprintf(out->reason,sizeof out->reason,"contradictory application verification evidence");
         return D2K_SYN_ERROR;
+    }
+    if(s->request.record_only && s->pending) {
+        /* The owned field trial refuted this record question. Keep its
+           evidence, but leave further methods to the existing controller. */
+        s->pending=0;s->status=D2K_SYN_CLOSED;
+        s->result.program_len=0;s->result.program[0]=0;
+        s->result.synthesis_generation=0;
+        *out=s->result;
+        snprintf(out->reason,sizeof out->reason,"TLS record trial did not meet the application contract");
+        return D2K_SYN_CLOSED;
     }
     if(s->pending && !s->child) {
         int refined=refine_application(s);
@@ -451,10 +499,20 @@ d2k_syn_status d2k_application_search_next(d2k_application_search *s,d2k_vres *o
         snprintf(s->result.reason,sizeof s->result.reason,"application synthesis cancelled before IO");goto done;
     }
     s->seed=d2k_tls_probe_seed_new();
-    if(!s->seed || d2k_t13_random(s->identity.trial_id,sizeof s->identity.trial_id))goto local;
+    if(!s->seed || d2k_t13_random(s->identity.trial_id,sizeof s->identity.trial_id))goto before_io;
+    if(s->has_observed_form) {
+        char err[160];
+        s->form=d2k_tls_form_probe_new(s->observed_form.payload,s->observed_form.len,
+            err,sizeof err);
+        if(!s->form) {
+            snprintf(s->result.reason,sizeof s->result.reason,
+                "observed TLS form cannot be renewed: %.290s",err);
+            goto before_io;
+        }
+    }
     s->trigger.len=application_hello(s,s->request.target,s->trigger.payload,sizeof s->trigger.payload);
     size_t offset=0,length=0;
-    if(!s->trigger.len || d2k_hello_sni(s->trigger.payload,s->trigger.len,&offset,&length))goto local;
+    if(!s->trigger.len || d2k_hello_sni(s->trigger.payload,s->trigger.len,&offset,&length))goto before_io;
     s->trigger.sni_off=(int)offset;s->trigger.sni_len=(int)length;
     s->trigger.accept=D2K_ACCEPT_SERVERHELLO;
     snprintf(s->trigger.name,sizeof s->trigger.name,"tls:%s",s->request.target);
@@ -462,14 +520,27 @@ d2k_syn_status d2k_application_search_next(d2k_application_search *s,d2k_vres *o
     if(s->request.doh)
         (void)d2k_application_doh_learn(&s->identity,1,&s->network,s->seed,s->timeout,s->wire,
             first_query,s,&s->baseline,&result);
+    else if(s->form)
+        (void)d2k_application_https_learn_form(&s->identity,1,&s->network,s->form,
+            s->timeout,s->wire,&s->baseline,&result);
     else
         (void)d2k_application_https_learn(&s->identity,1,&s->network,s->seed,s->timeout,s->wire,
             &s->baseline,&result);
     s->result.probes=1;
     const d2k_application_end *baseline=d2k_application_model_end(s->baseline);
-    if(d2k_application_save(s->archive,s->baseline,&result))goto local;
+    if(d2k_application_save(s->archive,s->baseline,&result)) {
+        snprintf(s->result.reason,sizeof s->result.reason,
+            "owned application baseline could not be archived");
+        goto local;
+    }
     if(d2k_detect_stopped(s->network.cancel) || !baseline || !baseline->network_evidence ||
-       result.local_refusal || result.local_limit || result.unsupported)goto local;
+       result.local_refusal || result.local_limit || result.unsupported) {
+        snprintf(s->result.reason,sizeof s->result.reason,
+            "owned baseline unavailable: evidence=%d refusal=%d limit=%d unsupported=%d; %.240s",
+            baseline?baseline->network_evidence:0,result.local_refusal,result.local_limit,
+            result.unsupported,result.reason);
+        goto local;
+    }
     if(d2k_application_query_complete(&result) || result.body_complete) {
         s->status=D2K_SYN_DIRECT_RESPONSE;s->result.protocol_response=1;
         snprintf(s->result.reason,sizeof s->result.reason,"direct application response: %.300s",result.reason);
@@ -477,7 +548,8 @@ d2k_syn_status d2k_application_search_next(d2k_application_search *s,d2k_vres *o
     }
     if(start_path(s,1))goto local;
     int prior_probes=0;
-    if(s->historical_prefix && (!s->historical_pieces || s->historical_input_length==s->trigger.len)) {
+    if(!s->request.record_only && s->historical_prefix &&
+       (!s->historical_pieces || s->historical_input_length==s->trigger.len)) {
         int added=s->historical_pieces?
             d2k_tls_path_session_initial_prefix_partition(s->path,s->historical_prefix,
                 s->historical_length,s->historical_segment,s->historical_mods,
@@ -497,15 +569,30 @@ d2k_syn_status d2k_application_search_next(d2k_application_search *s,d2k_vres *o
         if(start_path(s,experience))goto local;
     }
     s->status=d2k_tls_path_session_next(s->path,&s->result);
-    ask_prefix_content(s);
-    ask_control_content(s);
+    if(!s->request.record_only) {
+        ask_prefix_content(s);
+        ask_control_content(s);
+    }
     s->result.probes=s->result.probes>INT_MAX-prior_probes?INT_MAX:s->result.probes+prior_probes;
     if(s->result.probes<INT_MAX)s->result.probes++;
-    ask_late_question(s);
+    if(!s->request.record_only)ask_late_question(s);
     goto done;
+before_io:
+    if(s->request.record_only) {
+        if(d2k_detect_stopped(s->network.cancel)) {
+            snprintf(s->result.reason,sizeof s->result.reason,"application synthesis cancelled before IO");
+            goto local;
+        }
+        s->status=D2K_SYN_CLOSED;
+        if(!s->result.reason[0])
+            snprintf(s->result.reason,sizeof s->result.reason,"cannot prepare TLS record input");
+        goto done;
+    }
 local:
     s->status=D2K_SYN_ERROR;
-    snprintf(s->result.reason,sizeof s->result.reason,"application synthesis lacks owned compatible evidence or local resources");
+    if(!s->result.reason[0])
+        snprintf(s->result.reason,sizeof s->result.reason,
+            "application synthesis lacks owned compatible evidence or local resources");
 done:
     *out=s->result;out->generated_input=1;return s->status;
 }
@@ -520,5 +607,6 @@ void d2k_application_search_free(d2k_application_search *s) {
     free(s->historical_pieces);
     if(!s->baseline_borrowed)d2k_application_model_free(s->baseline);
     if(!s->seed_borrowed)d2k_tls_probe_seed_free(s->seed);
+    d2k_tls_form_probe_free(s->form);
     free(s);
 }

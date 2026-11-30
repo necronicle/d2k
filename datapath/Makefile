@@ -35,11 +35,13 @@ MIPS_BE_ZIG ?= -target mips-linux-musleabi -mcpu=mips32+soft_float
 CORE_DIR = ../core
 CORESRC  = $(CORE_DIR)/quic.c $(CORE_DIR)/quicsnap.c $(CORE_DIR)/quicwire.c $(CORE_DIR)/crypto.c $(CORE_DIR)/ipfrag.c $(CORE_DIR)/httpup_logic.c $(CORE_DIR)/provider_ips.c $(CORE_DIR)/hello.c
 COREOBJ  = core_quic.o core_quicwire.o core_quicsnap.o core_crypto.o core_ipfrag.o core_httpup_logic.o core_provider_ips.o core_hello.o
+RECORDOBJ = tls_record_boundary.o tls_record_tcp.o tls_record_packet.o
+COREOBJ += $(RECORDOBJ)
 COREHDR  = $(CORE_DIR)/include/d2k_quicsnap.h $(CORE_DIR)/include/d2k_arm.h $(CORE_DIR)/include/d2k_quic.h $(CORE_DIR)/include/d2k_quicwire.h $(CORE_DIR)/include/d2k_crypto.h $(CORE_DIR)/include/d2k_ipfrag.h $(CORE_DIR)/include/d2k_httpup.h
 QUIC_FIXTURE_OBJ = core_quichello.o core_tls13core.o core_x25519.o
 
 # Переносимый датапат: собирается и проверяется на любой машине.
-SRC     = resend.c preflight_path.c preflight.c preflight_lease.c rawmeasure.c lwrules.c lwexec.c latewatch.c lateobs.c icmpguard.c http80.c http_trace.c addr.c plan_parse.c plan_apply.c tls.c capture.c hold.c udp_hold.c udp_release.c udp_path.c routemark.c wire.c wire_udp.c track.c session.c nat.c nl.c ctq.c sched.c journal.c plans.c ctl.c ctlsrv.c
+SRC     = resend.c preflight_path.c preflight.c preflight_lease.c rawmeasure.c lwrules.c record_reply_rules.c lwexec.c latewatch.c lateobs.c icmpguard.c http80.c http_trace.c addr.c plan_parse.c plan_apply.c tls.c tls_record_boundary.c tls_record_tcp.c tls_record_packet.c capture.c hold.c udp_hold.c udp_release.c udp_path.c routemark.c wire.c wire_udp.c track.c session.c nat.c nl.c ctq.c sched.c journal.c plans.c ctl.c ctlsrv.c
 # Системный слой: только Linux. На маке не собирается намеренно — подделывать
 # сокеты ядра ради сборки значило бы проверять подделку. Проверяется целью
 # cross, которая линкует ПОЛНУЮ службу под обе целевые арки: полная сборка
@@ -54,13 +56,40 @@ HDR     = include/d2k_resend.h include/d2k_postnat_capture.h include/d2k_postnat
 HDR += include/d2k_preflight_path.h include/d2k_preflight.h include/d2k_preflight_lease.h include/d2k_rawmeasure.h include/d2k_rawmeasure_wire.h
 HDR += include/d2k_http_response.h include/d2k_http_request_stream.h
 HDR += ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h include/d2k_http_trace.h
+HDR += ../runtime/d2k_rst_trace.h include/d2k_rst_log.h ctl_internal.h
 HDR += include/d2k_dns_family.h
+HDR += include/d2k_tls_record_boundary.h
+HDR += include/d2k_tls_record_tcp.h
+HDR += include/d2k_record_reply_rules.h
+
+test_tls_record_boundary: test_tls_record_boundary.c tls_record_boundary.c include/d2k_tls_record_boundary.h
+	$(CC) $(CFLAGS) -o $@ test_tls_record_boundary.c tls_record_boundary.c $(LDFLAGS)
+.PHONY: test-tls-record-boundary
+test-tls-record-boundary: test_tls_record_boundary
+	./test_tls_record_boundary
+check: test-tls-record-boundary
+
+test_tls_record_tcp: test_tls_record_tcp.c tls_record_tcp.c tls_record_boundary.c include/d2k_tls_record_tcp.h
+	$(CC) $(CFLAGS) -o $@ test_tls_record_tcp.c tls_record_tcp.c tls_record_boundary.c $(LDFLAGS)
+.PHONY: test-tls-record-tcp
+test-tls-record-tcp: test_tls_record_tcp
+	./test_tls_record_tcp
+check: test-tls-record-tcp
+
+check: test-tls-record-packet
+
+test_tls_record_packet: test_tls_record_packet.c tls_record_packet.c tls_record_tcp.c tls_record_boundary.c include/d2k_tls_record_tcp.h include/d2k_packet.h
+	$(CC) $(CFLAGS) -o $@ test_tls_record_packet.c tls_record_packet.c tls_record_tcp.c tls_record_boundary.c $(LDFLAGS)
+.PHONY: test-tls-record-packet
+test-tls-record-packet: test_tls_record_packet
+	./test_tls_record_packet
 
 # Тесты и их объектные файлы. Один список — чтобы санитайзерная цель не
 # разъезжалась с обычной: разъехавшись, она проверяла бы не то дерево.
 TESTS   = test_resend test_preflight test_rawmeasure test_rawmeasure_wire test_flow_identity test_icmpguard test_addr test_hold test_udp_hold test_udp_release test_udp_path test_routemark test_capture test_plan_parse test_plan_apply test_tls test_wire test_wire_udp test_track test_session test_nat test_nl test_sched test_journal test_plans test_ctl test_stun_session test_quic_session test_ctq test_http80 test_http_hello test_http_trace
 TESTS += test_postnat_packet test_postnat_own test_postnat_alloc
 TESTS += test_dns_family
+TESTS += test_tls_record_boundary test_tls_record_tcp test_tls_record_packet
 
 test_dns_family: test_dns_family.c dns_family.c include/d2k_dns_family.h
 	$(CC) $(CFLAGS) -o $@ test_dns_family.c dns_family.c $(LDFLAGS)
@@ -492,8 +521,8 @@ planlab: planlab.c plan_parse.o plan_apply.o $(COREOBJ) $(HDR)
 # $(COREOBJ) добавлен задачей 4 по той же причине, что и у test_session: SRC
 # содержит session.c, а он теперь зовёт разбор QUIC — без объектников ядра
 # ссылки останутся неопределёнными.
-ctlprobe: ctlprobe.c $(SRC:.c=.o) $(COREOBJ) $(HDR)
-	$(CC) $(CFLAGS) -o $@ ctlprobe.c $(SRC:.c=.o) $(COREOBJ) $(LDFLAGS)
+ctlprobe: ctlprobe.c $(SRC:.c=.o) $(filter-out $(RECORDOBJ),$(COREOBJ)) $(HDR)
+	$(CC) $(CFLAGS) -o $@ ctlprobe.c $(SRC:.c=.o) $(filter-out $(RECORDOBJ),$(COREOBJ)) $(LDFLAGS)
 
 test-parse: test_plan_parse
 	./test_plan_parse

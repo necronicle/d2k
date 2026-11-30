@@ -26,6 +26,7 @@
 #include "d2k_quicsnap.h" /* core/ — разбор QUIC линкуется исходниками, см. Makefile */
 #include "d2k_nat.h"
 #include "d2k_session.h"
+#include "d2k_rst_log.h"
 #include "d2k_http80.h"
 #include "d2k_time.h"
 #include "d2k_tls.h"
@@ -68,6 +69,7 @@ typedef struct {
 } preflight_context;
 
 struct d2k_session {
+    int record_shift_enabled;
     int preflight_enabled, preflight_ipv6;
     d2k_provider_ips provider_ips;
     uint8_t provider_probe_hello[D2K_CAPTURE_BYTES];
@@ -131,6 +133,7 @@ struct d2k_session {
     d2k_plan    *plan;
     uint64_t plan_revision;
     d2k_journal *jrn;
+    d2k_rst_trace_budget rst_intake, rst_known, rst_other;
     uint64_t     applied;
     /* Планы, ДОИСПОЛНЕННЫЕ целиком: все посылки ушли и вердикт оригинала
        принят ядром. Отдельно от applied, потому что это разные факты, и
@@ -1157,8 +1160,8 @@ static d2k_stun_request_slot *stun_observe_request(d2k_flow *fl, const uint8_t *
     d2k_stun_request_slot *slot=NULL;
     *fresh=0;
     if (!fl->stun_requests) {
-        fl->stun_requests = fl->storage->stun;
-        memset(fl->stun_requests, 0, sizeof fl->storage->stun);
+        fl->stun_requests = fl->storage->udp.stun;
+        memset(fl->stun_requests, 0, sizeof fl->storage->udp.stun);
     }
     for (size_t i=0;i<D2K_STUN_REQUEST_SLOTS;i++) {
         d2k_stun_request_slot *r=&fl->stun_requests[i];
@@ -2474,6 +2477,147 @@ static int routed_flow(d2k_session *s, const uint8_t *pkt, size_t len,
     return 1;
 }
 
+static int bind_record_reply(d2k_session *s, d2k_flow *flow, const d2k_packet_view *ip,
+                             const uint8_t *tcp, d2k_ct_tuple *reply) {
+    size_t n = ip->family == 4 ? 4 : 16;
+    d2k_ct_tuple client = {.family=ip->family, .proto=6};
+    memcpy(client.src,ip->src.bytes,n); memcpy(client.dst,ip->dst.bytes,n);
+    memcpy(client.sport_be,tcp,2); memcpy(client.dport_be,tcp+2,2);
+    if (d2k_nat_reply_hook(D2K_NAT_PROC, &client, reply)) return 0;
+    d2k_key external;
+    d2k_addr server = {.family=ip->family}, outside = server;
+    memcpy(server.bytes,reply->src,n); memcpy(outside.bytes,reply->dst,n);
+    int server_low = d2k_key_make_addr(&external, 6, &server, &outside,
+                                       reply->sport_be, reply->dport_be);
+    return server_low >= 0 && d2k_track_bind_reply(s->flows, flow, &external, server_low);
+}
+
+static int tcp_rst(const uint8_t *packet, const d2k_packet_view *ip) {
+    if (ip->protocol != 6 || ip->total - ip->l4 < 20) return 0;
+    const uint8_t *tcp = packet + ip->l4;
+    size_t header = (size_t)(tcp[12] >> 4) * 4;
+    return (tcp[13] & 0x04) && header >= 20 && header <= ip->total - ip->l4;
+}
+
+static int tcp_seq_after(uint32_t a, uint32_t b) {
+    return a != b && a - b < UINT32_C(0x80000000);
+}
+
+/* Window-scale option (RFC 7323 §2.3) of a TCP header. Only the client's SYN
+ * carries the shift that applies to every later window it advertises. */
+static uint8_t tcp_window_scale(const uint8_t *t, size_t doff) {
+    size_t o = 20;
+    while (o < doff) {
+        uint8_t kind = t[o];
+        if (kind == 0) break;          /* End of option list. */
+        if (kind == 1) { o++; continue; } /* No-Operation. */
+        if (o + 1 >= doff) break;
+        uint8_t len = t[o + 1];
+        if (len < 2 || o + len > doff) break;
+        if (kind == 3 && len == 3) return (uint8_t)(t[o + 2] & 0x1f);
+        o += len;
+    }
+    return 0;
+}
+
+/* The client's advertised receive window bounds how far the server may
+ * advance beyond what the queue has already seen. Without it (no SYN, no
+ * window option) there is no bound we can prove, and the caller must keep
+ * passing such segments. */
+static void observe_tcp_client_window(d2k_flow *fl, int fwd, int syn,
+                                      const uint8_t *t, size_t doff) {
+    if (!fwd) return;
+    if (syn) fl->tcp_client_wscale = tcp_window_scale(t, doff);
+    uint8_t shift = fl->tcp_client_wscale > 14 ? 14 : fl->tcp_client_wscale;
+    fl->tcp_client_window = (uint32_t)rd16(t + 14) << shift;
+    fl->tcp_client_window_known = 1;
+}
+
+/* Is an inbound server segment inside the number space this incarnation has
+ * agreed? Outside it a segment cannot be new server data: either it was
+ * already acknowledged by the client, or it lies at/after the far edge of
+ * the client's advertised window. Both are provable from observed headers,
+ * so neither may count as proof of a response. Everything the queue cannot
+ * judge (no bounds, no window, fragmented) stays admissible. */
+static int inbound_server_segment_admissible(const d2k_flow *fl,
+                                             const d2k_packet_view *ip,
+                                             int fwd, int syn, int rst,
+                                             int has_payload, uint32_t seq) {
+    if (fwd || syn || rst || !has_payload) return 1;
+    if (!fl->tcp_bounds_known || fl->record_shift_active ||
+        (ip->fragment & 0x2000)) return 1;
+    if (tcp_seq_after(fl->tcp_server_acked, seq)) return 0;
+    if (seq != fl->tcp_server_end && tcp_seq_after(seq, fl->tcp_server_end) &&
+        fl->tcp_client_window_known && fl->tcp_client_window &&
+        (uint32_t)(seq - fl->tcp_server_end) >= fl->tcp_client_window)
+        return 0;
+    return 1;
+}
+
+static void observe_tcp_bounds(d2k_flow *fl, int fwd, int syn, int ack,
+                               uint32_t seq, uint32_t ack_seq, uint32_t span) {
+    if (fwd && syn && !ack) {
+        fl->tcp_client_end = seq + span;
+    } else if (!fwd && syn && ack && fl->saw_syn && !fl->saw_synack &&
+               ack_seq == fl->tcp_client_end) {
+        fl->tcp_server_end = seq + span;
+        fl->tcp_server_acked = seq + 1; /* SYN consumes sequence space. */
+        fl->tcp_bounds_known = 1;
+    } else if (fl->tcp_bounds_known && !syn) {
+        uint32_t *end = fwd ? &fl->tcp_client_end : &fl->tcp_server_end;
+        uint32_t peer_end = fwd ? fl->tcp_server_end : fl->tcp_client_end;
+        /* A gap or an ACK for unseen bytes means this queue missed part of
+         * the exchange. Its observed ends can no longer justify a drop. */
+        if (tcp_seq_after(seq, *end) || (ack && tcp_seq_after(ack_seq, peer_end))) {
+            fl->tcp_bounds_known = 0;
+            fl->tcp_reset_pending = 0;
+            return;
+        }
+        if (tcp_seq_after(seq + span, *end))
+            *end = seq + span;
+        if (fwd && ack && tcp_seq_after(ack_seq, fl->tcp_server_acked))
+            fl->tcp_server_acked = ack_seq;
+    }
+}
+
+void d2k_session_trace_nfq_rst(d2k_session *s, const d2k_nl_pkt *np, uint64_t now_ns) {
+    if (!s || !np || !np->have_hdr || !np->have_payload ||
+        (np->hook != D2K_HOOK_FORWARD && np->hook != D2K_HOOK_POSTROUTING)) return;
+    d2k_packet_view ip;
+    if (!d2k_packet_parse(np->payload, np->payload_len, &ip) || !tcp_rst(np->payload, &ip)) return;
+    const uint8_t *tcp = np->payload + ip.l4;
+    d2k_key key;
+    int low = d2k_key_make_addr(&key, 6, &ip.src, &ip.dst, tcp, tcp + 2);
+    d2k_rst_log(&s->rst_intake, now_ns, "nfqueue", np->truncated ? "copy-truncated" : "intake",
+                &key, "hook=%u id=%u src_low=%d in=%u out=%u", np->hook, np->id,
+                low, np->indev, np->outdev);
+}
+
+static void session_rst_log(d2k_session *s, uint64_t now_ns, const d2k_key *key,
+                            const d2k_flow *fl, int existing, int fwd,
+                            uint32_t reply_bytes, unsigned code, int was_suspected,
+                            const char *verdict) {
+    size_t k = shape_slot(6, key->family);
+    int cached = existing && s->shape_len[k] && s->shape_at[k] >= fl->first_ns &&
+                 d2k_key_equal(&s->shape_key[k], key);
+    const char *reason = !existing ? "no-flow" : !fl->saw_hello ? "no-hello" : "no-app-evidence";
+    uint64_t journal_seq = 0;
+    if (code) {
+        if (fl->controller_probe) reason = "controller-probe";
+        else if (was_suspected) reason = "already-suspected";
+        else if (!d2k_journal_count(s->jrn)) reason = "journal-disabled";
+        else {
+            reason = "journaled";
+            journal_seq = d2k_journal_added(s->jrn);
+        }
+    }
+    d2k_rst_log(fl->saw_hello ? &s->rst_known : &s->rst_other, now_ns, "session", reason,
+                key, "hook=%u existing=%d dir=%s hello=%u shape_cached=%d reply_bytes=%u app_record=%d reply_hidden=%u code=%u verdict=%s journal_seq=%llu",
+                s->hook, existing, !fl->dir_known ? "unknown" : fwd ? "client" : "server",
+                fl->saw_hello, cached, reply_bytes, !!(fl->rev_types & (1u << (23 - 20))),
+                fl->reply_hidden_told, code, verdict, (unsigned long long)journal_seq);
+}
+
 static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
                        uint64_t now_ns, uint8_t *buf, size_t bufcap,
                        d2k_result *out, int observe_only,
@@ -2509,6 +2653,13 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
        удержанием сегменты (observe_only) идут с нулём, даже если вызов пришёл
        между пакетами (ревью I1). */
     if (routed_flow(s, pkt, len, &ip, now_ns, observe_only ? 0 : s->route_mark, out)) {
+        if (tcp_rst(pkt, &ip)) {
+            d2k_key key;
+            const uint8_t *tcp = pkt + ip.l4;
+            d2k_key_make_addr(&key, 6, &ip.src, &ip.dst, tcp, tcp + 2);
+            d2k_rst_log(&s->rst_other, now_ns, "session", "routed", &key,
+                        "hook=%u verdict=accept", s->hook);
+        }
         return 0;
     }
     if (!observe_only && !controller_probe && buf &&
@@ -2575,11 +2726,17 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
     const int syn = (flags & 0x02) != 0;
     const int rst = (flags & 0x04) != 0;
     const int ack = (flags & 0x10) != 0;
+    const uint32_t seq = rd32(t + 4);
+    const uint32_t ack_seq = rd32(t + 8);
+    const uint32_t tcp_payload = (uint32_t)(total - ihl - doff);
 
     if (syn && !ack) { d2k_capture_forget(&s->capture, &key); }
 
+    const int rst_existing = rst && d2k_track_find(s->flows, &key) != NULL;
     d2k_flow *fl = d2k_track_get(s->flows, &key, now_ns);
     if (!fl) {
+        if (rst) d2k_rst_log(&s->rst_other, now_ns, "session", "flow-table-full", &key,
+                             "hook=%u verdict=accept", s->hook);
         /* Таблица полна. Пропускаем — и это правильный исход: обработать
            пакет без учёта потока значит применить план второй раз к тому же
            соединению. */
@@ -2628,17 +2785,27 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
        стороны, и, посчитав его первым, проверка «ответов не было» не сработала
        бы никогда: счётчик к моменту проверки уже единица. */
     const uint32_t rev_before = fl->rev_after_hello;
+    const uint32_t rst_reply_bytes = rst ? fl->rev_payload_after_hello : 0;
+    const int rst_was_suspected = rst && fl->suspected;
+    /* A TCP acknowledgement carries no TLS response bytes. */
+    const int waiting_for_reply_data = !fl->rev_payload_after_hello && !fl->reply_hidden_told;
 
     /* Пакеты с данными — для оценки бюджета потока (задача 56). */
     const int has_payload = total > ihl + doff;
+    /* A segment the client's window cannot admit is not new server data.
+     * Judged from this packet's headers and the state of THIS incarnation,
+     * before the counters that establish the exchange are touched. */
+    const int inbound_ok = inbound_server_segment_admissible(fl, &ip, fwd, syn,
+                                                             rst, has_payload, seq);
     if (fwd) {
         fl->fwd_pkts++;
+        fl->conn_fwd_pkts++;
         fl->fwd_bytes += total;
         if (has_payload) { fl->fwd_data_pkts++; }
     } else {
         fl->rev_pkts_conn++;
         if (has_payload) { fl->rev_data_pkts++; }
-        if (!fl->rev_profiled) {
+        if (!fl->rev_profiled && !rst) {
             /* Первый пакет с той стороны задаёт ориентир. Обычно это SYN-ACK,
                то есть заведомо настоящий сервер: подделка приходит позже, в
                ответ на приветствие. */
@@ -2652,7 +2819,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         if (fl->saw_hello) {
             fl->rev_after_hello++;
             size_t rpay_off = ihl + doff;
-            if (total > rpay_off) {
+            if (!rst && inbound_ok && total > rpay_off) {
                 size_t rpay = total - rpay_off;
                 uint8_t t0 = pkt[rpay_off];
                 /* ОТВЕТ СЕРВЕРА — по разбору, а не по типу записи.
@@ -2677,13 +2844,27 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
                        доказательства различал принимающий решение. */
                     fl->rev_first_type = t0;
                 }
-                /* Начало пакета — не начало записи, поэтому набор говорит
-                   «такой тип встречался», а не «записей столько-то».
-                   Прикладные данные здесь важнее прочего: по §4.2 одного
-                   ServerHello для подтверждения НЕ хватает. */
-                if (rpay >= 5 && t0 >= 20 && t0 <= 23 &&
-                    pkt[rpay_off + 1] == 3 && pkt[rpay_off + 2] <= 3) {
-                    fl->rev_types |= (uint8_t)(1u << (t0 - 20));
+                /* Observe only consecutive record boundaries from this
+                   payload's start, never search opaque bodies for headers.
+                   Keep the leading-header evidence semantics, including a
+                   partial app body. Reaching another header requires the
+                   preceding body in full. This is not TCP reassembly or
+                   proof of decrypted application progress (TLS 1.3 also
+                   wraps handshake messages in outer type 23). */
+                const uint8_t *record = pkt + rpay_off;
+                size_t remaining = rpay;
+                while (remaining >= 5 && record[0] >= 20 && record[0] <= 23 &&
+                       record[1] == 3 && record[2] <= 3) {
+                    fl->rev_types |= (uint8_t)(1u << (record[0] - 20));
+                    size_t body = rd16(record + 3);
+                    /* RFC 5246 6.2.1/6.2.3: non-application records cannot
+                       be empty; TLSCiphertext is at most 2^14 + 2048.
+                       These bounds constrain advancement, not the existing
+                       evidence semantics of a validated leading header. */
+                    if ((!body && record[0] != 23) || body > 16384u + 2048u ||
+                        body > remaining - 5) break;
+                    record += 5 + body;
+                    remaining -= 5 + body;
                 }
                 fl->rev_payload_after_hello += (uint32_t)rpay;
             }
@@ -2714,11 +2895,29 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         fl->syn_ns = now_ns;
         fl->syn_seq = rd32(t + 4);
         fl->saw_syn = 1;
+        /* The SYN is the first forward packet of THIS connection. */
+        fl->conn_fwd_pkts = 1;
     }
     if (syn && !ack) {
         fl->controller_probe = controller_probe ? 1 : 0;
     } else if (controller_probe) {
         fl->controller_probe = 1;
+    }
+    /* The client's window belongs to this packet's connection; refresh it
+       before the bounds of the next segment are judged. */
+    observe_tcp_client_window(fl, fwd, syn && !ack, t, doff);
+    if (!rst && !fl->record_shift_active && !(ip.fragment & 0x2000)) {
+        if (fl->tcp_reset_pending && !fwd && !syn && ack && tcp_payload &&
+            seq == fl->tcp_server_end && !tcp_seq_after(ack_seq, fl->tcp_client_end)) {
+            fl->tcp_reset_pending = 0;
+            suspect(s, now_ns, &key, fl, D2K_SUSPECT_RST_AFTER_APP, NULL);
+        }
+        /* A segment outside the agreed window is not evidence that the queue
+         * missed part of the exchange; letting it invalidate the bounds would
+         * discard the genuine response that follows it. */
+        if (inbound_ok)
+            observe_tcp_bounds(fl, fwd, syn, ack, seq, ack_seq,
+                               tcp_payload + (uint32_t)syn + (uint32_t)fin);
     }
     if (syn && ack) {
         /* RTT берём с самого потока: от SYN до SYN-ACK. Ориентир из измерения,
@@ -2775,41 +2974,48 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
 
     /* Закрытие — повод отпустить ячейку сразу, не дожидаясь молчания.
        Но сперва посмотреть, не улика ли это. */
-    if (rst && !fwd && (fl->guards & D2K_GUARD_RST_ALIEN) && fl->rev_profiled &&
-        ip.hop_limit != fl->rev_ttl) {
-        /* Сброс пришёл с другим TTL, чем всё, что до сих пор отвечало по этому
-           соединению, — значит послан не оттуда. Снимаем.
-
-           Поток НЕ удаляется: настоящий сервер про это соединение ничего не
-           знает и продолжит отвечать, а нам ещё смотреть, чем кончится.
-           Подозрение при этом отмечается: то, что мы сняли подделку, не
-           означает, что её не было. §2.3 — на диск отсюда не идёт ничего. */
-        fl->rst_dropped++;
-        s->rst_dropped++;
-        if (fl->saw_hello && rev_before == 0) {
-            d2k_jrn_detail det;
+    unsigned rst_code = 0;
+    if (rst && !fwd && (fl->guards & D2K_GUARD_RST_ALIEN)) {
+        const int known = fl->tcp_bounds_known && !fl->record_shift_active &&
+                          !(ip.fragment & 0x2000);
+        const int stale_seq = known && tcp_seq_after(fl->tcp_server_acked, seq);
+        /* The queue can miss later data in either direction. An endpoint
+         * can legitimately advance beyond the last observed end. */
+        const int beyond_observed = known &&
+            (tcp_seq_after(seq, fl->tcp_server_end) ||
+             (ack && tcp_seq_after(ack_seq, fl->tcp_client_end)));
+        const int changed_ttl = fl->rev_profiled && ip.hop_limit != fl->rev_ttl;
+        const int drop_rst = changed_ttl || stale_seq;
+        if (drop_rst || beyond_observed || !known) {
+            d2k_jrn_detail det = {0};
             det.ttl = ip.hop_limit;
             det.ref_ttl = fl->rev_ttl;
             det.tos = pkt[1];
             det.ipid = ip.ip_id;
-            suspect(s, now_ns, &key, fl, D2K_SUSPECT_RST_CUT, &det);
-        } else if (fl->saw_hello && rev_before > 0 &&
-                   (fl->rev_types & (uint8_t)(1u << (23 - 20)))) {
-            /* Dropping an alien RST keeps the client alive, but must not
-             * hide the residual failure from the narrow RX measurement. */
-            d2k_jrn_detail det;
-            memset(&det, 0, sizeof det);
-            det.ttl = ip.hop_limit; det.ref_ttl = fl->rev_ttl;
-            det.tos = pkt[1]; det.ipid = ip.ip_id;
             det.server_hello = fl->rev_server_hello;
-            suspect(s, now_ns, &key, fl, D2K_SUSPECT_RST_AFTER_APP, &det);
+            rst_code = drop_rst ? D2K_SUSPECT_RST_CUT : D2K_SUSPECT_RST;
+            if (fl->rev_types & appdata_bit)
+                rst_code = D2K_SUSPECT_RST_AFTER_APP;
+            suspect(s, now_ns, &key, fl, rst_code, &det);
         }
-        out->verdict = D2K_VERDICT_DROP;
-        out->skipped = "чужой сброс снят защитой";
-        return 0;
-    }
-
-    if (rst || fin) {
+        if (drop_rst) {
+            fl->rst_dropped++;
+            s->rst_dropped++;
+            session_rst_log(s, now_ns, &key, fl, rst_existing, fwd, rst_reply_bytes,
+                            rst_code, rst_was_suspected, "guard-drop");
+            out->verdict = D2K_VERDICT_DROP;
+            out->skipped = "чужой сброс снят защитой";
+            return 0;
+        }
+        if (known && fl->rev_payload_after_hello > 0) {
+            /* Retain this incarnation until continuation, close or expiry. */
+            fl->tcp_reset_pending = 1;
+            session_rst_log(s, now_ns, &key, fl, rst_existing, fwd, rst_reply_bytes,
+                            rst_code, rst_was_suspected, "accept");
+            out->skipped = "сброс пропущен, наблюдаем продолжение потока";
+            return 0;
+        }
+    } else if (rst || fin) {
         /* ОТВЕТ ШЁЛ ДАЛЬШЕ РУКОПОЖАТИЯ — условие, при котором закрытие
            клиента вообще может говорить об обрыве ответа. Два свидетельства:
            пакет, начатый записью 0x17, или подтверждение клиента, ушедшее за
@@ -2851,7 +3057,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             out->skipped = "клиент закрывает поток после ответа; ждём подтверждение или повтор FIN";
             return 0; /* retain bounded flow metadata, never hold/drop the FIN */
         }
-        if (rst && !fwd && fl->saw_hello && rev_before == 0) {
+        if (rst && !fwd && fl->saw_hello && waiting_for_reply_data) {
             /* Сброс пришёл с той стороны, куда ушло приветствие, и никаких
                других ответов оттуда не было. Это НАБЛЮДЕНИЕ, а не диагноз:
                §2.4 запрещает выводить из него устройство механизма. Сервер
@@ -2862,6 +3068,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             det.ref_ttl = fl->rev_profiled ? fl->rev_ttl : 0;
             det.tos = pkt[1];
             det.ipid = ip.ip_id;
+            rst_code = D2K_SUSPECT_RST;
             suspect(s, now_ns, &key, fl, D2K_SUSPECT_RST, &det);
         } else if (rst && fl->saw_hello && rev_before > 0 &&
                    (fl->rev_types & (uint8_t)(1u << (23 - 20)))) {
@@ -2886,6 +3093,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             det.ipid = rd16(pkt + 4);
             det.server_hello = fl->rev_server_hello;
             det.planned = fl->plan_done ? D2K_PLANNED_YES : D2K_PLANNED_NO;
+            rst_code = D2K_SUSPECT_RST_AFTER_APP;
             suspect(s, now_ns, &key, fl, D2K_SUSPECT_RST_AFTER_APP, &det);
         } else if (rst && !fwd && !fl->saw_hello && fl->raw_seen && fl->rev_data_pkts == 0) {
             /* СБРОС ПОТОКА БЕЗ РАСПОЗНАННОГО ПРОТОКОЛА (этап 32): сервер (или
@@ -2902,10 +3110,19 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             det.ref_ttl = fl->rev_profiled && fl->rev_pkts_conn > 1 ? fl->rev_ttl : 0;
             det.tos = pkt[1];
             det.ipid = ip.ip_id;
+            rst_code = D2K_SUSPECT_RST;
             suspect(s, now_ns, &key, fl, D2K_SUSPECT_RST, &det);
         }
+    }
+
+    if (rst || fin) {
+        if (rst) session_rst_log(s, now_ns, &key, fl, rst_existing, fwd, rst_reply_bytes,
+                                 rst_code, rst_was_suspected, "accept");
         d2k_capture_forget(&s->capture, &key);
-        d2k_track_remove(s->flows, &key);
+        /* Either peer can half-close first. Its FIN and every retransmission
+         * still need the coordinate map until the final ACK is delivered. */
+        if (rst || !fl->record_shift_active)
+            d2k_track_remove(s->flows, &key);
         out->skipped = rst ? "соединение сброшено" : "соединение закрывается";
         return 0;
     }
@@ -2955,7 +3172,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         s->pay_reverse++;
     } else if (fl->saw_hello) {
         s->pay_after_hello++;
-    } else if (fl->fwd_pkts > D2K_HELLO_WINDOW) {
+    } else if (fl->conn_fwd_pkts > D2K_HELLO_WINDOW) {
         s->pay_late++;
     }
 
@@ -3075,7 +3292,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             tls_retry = tls.is_client_hello && tls.have_record_end;
         }
     }
-    if (!fl->saw_hello && fwd && fl->fwd_pkts <= D2K_HELLO_WINDOW && !http_hello) {
+    if (!fl->saw_hello && fwd && fl->conn_fwd_pkts <= D2K_HELLO_WINDOW && !http_hello) {
         d2k_tls_parse(pkt + payload_off, payload_len, &tls);
         if (!tls.is_client_hello) {
             s->pay_not_hello++;
@@ -3141,7 +3358,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
     /* Снимок — только целый ClientHello. Это наблюдение, НЕ замена payload
        текущего пакета: tls ниже по-прежнему описывает именно этот пакет.
        Исполнение на составном входе требует отдельного удержания/выпуска. */
-    if (fwd && !fl->hello_capture_done && fl->fwd_pkts <= D2K_CAPTURE_WINDOW &&
+    if (fwd && !fl->hello_capture_done && fl->conn_fwd_pkts <= D2K_CAPTURE_WINDOW &&
         (ip.fragment & 0x3fff) == 0) {
         const uint8_t *hello;
         size_t hello_len;
@@ -3554,6 +3771,60 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         return 0;
     }
 
+    uint16_t record_boundary=0;
+    int record_boundary_state=d2k_plan_record_boundary_at(use,tls.sni_off,
+        tls.have_sni?tls.sni_len:0,&record_boundary);
+    if(record_boundary_state<0) {
+        out->skipped="TLS record boundary needs the measured SNI-relative position in this ClientHello";
+        refuse_coded(s,now_ns,&key,out->skipped,D2K_REFUSE_NOT_APPLIED,use);
+        return 0;
+    }
+    if(record_boundary_state>0) {
+        const char *why=NULL;
+        d2k_tls_record_tcp map;
+        size_t rewritten=0;
+        if (!s->record_shift_enabled) why = "TLS record boundary is disabled";
+        else if (!fwd) why = "TLS record boundary needs the client direction";
+        else if (fl->adopted) why = "TLS record boundary cannot use an adopted flow";
+        else if (!fl->saw_syn) why = "TLS record boundary has no observed client SYN";
+        else if (!fl->dir_known) why = "TLS record boundary has no confirmed TCP direction";
+        else if (in_seq != fl->syn_seq + 1u) why = "TLS record boundary input does not start at SYN + 1";
+        else if (!tls.is_client_hello) why = "TLS record boundary needs a parsed ClientHello";
+        else if (!tls.have_record_end) why = "TLS record boundary needs the complete TLS record";
+        else if (tls.exts_truncated) why = "TLS record boundary has truncated ClientHello extensions";
+        else if (flags & ~0x18u) why = "TLS record boundary has incompatible TCP flags";
+        else if (!ack) why = "TLS record boundary needs the TCP ACK flag";
+        else if (!tcp_segment_cap) why = "TLS record boundary has no TCP route payload cap";
+        if (why) {
+            out->skipped=why;
+            refuse_coded(s,now_ns,&key,out->skipped,D2K_REFUSE_NOT_APPLIED,use);
+            return 0;
+        }
+        if(d2k_tls_record_tcp_init(&map,pkt+payload_off,payload_len,
+                in_seq,record_boundary,&why)!=0 ||
+           d2k_tls_record_tcp_packet(&map,0,pkt,total,buf,bufcap,
+                &rewritten,&why)!=0) {
+            out->skipped=why?why:"TLS record boundary packet refused";
+            refuse_coded(s,now_ns,&key,out->skipped,D2K_REFUSE_NOT_APPLIED,use);
+            return 0;
+        }
+        if (!bind_record_reply(s, fl, &ip, t, &out->record_reply)) {
+            out->skipped = "TLS record boundary requires an exclusive conntrack reply tuple";
+            refuse_coded(s, now_ns, &key, out->skipped, D2K_REFUSE_NOT_APPLIED, use);
+            return 0;
+        }
+        out->record_shift_new=1;
+        out->record_shift_len=rewritten;
+        out->record_shift_map=map;
+        fl->plan_done=1;
+        s->applied++;
+        plan_handed_off(s,out,fl,&key,use,NULL);
+        d2k_journal_add_applied_note(s->jrn,now_ns,&key,d2k_plan_id(use),NULL,
+                                     record_boundary,
+                                     "TLS record boundary from captured ClientHello");
+        return 0;
+    }
+
     d2k_pkt in;
     memset(&in, 0, sizeof in);
     in.payload = pkt + payload_off;
@@ -3747,6 +4018,10 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
     return 0;
 }
 
+void d2k_session_set_record_shift(d2k_session *s,int enabled) {
+    if(s)s->record_shift_enabled=enabled!=0;
+}
+
 int d2k_session_udp_continue(d2k_session *s, uint64_t now_ns, const d2k_key *key,
         const uint8_t plan_id[D2K_PLAN_ID_LEN], const uint8_t trial_id[D2K_TRIAL_ID_LEN],
         const d2k_binding_context *binding, const uint8_t epoch[16], uint64_t incarnation,
@@ -3880,6 +4155,75 @@ int d2k_session_packet_mtu(d2k_session *s, const uint8_t *pkt, size_t len,
                            uint8_t *buf, size_t bufcap, d2k_result *out) {
     return session_packet(s, pkt, len, now_ns, buf, bufcap, out, 0, 0,
                           tcp_segment_cap);
+}
+
+int d2k_session_record_shift_commit(d2k_session *s,const d2k_result *r) {
+    if(!s || !r || !r->record_shift_new || !r->applied)return 0;
+    d2k_flow *fl=d2k_track_find(s->flows,&r->key);
+    if(!fl || !fl->reply_indexed || fl->record_shift_active || fl->execution_id!=r->execution_id ||
+       memcmp(fl->execution_plan_id,r->plan_id,D2K_PLAN_ID_LEN))return 0;
+    fl->record_shift=r->record_shift_map;
+    fl->record_shift_active=1;
+    return 1;
+}
+
+int d2k_session_record_shift_packet(d2k_session *s,const uint8_t *pkt,size_t len,
+    uint8_t *out,size_t cap,size_t *written,int *reply_out,const char **why) {
+    if(reply_out)*reply_out=0;
+    if(written)*written=0;
+    if(why)*why=NULL;
+    if(!s || !pkt || !out || !written || !why)return -1;
+    d2k_packet_view ip;
+    if(!d2k_packet_parse(pkt,len,&ip) || ip.protocol!=6 ||
+       ip.l4+20>len)return 0;
+    const uint8_t *tcp=pkt+ip.l4;
+    d2k_key key;
+    int src_low=d2k_key_make_addr(&key,6,&ip.src,&ip.dst,tcp,tcp+2);
+    if(src_low<0)return 0;
+    d2k_flow *reply_owner = d2k_track_find_reply(s->flows, &key, src_low);
+    d2k_flow *fl = reply_owner ? reply_owner : d2k_track_find(s->flows,&key);
+    if(!fl || !fl->record_shift_active)return 0;
+    if((tcp[13]&0x12u)==0x02u)return 0; /* new connection, normal path resets map */
+    if(!fl->dir_known) {
+        *why="record-shifted flow lost its client direction";return -1;
+    }
+    int reply=reply_owner || src_low!=fl->init_low;
+    if(d2k_tls_record_tcp_packet(&fl->record_shift,reply,pkt,len,out,cap,
+            written,why)!=0)return -1;
+    if(reply_out)*reply_out=reply;
+    return 1;
+}
+
+int d2k_session_record_reply_active(d2k_session *s,const d2k_ct_tuple *reply) {
+    if(!s || !reply || reply->proto!=6 ||
+       (reply->family!=4 && reply->family!=6)) return 0;
+    d2k_addr src={.family=reply->family}, dst=src;
+    size_t n=reply->family==4?4:16;
+    memcpy(src.bytes,reply->src,n);
+    memcpy(dst.bytes,reply->dst,n);
+    d2k_key key;
+    int low=d2k_key_make_addr(&key,6,&src,&dst,reply->sport_be,reply->dport_be);
+    d2k_flow *flow=d2k_track_find_reply(s->flows,&key,low);
+    return flow && flow->record_shift_active;
+}
+
+void d2k_session_observe_record_reply(d2k_session *s, uint8_t *packet,
+                                      size_t len, uint64_t now_ns) {
+    d2k_packet_view ip;
+    if (!s || !d2k_packet_parse(packet,len,&ip) || ip.protocol != 6) return;
+    uint8_t *tcp = packet + ip.l4;
+    d2k_key key;
+    int src_low = d2k_key_make_addr(&key, 6, &ip.src, &ip.dst, tcp, tcp + 2);
+    d2k_flow *flow = d2k_track_find_reply(s->flows, &key, src_low);
+    if (flow && !d2k_key_equal(&key, &flow->key)) {
+        int low = flow->init_low;
+        if (ip.family == 4)
+            memcpy(packet + 16, low ? &flow->key.low_ip : &flow->key.high_ip, 4);
+        else
+            memcpy(packet + 24, low ? flow->key.low_ip6 : flow->key.high_ip6, 16);
+        memcpy(tcp + 2, low ? &flow->key.low_port : &flow->key.high_port, 2);
+    }
+    d2k_session_observe_tcp(s,packet,len,now_ns);
 }
 
 int d2k_session_packet_probe(d2k_session *s, const uint8_t *pkt, size_t len,
@@ -4189,10 +4533,11 @@ int d2k_session_hold_candidate(d2k_session *s, const uint8_t *p, size_t n) {
          * Plans that do not request stream input still use the packet path. */
     }
     int candidate = d2k_plan_stream_input(s->plan) ||
-        d2k_plantab_stream_candidate_target(s->plans,
+        d2k_plan_record_boundary(s->plan,NULL) ||
+        d2k_plantab_stream_candidate_endpoint(s->plans,
             tls.have_sni ? p + v.header + tls.sni_off : NULL,
             tls.have_sni ? tls.sni_len : 0, v.dst.bytes,
-            fl->controller_probe ? v.sport_be : 0, v.dst.family);
+            fl->controller_probe ? v.sport_be : 0, v.dport_be, v.dst.family);
     /* Also mark a failed capacity attempt: its head must not be held later
        after we have already released it unchanged. */
     /* stream_attempted — только у головы: пометка закрывает потоку удержание
@@ -4336,7 +4681,7 @@ static uint64_t fin_retry_window(const d2k_flow *f) {
 
 static int fin_window_over(void *ctx, const d2k_flow *f) {
     const uint64_t now_ns = *(const uint64_t *)ctx;
-    return f->pending_fin && now_ns >= f->pending_fin_ns &&
+    return !f->record_shift_active && f->pending_fin && now_ns >= f->pending_fin_ns &&
            now_ns - f->pending_fin_ns >= fin_retry_window(f);
 }
 
@@ -4993,6 +5338,7 @@ int d2k_session_exec_failed(d2k_session *s, uint64_t at_ns, const d2k_key *k,
            что происходит сейчас, и портить им новую попытку нельзя. */
         return 1;
     }
+    if (!fl->record_shift_active) d2k_track_unbind_reply(fl);
     /* Запись об отказе — ОДНА на попытку. «Ошибка посылки, затем ошибка
        вердикта» это один несостоявшийся опыт, а не два. */
     if (!fl->sends_failed) {

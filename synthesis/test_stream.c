@@ -1,4 +1,5 @@
 #include "stream.h"
+#include "../core/include/d2k_plantlv.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,9 +74,54 @@ static void prefix_actions(void) {
     d2k_stream_program_free(prefix);
     assert(d2k_stream_partition_compile(5,pieces,2,0,0,NULL)==D2K_LOWER_ERROR);
 }
+static void record_boundary_action(void) {
+    d2k_trigger tr={0};
+    tr.len=37;
+    const uint8_t header[]={0x16,0x03,0x03,0,32,1,0,0,28};
+    memcpy(tr.payload,header,sizeof header);
+    d2k_stream_program *p=d2k_stream_record_boundary_new(&tr,17);
+    assert(p);
+    const char *program=d2k_stream_program_text(p);
+    assert(program && strstr(program,"record-boundary 17\n"));
+    uint8_t tlv[D2K_PLAN_TLV_MAX];size_t n=0;char err[160];
+    assert(!d2k_plan_text_to_tlv(program,tlv,sizeof tlv,&n,err,sizeof err));
+    d2k_stream_action action={.bytes=tr.len,.program=p};
+    d2k_ordered_stream s={&tr,&action,1,10,1};
+    d2k_experiment_operation op;size_t next;
+    assert(d2k_ordered_stream_operation(&s,0,1,&op,&next)==1);
+    assert(op.kind==D2K_EXPERIMENT_SEND && op.tls_program==p && next==tr.len);
+    d2k_stream_program_free(p);
+    tr.sni_off=15;tr.sni_len=10;
+    p=d2k_stream_record_boundary_new(&tr,17);
+    assert(p && strstr(d2k_stream_program_text(p),"record-boundary sni+2\n"));
+    d2k_stream_program_free(p);
+    tr.sni_off=0;tr.sni_len=0;
+    assert(!d2k_stream_record_boundary_new(&tr,8));
+    assert(!d2k_stream_record_boundary_new(&tr,tr.len));
+    tr.payload[3]++;
+    assert(!d2k_stream_record_boundary_new(&tr,17));
+
+    d2k_trigger long_hello={0};
+    long_hello.len=2214;
+    long_hello.payload[0]=0x16;
+    long_hello.payload[1]=0x03;
+    long_hello.payload[2]=0x03;
+    long_hello.payload[3]=0x08;
+    long_hello.payload[4]=0xa1;
+    long_hello.payload[5]=0x01;
+    long_hello.payload[7]=0x08;
+    long_hello.payload[8]=0x9d;
+    p=d2k_stream_record_boundary_new(&long_hello,107);
+    assert(p && strstr(d2k_stream_program_text(p),"record-boundary 107\n"));
+    d2k_stream_program_free(p);
+    p=d2k_stream_record_boundary_new(&long_hello,2058);
+    assert(p && strstr(d2k_stream_program_text(p),"record-boundary 2058\n"));
+    d2k_stream_program_free(p);
+}
 int main(void) {
     prefix_actions();
     ordered_actions();
+    record_boundary_action();
     d2k_trigger tr={0};tr.len=5;memcpy(tr.payload,"abcde",5);
     size_t chunks[]={2,5};d2k_tls_stream s={&tr,chunks,2,10,1};
     d2k_input_domain domain=d2k_tls_stream_domain(&s);size_t next;

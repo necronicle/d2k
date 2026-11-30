@@ -113,6 +113,7 @@ typedef struct {
     int      peer_authenticated; /* certificate chain and endpoint identity verified */
     int      peer_auth_failed;    /* TLS reached the peer but authentication failed */
     int      dns_reply_rejected;  /* malformed or refused DNS response; no application proof */
+    int      doh_transport_failed; /* DoH TCP/TLS or query I/O interrupted */
     uint16_t dns_query_bytes;    /* exact submitted plain DNS bytes, including TCP length */
     int      dns_session_ended;   /* peer ended this DNS session without a path failure */
     uint8_t  doh_http_version;   /* 1 or 2, from authenticated ALPN */
@@ -241,6 +242,10 @@ extern d2k_verify_packets_fn d2k_verify_packets_hook;
 d2k_ver_result d2k_verify_probe_path_on(int use_fd, const char *ip, uint16_t port,
     const char *sni, int deadline_ms, size_t hello_wire, int tls12,
     int encoding, uint32_t mark, const char *path);
+/* Проверка синтезированной TLS-границы тем же ClientHello и полным GET. */
+d2k_ver_result d2k_verify_probe_form_on(int use_fd,const char *ip,uint16_t port,
+    const char *sni,int deadline_ms,const uint8_t *form,size_t form_len,
+    const char *path);
 
 /* Одно обращение к цели со СВОИМ рукопожатием и настоящим запросом.
  *
@@ -474,6 +479,8 @@ typedef struct {
 typedef int (*d2k_https_observer)(void *,const d2k_https_observation *);
 d2k_ver_result d2k_verify_https_observe_io(const d2k_tls_io *,const d2k_tls_probe_seed *,
     const char *,const char *,int,size_t,int,d2k_https_observer,void *);
+d2k_ver_result d2k_verify_https_observe_form_probe_io(const d2k_tls_io *,
+    const d2k_tls_form_probe *,const char *,const char *,int,int,d2k_https_observer,void *);
 d2k_ver_result d2k_verify_https12_observe_io(const d2k_tls_io *,const uint8_t random[32],
     const char *,const char *,int,size_t,int,d2k_https_observer,void *);
 typedef struct {

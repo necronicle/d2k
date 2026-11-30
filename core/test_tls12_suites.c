@@ -7,6 +7,7 @@ static int fails;
 typedef struct {
     uint8_t bytes[REC_MAX + 5];
     size_t len, off, writes;
+    uint8_t first_record_version;
 } memory_stream;
 
 static long memory_read(void *ctx,uint8_t *buf,size_t n,int wait,char *err,size_t cap) {
@@ -18,7 +19,9 @@ static long memory_read(void *ctx,uint8_t *buf,size_t n,int wait,char *err,size_
     return (long)n;
 }
 static int discard_write(void *ctx,const uint8_t *buf,size_t n,char *err,size_t cap) {
-    memory_stream *m=ctx;(void)buf;(void)n;(void)err;(void)cap;m->writes++;return 0;
+    memory_stream *m=ctx;(void)err;(void)cap;
+    if(!m->writes && n>=3)m->first_record_version=buf[2];
+    m->writes++;return 0;
 }
 static void test_selection(void) {
     const uint16_t ids[]={0xc02b,0xc02f,0xc02c,0xc030,0xcca9,0xcca8,0x009c};
@@ -139,6 +142,18 @@ static void test_records(void) {
             CHECK(read_record(t,1,&type,out,sizeof out,&n,now_ms()+1000,err,sizeof err)==0);
             CHECK(n==lens[l] && !memcmp(out,plain,n));
         }
+        /* An empty application record followed by one byte is still an open stream. */
+        uint8_t empty_record[32];
+        t->s_seq=t->c_seq;
+        CHECK(send_sealed(t,REC_APPDATA,plain,0,err,sizeof err)==0);
+        size_t empty_len=m.len;
+        CHECK(empty_len<=sizeof empty_record);
+        memcpy(empty_record,m.bytes,empty_len);
+        CHECK(send_sealed(t,REC_APPDATA,plain,1,err,sizeof err)==0);
+        memmove(m.bytes+empty_len,m.bytes,m.len);
+        memcpy(m.bytes,empty_record,empty_len);
+        m.len+=empty_len;
+        CHECK(d2k_tls12_read(t,out,sizeof out,1000,err,sizeof err)==1 && out[0]==plain[0]);
         m.len=5+15+(v<4?8:0);m.off=0;put16(m.bytes+3,(uint16_t)(m.len-5));
         CHECK(read_record(t,1,&type,out,sizeof out,&n,now_ms()+1000,err,sizeof err)<0);
         CHECK(send_sealed(t,REC_APPDATA,plain,SIZE_MAX,err,sizeof err)<0);
@@ -154,6 +169,7 @@ static void test_form_io_rejection(void) {
     CHECK(seed!=NULL);if(!seed)return;
     size_t flen=d2k_tls_probe_hello(seed,"localhost",1200,NULL,0,form,sizeof form);
     CHECK(flen>0);
+    form[2]=3; /* The client's record header is part of the captured form. */
     const uint16_t ids[]={0xc02b,0xc02f,0xc02c,0xc030,0xcca9,0xcca8};
     for(size_t i=0;i<6;i++) {
         memory_stream m={.bytes={22,3,3,0,44,2,0,0,40,3,3},.len=49};
@@ -162,6 +178,7 @@ static void test_form_io_rejection(void) {
         CHECK(d2k_tls_connect_form(-1,&io,"localhost",form,flen,500,&t,err,sizeof err)<0);
         CHECK(!t && !strstr(err,"requires TLS1.3"));
         CHECK(m.writes==1);
+        CHECK(m.first_record_version==3);
     }
     d2k_tls_probe_seed_free(seed);
 }

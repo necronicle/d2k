@@ -169,6 +169,54 @@ check "повтор ensure не плодит дубликатов (v4)" \
 check "повтор ensure не плодит дубликатов (v6)" \
     [ "$(count_tag v6 PREROUTING)/$(count_tag v6 FORWARD)" = 3/5 ]
 
+# Сдвинутая TLS-запись меняет TCP sequence space до FIN/RST. Ускорение
+# после обычного окна 30 пакетов выпустило бы последующие байты мимо карты.
+reset_rules
+RSH_CONN_BIT=$(sed -n 's/^RSH_CONN_BIT=//p' "$ROOT/files/S99d2k" | head -1)
+D2K_RECORD_SHIFT=1
+export RSH_CONN_BIT D2K_RECORD_SHIFT
+d2k_ppe_ensure
+RSH_RULE="-p tcp -m connmark --mark $RSH_CONN_BIT/$RSH_CONN_BIT -m comment --comment d2k-ppe -j PPE"
+for fam in v4 v6; do
+    check "$fam: сдвинутый поток не ускоряется в PREROUTING" \
+        grep -qxF -- "$RSH_RULE" "$RULES/$fam.mangle.PREROUTING"
+    check "$fam: сдвинутый поток не ускоряется в FORWARD" \
+        grep -qxF -- "$RSH_RULE" "$RULES/$fam.mangle.FORWARD"
+    check "$fam: обычные правила сохранены" \
+        [ "$(count_tag "$fam" PREROUTING)/$(count_tag "$fam" FORWARD)" = 4/6 ]
+done
+# ОБУЧАЮЩИЙ ПОТОК СТУПЕНИ 4 (поле 29.11.2026). Первое соединение цели без
+# плана наблюдается шире обычного окна (S99d2k: TCP_RECORD_CONNBYTES): при
+# TLS 1.2 с длинной цепочкой прикладные данные ответа лежат в 9-м пакете, а
+# сброс приходит за двадцатым. Ускоритель обязан держать тот же поток на
+# процессоре до конца этого окна, иначе сброс уйдёт мимо netfilter и события
+# не будет. UDP и открытый HTTP своим окном не меняются.
+TCP_RECORD_CONNBYTES=$(sed -n 's/^TCP_RECORD_CONNBYTES=//p' "$ROOT/files/S99d2k" | head -1)
+rwin=${TCP_RECORD_CONNBYTES#0:}
+TR="-m connskip --connskip $D2K_PPE_RECORD_CONNSKIP -m comment --comment d2k-ppe -j PPE"
+check "окно TCP при границах записей объявлено и шире обычного" \
+    [ "$TCP_RECORD_CONNBYTES" != "$rwin" ] && [ "$rwin" -gt "${CONNBYTES#0:}" ]
+check "connskip ступени 4 $D2K_PPE_RECORD_CONNSKIP >= 2*окно($rwin) + 8" \
+    [ "$D2K_PPE_RECORD_CONNSKIP" -ge $((2 * rwin + 8)) ]
+for fam in v4 v6; do
+    check "$fam: при границах записей исходящий TCP держится на процессоре до конца окна ступени 4" \
+        grep -qxF -- "-p tcp -m multiport --dports $PORTS $TR" "$RULES/$fam.mangle.FORWARD"
+    check "$fam: при границах записей ответный TCP держится на процессоре до конца окна ступени 4" \
+        grep -qxF -- "-p tcp -m multiport --sports $PORTS $TR" "$RULES/$fam.mangle.FORWARD"
+    check "$fam: прежнего окна 30 в правиле TCP не осталось" \
+        sh -c "! grep -qxF -- '-p tcp -m multiport --dports $PORTS $T' '$RULES/$fam.mangle.FORWARD'"
+    check "$fam: UDP при границах записей держится на процессоре прежние 30 пакетов" \
+        grep -qxF -- "-p udp -m multiport --dports $UDP $T" "$RULES/$fam.mangle.FORWARD"
+done
+d2k_ppe_ensure
+check "сдвинутое соединение: повтор ensure без дубликатов" \
+    [ "$(count_tag v4 PREROUTING)/$(count_tag v4 FORWARD)" = 4/6 ]
+d2k_ppe_remove
+check "сдвинутое соединение: уборка снимает оба правила" \
+    [ "$(count_tag v4 PREROUTING)/$(count_tag v4 FORWARD)" = 0/0 ]
+D2K_RECORD_SHIFT=0
+export D2K_RECORD_SHIFT
+
 # --- снятие только своего --------------------------------------------------
 Z2K="-p tcp -m multiport --dports 80,443,2053 -m connskip --connskip 30 -j PPE"
 NDM="-p tcp --dport 443 -m connskip --connskip 2 -m comment --comment ndm -j PPE"
@@ -313,6 +361,10 @@ printf '%s\n' "$FOREIGN" >> "$RULES/v4.mangle.FORWARD"
     PPE_LIB=$LIB
     # shellcheck disable=SC1090
     . "$PPE_LIB"
+    # Считаем ОБЫЧНЫЙ набор разгрузки (5+3). Правила ступени 4 при границах
+    # записей проверяются отдельными блоками ниже, поэтому здесь ступень 4
+    # выключена явно: с умолчанием 1 счётчик 5+3 относился бы к двум наборам.
+    D2K_RECORD_SHIFT=0
     fw_up || exit 11
     # reapply: fw_up второй раз вставляет переходы в цепочки d2k наверх;
     # разгрузка обязана остаться выше перехода в очередь.

@@ -120,6 +120,36 @@ int main(void) {
                           ip4(2,2,2,2), port_be(2), &src, &sport) != 0,
           "отсутствующий файл не обработан отказом");
 
+    /* This is the established socket from the transit fixture, with both
+     * source address and port changed by SNAT. */
+    const char *row = "ipv4 2 tcp 6 500 ESTABLISHED src=10.69.0.2 dst=198.51.100.2 "
+                      "sport=35432 dport=14443 packets=3 bytes=375 src=198.51.100.2 "
+                      "dst=198.51.100.1 sport=14443 dport=35555 [ASSURED] ";
+    d2k_ct_tuple orig = {.family=4,.proto=6}, reply;
+    inet_pton(AF_INET,"10.69.0.2",orig.src);
+    inet_pton(AF_INET,"198.51.100.2",orig.dst);
+    uint16_t sp = htons(35432), dp = htons(14443), outside = htons(35555);
+    memcpy(orig.sport_be,&sp,2); memcpy(orig.dport_be,&dp,2);
+    const char *zones[] = {"zone=0", "zone=10", "zone=0"};
+    for (unsigned i=0; i<3; ++i) {
+        FILE *g = fopen(path,"w");
+        if (!g) return 1;
+        fprintf(g,"%s%s use=2\n",row,zones[i]);
+        if (i==2) fprintf(g,"%szone=0 use=3\n",row);
+        fclose(g);
+        memset(&reply,0xa5,sizeof reply);
+        d2k_ct_tuple sentinel = reply;
+        int rc = d2k_nat_tcp_reply(path,&orig,&reply);
+        if (i == 0) {
+            CHECK(rc == 0 && !memcmp(reply.dst,(uint8_t[]){198,51,100,1},4) &&
+                  !memcmp(reply.src,orig.dst,4) && !memcmp(reply.dport_be,&outside,2),
+                  "established SNAT socket returns its exact external reply tuple");
+        } else {
+            CHECK(rc != 0 && !memcmp(&reply,&sentinel,sizeof reply),
+                  "ambiguous or foreign-zone tuple was admitted");
+        }
+    }
+
     if (fails) { printf("ПРОВАЛОВ: %d\n", fails); return 1; }
     printf("трансляция NAT: все проверки прошли\n");
     return 0;

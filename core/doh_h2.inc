@@ -2,16 +2,19 @@
 typedef struct {
     read_fn read; write_fn write; void *session;
     uint8_t buf[16384]; size_t pos, len;
-    int wait_ms, timed_out, eof;
+    int wait_ms, timed_out, eof, transport_failed;
     int64_t end_ms;
 } doh_h2_io;
 static int dh2_read(doh_h2_io *io,uint8_t *out,size_t n,char *err,size_t cap) {
     while(n) {
         if(io->pos==io->len) {
             int64_t left=io->end_ms-verify_now_ms();
-            if(left<=0) {io->timed_out=1;snprintf(err,cap,"HTTP/2 response timeout");return -1;}
+            if(left<=0) {io->transport_failed=io->timed_out=1;snprintf(err,cap,"HTTP/2 response timeout");return -1;}
             long z=io->read(io->session,io->buf,sizeof io->buf,(int)left,err,cap);
-            if(z<=0) {io->eof=z==0;io->timed_out=z<0 && verify_now_ms()>=io->end_ms-10;return -1;}
+            if(z<=0) {
+                io->transport_failed=1;io->eof=z==0;
+                io->timed_out=z<0 && verify_now_ms()>=io->end_ms-10;return -1;
+            }
             io->pos=0;io->len=(size_t)z;
         }
         size_t z=io->len-io->pos;if(z>n)z=n;
@@ -31,7 +34,9 @@ static int dh2_frame(doh_h2_io *io,uint8_t type,uint8_t flags,uint32_t stream,
     b[3]=type;b[4]=flags;b[5]=(uint8_t)(stream>>24);b[6]=(uint8_t)(stream>>16);
     b[7]=(uint8_t)(stream>>8);b[8]=(uint8_t)stream;
     if(n)memcpy(b+9,p,n);
-    return io->write(io->session,b,n+9,err,cap);
+    int failed=io->write(io->session,b,n+9,err,cap);
+    if(failed)io->transport_failed=1;
+    return failed;
 }
 static int dh2_integer(const uint8_t *b,size_t n,size_t *p,unsigned prefix,uint32_t *out) {
     if(*p>=n)return -1;
@@ -116,7 +121,7 @@ static int dh2_query(doh_h2_io *io,uint32_t stream,const char *host,const char *
     d2k_ver_result *r,char *err,size_t cap) {
     r->level=D2K_VER_HANDSHAKE;r->body_complete=0;r->status=0;r->body_bytes=0;
     r->body_expected=0;r->body_framing_valid=0;
-    io->timed_out=io->eof=0;
+    io->timed_out=io->eof=io->transport_failed=0;
     uint8_t block[2048];size_t n=0;char encoded[400],target[1024];
     if(question) {
         doh_base64url(question,question_len,encoded);
@@ -211,7 +216,8 @@ static int dh2_query(doh_h2_io *io,uint32_t stream,const char *host,const char *
     const char *why=NULL;
     if(question&&(status!=200||doh_dns_valid(question,question_len,body,bn,&why))) {
         r->dns_reply_rejected=1;
-        snprintf(err,cap,"HTTP/2 DoH invalid response: HTTP %d %s",status,why?why:"");return -1;
+        snprintf(err,cap,"HTTP/2 DoH invalid response: HTTP %d %s",status,
+            status==200 && !bn?"пустой ответ DNS":why?why:"");return -1;
     }
     return 0;
 }
@@ -225,7 +231,11 @@ static void request_doh_h2_question(read_fn rd,write_fn wr,void *session,const c
     doh_h2_io io={0};io.read=rd;io.write=wr;io.session=session;io.wait_ms=timeout;
     static const uint8_t preface[]="PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     static const uint8_t settings[]={0,1,0,0,0,0,0,2,0,0,0,0};
-    if(wr(session,preface,sizeof preface-1,err,cap)||dh2_frame(&io,4,0,0,settings,sizeof settings,err,cap))return;
+    if(wr(session,preface,sizeof preface-1,err,cap)||dh2_frame(&io,4,0,0,settings,sizeof settings,err,cap)) {
+        r->doh_transport_failed=1;
+        snprintf(r->reason,sizeof r->reason,"DoH HTTP/2 setup write failed: %.120s",err);
+        return;
+    }
     unsigned need=budget*2;r->budget_need=need;
     /* A short burst or a packet count cannot prove that this connection stays
        usable after the first reply (field: gateway DoH RX cut). */
@@ -249,6 +259,7 @@ static void request_doh_h2_question(read_fn rd,write_fn wr,void *session,const c
         int64_t started=verify_now_ms();
         if(cap)err[0]=0;
         int query=dh2_query(&io,stream,host,path,question,question_len,r,err,cap);
+        r->doh_transport_failed=io.transport_failed;
         if(!query)r->doh_replies++;
         if(observer) {
             if(!query)r->level=D2K_VER_APPLICATION;

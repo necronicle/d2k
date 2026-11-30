@@ -410,7 +410,48 @@ static void test_endpoint_trial_cleanup(void) {
     d2k_plantab_clear_probes(t);CHECK(d2k_plantab_find_target_endpoint(t,NULL,0,ip,4,10,D2K_PLAN_SHAPE_MODERN,0,htons(443)),"promoted plan survives controller disconnect");
     d2k_plantab_free(t);
 }
+static void test_record_endpoint_stream_candidate(void) {
+    const uint8_t tlv[] = {
+        'D','2','K','P',0,1,0,22,0,0,0,3,
+        0,2,0,2,6,1, 1,0x17,0,2,0,20, 1,3,0,1,0
+    };
+    const uint8_t ip[16] = {192,0,2,1}, other[16] = {192,0,2,2};
+    const uint16_t port = htons(8443);
+    d2k_plantab *t = d2k_plantab_new(8);
+    d2k_plan *p = NULL;
+    char err[160];
+    CHECK(t && !d2k_plan_load(tlv, sizeof tlv, &p, err, sizeof err),
+          "record endpoint fixture");
+    if (p && !d2k_plantab_set_endpoint(t, ip, 4, port, 1, p, D2K_PLAN_SHAPE_MODERN)) {
+        CHECK(d2k_plantab_find_target_endpoint(t, NULL, 0, ip, 4, 2,
+              D2K_PLAN_SHAPE_MODERN, 0, port) == p, "record plan found by exact endpoint");
+        CHECK(d2k_plantab_stream_candidate_endpoint(t, NULL, 0, ip, 0, port, 4),
+              "matching TCP record endpoint is a stream candidate");
+        CHECK(!d2k_plantab_stream_candidate_endpoint(t, NULL, 0, ip, 0, htons(443), 4),
+              "different destination port is not a candidate");
+        CHECK(!d2k_plantab_stream_candidate_endpoint(t, NULL, 0, other, 0, port, 4),
+              "different destination address is not a candidate");
+        CHECK(!d2k_plantab_stream_candidate_endpoint(t, NULL, 0, ip, 0, port, 6),
+              "different destination family is not a candidate");
+        CHECK(!d2k_plantab_stream_candidate_endpoint(t, NULL, 0, ip, 0, 0, 4),
+              "zero destination port is not a wildcard");
+        CHECK(!d2k_plantab_stream_candidate_target(t, NULL, 0, ip, 0, 4),
+              "legacy prefilter does not guess an endpoint port");
+    } else {
+        CHECK(0, "install record endpoint fixture");
+    }
+    const uint8_t name[] = "record.example";
+    d2k_plan *named = NULL;
+    CHECK(!d2k_plan_load(tlv, sizeof tlv, &named, err, sizeof err) &&
+          !d2k_plantab_set_name_family(t, name, sizeof name - 1, 1, named,
+              D2K_PLAN_SHAPE_MODERN, 0, 4), "install name-bound record plan");
+    CHECK(d2k_plantab_stream_candidate_target(t, name, sizeof name - 1, ip, 0, 4),
+          "legacy prefilter still admits the name-bound record plan");
+    d2k_plantab_free(t);
+}
+
 int main(void) {
+    test_record_endpoint_stream_candidate();
     test_endpoint_trial_cleanup();
     test_endpoint_trial_verifier_port();
     test_preflight_plan_is_endpoint_bound();

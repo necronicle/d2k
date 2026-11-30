@@ -142,16 +142,23 @@ void d2k_journal_add(d2k_journal *j, uint64_t at_ns, const d2k_key *key,
     (void)add_entry(j, at_ns, key, kind, code, num, det, name, name_len, note);
 }
 
-void d2k_journal_add_applied(d2k_journal *j, uint64_t at_ns, const d2k_key *key,
-                             const uint8_t *plan_id, const uint8_t *trial_id) {
-    d2k_jrn_entry *e = add_entry(j, at_ns, key, D2K_JRN_PLAN_APPLIED, 0, 0, NULL,
-                                 NULL, 0, NULL);
+void d2k_journal_add_applied_note(d2k_journal *j, uint64_t at_ns, const d2k_key *key,
+                                  const uint8_t *plan_id, const uint8_t *trial_id,
+                                  uint16_t record_boundary, const char *note) {
+    d2k_jrn_entry *e = add_entry(j, at_ns, key, D2K_JRN_PLAN_APPLIED, 0,
+                                 record_boundary, NULL,
+                                 NULL, 0, note);
     if (e && plan_id) {
         /* Как есть, байт в байт: идентификатор двоичный, и чистка под печать,
            которой проходит имя выше, испортила бы его молча. */
         memcpy(e->plan_id, plan_id, D2K_PLAN_ID_LEN);
     }
     if (e && trial_id) { memcpy(e->trial_id, trial_id, D2K_TRIAL_ID_LEN); }
+}
+
+void d2k_journal_add_applied(d2k_journal *j, uint64_t at_ns, const d2k_key *key,
+                             const uint8_t *plan_id, const uint8_t *trial_id) {
+    d2k_journal_add_applied_note(j, at_ns, key, plan_id, trial_id, 0, NULL);
 }
 
 void d2k_journal_add_refused(d2k_journal *j, uint64_t at_ns, const d2k_key *key,

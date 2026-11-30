@@ -121,6 +121,11 @@ struct d2k_tls {
     uint8_t  fk_x_priv[32], fk_hx_priv[32], fk_p_priv[32];
     uint8_t  fk_dk[D2K_MLKEM768_DK];
 };
+struct d2k_tls_form_probe {
+    d2k_tls initial;
+    uint8_t hello[4101];
+    size_t length;
+};
 
 static void say(char *err, size_t cap, const char *fmt, ...) {
     if (!err || cap == 0) { return; }
@@ -329,15 +334,18 @@ static int traffic_keys(const d2k_tls *t, const uint8_t *secret, uint8_t *key, u
    session_id той же длины, открытые ключи key_share тех же групп и длин
    (X25519, X25519MLKEM768, P-256 — свои ключи; прочие, в том числе GREASE,
    — свои случайные байты). Порядок и состав расширений — клиента.
-   Возобновление сессии (pre_shared_key) воспроизвести нельзя: отказ. */
+   A captured PSK ticket is not ours. Replace its opaque identity with fresh
+   bytes of the same length: the server must ignore an unknown ticket and use
+   the offered full handshake. Preserve the observed extension layout. */
 static size_t form_prepare(d2k_tls *t, const uint8_t *form, size_t n,
                            uint8_t *ch, size_t cap, char *err, size_t errcap) {
-    if (!form || n < 9 || form[0] != REC_HANDSHAKE || form[5] != HS_CLIENT_HELLO) {
+    if (!form || n < 9 || form[0] != REC_HANDSHAKE || form[1] != 3 ||
+        (form[2] != 1 && form[2] != 3) || form[5] != HS_CLIENT_HELLO) {
         say(err, errcap, "форма клиента: не запись TLS с ClientHello"); return 0;
     }
     size_t rec = (size_t)form[3] << 8 | form[4];
     size_t hs = (size_t)form[6] << 16 | (size_t)form[7] << 8 | form[8];
-    if (5 + rec != n || 4 + hs != rec || rec > cap) {
+    if (5 + rec != n || 4 + hs != rec || rec < 39 || rec > cap) {
         say(err, errcap, "форма клиента: ровно одна запись с одним ClientHello не сходится по длинам");
         return 0;
     }
@@ -356,14 +364,45 @@ static size_t form_prepare(d2k_tls *t, const uint8_t *form, size_t n,
     size_t end = q + 2 + ((size_t)ch[q] << 8 | ch[q + 1]);
     q += 2;
     if (end != rec) goto bad;
+    int offers_tls13 = 0;
     while (q + 4 <= end) {
         unsigned et = (unsigned)ch[q] << 8 | ch[q + 1];
         size_t el = (size_t)ch[q + 2] << 8 | ch[q + 3];
         q += 4;
         if (q + el > end) goto bad;
+        if (et == 43) { /* ClientHello.supported_versions */
+            if (el < 3 || ch[q] != el - 1 || (ch[q] & 1)) goto bad;
+            for (size_t i = q + 1; i < q + el; i += 2)
+                if (get16(ch + i) == 0x0304) offers_tls13 = 1;
+        }
         if (et == 41) {
-            say(err, errcap, "форма клиента с возобновлением сессии (pre_shared_key) не воспроизводится");
-            return 0;
+            /* RFC 8446 §4.2.11: pre_shared_key is last. We cannot know the
+               client's ticket secret or compute its binder. A fresh unknown
+               identity makes this an ordinary full handshake with the same
+               ClientHello layout, key shares and application protocol. */
+            if (q + el != end || el < 2) goto bad;
+            size_t ids_end = q + 2 + get16(ch + q);
+            if (ids_end > q + el - 2) goto bad;
+            size_t at = q + 2, identities = 0;
+            while (at + 6 <= ids_end) {
+                size_t il = get16(ch + at);at += 2;
+                if (!il || at + il + 4 > ids_end) goto bad;
+                if (d2k_t13_random(ch + at, il)) goto rnd;
+                at += il;
+                memset(ch + at, 0, 4);at += 4;
+                identities++;
+            }
+            if (at != ids_end || !identities || ids_end + 2 + get16(ch + ids_end) != q + el)
+                goto bad;
+            at = ids_end + 2;
+            size_t binders = 0;
+            while (at < q + el) {
+                size_t bl = ch[at++];
+                if ((bl != 32 && bl != 48) || at + bl > q + el) goto bad;
+                if (d2k_t13_random(ch + at, bl)) goto rnd;
+                at += bl;binders++;
+            }
+            if (at != q + el || binders != identities) goto bad;
         }
         if (et == 0x0033) {
             if (el < 2 || ((size_t)ch[q] << 8 | ch[q + 1]) + 2 != el) goto bad;
@@ -396,7 +435,7 @@ static size_t form_prepare(d2k_tls *t, const uint8_t *form, size_t n,
         q += el;
     }
     if (q != end) goto bad;
-    if (!t->fk_x && !t->fk_mk && !t->fk_p) {
+    if (offers_tls13 && !t->fk_x && !t->fk_mk && !t->fk_p) {
         say(err, errcap, "форма клиента: в key_share нет группы, для которой у нас есть ключ");
         return 0;
     }
@@ -409,10 +448,53 @@ rnd:
     say(err, errcap, "ключ для формы клиента не посчитался");
     return 0;
 }
+d2k_tls_form_probe *d2k_tls_form_probe_new(const uint8_t *form,size_t length,
+    char *err,size_t cap) {
+    d2k_tls_form_probe *p=calloc(1,sizeof *p);
+    if(!p){say(err,cap,"нет памяти для формы TLS");return NULL;}
+    size_t n=form_prepare(&p->initial,form,length,p->hello+5,sizeof p->hello-5,err,cap);
+    if(!n){d2k_tls_form_probe_free(p);return NULL;}
+    p->length=n+5;
+    memcpy(p->hello,form,3);
+    put16(p->hello+3,(uint16_t)n);
+    return p;
+}
+const uint8_t *d2k_tls_form_probe_hello(const d2k_tls_form_probe *p,size_t *length) {
+    if(length)*length=p?p->length:0;
+    return p?p->hello:NULL;
+}
+void d2k_tls_form_probe_free(d2k_tls_form_probe *p) {
+    if(!p)return;
+    volatile uint8_t *v=(volatile uint8_t *)p;
+    for(size_t i=0;i<sizeof *p;i++)v[i]=0;
+    free(p);
+}
 
 /* Общий секрет по группе, которую выбрал сервер. 0 — посчитан. */
 static int form_shared(d2k_tls *t, const uint8_t *sh, size_t sh_len,
                        uint8_t ikm[64], size_t *ikm_len, char *err, size_t errcap) {
+    /* Our renewed opaque ticket is deliberately unknown. A server selecting
+       any PSK would require a secret we do not possess; never continue with
+       a full-handshake key schedule in that case. */
+    size_t ext = 4 + 2 + 32;
+    if (ext + 1 > sh_len) return -1;
+    ext += 1 + sh[ext];
+    if (ext + 5 > sh_len) return -1;
+    ext += 3;
+    size_t end = ext + 2 + get16(sh + ext);
+    ext += 2;
+    if (end > sh_len) return -1;
+    while (ext + 4 <= end) {
+        unsigned type = get16(sh + ext), length = get16(sh + ext + 2);
+        ext += 4;
+        if (ext + length > end) return -1;
+        if (type == 41) {
+            say(err, errcap, "сервер выбрал PSK, секрет чужого билета недоступен");
+            return -1;
+        }
+        ext += length;
+    }
+    if (ext != end) return -1;
     uint16_t g = 0;
     const uint8_t *key = NULL;
     size_t kl = 0;
@@ -451,7 +533,8 @@ static int tls_connect_internal(int fd, const char *sni, int deadline_ms,
     size_t want_wire, const d2k_ech_config *ech,
     int client_alpn, const uint8_t *alpn_list, size_t alpn_len,
     const d2k_tls_io *io,const d2k_tls_probe_seed *seed,
-    const uint8_t *form, size_t form_len, d2k_tls **out, char *err, size_t errcap) {
+    const uint8_t *form, size_t form_len,const d2k_tls_form_probe *prepared,
+    d2k_tls **out, char *err, size_t errcap) {
     if (err && errcap) { err[0] = '\0'; }
     last_read_errno = 0;
     if(out)*out=NULL;
@@ -477,6 +560,7 @@ static int tls_connect_internal(int fd, const char *sni, int deadline_ms,
     /* Транскрипт: сообщения рукопожатия подряд, без заголовков записей. */
     d2k_tls *t = calloc(1, sizeof *t);
     if (!t) { say(err, errcap, "не хватило памяти"); return -1; }
+    if(prepared)memcpy(t,&prepared->initial,sizeof *t);
     t->fd = fd;
     if(io)t->io=*io;
     t->peer_name = -1;   /* пока не смотрели — «сказать нечего», а не «нет» */
@@ -513,7 +597,11 @@ static int tls_connect_internal(int fd, const char *sni, int deadline_ms,
        отвечали тревогой 70). ECH — только 1.3 по определению. */
     cho.offer_tls12 = ech == NULL && io == NULL;
     size_t ch_len;
-    if (form) {
+    if (prepared) {
+        ch_len=prepared->length-5;
+        memcpy(ch,prepared->hello+5,ch_len);
+        memcpy(rnd,ch+6,32);
+    } else if (form) {
         ch_len = form_prepare(t, form, form_len, ch, sizeof ch, err, errcap);
         if (ch_len == 0) { free(t); return -1; }
         memcpy(rnd, ch + 6, 32);
@@ -530,7 +618,8 @@ static int tls_connect_internal(int fd, const char *sni, int deadline_ms,
 
     uint8_t rec[5 + sizeof ch];
     rec[0] = REC_HANDSHAKE;
-    put16(rec + 1, 0x0301);                        /* legacy_record_version */
+    put16(rec + 1, prepared ? ((uint16_t)prepared->hello[1]<<8 | prepared->hello[2]) :
+        form ? ((uint16_t)form[1]<<8 | form[2]) : 0x0301);
     put16(rec + 3, (uint16_t)ch_len);
     memcpy(rec + 5, ch, ch_len);
     if (transport_write(t, rec, 5 + ch_len, err, errcap) != 0) { free(t); return -1; }
@@ -782,14 +871,14 @@ static int tls_connect_internal(int fd, const char *sni, int deadline_ms,
 int d2k_tls_connect(int fd, const char *sni, int deadline_ms, size_t want_wire,
                     d2k_tls **out, char *err, size_t errcap) {
     return tls_connect_internal(fd, sni, deadline_ms, want_wire, NULL, 0, NULL, 0,
-                                NULL,NULL,NULL,0,out, err, errcap);
+                                NULL,NULL,NULL,0,NULL,out, err, errcap);
 }
 
 int d2k_tls_connect_alpn(int fd, const char *sni, int deadline_ms, size_t want_wire,
                          const uint8_t *alpn_list, size_t alpn_len,
                          d2k_tls **out, char *err, size_t errcap) {
     return tls_connect_internal(fd, sni, deadline_ms, want_wire, NULL, 1,
-                                alpn_list, alpn_len, NULL,NULL,NULL,0,out, err, errcap);
+                                alpn_list, alpn_len, NULL,NULL,NULL,0,NULL,out, err, errcap);
 }
 
 int d2k_tls_connect_io(const d2k_tls_io *io,const char *sni,int deadline_ms,size_t wire,
@@ -798,7 +887,7 @@ int d2k_tls_connect_io(const d2k_tls_io *io,const char *sni,int deadline_ms,size
         if(out)*out=NULL;
         say(err,cap,"invalid TLS measurement transport or ALPN");return -1;
     }
-    return tls_connect_internal(-1,sni,deadline_ms,wire,NULL,1,alpn,alpn_len,io,NULL,NULL,0,out,err,cap);
+    return tls_connect_internal(-1,sni,deadline_ms,wire,NULL,1,alpn,alpn_len,io,NULL,NULL,0,NULL,out,err,cap);
 }
 int d2k_tls_connect_probe(const d2k_tls_io *io,const d2k_tls_probe_seed *seed,const char *sni,
     int deadline_ms,size_t wire,const uint8_t *alpn,size_t alpn_len,d2k_tls **out,char *err,size_t cap) {
@@ -806,7 +895,7 @@ int d2k_tls_connect_probe(const d2k_tls_io *io,const d2k_tls_probe_seed *seed,co
         if(out)*out=NULL;
         say(err,cap,"invalid controlled TLS probe input");return -1;
     }
-    return tls_connect_internal(-1,sni,deadline_ms,wire,NULL,1,alpn,alpn_len,io,seed,NULL,0,out,err,cap);
+    return tls_connect_internal(-1,sni,deadline_ms,wire,NULL,1,alpn,alpn_len,io,seed,NULL,0,NULL,out,err,cap);
 }
 
 int d2k_tls_connect_ech(int fd, const char *origin, const d2k_ech_config *config,
@@ -816,7 +905,7 @@ int d2k_tls_connect_ech(int fd, const char *origin, const d2k_ech_config *config
         say(err, errcap, "ECH требует origin и конфигурацию"); return -1;
     }
     return tls_connect_internal(fd, origin, deadline_ms, want_wire, config, 0, NULL, 0,
-                                NULL,NULL,NULL,0,out, err, errcap);
+                                NULL,NULL,NULL,0,NULL,out, err, errcap);
 }
 
 int d2k_tls_connect_form(int fd, const d2k_tls_io *io, const char *sni,
@@ -827,7 +916,13 @@ int d2k_tls_connect_form(int fd, const d2k_tls_io *io, const char *sni,
         say(err, errcap, "нет формы клиента"); return -1;
     }
     return tls_connect_internal(fd, sni, deadline_ms, 0, NULL, 1, NULL, 0, io, NULL,
-                                form, form_len, out, err, errcap);
+                                form, form_len, NULL,out, err, errcap);
+}
+int d2k_tls_connect_form_probe(const d2k_tls_io *io,const d2k_tls_form_probe *probe,
+    const char *sni,int deadline_ms,d2k_tls **out,char *err,size_t cap) {
+    if(!io || !probe){if(out)*out=NULL;say(err,cap,"нет подготовленной формы TLS");return -1;}
+    return tls_connect_internal(-1,sni,deadline_ms,0,NULL,1,NULL,0,io,NULL,
+        NULL,0,probe,out,err,cap);
 }
 
 int d2k_tls_group(const d2k_tls *t) { return t ? t->group : 0; }

@@ -287,6 +287,19 @@ int d2k_nfq_verdict_payload(d2k_nfq *q, uint32_t pkt_id, uint32_t verdict,
     return 0;
 }
 
+int d2k_nfq_verdict_payload_mark(d2k_nfq *q,uint32_t id,
+    const uint8_t *payload,size_t len,uint32_t mark,char *err,size_t cap) {
+    if(!q)return -1;
+    uint8_t msg[64+2048];
+    size_t n=d2k_nl_verdict_payload_mark(msg,sizeof msg,q->queue,q->seq++,id,
+        payload,len,mark);
+    if(!n || nl_write(q->fd,msg,n)!=0) {
+        say(err,cap,"marked replacement verdict: %s",n?strerror(errno):"packet too large");
+        return -1;
+    }
+    return 0;
+}
+
 uint64_t d2k_nfq_lost(const d2k_nfq *q) {
     return q ? q->lost : 0;
 }

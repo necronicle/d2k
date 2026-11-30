@@ -53,6 +53,8 @@ int d2k_nfq_verdict(d2k_nfq *q, uint32_t pkt_id, uint32_t verdict,
 /* Вердикт, выпускающий вместо пакета payload (до 2048 байт). */
 int d2k_nfq_verdict_payload(d2k_nfq *q, uint32_t pkt_id, uint32_t verdict,
                             const uint8_t *payload, size_t len, char *err, size_t errcap);
+int d2k_nfq_verdict_payload_mark(d2k_nfq *q,uint32_t pkt_id,
+    const uint8_t *payload,size_t len,uint32_t mark,char *err,size_t errcap);
 
 /* Сколько раз ядро сообщало о потерянных сообщениях. */
 uint64_t d2k_nfq_lost(const d2k_nfq *q);

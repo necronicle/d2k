@@ -34,6 +34,7 @@
 #include "d2k_hello.h"
 
 static int fails;
+static int require_h2;
 #define CHECK(c, m) do { if (!(c)) { printf("ПРОВАЛ: %s\n", (m)); fails++; } } while (0)
 
 static const char *openssl_bin(void) {
@@ -179,6 +180,94 @@ static void form_exchange(uint16_t port) {
     }
     d2k_tls_free(t);CHECK(fcntl(fd,F_GETFD)>=0,"form borrows socket");close(fd);
 }
+static void form_full_get(uint16_t port,uint16_t expected_version,d2k_shape shape) {
+    uint8_t form[4096];size_t length=0;
+    CHECK(!d2k_hello_from_profile(shape,"localhost",form,sizeof form,&length),
+          "форма ClientHello для полного GET");
+    d2k_ver_result r=d2k_verify_probe_form_on(-1,"127.0.0.1",port,"localhost",
+        5000,form,length,"/");
+    CHECK(r.level==D2K_VER_APPLICATION && r.status==200 && r.body_complete &&
+          r.body_bytes>0 && r.name_ok==1 && r.negotiated_tls==expected_version,r.reason);
+    d2k_verify_close(&r);
+}
+static void resumed_shape_prepare(void) {
+    uint8_t form[4096];size_t n=0;
+    CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,"localhost",form,sizeof form,&n),
+          "TLS1.3 form for PSK renewal");
+    if (!n) return;
+    size_t q=5+4+2+32;
+    q+=1+form[q];
+    q+=2+((size_t)form[q]<<8|form[q+1]);
+    q+=1+form[q];
+    size_t ext_at=q;unsigned ext=(unsigned)form[q]<<8|form[q+1];
+    CHECK(q+2+ext==n && n+85<sizeof form,"PSK fixture envelope");
+    if(q+2+ext!=n || n+85>=sizeof form)return;
+    q=n;
+    /* A well-formed observed ticket with a binder; the own probe must
+       replace the foreign identity and negotiate a fresh full handshake. */
+    const uint8_t mode[]={0,45,0,2,1,1};memcpy(form+q,mode,sizeof mode);q+=sizeof mode;
+    form[q++]=0;form[q++]=41;form[q++]=0;form[q++]=75;
+    form[q++]=0;form[q++]=38;
+    form[q++]=0;form[q++]=32;memset(form+q,0x5a,32);q+=32;
+    memset(form+q,0,4);q+=4;
+    form[q++]=0;form[q++]=33;form[q++]=32;memset(form+q,0xa5,32);q+=32;
+    unsigned total_ext=ext+(unsigned)(q-n);form[ext_at]=total_ext>>8;form[ext_at+1]=total_ext;
+    unsigned rec=(unsigned)(q-5),hs=(unsigned)(q-9);
+    form[3]=rec>>8;form[4]=rec;form[6]=hs>>16;form[7]=hs>>8;form[8]=hs;
+    char err[160]={0};d2k_tls_form_probe *prepared=d2k_tls_form_probe_new(form,q,err,sizeof err);
+    CHECK(prepared!=NULL,err);
+    if(prepared) {
+        size_t fresh_len=0;const uint8_t *fresh=d2k_tls_form_probe_hello(prepared,&fresh_len);
+        CHECK(fresh_len==q && memcmp(fresh,form,q)!=0,
+              "foreign PSK ticket replaced in new probe form");
+    }
+    d2k_tls_form_probe_free(prepared);
+}
+typedef struct {unsigned phases;int h2_request;} prepared_observer;
+static int observe_prepared(void *ctx,const d2k_https_observation *event) {
+    prepared_observer *o=ctx;
+    o->phases|=1u<<event->phase;
+    if(event->phase==D2K_HTTPS_REQUEST_BEGIN && event->request_length>=9 &&
+       event->request[3]==1)o->h2_request=1;
+    return 0;
+}
+static void prepared_form_exchange(uint16_t port,uint16_t expected_version,int with_observer,
+    d2k_shape shape) {
+    uint8_t observed[4096];size_t observed_len=0;
+    CHECK(!d2k_hello_from_profile(shape,"localhost",observed,
+        sizeof observed,&observed_len),"prepared form source");
+    char err[256]={0};
+    d2k_tls_form_probe *form=d2k_tls_form_probe_new(observed,observed_len,err,sizeof err);
+    CHECK(form!=NULL,err);
+    if(!form)return;
+    size_t prepared_len=0;
+    const uint8_t *prepared=d2k_tls_form_probe_hello(form,&prepared_len);
+    CHECK(prepared && prepared_len==observed_len &&
+        memcmp(prepared,observed,observed_len),"prepared form has fresh fields and same length");
+    measured_io m={.fd=socket(AF_INET,SOCK_STREAM,0)};
+    struct sockaddr_in a={0};a.sin_family=AF_INET;a.sin_port=htons(port);
+    a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    if(m.fd<0 || connect(m.fd,(struct sockaddr *)&a,sizeof a)) {
+        CHECK(0,"prepared form transport connect");if(m.fd>=0)close(m.fd);
+        d2k_tls_form_probe_free(form);return;
+    }
+    d2k_tls_io io={&m,measured_read,measured_write};
+    prepared_observer observation={0};
+    d2k_ver_result r=d2k_verify_https_observe_form_probe_io(&io,form,"localhost","/",
+        5000,0,with_observer?observe_prepared:NULL,with_observer?&observation:NULL);
+    CHECK(r.level==D2K_VER_APPLICATION && r.status==200 && r.body_complete &&
+        r.negotiated_tls==expected_version && !r.local_refusal,r.reason);
+    CHECK(m.first_length==prepared_len && !memcmp(m.first,prepared,prepared_len),
+        "TLS continuation wrote the exact prepared ClientHello");
+    if(with_observer)CHECK(observation.phases==((1u<<D2K_HTTPS_REQUEST_BEGIN)|
+        (1u<<D2K_HTTPS_REQUEST_SENT)|(1u<<D2K_HTTPS_EXCHANGE_END)),
+        "prepared form records HTTP request and final response");
+    if(require_h2)CHECK(r.http_version==2,"prepared form negotiated HTTP/2");
+    if(require_h2)CHECK(r.body_bytes==65536,"prepared form received the complete 64 KiB HTTP/2 body");
+    if(r.http_version==2 && with_observer)
+        CHECK(observation.h2_request,"HTTP/2 request HEADERS recorded");
+    close(m.fd);d2k_tls_form_probe_free(form);
+}
 static int server_case(const char *bin, const char *cert, const char *key, const char *dir,
                        const char *mode, const char *cipher, const char *group, const char *what, int want_ok) {
     uint16_t port = free_port(); if (!port) { CHECK(0, "нет свободного порта"); return -1; }
@@ -207,8 +296,10 @@ static int server_case(const char *bin, const char *cert, const char *key, const
         CHECK(strstr(r.reason, "нет TLS 1.2") != NULL, msg);
     }
     printf("%s: level=%d proof=%d reason=%s\n", what, (int)r.level, r.handshake_proof, r.reason);
-    if(want_ok){measured_legacy_exchange(port,1);measured_legacy_exchange(port,2);form_exchange(port);}
+    if(want_ok){measured_legacy_exchange(port,1);measured_legacy_exchange(port,2);form_exchange(port);form_full_get(port,0x0303,D2K_SHAPE_MODERN);form_full_get(port,0x0303,D2K_SHAPE_LEGACY);prepared_form_exchange(port,0x0303,1,D2K_SHAPE_MODERN);prepared_form_exchange(port,0x0303,0,D2K_SHAPE_MODERN);prepared_form_exchange(port,0x0303,1,D2K_SHAPE_LEGACY);}
     if(!strcmp(mode,"-tls1_3")) {
+        form_full_get(port,0x0304,D2K_SHAPE_MODERN);
+        prepared_form_exchange(port,0x0304,1,D2K_SHAPE_MODERN);
         measured_exchange(port,NULL);
         d2k_tls_probe_seed *seed=d2k_tls_probe_seed_new();CHECK(seed!=NULL,"controlled TLS seed");
         if(seed){measured_exchange(port,seed);measured_exchange(port,seed);}
@@ -218,8 +309,17 @@ static int server_case(const char *bin, const char *cert, const char *key, const
     return 0;
 }
 
-int main(void) {
+int main(int argc,char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    resumed_shape_prepare();
+    if(argc==3 && !strcmp(argv[1],"--h2-port")) {
+        require_h2=1;
+        unsigned port=0;
+        if(sscanf(argv[2],"%u",&port)!=1 || !port || port>65535)return 2;
+        prepared_form_exchange((uint16_t)port,0x0304,1,D2K_SHAPE_MODERN);
+        prepared_form_exchange((uint16_t)port,0x0304,0,D2K_SHAPE_MODERN);
+        return fails?1:0;
+    }
     const char *bin = openssl_bin();
     if (!bin) { printf("ОШИБКА СРЕДЫ: openssl не найден (D2K_OPENSSL) — живое рукопожатие TLS 1.2 не проверено\n"); return 3; }
     if (!free_port()) {

@@ -24,7 +24,7 @@ MIPS_BE_ZIG ?= -target mips-linux-musleabi -mcpu=mips32+soft_float
 
 .DEFAULT_GOAL := all
 
-SHARED_SRC = ../core/measured.c ../core/hello.c ../core/plantlv.c ../core/quic.c ../core/quicwire.c ../core/crypto.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c
+SHARED_SRC = ../core/measured.c ../core/hello.c ../core/plantlv.c ../core/quic.c ../core/quicwire.c ../core/crypto.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/tls_record_boundary.c ../datapath/wire.c
 SHARED_OBJ = $(SHARED_SRC:.c=.o)
 $(filter-out ../core/hello.o,$(SHARED_OBJ)): FORCE
 	$(MAKE) -C $(dir $@) $(notdir $@)
@@ -37,6 +37,7 @@ OBJ = $(SRC:.c=.o)
 HDR = include/d2k_preflight_probe.h ../synthesis/verification_status.h include/d2k_detect.h ../core/include/d2k_hello.h ../core/include/d2k_arm.h
 
 HDR += ../core/include/d2k_boxprops.h
+raw.o: ../datapath/include/d2k_tls_record_boundary.h ../datapath/include/d2k_capture.h ../synthesis/raw_tls.h
 
 .PHONY: all check cross clean FORCE
 
@@ -83,7 +84,9 @@ test_raw: ../synthesis/tls_observe.c ../synthesis/tls_observe.h ../synthesis/tls
 test_raw: ../synthesis/raw_tls.c ../synthesis/raw_tls.h
 test_raw: ../synthesis/raw_tape.c ../synthesis/raw_tape.h
 test_raw: ../synthesis/token_content.c ../synthesis/token_content.h
-RAW_TEST_LIB_SRC += ../synthesis/token_content.c
+test_raw: tests/record_hello.h
+test_raw san-raw: CFLAGS += -I../model/include
+RAW_TEST_LIB_SRC += ../model/check.c ../synthesis/token_content.c
 test_raw: ../synthesis/application_owner.c ../synthesis/verification.c
 test_raw: ../synthesis/evidence.c ../synthesis/evidence.h ../synthesis/distinguish.c ../synthesis/distinguish.h
 test_raw: ../synthesis/learner.c ../synthesis/learner.h

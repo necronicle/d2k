@@ -81,22 +81,35 @@ static int parse_address(const char *text, uint8_t family, uint8_t out[16]) {
     return 0;
 }
 
-int d2k_nat_outside_family(const char *path, uint8_t proto,
-    const uint8_t *src_ip, uint16_t src_port, const uint8_t *dst_ip, uint16_t dst_port,
-    uint8_t family, uint8_t *out_src, uint16_t *out_sport) {
-    if (!path || !src_ip || !dst_ip || !out_src || !out_sport ||
-        (family != 4 && family != 6)) { return -1; }
-    size_t alen = family == 6 ? 16 : 4;
-    FILE *f = fopen(path, "r");
-    if (!f) {
-        /* Таблицы соединений в системе НЕТ — значит нет и conntrack, а без
-           него не бывает и NAT: переписывать адрес некому. Это не то же
-           самое, что «таблица есть, а записи нет» (ниже -1): там поток
-           ведётся мимо conntrack ускорителем, и трансляция существует, просто
-           она нам не видна. Разные факты — разные ответы. */
-        return 1;
+static int parse_port(const char *s, uint8_t bytes[2]) {
+    unsigned port = 0;
+    if (!s || !*s) return 0;
+    for (; *s; ++s) {
+        if (*s < '0' || *s > '9') return 0;
+        port = port * 10 + (unsigned)(*s - '0');
+        if (port > 65535) return 0;
     }
+    bytes[0] = (uint8_t)(port >> 8);
+    bytes[1] = (uint8_t)port;
+    return 1;
+}
 
+static int take_tuple(char **cursor, d2k_ct_tuple *tuple) {
+    char *src = field_after(*cursor, "src", cursor);
+    if (!src || parse_address(src,tuple->family,tuple->src)) return 0;
+    char *dst = field_after(*cursor, "dst", cursor);
+    if (!dst || parse_address(dst,tuple->family,tuple->dst)) return 0;
+    char *sport = field_after(*cursor, "sport", cursor);
+    if (!parse_port(sport,tuple->sport_be)) return 0;
+    char *dport = field_after(*cursor, "dport", cursor);
+    return parse_port(dport,tuple->dport_be);
+}
+
+static int scan_nat(const char *path, const d2k_ct_tuple *client, d2k_ct_tuple *reply,
+                    int require_established) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 1;
+    d2k_ct_tuple best = {0};
     /* Строка conntrack с расширениями на Keenetic доходит до ~400 байт;
        берём с запасом и ДЛИННЫЕ строки пропускаем целиком, а не режем:
        обрезок разобрался бы как другой поток. */
@@ -110,7 +123,7 @@ int d2k_nat_outside_family(const char *path, uint8_t proto,
        Выбираем запись с наибольшим ОСТАТКОМ ЖИЗНИ: у живого соединения он
        близок к полному, у закрывающегося — секунды. */
     long best_ttl = -1;
-    const char *pname = (proto == 6) ? "tcp" : (proto == 17) ? "udp" : NULL;
+    const char *pname = client->proto == 6 ? "tcp" : client->proto == 17 ? "udp" : NULL;
     if (!pname) { fclose(f); return -1; }
 
     while (fgets(line, sizeof line, f)) {
@@ -122,49 +135,40 @@ int d2k_nat_outside_family(const char *path, uint8_t proto,
         }
         if (!strstr(line, pname)) { continue; }
 
-        char *next = NULL;
         char work[1024];
         memcpy(work, line, len + 1);
 
-        /* Прямой кортеж — первые вхождения имён. */
-        char *v_src = field_after(work, "src", &next);
-        if (!v_src) { continue; }
-        char *after_src = next;
-        char *v_dst = field_after(after_src, "dst", &next);
-        if (!v_dst) { continue; }
-        char *after_dst = next;
-        char *v_sport = field_after(after_dst, "sport", &next);
-        if (!v_sport) { continue; }
-        char *after_sport = next;
-        char *v_dport = field_after(after_sport, "dport", &next);
-        if (!v_dport) { continue; }
-        char *after_dport = next;
-
-        uint8_t o_src[16], o_dst[16];
-        if (parse_address(v_src, family, o_src) != 0 ||
-            parse_address(v_dst, family, o_dst) != 0) { continue; }
-        uint16_t o_sport = (uint16_t)atoi(v_sport);
-        uint16_t o_dport = (uint16_t)atoi(v_dport);
-        uint16_t n_sport = htons(o_sport);
-        uint16_t n_dport = htons(o_dport);
-
-        if (memcmp(o_src, src_ip, alen) || memcmp(o_dst, dst_ip, alen) ||
-            n_sport != src_port || n_dport != dst_port) {
+        char *next = work;
+        d2k_ct_tuple orig = {.family=client->family, .proto=client->proto};
+        d2k_ct_tuple reverse = orig;
+        size_t n = client->family == 4 ? 4 : 16;
+        if (!take_tuple(&next, &orig) || memcmp(orig.src,client->src,n) ||
+            memcmp(orig.dst,client->dst,n) || memcmp(orig.sport_be,client->sport_be,2) ||
+            memcmp(orig.dport_be,client->dport_be,2)) continue;
+        if (require_established) {
+            unsigned af, proto, ttl;
+            char net[8], transport[8], state[16];
+            if (sscanf(line,"%7s %u %7s %u %u %15s",net,&af,transport,&proto,&ttl,state)!=6 ||
+                strcmp(net,client->family == 4 ? "ipv4" : "ipv6") ||
+                af != (client->family == 4 ? 2u : 10u) ||
+                strcmp(transport,"tcp") || proto != 6 || strcmp(state,"ESTABLISHED")) continue;
+        }
+        if (!take_tuple(&next, &reverse)) { found = -1; break; }
+        if (require_established) {
+            /* A raw reply arrives before zone selection. A second live
+             * match or a nondefault zone cannot identify a unique socket. */
+            char *zone = strstr(line," zone=");
+            if (found == 0 || (zone && strcspn(zone+6," \n") != 1) ||
+                (zone && zone[6] != '0') ||
+                memcmp(reverse.src,client->dst,n) ||
+                memcmp(reverse.sport_be,client->dport_be,2)) {
+                found = -1;
+                break;
+            }
+            best = reverse;
+            found = 0;
             continue;
         }
-
-        /* Обратный кортеж — следующие вхождения тех же имён. Нас интересуют
-           его dst и dport: это и есть «каким нас видит сервер». */
-        char *r_dst = field_after(after_dport, "dst", &next);
-        if (!r_dst) { break; }
-        char *after_rdst = next;
-        char *r_dport = field_after(after_rdst, "dport", &next);
-        if (!r_dport) { break; }
-
-        uint8_t ext[16];
-        if (parse_address(r_dst, family, ext) != 0) { continue; }
-        uint16_t ext_port = (uint16_t)atoi(r_dport);
-
         /* Остаток жизни — третье число строки: «ipv4 2 tcp 6 1194 ...».
            Разбираем по позиции ЧИСЕЛ, а не по имени: имени у этого поля в
            строке нет вовсе. */
@@ -185,10 +189,35 @@ int d2k_nat_outside_family(const char *path, uint8_t proto,
         }
         if (ttl <= best_ttl && found == 0) { continue; }
         best_ttl = ttl;
-        memcpy(out_src, ext, alen);
-        *out_sport = htons(ext_port);
+        best = reverse;
         found = 0;
     }
+    if (ferror(f)) found = -1;
     fclose(f);
+    if (!found) *reply = best;
     return found;
+}
+
+int d2k_nat_tcp_reply(const char *path, const d2k_ct_tuple *client, d2k_ct_tuple *reply) {
+    if (!path || !client || !reply || client->proto != 6 ||
+        (client->family != 4 && client->family != 6)) return -1;
+    return scan_nat(path, client, reply, 1);
+}
+d2k_nat_reply_fn d2k_nat_reply_hook = d2k_nat_tcp_reply;
+
+int d2k_nat_outside_family(const char *path, uint8_t proto,
+    const uint8_t *src_ip, uint16_t src_port, const uint8_t *dst_ip, uint16_t dst_port,
+    uint8_t family, uint8_t *out_src, uint16_t *out_sport) {
+    if (!path || !src_ip || !dst_ip || !out_src || !out_sport ||
+        (family != 4 && family != 6)) return -1;
+    size_t n = family == 4 ? 4 : 16;
+    d2k_ct_tuple client = {.family=family, .proto=proto}, reply;
+    memcpy(client.src,src_ip,n); memcpy(client.dst,dst_ip,n);
+    memcpy(client.sport_be,&src_port,2); memcpy(client.dport_be,&dst_port,2);
+    int status = scan_nat(path,&client,&reply,0);
+    if (!status) {
+        memcpy(out_src,reply.dst,n);
+        memcpy(out_sport,reply.dport_be,2);
+    }
+    return status;
 }

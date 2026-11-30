@@ -59,7 +59,11 @@ struct d2k_tls_path_session {
     d2k_input_domain domain;
     size_t *chunks,whole,seen,input_chunks;
     size_t token_cut,token_witness;
-    int token_pending;
+    int token_cut_uses_sni;
+    int token_pending,token_kind;
+    int record_ready,record_attempted,record_observing;
+    size_t record_failed[8],record_failed_count;
+    size_t record_pending;
     size_t *order_word,order_length,order_witness;
     int order_attempted,order_pending,try_mixed_order,mixed_order_attempted;
     int overlap_attempted,overlap_pending;
@@ -359,7 +363,7 @@ d2k_tls_path_session *d2k_tls_path_session_new_response(const d2k_tls_stream *st
     if(!stream || !stream->trigger || !base)return NULL;
     d2k_experiment owned=*base;
     owned.tls_input=stream->trigger->payload;owned.tls_input_length=stream->trigger->len;
-    d2k_tls_application response={NULL,response_prepare,response_run,response_finish,path_hello,response_question,0};
+    d2k_tls_application response={NULL,response_prepare,response_run,response_finish,path_hello,response_question,0,0,0};
     d2k_tls_path_session *w=d2k_tls_path_session_new_application(stream,&owned,generation,&response);
     if(w){w->response_only=1;w->application.context=w;}
     return w;
@@ -483,7 +487,63 @@ static int refine_packet_token(d2k_tls_path_session *w)
        Without a parsed token, ask the neutral balanced-partition question.
        Neither choice asserts a cause or a successful transformation. */
     int rc=d2k_tls_path_session_add_chunk(w,cut);
-    if(rc==1){w->token_cut=cut;w->token_witness=witness;w->token_pending=1;}
+    if(rc==1){w->token_cut_uses_sni=token_valid;w->token_cut=cut;w->token_witness=witness;w->token_pending=1;w->token_kind=question;}
+    return rc;
+}
+/* Report the source of the tested position separately from its outcome.
+   The offset includes the initial five-byte TLS record header. */
+static void record_observation(const d2k_tls_path_session *w, char *dst, size_t capacity,
+                               const char *outcome)
+{
+    const char *source = w->token_cut_uses_sni ? "hello/sni" : "hello";
+    snprintf(dst, capacity, "%s [offset=%zu source=%s]", outcome, w->token_cut, source);
+}
+
+/* A failed boundary excludes only hypotheses whose contiguous SNI token
+   straddles that boundary. No direction or hidden token is inferred. Each
+   remaining boundary is scored by the hypotheses it can distinguish. */
+static size_t next_record_boundary(const d2k_tls_path_session *w)
+{
+    if(!w->token_cut_uses_sni || w->record_failed_count>=8)return 0;
+    size_t begin=(size_t)w->trigger.sni_off;
+    size_t end=begin+(size_t)w->trigger.sni_len;
+    size_t best=0,best_score=0;
+    for(size_t cut=begin+1;cut<end;cut++) {
+        int asked=0;
+        for(size_t i=0;i<w->record_failed_count;i++)
+            asked|=w->record_failed[i]==cut;
+        if(asked)continue;
+        size_t score=0;
+        for(size_t start=begin;start+1<end;start++)
+            for(size_t stop=start+2;stop<=end;stop++) {
+                if(!(start<cut && cut<stop))continue;
+                int excluded=0;
+                for(size_t i=0;i<w->record_failed_count;i++)
+                    excluded|=start<w->record_failed[i] && w->record_failed[i]<stop;
+                score+=!excluded;
+            }
+        if(score>best_score){best=cut;best_score=score;}
+    }
+    return best;
+}
+
+static int refine_record_boundary(d2k_tls_path_session *w)
+{
+    if(!w->record_ready || !w->application.allow_record_boundary ||
+       d2k_detect_stopped(w->experiment.cancel))return 0;
+    if(w->record_attempted) {
+        size_t next=next_record_boundary(w);
+        if(!next)return 0;
+        w->token_cut=next;
+    }
+    w->record_ready=0;w->record_attempted++;
+    /* The first question changes only TLS framing at the measured TCP cut.
+       Later questions use SNI positions retained by the observed failures. */
+    d2k_stream_program *program=d2k_stream_record_boundary_new(&w->trigger,w->token_cut);
+    if(!program)return 0;
+    int rc=append_action(w,w->trigger.len,0,program);
+    if(rc!=1)d2k_stream_program_free(program);
+    else w->record_pending=w->stream.chunks;
     return rc;
 }
 static int refine_packet_order(d2k_tls_path_session *w)
@@ -770,6 +830,13 @@ static d2k_syn_status application_next(d2k_tls_path_session *w,d2k_vres *out)
         if(application_follow(w) || rc!=1)goto done;
         w->prefix_pending=0;w->prefix_observing=1;
     }
+    if(w->record_pending) {
+        int rc=d2k_path_run_step(w->path,w->stream.chunks+1,err,sizeof err);
+        if(application_follow(w) || rc!=1)goto done;
+        rc=d2k_path_run_step(w->path,w->record_pending,err,sizeof err);
+        if(application_follow(w) || rc!=1)goto done;
+        w->record_pending=0;w->record_observing=1;
+    }
     for(;;) {
         if(d2k_detect_stopped(w->experiment.cancel))goto done;
         if(w->domain.initial==w->trigger.len || w->domain.initial==2*w->trigger.len+1) {
@@ -785,7 +852,9 @@ static d2k_syn_status application_next(d2k_tls_path_session *w,d2k_vres *out)
             if(accepted) {
                 int mixed=w->order_pending && w->mixed_order_attempted;
                 int overlap=w->overlap_pending;
+                int record=w->record_observing;
                 w->prefix_observing=0;
+                w->record_observing=0;
                 w->token_pending=0;w->order_pending=0;w->overlap_pending=0;
                 *out=*w->application_program;
                 result=w->probes==1 && !w->initial_prefix?D2K_SYN_DIRECT_RESPONSE:D2K_SYN_CANDIDATE;
@@ -793,6 +862,13 @@ static d2k_syn_status application_next(d2k_tls_path_session *w,d2k_vres *out)
                     out->program_len=0;out->program[0]=0;out->synthesis_generation=0;out->protocol_response=1;
                 } else {
                     snprintf(out->arm_path,sizeof out->arm_path,"%s",overlap?"fallback":"composition");
+                }
+                if (record && !w->response_only) {
+                    if(w->record_attempted>1)
+                        snprintf(out->arm_path,sizeof out->arm_path,"fallback");
+                    record_observation(w, out->reason, sizeof out->reason,
+                        "граница TLS-записи подтверждена полным ответом приложения в измерительном потоке");
+                    goto done;
                 }
                 snprintf(out->reason,sizeof out->reason,"%s",w->response_only?
                     "наблюдён ServerHello; требуется отдельная проверка приложения":
@@ -826,6 +902,17 @@ static d2k_syn_status application_next(d2k_tls_path_session *w,d2k_vres *out)
                     "обратный порядок измеренных частей не дал успеха приложения");
                 goto done;
             }
+            if(w->record_observing) {
+                w->record_observing=0;result=D2K_SYN_CLOSED;
+                int eligible=w->application.token_question &&
+                    w->application.token_question(w->application.context,symbol)>0;
+                if(eligible && w->record_failed_count<8) {
+                    w->record_failed[w->record_failed_count++]=w->token_cut;
+                    w->record_ready=w->application.record_only;
+                }
+                record_observation(w, err, sizeof err, "граница TLS-записи не дала успеха приложения");
+                goto done;
+            }
             if(w->token_pending && count-1>w->token_witness) {
                 for(size_t i=count-1;i>0;) {
                     const d2k_path_event *event=&events[--i];
@@ -834,6 +921,7 @@ static d2k_syn_status application_next(d2k_tls_path_session *w,d2k_vres *out)
                        event->operation.next_offset==w->token_cut) {
                         result=D2K_SYN_CLOSED;
                         w->token_pending=0;
+                        w->record_ready=w->token_kind==1 || w->token_kind==2;
                         snprintf(err,sizeof err,"опыт с новой границей пакетов не дал успеха приложения");
                         goto done;
                     }
@@ -899,7 +987,14 @@ d2k_syn_status d2k_tls_path_session_next(d2k_tls_path_session *w,d2k_vres *out)
         for(;;) {
             d2k_syn_status result=application_next(w,out);
             if(result!=D2K_SYN_CLOSED)return result;
-            int refined=refine_mixed_order(w);
+            int refined=refine_record_boundary(w);
+            if(w->application.record_only) {
+                if(!refined && !w->record_attempted)refined=refine_packet_token(w);
+                if(refined<=0)return result;
+                if(w->ready)return session_result(w,out);
+                continue;
+            }
+            if(!refined)refined=refine_mixed_order(w);
             if(!refined)refined=refine_overlap_partition(w);
             if(!refined)refined=refine_prefix_partition(w);
             if(!refined)refined=refine_packet_token(w);
@@ -911,6 +1006,7 @@ d2k_syn_status d2k_tls_path_session_next(d2k_tls_path_session *w,d2k_vres *out)
                 snprintf(w->reason,sizeof w->reason,"не удалось расширить модель для различающего опыта");
                 return session_result(w,out);
             }
+            if(w->ready)return session_result(w,out);
         }
     }
     d2k_syn_status result=D2K_SYN_ERROR;

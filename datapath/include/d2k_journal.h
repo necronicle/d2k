@@ -234,8 +234,9 @@ typedef struct {
      * различает вид записи, и без вида ни один из них не читается вовсе. */
     uint8_t  code;
     uint8_t  name_len;
-    /* Число при записи: байты обмена для D2K_JRN_EXCHANGE, K для PREFLIGHT_*. Ноль для
-     * остального. */
+    /* Число при записи: байты обмена для D2K_JRN_EXCHANGE, K для PREFLIGHT_*,
+     * позиция разреза TLS для D2K_JRN_PLAN_APPLIED с record-boundary.
+     * Ноль для остальных применений. */
     uint32_t num;
     uint64_t preflight_elapsed_ns; /* preflight: time since client SYN */
 
@@ -329,6 +330,9 @@ void d2k_journal_add_preflight(d2k_journal *j, uint64_t at_ns, const d2k_key *ke
  * писать нулём в двух десятках вызовов, где он ничего не значит. */
 void d2k_journal_add_applied(d2k_journal *j, uint64_t at_ns, const d2k_key *key,
                              const uint8_t *plan_id, const uint8_t *trial_id);
+void d2k_journal_add_applied_note(d2k_journal *j, uint64_t at_ns, const d2k_key *key,
+                                  const uint8_t *plan_id, const uint8_t *trial_id,
+                                  uint16_t record_boundary, const char *note);
 
 /* Запись D2K_JRN_PLAN_REFUSED с КОДОМ причины и идентификаторами попытки.
  *

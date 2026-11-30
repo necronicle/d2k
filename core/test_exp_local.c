@@ -189,7 +189,8 @@ int main(void) {
     net=d2k_netarm_net(&arm);
     CHECK(!net.run(net.ctx,&spec,&obs,&res));
     CHECK(res.kind==D2KM_R_LOCAL_FAIL && obs.local_error);
-    CHECK(strstr(arm.last_reason,"pre_shared_key") && strstr(arm.last_reason,"sent=0"));
+    CHECK(strstr(arm.last_reason,"форма клиента нарушает грамматику ClientHello") &&
+          strstr(arm.last_reason,"sent=0"));
 
     /* Experimental plans must use the datapath's separate ECH shape. */
     uint8_t versions[]={2,3,4},ech[]={0,0,1,0,1,7,0,0,0,1,42};

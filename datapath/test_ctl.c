@@ -24,6 +24,7 @@
 #include <sys/un.h>
 
 #include "d2k_ctl.h"
+#include "ctl_internal.h"
 #include "d2k_crypto.h"
 #include "../runtime/d2k_runtime.h"
 #include "d2k_ctlsrv.h"
@@ -738,6 +739,252 @@ static size_t build_rev(uint8_t *o, uint16_t cport, uint8_t flags, uint32_t seq,
     o[33] = flags;
     return total;
 }
+
+/* Session boundary regression: only record lengths establish the next header.
+ * These synthetic bodies are opaque; no encrypted contents are interpreted. */
+static void test_tls_reply_boundaries(void) {
+    static const struct {
+        const char *name;
+        uint8_t payload[48];
+        size_t len;
+        int app;
+    } cases[] = {
+        {"20,22,23,23", {20,3,3,0,1,1, 22,3,3,0,2,0xaa,0xbb,
+                         23,3,3,0,1,0xcc, 23,3,3,0,1,0xdd}, 25, 1},
+        {"coalesced partial app body", {20,3,3,0,1,1, 22,3,3,0,1,0xaa,
+                                       23,3,3,0,9,0xbb}, 18, 1},
+        {"coalesced app header only", {22,3,3,0,1,0xaa, 23,3,3,0,9}, 11, 1},
+        {"leading partial app body", {23,3,3,0,9,0xbb}, 6, 1},
+        {"leading app header only", {23,3,3,0,9}, 5, 1},
+        {"leading empty app header", {23,3,3,0,0}, 5, 1},
+        {"leading app length semantics", {23,3,3,0xff,0xff}, 5, 1},
+        {"coalesced app length semantics", {22,3,3,0,1,0xaa, 23,3,3,0xff,0xff}, 11, 1},
+        {"empty app header semantics", {22,3,3,0,1,0xaa, 23,3,3,0,0}, 11, 1},
+        {"20 body contains fake 23", {20,3,3,0,6,23,3,3,0,1,0xaa}, 11, 0},
+        {"22 body contains fake 23", {22,3,3,0,6,23,3,3,0,1,0xaa}, 11, 0},
+        {"truncated preceding body", {22,3,3,0,20,23,3,3,0,1,0xaa}, 11, 0},
+        {"truncated intervening body", {20,3,3,0,1,1, 22,3,3,0,20,
+                                       23,3,3,0,1,0xaa}, 17, 0},
+        {"invalid intervening type", {20,3,3,0,1,1, 19,3,3,0,1,0xaa,
+                                     23,3,3,0,1,0xbb}, 18, 0},
+        {"invalid intervening major", {20,3,3,0,1,1, 22,2,3,0,1,0xaa,
+                                      23,3,3,0,1,0xbb}, 18, 0},
+        {"invalid intervening minor", {20,3,3,0,1,1, 22,3,4,0,1,0xaa,
+                                      23,3,3,0,1,0xbb}, 18, 0},
+        {"empty intervening handshake", {20,3,3,0,1,1, 22,3,3,0,0,
+                                        23,3,3,0,1,0xbb}, 17, 0},
+        {"truncated app header", {22,3,3,0,1,0xaa, 23,3,3,0}, 10, 0},
+        {"invalid app version", {22,3,3,0,1,0xaa, 23,3,4,0,1,0xbb}, 12, 0},
+        {"no resync after short header", {22,3,3,0,1,0xaa, 22,3,23,3,3,0,1,0xbb}, 14, 0},
+        {"alert boundary", {21,3,3,0,2,1,0, 23,3,3,0,1,0xbb}, 13, 1},
+    };
+    unsigned before = (unsigned)fails;
+    /* RFC 5246 section 6.2.3: TLSCiphertext.length <= 2^14 + 2048.
+     * Exercise both sides with complete bodies, not just truncated fixtures. */
+    uint8_t bounded[5 + 18433 + 6];
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0] + 2; k++) {
+        const uint8_t *payload;
+        size_t plen;
+        int app;
+        const char *name;
+        if (k < sizeof cases / sizeof cases[0]) {
+            payload = cases[k].payload; plen = cases[k].len;
+            app = cases[k].app; name = cases[k].name;
+        } else {
+            size_t body = 18432 + (k - sizeof cases / sizeof cases[0]);
+            memset(bounded, 0xaa, sizeof bounded);
+            bounded[0] = 22; bounded[1] = bounded[2] = 3;
+            wr16(bounded + 3, (uint16_t)body);
+            memcpy(bounded + 5 + body, "\x17\x03\x03\x00\x01\xbb", 6);
+            payload = bounded; plen = 5 + body + 6;
+            app = body == 18432;
+            name = app ? "maximum preceding ciphertext" : "oversized preceding ciphertext";
+        }
+        int case_before = fails;
+        d2k_session *s = d2k_session_new(8, 32);
+        if (!s) exit(1);
+        uint8_t pkt[20000], out[2048], hello[512];
+        d2k_result r;
+        uint16_t port = (uint16_t)(41000 + k);
+        size_t n = build_pkt(pkt, port, NULL, 0);
+        pkt[33] = 0x02; wr32(pkt + 24, 999);
+        d2k_session_packet(s, pkt, n, 1000, out, sizeof out, &r);
+        n = build_rev(pkt, port, 0x12, 4999, NULL, 0);
+        wr32(pkt + 28, 1000);
+        d2k_session_packet(s, pkt, n, 2000, out, sizeof out, &r);
+        size_t hlen = build_hello(hello, "synthetic.example");
+        n = build_pkt(pkt, port, hello, hlen);
+        wr32(pkt + 28, 5000);
+        d2k_session_packet(s, pkt, n, 3000, out, sizeof out, &r);
+        n = build_rev(pkt, port, 0x18, 5000, payload, plen);
+        wr32(pkt + 28, 1000 + (uint32_t)hlen);
+        d2k_session_packet(s, pkt, n, 4000, out, sizeof out, &r);
+        CHECK(r.verdict == D2K_VERDICT_ACCEPT, "reply observation changed verdict");
+        CHECK(d2k_session_suspects(s) == 0, "reply alone synthesized a SUSPECT");
+        const d2k_journal *j = d2k_session_journal(s);
+        unsigned exchanges = 0;
+        for (size_t i = 0; i < d2k_journal_count(j); i++) {
+            const d2k_jrn_entry *e = d2k_journal_at(j, i);
+            if (e->kind != D2K_JRN_EXCHANGE) continue;
+            exchanges++;
+            CHECK(e->code == payload[0] && e->num == plen,
+                  "first reply type or byte evidence changed");
+            CHECK(!!(e->d_tos & (1u << (23 - 20))) == app,
+                  "exchange app-record evidence incorrect");
+            CHECK(e->d_server_hello == 0, "opaque body became ServerHello evidence");
+        }
+        CHECK(exchanges == 1, "reply exchange missing or duplicated");
+        n = build_rev(pkt, port, 0x14, 5000 + (uint32_t)plen, NULL, 0);
+        wr32(pkt + 28, 1000 + (uint32_t)hlen);
+        d2k_session_packet(s, pkt, n, 5000, out, sizeof out, &r);
+        CHECK(r.verdict == D2K_VERDICT_ACCEPT, "genuine server RST verdict changed");
+        CHECK(d2k_session_suspects(s) == (uint64_t)app,
+              "server RST did not follow existing app-record policy");
+        d2k_session_packet(s, pkt, n, 6000, out, sizeof out, &r);
+        unsigned suspects = 0;
+        for (size_t i = 0; i < d2k_journal_count(j); i++) {
+            const d2k_jrn_entry *e = d2k_journal_at(j, i);
+            if (e->kind == D2K_JRN_SUSPECT) {
+                suspects++;
+                CHECK(e->code == D2K_SUSPECT_RST_AFTER_APP, "late RST reason changed");
+            }
+        }
+        CHECK(suspects == (unsigned)app, "late RST journal count incorrect");
+        CHECK(d2k_session_suspects(s) == (uint64_t)app, "duplicate RST duplicated SUSPECT");
+        printf("TLS reply %s: %s\n", name, fails == case_before ? "PASS" : "FAIL");
+        d2k_session_free(s);
+    }
+    printf("TLS reply boundaries: %u new failures\n", (unsigned)fails - before);
+}
+
+static void test_rst_diagnostics(void) {
+    int peers[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, peers)) exit(1);
+    struct timeval tv = {2, 0};
+    setsockopt(peers[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    d2k_ctl *ctl = calloc(1, sizeof *ctl);
+    if (!ctl) exit(1);
+    ctl->lfd = ctl->pfd = -1;
+    FILE *trace = tmpfile();
+    int saved_stderr = dup(STDERR_FILENO);
+    if (!trace || saved_stderr < 0) { perror("trace fixture"); exit(1); }
+    fflush(stderr);
+    if (dup2(fileno(trace), STDERR_FILENO) < 0) exit(1);
+
+    const uint8_t partial[] = {0x17, 3, 3, 0x10, 0, 0x5a};
+    const uint8_t handshake[47] = {0x16, 3, 3, 0, 42, 2, 0, 0, 38, 3, 3,
+                                    [43] = 0, [44] = 0x13, [45] = 1};
+    for (unsigned variant = 0; variant < 7; variant++) {
+        if (variant == 1) ctl->pfd = peers[0];
+        uint16_t port = (uint16_t)(40600 + variant);
+        d2k_session *s = d2k_session_new(16, variant == 4 ? 0 : variant == 6 ? 1 : 16);
+        if (!s) exit(1);
+        uint8_t pkt[1024], hello[512], out[2048];
+        d2k_result r;
+        size_t n;
+        uint32_t client_next = 1000;
+        if (variant != 3) {
+            d2k_session_want_shape_family(s, NULL, 0, 6, 4);
+            n = build_pkt(pkt, port, NULL, 0);
+            pkt[33] = 0x02;
+            wr32(pkt + 24, 999);
+            d2k_session_set_hook(s, D2K_HOOK_POSTROUTING);
+            d2k_session_packet(s, pkt, n, 1000, out, sizeof out, &r);
+            n = build_rev(pkt, port, 0x12, 4999, NULL, 0);
+            wr32(pkt + 28, client_next);
+            d2k_session_set_hook(s, D2K_HOOK_FORWARD);
+            d2k_session_packet(s, pkt, n, 2000, out, sizeof out, &r);
+            size_t hlen = build_hello(hello, "never-log-this.example");
+            n = build_pkt(pkt, port, hello, hlen);
+            wr32(pkt + 28, 5000);
+            d2k_session_set_hook(s, D2K_HOOK_POSTROUTING);
+            d2k_session_packet(s, pkt, n, 3000, out, sizeof out, &r);
+            size_t snap_len = 0;
+            CHECK(d2k_session_shape(s, 6, &snap_len) && snap_len == hlen,
+                  "forwarded ClientHello snapshot missing");
+            n = build_rev(pkt, port, 0x18, 5000, variant == 2 ? handshake : partial,
+                          variant == 2 ? sizeof handshake : sizeof partial);
+            client_next += (uint32_t)hlen;
+            wr32(pkt + 28, client_next);
+            d2k_session_set_hook(s, D2K_HOOK_FORWARD);
+            d2k_session_packet(s, pkt, n, 4000, out, sizeof out, &r);
+        }
+        d2k_session_set_hook(s, D2K_HOOK_FORWARD);
+        n = build_rev(pkt, port, 0x14, 5000 + (variant == 2 ? sizeof handshake : sizeof partial), NULL, 0);
+        wr32(pkt + 28, client_next);
+        const d2k_nl_pkt np = {.id = 40600 + variant, .hook = D2K_HOOK_FORWARD,
+                               .indev = 5, .outdev = 6, .have_hdr = 1, .have_payload = 1,
+                               .payload = pkt, .payload_len = n};
+        d2k_session_trace_nfq_rst(s, &np, 5000);
+        d2k_session_packet(s, pkt, n, 5000, out, sizeof out, &r);
+        CHECK(r.verdict == D2K_VERDICT_ACCEPT, "genuine RST verdict changed");
+        CHECK(d2k_session_suspects(s) == (uint64_t)(variant != 2 && variant != 3),
+              "RST suspicion policy changed");
+        if (variant == 6) {
+            d2k_journal_add((d2k_journal *)d2k_session_journal(s), 6000, NULL,
+                            D2K_JRN_PLAN_APPLIED, 0, 0, NULL, NULL, 0, NULL);
+        }
+        uint64_t seen = 0;
+        uint64_t sent_before = d2k_ctl_sent(ctl);
+        d2k_ctlsrv_pump(variant == 5 ? NULL : ctl, s, &seen);
+        if (variant == 1) {
+            unsigned found = 0;
+            uint64_t frames = d2k_ctl_sent(ctl) - sent_before;
+            for (uint64_t i = 0; i < frames; i++) {
+                uint16_t type = 0;
+                uint8_t ev[4096];
+                ssize_t len = read_event(peers[1], &type, ev, sizeof ev);
+                if (len < 0) break;
+                if (type == D2K_EV_SUSPECT && len >= D2K_KEY_WIRE_LEN + 1)
+                    found += ev[D2K_KEY_WIRE_LEN] == D2K_SUSPECT_RST_AFTER_APP;
+            }
+            CHECK(found == 1, "late RST SUSPECT did not reach Unix peer exactly once");
+        }
+        if (variant == 3) {
+            pkt[33] = 0x10;
+            d2k_session_trace_nfq_rst(s, &np, 5001);
+            pkt[33] = 0x14;
+            pkt[32] = 0x10;
+            d2k_session_trace_nfq_rst(s, &np, 5002);
+            pkt[32] = 0x50;
+            for (unsigned i = 0; i < 40; i++) d2k_session_trace_nfq_rst(s, &np, 5003 + i);
+            d2k_session_trace_nfq_rst(s, &np, UINT64_C(60000000000));
+        }
+        d2k_session_free(s);
+    }
+    fflush(stderr);
+    if (dup2(saved_stderr, STDERR_FILENO) < 0) exit(1);
+    close(saved_stderr);
+    rewind(trace);
+    char log[8192];
+    size_t len = fread(log, 1, sizeof log - 1, trace);
+    log[len] = '\0';
+    fclose(trace);
+    const char *intake = strstr(log, "stage=nfqueue reason=intake flow=");
+    CHECK(intake && strstr(intake, "hook=2 id=40600"), "forwarded RST missing at NFQUEUE intake");
+    if (intake) {
+        char tag[9], needle[100];
+        memcpy(tag, intake + strlen("stage=nfqueue reason=intake flow="), 8);
+        tag[8] = '\0';
+        snprintf(needle, sizeof needle, "stage=session reason=journaled flow=%s", tag);
+        CHECK(strstr(log, needle), "NFQUEUE and session RST flow tags differ");
+        snprintf(needle, sizeof needle, "stage=dispatch reason=no-peer flow=%s", tag);
+        CHECK(strstr(log, needle), "SUSPECT and intake flow tags differ");
+    }
+    CHECK(strstr(log, "suppressed=9 hook=2 id=40603"), "RST intake budget or packet validation failed");
+    CHECK(strstr(log, "stage=session reason=no-flow"), "RST without tracked flow is invisible");
+    CHECK(strstr(log, "stage=session reason=no-app-evidence"), "handshake-only RST is invisible");
+    CHECK(strstr(log, "stage=session reason=journaled"), "late RST decision is invisible");
+    CHECK(strstr(log, "stage=session reason=journal-disabled"), "disabled journal is invisible");
+    CHECK(strstr(log, "stage=dispatch reason=no-control"), "disabled control is invisible");
+    CHECK(strstr(log, "stage=dispatch reason=no-peer"), "disconnected control is invisible");
+    CHECK(strstr(log, "stage=dispatch reason=written"), "sent SUSPECT is invisible");
+    CHECK(strstr(log, "stage=dispatch reason=journal-gap"), "overwritten SUSPECT is invisible");
+    CHECK(!strstr(log, "never-log-this.example"), "RST trace leaked ClientHello name");
+    close(peers[1]);
+    d2k_ctl_close(ctl);
+}
+
 static void test_tcp_stall_wire(void) {
     unlink(SOCK);
     char err[160];
@@ -1142,9 +1389,16 @@ static void test_raw_measure_command(void) {
     close(cli);d2k_ctl_close(c);d2k_session_free(sess);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     snprintf(SOCK, sizeof SOCK, "/tmp/d2k-test-ctl-%ld.sock", (long)getpid());
     D2K_TEST_NAT_NO_TABLE();
+    if (argc == 2 && !strcmp(argv[1], "--tls-reply-only")) {
+        test_tls_reply_boundaries();
+        return fails != 0;
+    }
+    test_rst_diagnostics();
+    if (argc == 2 && !strcmp(argv[1], "--rst-diagnostics-only")) return fails != 0;
+    test_tls_reply_boundaries();
     test_tcp_stall_wire();
     test_flow_fact_wire();
     test_late_observe_wire();

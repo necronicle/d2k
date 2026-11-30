@@ -109,6 +109,9 @@ s99() {
         STATE_DIR=$1/state; RUN=$1/run; FW_V4ONLY=$RUN/fw-ipv4-only; FW_V6_REBUILDING=$RUN/fw-ipv6-rebuilding; FW_LOCK=$1/fw.lock; PROC_DIR=$1/proc
         USER_RULES=$STATE_DIR/user-rules
         MODE=observe
+        # Most fixtures exercise an explicitly enabled candidate. The default
+        # assertion below opts out of this test-only setting.
+        [ "${D2K_RECORD_FIXTURE:-1}" != 1 ] || D2K_RECORD_SHIFT=1
         shift; eval "$1"' sh "$TMP" "$S99_SNIPPET"
 }
 rules() { FW_STATE="$TMP/fw" "$TMP/bin/$1" -t "$2" -S 2>/dev/null; }
@@ -225,6 +228,31 @@ S99_SNIPPET="$nat_auto" s99 >/dev/null 2>&1 || fail "later NAT repair failed"
 ok "NDM NAT rewrite restores owned rules in place and retries write failure without restart"
 # Numeric aliases of the reserved marks are conflicts too.
 if S99_SNIPPET='D2K_PREFLIGHT=1; MARK=49; preflight_validate' s99 >/dev/null 2>&1; then fail "preflight numeric mark collision accepted"; fi
+S99_SNIPPET='[ "$D2K_RECORD_SHIFT" = 1 ] && [ "$(tcp_window)" = "$TCP_RECORD_CONNBYTES" ]' s99 D2K_RECORD_FIXTURE=0 >/dev/null 2>&1 ||
+    fail "ступень 4 включена по умолчанию (решение владельца 29.11): ожидается окно TCP_RECORD_CONNBYTES"
+S99_SNIPPET='MODE=apply; D2K_RECORD_SHIFT=1; KEENETIC_POLICY=Policy7; policy_mark() { echo 10000042; };
+    record_shift_validate && [ "$D2K_RECORD_SHIFT" = 0 ]' s99 >/dev/null 2>&1 ||
+    fail "record-shift bit must not overlap routing policy mark"
+S99_SNIPPET='MODE=apply; D2K_RECORD_SHIFT=1; KEENETIC_POLICY=Policy7; policy_mark() { echo 00000042; };
+    record_shift_validate && [ "$D2K_RECORD_SHIFT" = 1 ]' s99 >/dev/null 2>&1 ||
+    fail "unrelated policy must retain record-shift support"
+S99_SNIPPET='MODE=apply; D2K_RECORD_SHIFT=1; FW_BACKEND=nft; record_shift_validate && [ "$D2K_RECORD_SHIFT" = 0 ]' s99 >/dev/null 2>&1 ||
+    fail "nft must give an explicit record-shift refusal"
+S99_SNIPPET='MODE=observe; record_shift_validate && [ "$(tcp_window)" = 0:8 ]' s99 D2K_RECORD_FIXTURE=0 ||
+    fail "observe mode must use the ordinary queue window"
+for tool in iptables ip6tables; do
+    FW_STATE="$TMP/fw" "$TMP/bin/$tool" -t raw -N D2K_RSH_PRE
+    FW_STATE="$TMP/fw" "$TMP/bin/$tool" -t raw -A PREROUTING -j D2K_RSH_PRE
+    FW_STATE="$TMP/fw" "$TMP/bin/$tool" -t raw -A D2K_RSH_PRE -p tcp -j NFQUEUE --queue-num 34768
+    FW_STATE="$TMP/fw" "$TMP/bin/$tool" -t raw -N FOREIGN_RAW
+    FW_STATE="$TMP/fw" "$TMP/bin/$tool" -t raw -A FOREIGN_RAW -j RETURN
+done
+S99_SNIPPET='record_reply_rules_down' s99 >/dev/null 2>&1 || fail "record reply raw cleanup"
+for tool in iptables ip6tables; do
+    if rules "$tool" raw | grep -q 'D2K_RSH_PRE'; then fail "$tool: record reply raw hook remains"; fi
+    rules "$tool" raw | grep -qF -- '-A FOREIGN_RAW -j RETURN' || fail "$tool: foreign raw chain changed"
+done
+ok "record reply raw hooks removed without touching foreign raw rules"
 S99_SNIPPET='D2K_PREFLIGHT=1; KEENETIC_POLICY=Policy7;
     policy_mark() { echo 08000042; };
     preflight_validate && [ "$D2K_PREFLIGHT" = 0 ] &&
@@ -325,8 +353,9 @@ S99_SNIPPET='FW_BACKEND=nft; D2K_PREFLIGHT=1; MODE=apply; LATE_WATCH=0; VOICE_LA
         *) return 2 ;;
     esac; };
     fw_up && fw_installed || exit 1;
+    [ ! -e "$RUN/record-shift-active" ] || exit 2;
     D2K_PREFLIGHT=0; fw_down || exit 1;
-    [ ! -e "$RUN/nft-table" ]' s99 >/dev/null 2>&1 || fail "nft preflight_rules_removed_on_stop"
+    [ ! -e "$RUN/nft-table" ]' s99 D2K_RECORD_FIXTURE=0 >/dev/null 2>&1 || fail "nft lifecycle or unexpected record-shift marker"
 ok "nft preflight_rules_removed_on_stop"
 [ "${TASK07_ONLY:-0}" != 1 ] || exit 0
 
@@ -436,6 +465,12 @@ S99_SNIPPET='fw_down' s99 STUB_V6_MANGLE_BROKEN=1
 if S99_SNIPPET='fw_installed' s99 STUB_V6_MANGLE_BROKEN=1; then fail "fw_installed true after fw_down"; fi
 ok "without ip6tables mangle the service runs IPv4-only and says so"
 
+RWIN=$(sed -n 's/^TCP_RECORD_CONNBYTES=//p' "$S99" | head -1)
+RUP=${RWIN#0:}
+case "$RWIN" in 0:*) ;; *) fail "TCP_RECORD_CONNBYTES is not a 0:N window: '$RWIN'" ;; esac
+case "$RUP" in ''|*[!0-9]*) fail "TCP_RECORD_CONNBYTES upper bound is not a number: '$RWIN'" ;; esac
+RLATE=$((RUP + 1))
+
 # --- ICMP time-exceeded на свои фальшивки (поле 04.10.2026, icmp-rua.pcap) --
 # В очередь — только TTL-истечение в пути (11/0, ICMPv6 3/0), только в
 # ответной цепочке, с --queue-bypass; потеря правила видна сторожу; fw_down
@@ -443,7 +478,7 @@ ok "without ip6tables mangle the service runs IPv4-only and says so"
 rm -rf "$TMP/fw"; mkdir -p "$TMP/fw"
 S99_SNIPPET='fw_up && fw_installed' s99 || fail "fw_up with the ICMP rule failed"
 for tool in iptables ip6tables; do
-    rules "$tool" mangle | grep -qx -- '-A D2K_IN -p tcp -m conntrack --ctdir REPLY -m multiport --sports 80 -m connbytes --connbytes 9: --connbytes-dir reply --connbytes-mode packets -j NFQUEUE --queue-num 2000 --queue-bypass' || fail "$tool: late HTTP replies are invisible"
+    rules "$tool" mangle | grep -qx -- '-A D2K_IN -p tcp -m conntrack --ctdir REPLY -m multiport --sports 80 -m connbytes --connbytes 9: --connbytes-dir reply --connbytes-mode packets -j NFQUEUE --queue-num 2000 --queue-bypass' || fail "$tool: late HTTP replies are invisible in observe mode"
 done
 rules iptables mangle | grep -qx -- '-A D2K_IN -p icmp --icmp-type 11/0 -j NFQUEUE --queue-num 2000 --queue-bypass' \
     || fail "IPv4 time-exceeded is not queued in D2K_IN"
@@ -468,6 +503,61 @@ S99_SNIPPET='fw_down' s99
 ! rules iptables mangle | grep -q icmp || fail "fw_down left the IPv4 ICMP rule"
 ! rules ip6tables mangle | grep -q icmp || fail "fw_down left the IPv6 ICMP rule"
 ok "time-exceeded ICMP is queued with bypass in both families and removed on stop"
+
+# --- окно TCP при границах TLS-записей (ступень 4, поле 29.11.2026) ---------
+# Обучение идёт по первому потоку цели, у которого плана ещё нет. При TLS 1.2
+# с длинной цепочкой рукопожатие сервера занимает пять сегментов и отдельный
+# билет сессии: прикладные данные ответа начинаются в 9-м пакете, а окно 0:8
+# в обе стороны кончается на рукопожатии, и сброс после начала ответа события
+# не даёт. С D2K_RECORD_SHIFT=1 TCP-окно расширяется до TCP_RECORD_CONNBYTES,
+# поздние правила TCP начинаются сразу за ним; UDP своим окном не меняется.
+[ "$RLATE" -gt 9 ] && [ "$RLATE" -le 65536 ] || fail "record window must be wider than 0:8 and fit connbytes"
+rm -rf "$TMP/fw"; mkdir -p "$TMP/fw"
+# shellcheck disable=SC2016  # expanded by the inner shell
+S99_SNIPPET='MODE=apply; FW_BACKEND=iptables; record_shift_validate && [ "$(tcp_window)" = "$TCP_RECORD_CONNBYTES" ] && [ "$(late_rst_from)" = '"$RLATE"' ] && fw_up && fw_installed' s99 D2K_RECORD_FIXTURE=0 ||
+    fail "TCP window does not follow TLS record shift"
+[ -f "$TMP/run/record-shift-active" ] || fail "fw_up did not mark installed record-shift rules"
+for tool in iptables ip6tables; do
+    rules "$tool" mangle | grep -qx -- "-A D2K_OUT -p tcp -m conntrack --ctdir ORIGINAL -m multiport --dports 0:65535 -m connbytes --connbytes $RWIN --connbytes-dir original --connbytes-mode packets -j NFQUEUE --queue-num 2000 --queue-bypass" ||
+        fail "$tool: TCP window is not widened under TLS record shift"
+    rules "$tool" mangle | grep -qx -- "-A D2K_IN -p tcp -m conntrack --ctdir REPLY -m multiport --sports 0:65535 -m connbytes --connbytes $RWIN --connbytes-dir reply --connbytes-mode packets -j NFQUEUE --queue-num 2000 --queue-bypass" ||
+        fail "$tool: TCP reply window is not widened under TLS record shift"
+    rules "$tool" mangle | grep -qx -- "-A D2K_IN -p tcp -m conntrack --ctdir REPLY -m multiport --sports 0:65535 -m connbytes --connbytes $RLATE: --connbytes-dir reply --connbytes-mode packets --tcp-flags RST RST -j NFQUEUE --queue-num 2000 --queue-bypass" ||
+        fail "$tool: late TCP reset rule does not start after the widened window"
+    rules "$tool" mangle | grep -qx -- "-A D2K_OUT -p udp -m conntrack --ctdir ORIGINAL -m multiport --dports 0:65535 -m connbytes --connbytes 0:8 --connbytes-dir original --connbytes-mode packets -j NFQUEUE --queue-num 2000 --queue-bypass" ||
+        fail "$tool: UDP window changed under TLS record shift"
+done
+S99_SNIPPET='fw_down' s99
+[ ! -e "$TMP/run/record-shift-active" ] || fail "fw_down kept the record-shift marker"
+# Без ступени 4 окно прежнее: 0:8, поздние правила с 9-го пакета.
+S99_SNIPPET='D2K_RECORD_SHIFT=0; record_shift_validate && [ "$(tcp_window)" = 0:8 ] && [ "$(late_rst_from)" = 9 ] && fw_up && fw_installed' s99 D2K_RECORD_FIXTURE=0 ||
+    fail "явное выключение возвращает окно обычного потока: ожидается 0:8 и поздние правила с 9-го пакета"
+for tool in iptables ip6tables; do
+    rules "$tool" mangle | grep -qx -- "-A D2K_OUT -p tcp -m conntrack --ctdir ORIGINAL -m multiport --dports 0:65535 -m connbytes --connbytes 0:8 --connbytes-dir original --connbytes-mode packets -j NFQUEUE --queue-num 2000 --queue-bypass" ||
+        fail "$tool: явное выключение возвращает окно обычного потока 0:8"
+    for table in mangle raw; do
+        ! rules "$tool" "$table" | grep -Eq 'D2K_RSH_|0x10000000/0x10000000' ||
+            fail "$tool/$table: явное выключение возвращает окно обычного потока без правил границ TLS-записей"
+    done
+done
+S99_SNIPPET='fw_down' s99
+ok "TLS record shift widens only the TCP window, late rules follow it, UDP keeps 0:8"
+
+printf '%s\n' PPE > "$TMP/proc/ip_tables_targets"
+S99_SNIPPET='FW_BACKEND=iptables; MARK=0x1000002d;
+    running() { [ "$1" = "$DP_PID" ]; }
+    D2K_PPE_PROC=$PROC_DIR; D2K_PPE_CONFIG=$RUN/no-ppe-config; D2K_PPE_DEOFFLOAD=1;
+    . "$PPE_TEST_LIB";
+    ppe_ensure' s99 D2K_RECORD_FIXTURE=0 PPE_TEST_LIB="$ROOT/files/d2k-ppe-deoffload.sh" ||
+    fail "ppe_ensure failed on a record-shift mark collision"
+ppe_rules=$(rules iptables mangle)
+if printf '%s\n' "$ppe_rules" | grep -q -- '--connskip 32 '; then
+    fail "ppe_ensure installed the record-shift PPE window despite a mark collision"
+fi
+printf '%s\n' "$ppe_rules" | grep -q -- '--connskip 30 -m comment --comment d2k-ppe' ||
+    fail "ppe_ensure did not install ordinary PPE rules after a record-shift refusal"
+rm -f "$TMP/proc/ip_tables_targets"
+ok "PPE watchdog keeps the ordinary window on a record-shift mark collision"
 
 # --- Проброс портов (issue #23, Keenetic) ------------------------------------
 # Соединение С WAN на проброшенный порт идёт по conntrack в направлении
@@ -592,14 +682,6 @@ FW_STATE="$TMP/fw" "$TMP/bin/iptables" -t mangle -D D2K_OUT -p tcp -d 9.9.9.9 --
 S99_SNIPPET='dns_excl_sync' s99 NSL_ADDRS="$TMP/nsl-addrs" NSL_FAIL="$TMP/nsl-fail"
 dns_before_queue iptables D2K_OUT "-p tcp -d 9.9.9.9 --dport 853 -m mark ! --mark 0x2e -j RETURN" \
     || fail "the watchdog round did not restore a lost DNS exclusion"
-# Explicitly measured DoH must not be hidden from the datapath.
-mkdir -p "$TMP/state"
-printf 'doh.test 443 /dns-query 198.51.100.8\n' > "$TMP/state/doh-targets"
-S99_SNIPPET='dns_excl_sync' s99 NSL_ADDRS="$TMP/nsl-addrs" NSL_FAIL="$TMP/nsl-fail"
-if rules iptables mangle | grep -q '198.51.100.8'; then fail "selected DoH stayed excluded"; fi
-dns_before_queue iptables D2K_OUT "-p tcp -d 9.9.9.9 --dport 853 -m mark ! --mark 0x2e -j RETURN" || fail "unrelated DNS exclusion removed"
-rm -f "$TMP/state/doh-targets"
-S99_SNIPPET='dns_excl_sync' s99 NSL_ADDRS="$TMP/nsl-addrs" NSL_FAIL="$TMP/nsl-fail"
 printf 'doh.test 198.51.100.8 443 tcp\n' > "$TMP/run/dns-routes"
 S99_SNIPPET='dns_excl_sync' s99 NSL_ADDRS="$TMP/nsl-addrs" NSL_FAIL="$TMP/nsl-fail"
 rules iptables mangle | grep -q -- '-A OUTPUT -p tcp -d 198.51.100.8 --dport 443 -m mark --mark 0 -m comment --comment d2k-dns-route -j MARK --set-xmark 0x2e/0xffffffff' || fail "router DNS cannot use its recovery program with a selected client policy"
@@ -631,6 +713,7 @@ fi
 [ -z "$(rules iptables mangle | grep D2K || true)$(rules ip6tables mangle | grep D2K || true)" ] \
     || fail "partial IPv6 failure did not roll back both families"
 [ ! -e "$TMP/run/fw-ipv4-only" ] || fail "partial IPv6 failure set IPv4-only"
+[ ! -e "$TMP/run/record-shift-active" ] || fail "partial IPv6 failure kept the record-shift marker"
 ok "a partial IPv6 failure still rolls back both families"
 
 # Прошивка без xt_addrtype (поле 03.10.2026, Keenetic mipsel 3.4_kn: «No
@@ -876,9 +959,17 @@ for tool in iptables ip6tables; do
         [ "$(rules "$tool" mangle | grep -c -- "-p $pr .*--ctdir REPLY.*-m connmark --mark 0x40000000/0x40000000 -j NFQUEUE")" = 1 ] \
             || fail "$tool: $pr late-watch reply rule absent/duplicated with LATE_WATCH=1"
     done
-    # Правило метки стоит ПЕРЕД окном connbytes: иначе пакеты за окном его не видят.
-    rules "$tool" mangle | awk '/connmark --mark 0x40000000\/0x40000000 -j NFQUEUE/ { seen=1 } /--connbytes 0:8/ && !seen { bad=1 } END { exit bad }' \
-        || fail "$tool: late-watch rule after the connbytes window rule"
+    # Проверяем, что в каждой цепочке правило метки стоит перед обычным окном TCP.
+    rules "$tool" mangle | awk -v window="$RWIN" '
+        $1 == "-A" && ($2 == "D2K_OUT" || $2 == "D2K_IN") && $3 == "-p" && $4 == "tcp" {
+            if (/connmark --mark 0x40000000\/0x40000000 -j NFQUEUE/) seen[$2] = 1
+            if (index($0, "--connbytes " window " ") && /-j NFQUEUE/) {
+                found[$2] = 1
+                if (!seen[$2]) bad = 1
+            }
+        }
+        END { exit (bad || !found["D2K_OUT"] || !found["D2K_IN"]) }
+    ' || fail "$tool: missing TCP window or late-watch rule after it"
 done
 S99_SNIPPET='MODE=apply; LATE_WATCH=1; fw_down' s99 >/dev/null 2>&1 || fail "LATE_WATCH fw_down"
 S99_SNIPPET='MODE=apply; LATE_WATCH=1; TCP_WATCH=1; fw_up' s99 >/dev/null 2>&1 || fail "LATE_WATCH+TCP_WATCH fw_up"
@@ -916,7 +1007,7 @@ S99_SNIPPET='fw_down' s99 >/dev/null 2>&1
 S99_SNIPPET='MODE=apply; LATE_WATCH=auto; fw_up && fw_installed' s99 STUB_FAIL_MATCH=0x40000000/0x40000000 STUB_FAIL_TOOL=iptables >/dev/null 2>&1 \
     || fail "LATE_WATCH=auto: отвергнутое ядром правило сорвало fw_up или fw_installed (шторм reapply)"
 [ "$(lw_rules)" = 0 ] || fail "LATE_WATCH=auto: после отказа ядра остались правила поздней доставки"
-S99_SNIPPET='fw_installed' s99 >/dev/null 2>&1 || fail "LATE_WATCH=auto: после отказа ядра fw_installed ложно (шторм reapply)"
+S99_SNIPPET='MODE=apply; fw_installed' s99 >/dev/null 2>&1 || fail "LATE_WATCH=auto: после отказа ядра fw_installed ложно (шторм reapply)"
 S99_SNIPPET='fw_down' s99 >/dev/null 2>&1
 if S99_SNIPPET='MODE=apply; LATE_WATCH=1; fw_up' s99 STUB_FAIL_MATCH=0x40000000/0x40000000 STUB_FAIL_TOOL=iptables >/dev/null 2>&1; then
     fail "LATE_WATCH=1 (явно): отвергнутое правило принято молча"
@@ -931,7 +1022,7 @@ S99_SNIPPET='MODE=apply; VOICE_LATE=auto; fw_up && fw_installed' s99 STUB_NO_U32
 S99_SNIPPET='fw_down' s99 >/dev/null 2>&1
 S99_SNIPPET='MODE=apply; VOICE_LATE=auto; fw_up && fw_installed' s99 STUB_FAIL_MATCH=--u32 STUB_FAIL_TOOL=iptables >/dev/null 2>&1 \
     || fail "VOICE_LATE=auto: отвергнутое ядром правило сорвало fw_up или fw_installed (шторм reapply)"
-S99_SNIPPET='fw_installed' s99 >/dev/null 2>&1 || fail "VOICE_LATE: после отказа ядра fw_installed ложно (шторм reapply)"
+S99_SNIPPET='MODE=apply; fw_installed' s99 >/dev/null 2>&1 || fail "VOICE_LATE: после отказа ядра fw_installed ложно (шторм reapply)"
 S99_SNIPPET='fw_down' s99 >/dev/null 2>&1
 ok "late delivery/STUN auto: on where possible, never blocks start, kernel rejection degrades without reapply storm"
 S99_SNIPPET='MODE=apply; fw_down' s99 >/dev/null 2>&1 || true

@@ -97,6 +97,13 @@ int main(void) {
                   "payload without bit is an ordinary replacement verdict");
             CHECK(d2k_nl_verdict_payload_release(big, sizeof big, 2001, 7, 9, D2K_NF_DROP, pay, 5, 0x102f, 0x20000000) == 44 && big[27] == D2K_NF_DROP,
                   "payload drop never repeats");
+            uint8_t clean_mark[8]={0};
+            wh16(clean_mark,8);wh16(clean_mark+2,D2K_NFQA_MARK);
+            clean_mark[6]=0x10;clean_mark[7]=0x2f;
+            CHECK(d2k_nl_verdict_payload_mark(big,sizeof big,2001,7,9,
+                  pay,5,0x102f)==52 && big[27]==D2K_NF_ACCEPT &&
+                  !memcmp(big+44,clean_mark,8),
+                  "shifted flow replacement clears temporary marker on ACCEPT");
         }
     }
 

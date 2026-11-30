@@ -39,6 +39,35 @@ static void show_diff(const char *what, const uint8_t *a, size_t an,
     }
 }
 
+static void record_boundary_text_roundtrip(void) {
+    const char *text="d2k-plan 1 22\nid 00000000000000000000000000000000\n"
+                     "proto tcp tls\nrecord-boundary 20\n"
+                     "# input captured-complete-clienthello\n"
+                     "# reason after-legacy-version-and-random\norder forward\n";
+    uint8_t tlv[D2K_PLAN_TLV_MAX];size_t n=0;char err[200]={0};
+    d2k_plan *p=NULL;
+    int rc=d2k_plan_text_to_tlv(text,tlv,sizeof tlv,&n,err,sizeof err);
+    CHECK(rc==0,"record boundary text accepted by compiler");
+    if(rc)return;
+    CHECK(d2k_plan_load(tlv,n,&p,err,sizeof err)==0 && p,
+          "record boundary TLV accepted by executor");
+    if(p) {
+        CHECK(p->record_boundary_offset==20,"record boundary offset survives text and TLV");
+        d2k_plan_free(p);
+    }
+    CHECK(d2k_plan_text_to_tlv("d2k-plan 1 22\nproto tcp tls\nrecord-boundary 8\n",
+        tlv,sizeof tlv,&n,err,sizeof err)!=0,
+        "text refuses boundary inside handshake header");
+    CHECK(d2k_plan_text_to_tlv("d2k-plan 1 22\nproto tcp tls\nrecord-boundary sni+2\n",
+        tlv,sizeof tlv,&n,err,sizeof err)==0,
+        "measured SNI-relative boundary compiles");
+    p=NULL;
+    CHECK(d2k_plan_load(tlv,n,&p,err,sizeof err)==0 && p &&
+          p->record_boundary_offset==0x8002,
+          "SNI-relative boundary survives text and TLV");
+    d2k_plan_free(p);
+}
+
 static void same(const char *what, const char *text,
                  const uint8_t *want, size_t want_len) {
     uint8_t got[D2K_PLAN_TLV_MAX];
@@ -595,6 +624,7 @@ static void test_explicit_emission_order(void) {
 }
 
 int main(void) {
+    record_boundary_text_roundtrip();
     test_explicit_emission_order();
     test_gv_reference();
     test_preflight_resyn_timing();

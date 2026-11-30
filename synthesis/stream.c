@@ -1,5 +1,7 @@
 #include "stream.h"
 #include "raw_tls.h"
+#include "../core/include/d2k_plantlv.h"
+#include "../datapath/include/d2k_capture.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -182,6 +184,34 @@ d2k_input_domain d2k_tls_stream_stable_application_domain(const d2k_tls_stream *
 }
 
 struct d2k_stream_program {char *program;size_t total;};
+d2k_stream_program *d2k_stream_record_boundary_new(const d2k_trigger *trigger,size_t cut) {
+    if(!trigger || trigger->len<10 || trigger->len>D2K_CAPTURE_BYTES ||
+       trigger->len>sizeof trigger->payload ||
+       cut<9 || cut>=trigger->len || trigger->payload[0]!=0x16 ||
+       trigger->payload[1]!=0x03 ||
+       (trigger->payload[2]!=0x01 && trigger->payload[2]!=0x03) ||
+       trigger->payload[5]!=0x01 ||
+       (((size_t)trigger->payload[3]<<8)|trigger->payload[4])!=trigger->len-5 ||
+       (((size_t)trigger->payload[6]<<16)|((size_t)trigger->payload[7]<<8)|
+        trigger->payload[8])!=trigger->len-9)return NULL;
+    d2k_stream_program *p=calloc(1,sizeof *p);
+    if(!p)return NULL;
+    p->program=malloc(128);
+    if(!p->program){free(p);return NULL;}
+    int relative=trigger->sni_off>=9 && trigger->sni_len>1 &&
+        cut>(size_t)trigger->sni_off &&
+        cut<(size_t)trigger->sni_off+(size_t)trigger->sni_len;
+    int n=snprintf(p->program,128,
+        "d2k-plan 1 22\nid 00000000000000000000000000000000\n"
+        "proto tcp tls\nrecord-boundary %s%zu\norder forward\n",
+        relative?"sni+":"",relative?cut-(size_t)trigger->sni_off:cut);
+    uint8_t tlv[256];size_t written=0;char err[160];
+    if(n<0 || n>=128 || d2k_plan_text_to_tlv(p->program,tlv,sizeof tlv,&written,err,sizeof err)) {
+        d2k_stream_program_free(p);return NULL;
+    }
+    p->total=trigger->len;
+    return p;
+}
 d2k_stream_program *d2k_stream_prefix_new(const uint8_t *bytes,size_t length,size_t segment,unsigned mods) {
     d2k_stream_program *p=calloc(1,sizeof *p);if(!p)return NULL;
     char error[160];

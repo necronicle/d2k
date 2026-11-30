@@ -184,4 +184,6 @@ size_t d2k_nl_verdict_release(uint8_t *, size_t, uint16_t, uint32_t, uint32_t,
 
 /* ACCEPT with an explicit packet mark, without NF_REPEAT/firewall handshake. */
 size_t d2k_nl_verdict_mark(uint8_t *, size_t, uint16_t, uint32_t, uint32_t, uint32_t);
+size_t d2k_nl_verdict_payload_mark(uint8_t *,size_t,uint16_t,uint32_t,uint32_t,
+    const uint8_t *,size_t,uint32_t);
 #endif /* D2K_NL_H */

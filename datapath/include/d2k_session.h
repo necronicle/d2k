@@ -22,6 +22,7 @@
 #include "d2k_track.h"
 #include "d2k_wire.h"
 #include "d2k_ctq.h"
+#include "d2k_nl.h"
 #include "d2k_preflight.h"
 #include "d2k_preflight_lease.h"
 
@@ -51,6 +52,12 @@ typedef enum {
 
 typedef struct {
     d2k_verdict verdict;
+    /* TLS record rewrite: packet bytes are in the caller's output buffer.
+     * The first packet is only prepared until its NFQUEUE verdict succeeds. */
+    uint8_t record_shift_new;
+    size_t record_shift_len;
+    d2k_tls_record_tcp record_shift_map;
+    d2k_ct_tuple record_reply;
     uint64_t execution_id;
     uint32_t replay_tls_bytes; /* complete cached input used for a TCP retry */
     d2k_binding_context binding;
@@ -137,6 +144,7 @@ typedef struct {
 
 
 typedef struct d2k_session d2k_session;
+void d2k_session_set_record_shift(d2k_session *s,int enabled);
 
 /* Startup configuration only. Disabled by default; no FSM calls while off.
  * DROP means the caller must NF_DROP the current ID BEFORE sending out,
@@ -192,6 +200,9 @@ uint64_t d2k_session_plan_revision(const d2k_session *s);
 #define D2K_HOOK_FORWARD     2
 #define D2K_HOOK_OUTPUT      3
 #define D2K_HOOK_POSTROUTING 4
+
+/* Live diagnostic of a parseable RST from the main queue. No packet processing. */
+void d2k_session_trace_nfq_rst(d2k_session *s, const d2k_nl_pkt *np, uint64_t now_ns);
 
 /* СОСТАВНОЕ ПРИВЕТСТВИЕ ОТПУЩЕНО БЕЗ СБОРКИ.
  *
@@ -332,6 +343,16 @@ void d2k_session_set_plan(d2k_session *s, d2k_plan *p);
 int d2k_session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
                        uint64_t now_ns, uint8_t *buf, size_t bufcap,
                        d2k_result *out);
+/* Commit the first length-changing verdict only after NFQUEUE accepted it. */
+int d2k_session_record_shift_commit(d2k_session *s, const d2k_result *r);
+/* 1: active flow rewritten, 0: no active map, -1: active flow rejected. */
+int d2k_session_record_shift_packet(d2k_session *s,const uint8_t *pkt,size_t len,
+    uint8_t *out,size_t cap,size_t *written,int *reply_out,const char **why);
+int d2k_session_record_reply_active(d2k_session *s,const d2k_ct_tuple *reply);
+/* The verdict has consumed these bytes. Reuse its scratch buffer to observe
+ * the server reply in the original client tuple and sequence coordinates. */
+void d2k_session_observe_record_reply(d2k_session *s, uint8_t *packet,
+                                      size_t len, uint64_t now_ns);
 /* Вариант для отправителя, который уже знает безопасную длину TCP payload
  * по MTU маршрута. Ограничивает настоящие TCP-сегменты обычных операций;
  * URG обрабатывается отдельно. Фальшивки, UDP и явная IP-фрагментация

@@ -40,6 +40,21 @@ static void putrec(uint8_t *b, size_t *n, uint16_t type,
     if (len) { memcpy(b + *n, v, len); } /* пустая запись: v == NULL */
     *n += len;
 }
+
+static void test_record_boundary_never_silent(void) {
+    uint8_t b[]={'D','2','K','P',0,1,0,22,0,0,0,3,
+        0,2,0,2,6,1, 1,3,0,1,0, 1,23,0,2,0,20};
+    d2k_plan *p=NULL; char err[160];
+    CHECK(d2k_plan_load(b,sizeof b,&p,err,sizeof err)==0,
+          "record-boundary plan should load");
+    if(!p)return;
+    uint8_t hello[52]={0x16,3,3,0,47,1,0,0,43};
+    d2k_pkt in={0}; d2k_actions out={0};
+    in.payload=hello; in.payload_len=sizeof hello; in.seq=100;
+    CHECK(d2k_plan_apply(p,NULL,&in,&out)!=0 && out.refuse_why && !out.n,
+          "record-boundary cannot silently apply without stream ownership");
+    d2k_actions_free(&out);d2k_plan_free(p);
+}
 static size_t tls_fake_plan(uint8_t *plan) {
     uint8_t hello[87] = {0};
     size_t n = 0;
@@ -783,6 +798,7 @@ static void test_split_beyond_segment_refused(void) {
 }
 
 int main(void) {
+    test_record_boundary_never_silent();
     d2k_plan *p = NULL;
     char err[160];
     d2k_flow f;

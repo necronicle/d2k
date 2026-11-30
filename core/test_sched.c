@@ -423,6 +423,19 @@ static int vol_rx_cut_first_only;
    другой публичный путь имени (resource_retry_path), и наверх путь идёт полем
    результата. Пусто — зонд путь не называл (мерил «/»). */
 static const char *vol_measured_path;
+static int record_synthesis_calls;
+static int stub_record_synthesis(const d2k_application_request *request,d2k_hello trigger,
+    int timeout,uint32_t mark,const volatile sig_atomic_t *stop,d2k_vres *out) {
+    (void)timeout;(void)mark;(void)stop;
+    record_synthesis_calls++;
+    CHECK(request->record_only && !request->doh && request->resource[0]=='/' &&
+          trigger.bytes && trigger.len>0,
+          "record synthesis must repeat the measured HTTPS resource");
+    memset(out,0,sizeof *out);out->verdict=D2K_V_INCONCLUSIVE;out->owns_search=1;
+    out->probes=3;
+    snprintf(out->reason, sizeof out->reason, "record measurement declined by provider");
+    return 1;
+}
 static d2k_vol_result stub_vol(const char *ip, uint16_t port, const char *sni,
                                int plain, int tls12, size_t hello_wire,
                                uint32_t mark) {
@@ -2820,7 +2833,35 @@ static void raw_measured_suspect_fixture(d2k_sched *s,d2k_ev *ev) {
         memcpy(installed.trial_id,trial,16);d2k_sched_event(s,&installed);
     }
 }
+static int test_rst_diagnostics(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 1;
+    d2k_catalog c = {0};
+    d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+    if (!s) return 1;
+    saidbuf[0] = 0;
+    d2k_sched_set_say(s, collect_say, NULL);
+    d2k_ev r = ev_suspect(6, 41040);
+    r.code = D2K_SUSPECT_RST_AFTER_APP;
+    CHECK(d2k_sched_event(s, &r) == 0, "RST without HELLO started a task");
+    CHECK(said("stage=controller reason=input") && said("stage=controller reason=no-target"),
+          "RST without controller context is invisible");
+    d2k_ev h = ev_hello(6, 41040, "rst-diagnostic.example");
+    d2k_sched_event(s, &h);
+    CHECK(d2k_sched_event(s, &r) == 1, "known RST did not reach shape wait");
+    CHECK(said("stage=controller reason=admitted"), "RST admission is invisible");
+    CHECK(d2k_sched_event(s, &r) == 0, "duplicate RST started a second task");
+    CHECK(said("stage=controller reason=existing-task"), "RST task dedup is invisible");
+    d2k_sched_free(s);
+    d2k_catalog_free(&c);
+    close(sv[0]);
+    close(sv[1]);
+    return fails != 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--rst-diagnostics-only")) return test_rst_diagnostics();
+    if (test_rst_diagnostics()) return 1;
     /* A scheduler without the measured packet runtime must never silently
        substitute the legacy socket-write classifier and export its cuts. */
     {
@@ -2852,7 +2893,8 @@ int main(int argc, char **argv) {
     int client_tcp_only = argc == 2 && strcmp(argv[1], "--client-tcp-only") == 0;
     int ech_only = argc == 2 && strcmp(argv[1], "--ech-only") == 0;
     int measure_only = argc == 2 && strcmp(argv[1], "--measure-only") == 0; /* этап 23: оркестрация замера */
-    if (argc > 1 && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !lifecycle_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
+    int record_only = argc == 2 && strcmp(argv[1], "--record-candidate-only") == 0;
+    if (argc > 1 && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !lifecycle_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
         fprintf(stderr, "usage: test_sched [--voice-only|--rst-only|--admission-only|--question-only|--retire-only|--recheck-only|--lifecycle-only|--own-first-only|--measured-only|--ech-only|--addr-only|--measure-only]\n");
         return 2;
     }
@@ -2908,6 +2950,45 @@ int main(int argc, char **argv) {
     }
 
     if (measure_only) { stage23_measurement_tests(sv); printf(fails ? "ПРОВАЛОВ: %d\n" : "этап 23: все проверки прошли\n", fails); close(sv[0]); close(sv[1]); return fails ? 1 : 0; }
+    if (record_only) {
+        d2k_catalog c={0};
+        tcp_answer=D2K_V_OPAQUE; tcp_owns_search=1; tcp_found_arm=0;
+        d2k_sched *s=d2k_sched_new(&c,sv[0],0x2d);
+        CHECK(s!=NULL,"record-candidate scheduler starts");
+        if(s) {
+            saidbuf[0]='\0'; d2k_sched_set_say(s,collect_say,NULL);
+            d2k_ev h=ev_hello(6,42443,"record-candidate.example"),shape;
+            d2k_sched_event(s,&h);
+            CHECK(tls_shape_event(&shape,h.name,D2K_SHAPE_LEGACY)==0,
+                  "record-candidate captured ClientHello fixture");
+            d2k_sched_event(s,&shape);
+            d2k_ev suspect=ev_suspect(6,42443);
+            d2k_sched_event(s,&suspect);
+            for(int i=0;i<40;i++) spin(s,20);
+            CHECK(!said("кандидат TLS record boundary"),
+                  "opaque verdict without measured record visibility cannot choose a record boundary");
+            d2k_sched_free(s);
+        }
+        tcp_answer=D2K_V_CLEAR; tcp_calls=0;
+        s=d2k_sched_new(&c,sv[0],0x2d);
+        if(s) {
+            saidbuf[0]='\0'; d2k_sched_set_say(s,collect_say,NULL);
+            d2k_ev h=ev_hello(6,42444,"record-clear.example"),shape;
+            d2k_sched_event(s,&h);
+            CHECK(tls_shape_event(&shape,h.name,D2K_SHAPE_LEGACY)==0,
+                  "record-clear captured ClientHello fixture");
+            d2k_sched_event(s,&shape);
+            d2k_ev suspect=ev_suspect(6,42444);
+            d2k_sched_event(s,&suspect);
+            spin(s,120);
+            CHECK(tcp_calls>0 && !said("кандидат TLS record boundary"),
+                  "working direct TLS never proposes record boundary candidate");
+            d2k_sched_free(s);
+        }
+        d2k_catalog_free(&c);
+        close(sv[0]);close(sv[1]);
+        return fails?1:0;
+    }
     if (sync_report_only) goto sync_report_block;
     if (addr_only) goto addr_block;
     if (argc == 1 || service_only) service_catalog_sync(sv[0]);
@@ -11495,6 +11576,28 @@ sync_report_block:
     }
 
 rx_volume_tests:
+    for(int cut=0;cut<2;cut++) {
+        d2k_catalog c={0};
+        d2k_sched *s=d2k_sched_new(&c,sv[0],0x2d);
+        saidbuf[0]=0;forget_sent();d2k_sched_set_say(s,collect_say,NULL);
+        record_synthesis_calls=0;
+        d2k_sched_https_record_synthesis_hook=stub_record_synthesis;
+        vol_answer=D2K_VOL_PASSED;vol_rx_cut=cut;vol_rx_at_kb=15;
+        tcp_answer=D2K_V_CLEAR;tcp_calls=vol_calls=0;
+        d2k_ev h=ev_hello(6,(uint16_t)(40376+cut),"record-volume.example");
+        d2k_sched_event(s,&h);
+        d2k_ev su=ev_suspect(6,(uint16_t)(40376+cut));
+        su.code=D2K_SUSPECT_RST_AFTER_APP;
+        d2k_sched_event(s,&su);
+        settle(s);
+        CHECK(record_synthesis_calls==cut,
+              "record question must follow a proven RX cut, never a mere late suspicion");
+        CHECK(said("по record-volume.example ступень 4: record measurement declined by provider")==cut,
+              "the service log must retain the record provider's reason for this target");
+        d2k_sched_free(s);d2k_catalog_free(&c);
+        d2k_sched_https_record_synthesis_hook=NULL;
+        vol_rx_cut=0;
+    }
     /* Field j: a framed 23KB partial followed by an unavailable repeat is
        inconclusive, never proof that the target works without its plan. */
     for (int opaque = 0; opaque < 2; opaque++) {

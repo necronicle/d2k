@@ -23,6 +23,7 @@
 #include "d2k_plans.h"
 #include "d2k_quic.h"
 #include "d2k_crypto.h"
+#include "d2k_tls_record_tcp.h"
 
 /* Ключ потока. Адреса и порты в сетевом порядке — ровно как в заголовке, без
  * перекладываний: перекладывание уже стоило одной ошибки в контрольных суммах.
@@ -120,12 +121,29 @@ typedef struct {
     d2k_udp_request_context context;
 } d2k_stun_request_slot;
 
-typedef struct {
-    d2k_quic_assembly quic;
-    d2k_stun_request_slot stun[D2K_STUN_REQUEST_SLOTS];
+/* The sidecar stays at its address when open-addressing removal moves a
+ * flow. TCP can index its external reply tuple here without allocating on
+ * the packet path or increasing the per-flow UDP storage. */
+typedef struct d2k_reply_binding {
+    d2k_key external, owner;
+    int server_is_low;
+    struct d2k_reply_binding *next;
+    struct d2k_reply_binding **previous;
+} d2k_reply_binding;
+
+typedef union {
+    struct {
+        d2k_quic_assembly quic;
+        d2k_stun_request_slot stun[D2K_STUN_REQUEST_SLOTS];
+    } udp;
+    d2k_reply_binding reply;
 } d2k_flow_protocol_storage;
 
 struct d2k_flow {
+    /* Exact five-byte TCP coordinate map; armed only after NFQUEUE confirms
+     * the first rewritten ClientHello and kept until connection retirement. */
+    d2k_tls_record_tcp record_shift;
+    uint8_t record_shift_active, reply_indexed;
     d2k_key  key;
     int      in_use;
     /* Controller-owned active probes may use exact trial plans, but they are
@@ -147,6 +165,11 @@ struct d2k_flow {
     int      dir_known;     /* сторону определили по флагам, а не по порядку */
     uint32_t fwd_pkts;
     uint32_t rev_pkts;
+    /* Forward packets of the CURRENT TCP connection. fwd_pkts is lifetime
+     * accounting and deliberately survives tuple reuse; the ClientHello
+     * search/capture window belongs to the connection, so a fresh SYN must
+     * restart it. Equal to fwd_pkts for a flow observed from its SYN. */
+    uint32_t conn_fwd_pkts;
     uint64_t fwd_bytes;
     uint64_t rev_bytes;
 
@@ -334,11 +357,19 @@ struct d2k_flow {
     int      saw_rev_rst;      /* сброс пришёл с обратной стороны */
     int      suspected;        /* подозрение уже отмечено — не дублировать */
 
-    /* Отпечаток того, кто отвечает по этому соединению. Снимается с ПЕРВОГО
-     * обратного пакета — обычно SYN-ACK. Служит ориентиром для защиты
-     * D2K_GUARD_RST_ALIEN: сброс, пришедший с другим TTL, послан не тем, кто
-     * до этого отвечал. Ориентир взят из самого потока и потому не может с
-     * ним разойтись — в отличие от константы. */
+    /* Exact TCP coordinates for this incarnation. Byte counters elsewhere
+     * count retransmissions too and cannot be used as sequence bounds. */
+    uint32_t tcp_client_end, tcp_server_end, tcp_server_acked;
+    uint8_t tcp_bounds_known, tcp_reset_pending;
+    /* Receive window advertised by the CLIENT for the server's bytes, in
+     * bytes after applying the SYN window-scale option. Zero or unknown
+     * means "no bound we can prove": a segment beyond the observed server
+     * end is then passed, never discarded on a guess. Reset with the
+     * connection, because a new SYN agrees a new number space. */
+    uint32_t tcp_client_window;
+    uint8_t  tcp_client_wscale, tcp_client_window_known;
+
+    /* TTL and ToS of the first reply, for diagnostics. */
     int      rev_profiled;
     uint8_t  rev_ttl;
     uint8_t  rev_tos;
@@ -459,6 +490,11 @@ d2k_flow *d2k_track_get(d2k_table *t, const d2k_key *k, uint64_t now_ns);
 
 /* Только поиск, без заведения. */
 d2k_flow *d2k_track_find(d2k_table *t, const d2k_key *k);
+/* Reserve the exact pre-DNAT TCP reply tuple. Released with its owner. */
+int d2k_track_bind_reply(d2k_table *table, d2k_flow *flow,
+                         const d2k_key *external, int server_is_low);
+d2k_flow *d2k_track_find_reply(d2k_table *table, const d2k_key *external, int src_low);
+void d2k_track_unbind_reply(d2k_flow *flow);
 
 /* НОВОЕ СОЕДИНЕНИЕ НА СТАРОЙ ПЯТЁРКЕ.
  *

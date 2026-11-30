@@ -56,6 +56,7 @@ static size_t build_ip_tcp(uint8_t *pkt,size_t cap,uint8_t family,const uint8_t 
 }
 #include <fcntl.h>
 #include "d2k_wire.h"
+#include "../model/include/d2km_check.h"
 #include "d2k_compose.h"
 #include "d2k_plantlv.h"
 #include "../synthesis/experiment.c"
@@ -185,6 +186,23 @@ static size_t learning_peer_bytes,learning_peer_connections;
 static size_t learning_peer_drift_at;
 static size_t learning_peer_local_at;
 static int learning_peer_allow_whole;
+static int peer_silent_on_two_records;
+
+static int mock_peer_sees_two_records(void)
+{
+    if (outgoing_count < 3) return 0;
+    const uint8_t *packet = outgoing[2];
+    size_t size = outgoing_len[2];
+    if (size < 40 || packet[0] >> 4 != 4) return 0;
+    size_t ip = (packet[0] & 15u) * 4u;
+    if (ip < 20 || size - 20 < ip) return 0;
+    size_t header = ip + (packet[ip + 12] >> 4) * 4u;
+    if (header + 10 >= size) return 0;
+    const uint8_t *tls = packet + header;
+    size_t bytes = size - header, next = 5u + rd16(tls + 3);
+    return tls[0] == 22 && next > 5 && next + 5 < bytes &&
+           !memcmp(tls, tls + next, 3) && next + 5 + rd16(tls + next + 3) == bytes;
+}
 static size_t dial_drop_syns; /* сколько первых SYN «теряет путь» */
 static int mock_family = AF_INET;
 static int peer_timestamps = 1;
@@ -247,6 +265,10 @@ ssize_t raw_test_recvfrom(int fd, void *buf, size_t len, int flags,
             errno=EIO;return -1;
         }
 
+        if (peer_silent_on_two_records && mock_peer_sees_two_records()) {
+            errno = EAGAIN;
+            return -1;
+        }
         if (payload_silent && outgoing_count > 2) { errno=EAGAIN;return -1; }
         if (dial_silent || (payload_recv_error && outgoing_count >= 3)) {
             errno = dial_silent ? dial_silent : EIO; return -1;
@@ -1634,7 +1656,20 @@ static void test_application_macro(void)
     }
     episode_reply=NULL;
 }
-typedef struct {tape_factory factory;int runs,split,healthy,uncertain,reject_split,token_ineligible,require_reverse,packet_question,server_refusal,require_prefix,prefix_run,named_packet,require_mixed,mixed_runs,require_overlap,overlap_runs;const uint8_t *input;size_t input_length;const uint64_t *outcomes;size_t outcome_count;} application_worker_fixture;
+/* Private to the in-memory peer. No callback supplies this to the search. */
+typedef struct {
+    size_t allowed_cut; /* zero means that no record boundary works */
+    int direct_ok;
+    int silent_records;
+} record_peer_rule;
+
+typedef struct {tape_factory factory;int runs,split,healthy,uncertain,reject_split,token_ineligible,require_reverse,packet_question,server_refusal,require_prefix,prefix_run,named_packet,require_mixed,mixed_runs,require_overlap,overlap_runs,require_record,record_runs;const uint8_t *input;size_t input_length;const uint64_t *outcomes;size_t outcome_count;
+    record_peer_rule record_peer;
+    size_t observed_cut;
+    int observed_direct;
+    int http_trials;
+    int first_read_timeout;
+} application_worker_fixture;
 static int worker_application_prepare(void *ctx,const char *program)
 {
     application_worker_fixture *f=ctx;
@@ -1648,6 +1683,13 @@ static int worker_application_prepare(void *ctx,const char *program)
             strstr(program,"split payload_start +53\n") != NULL;
         return 0;
     }
+    if(f->require_record) {
+        f->split=0;
+        f->observed_cut=0;
+        f->observed_direct=0;
+        f->first_read_timeout=0;
+        return 0;
+    }
     if(f->require_prefix){f->split=strstr(program,"poison 1 tcpts")!=NULL;
         if(f->require_prefix==2)f->split=f->split && strstr(program,"split payload_start +62\n")!=NULL;
         return 0;}
@@ -1658,6 +1700,52 @@ static int worker_application_run(void *ctx,const d2k_tls_io *io)
     application_worker_fixture *f=ctx;f->runs++;
     char err[80];uint8_t response[47];
     CHECK(!io->write(io->context,f->input?f->input:(const uint8_t *)"abcdef",f->input?f->input_length:6,err,sizeof err));
+    if (f->require_record && outgoing_count == 3) {
+        const uint8_t *packet = outgoing[2];
+        size_t ip = (packet[0] & 15) * 4;
+        size_t header = ip + (packet[ip + 12] >> 4) * 4;
+        size_t bytes = outgoing_len[2] - header;
+        const uint8_t *tls = packet + header;
+        f->observed_direct = bytes == f->input_length && !memcmp(tls, f->input, bytes);
+        if (bytes == f->input_length + 5 && tls[0] == 22) {
+            size_t first = rd16(tls + 3);
+            size_t next = 5 + first;
+            if (first && next + 5 < bytes && !memcmp(tls + next, tls, 3) &&
+                rd16(tls + next + 3) == bytes - next - 5 &&
+                !memcmp(tls + 5, f->input + 5, first) &&
+                !memcmp(tls + next + 5, f->input + next, bytes - next - 5)) {
+                CHECK(d2k_wire_tcp_checksum_ok(packet, outgoing_len[2]));
+                f->split = 1;
+                f->observed_cut = next;
+            }
+        }
+    }
+    if (f->require_record) {
+        f->record_runs += f->split;
+        long got = io->read(io->context, response, sizeof response, 5, err, sizeof err);
+        if (got < 0) {
+            d2k_raw_observation observed;
+            if (!d2k_experiment_tls_read_observation(io, &observed) ||
+                observed.kind != D2K_RAW_OBS_RESPONSE_TIMEOUT) return -1;
+            f->first_read_timeout = 1;
+            return 0;
+        }
+        CHECK(got == sizeof response);
+        if (got != sizeof response) return -1;
+    }
+    if(f->require_record && f->split) {
+        size_t before_write = outgoing_count;
+        CHECK(!io->write(io->context,(const uint8_t *)"NEXT",4,err,sizeof err));
+        CHECK(outgoing_count == before_write + 1);
+        if(outgoing_count == before_write + 1) {
+            size_t last=outgoing_count-1;
+            const uint8_t *first=outgoing[2],*next=outgoing[last];
+            size_t ihl=(next[0]&15)*4,header=ihl+(next[ihl+12]>>4)*4;
+            CHECK(d2k_wire_tcp_checksum_ok(next,outgoing_len[last]));
+            CHECK(rd32(next+ihl+4)==rd32(first+(first[0]&15)*4+4)+f->input_length+5);
+            CHECK(outgoing_len[last]-header==4 && !memcmp(next+header,"NEXT",4));
+        }
+    }
     if(f->require_mixed && f->split) {
         f->mixed_runs++;
         const size_t offsets[]={0,63,62},lengths[]={62,104,1};
@@ -1685,12 +1773,25 @@ static int worker_application_run(void *ctx,const d2k_tls_io *io)
             else CHECK(!memcmp(p+header,f->input+offsets[i],lengths[i]));
         }
     }
-    CHECK(io->read(io->context,response,sizeof response,5,err,sizeof err)==sizeof response);
+    if (!f->require_record) CHECK(io->read(io->context,response,sizeof response,5,err,sizeof err)==sizeof response);
     return 0;
 }
 static int worker_application_finish(void *ctx,uint64_t *out)
 {
     application_worker_fixture *f=ctx;
+    if (f->require_record) {
+        if (f->first_read_timeout) { *out = 8; return 1; }
+        f->http_trials++;
+        static const uint8_t reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nDONE";
+        size_t length = sizeof reply - 1;
+        int complete = (f->record_peer.direct_ok && f->observed_direct) ||
+            (f->split && f->observed_cut == f->record_peer.allowed_cut);
+        if (!complete || f->reject_split) length--; /* EOF before the final body byte. */
+        d2km_http_response response;
+        d2km_http_state state = d2km_http1_response(reply, length, 1, &response);
+        *out = state == D2KM_HTTP_COMPLETE && response.status == 200 ? 42 : 7;
+        return 1;
+    }
     if(f->outcomes){*out=f->outcomes[(size_t)f->runs<=f->outcome_count?(size_t)f->runs-1:f->outcome_count-1];return 1;}
     *out=f->server_refusal && f->runs>1?9:f->healthy || (f->split && !f->reject_split)?42:7;return !f->uncertain;
 }
@@ -1698,6 +1799,142 @@ static int worker_application_accepted(void *ctx,uint64_t value)
 {(void)ctx;return value==42;}
 static int worker_token_question(void *ctx,uint64_t value)
 {application_worker_fixture *f=ctx;return f->packet_question && value==7?2:!f->token_ineligible && value==7;}
+static void check_record_replay(const d2k_experiment *experiment, const d2k_trigger *trigger,
+    const char *program, record_peer_rule rule, int truncate, int expect_complete)
+{
+    char err[160];
+    outgoing_count = 0;
+    dial_recv_fd = -1;
+    episode_reply_at = 0;
+    d2k_raw_tls *raw = d2k_raw_tls_open(experiment, program, err, sizeof err);
+    CHECK(raw);
+    if (!raw) return;
+    d2k_tls_io io = d2k_raw_tls_io(raw);
+    application_worker_fixture replay = {.require_record=1, .reject_split=truncate,
+        .record_peer=rule, .input=trigger->payload, .input_length=trigger->len};
+    uint64_t result;
+    CHECK(worker_application_run(&replay, &io) == 0 && replay.record_runs == 1);
+    CHECK(worker_application_finish(&replay, &result) == 1);
+    CHECK(worker_application_accepted(&replay, result) == expect_complete);
+    d2k_raw_tls_close(raw);
+}
+
+#include "tests/record_hello.h"
+static int export_record_fixture;
+static void check_record_search(int layout, record_peer_rule rule)
+{
+    d2k_trigger tr={0};tr.len=sizeof record_hello_fixture;
+    uint8_t *b=tr.payload;
+    if (export_record_fixture) {
+        if (fread(b,1,tr.len,stdin)!=tr.len || fgetc(stdin)!=EOF ||
+            memcmp(b,record_hello_fixture,tr.len)) { CHECK(0); return; }
+    } else memcpy(b,record_hello_fixture,tr.len);
+    size_t off=0,len=0;
+    if (d2k_hello_sni(b,tr.len,&off,&len)) { CHECK(0); return; }
+    tr.sni_off=(int)off;tr.sni_len=(int)len;
+    /* A second valid ClientHello has a longer session ID. Its cut must move. */
+    if (layout) {
+        const size_t extra = 12;
+        memmove(b + 44 + extra, b + 44, tr.len - 44);
+        b[43] = extra;
+        memset(b + 44, 0x55, extra);
+        tr.len += extra;
+        tr.sni_off += extra;
+        b[4] += extra;
+        b[8] += extra;
+    }
+    char expected[40];
+    snprintf(expected, sizeof expected, "record-boundary sni+1\n");
+    application_worker_fixture f={.require_record=1,.record_peer=rule,
+        .packet_question=layout,.input=b,.input_length=tr.len};
+    size_t whole=tr.len;d2k_tls_stream stream={&tr,&whole,1,5,1};
+    int cancelled=0;d2k_detect_stop cancel={learning_test_watchdog,&cancelled};
+    d2k_experiment e={.ip={198,51,100,7},.family=4,.port=443,.connect_ms=50,
+        .reply_capacity=128,.cancel=&cancel,.tls_input=b,.tls_input_length=tr.len,
+        .make_sink=new_episode_tape,.sink_context=&f.factory};
+    uint8_t hello[47]={22,3,3,0,42,2,0,0,38,3,3};hello[44]=0xc0;hello[45]=0x2f;
+    episode_reply=hello;episode_reply_len=sizeof hello;episode_reply_chunk=sizeof hello;
+    learning_peer_bytes=tr.len;learning_peer_connections=0;learning_peer_allow_whole=1;
+    outgoing_count=0;dial_recv_fd=-1;pending_delay=0;payload_recv_error=0;fail_send_at=0;
+    payload_ack=0;payload_silent=0;d2k_raw_rule_hook=test_rule_hook;rule_rc=0;dial_silent=0;
+    peer_silent_on_two_records = rule.silent_records;
+    d2k_tls_application app={&f,worker_application_prepare,worker_application_run,
+        worker_application_finish,worker_application_accepted,worker_token_question,0,1,1};
+    d2k_tls_path_session *w=d2k_tls_path_session_new_application(&stream,&e,106,&app);
+    CHECK(w);if(!w)return;
+    d2k_vres out;d2k_syn_status status=d2k_tls_path_session_next(w,&out);
+    size_t expected_cut = (size_t)tr.sni_off + 1;
+    if (rule.silent_records) {
+        size_t timeouts = 0, received = 0, sends = 0;
+        const d2k_raw_tls_event *event;
+        for (size_t i = 0; (event = d2k_raw_tape_event(f.factory.last, i)); i++) {
+            if (event->action == D2K_RAW_TLS_SEND) sends++;
+            if (event->action == D2K_RAW_TLS_READ) {
+                received += event->length;
+                if (event->observation.kind == D2K_RAW_OBS_RESPONSE_TIMEOUT) timeouts++;
+            }
+        }
+        CHECK(status == D2K_SYN_CLOSED && !out.program_len && !out.program[0]);
+        CHECK(f.record_runs == 1 && f.runs == 3 && f.http_trials == 2 && f.first_read_timeout);
+        CHECK(sends == 1 && received == 0 && timeouts == 1);
+    } else if (rule.direct_ok) {
+        CHECK(status == D2K_SYN_DIRECT_RESPONSE && !out.program_len &&
+              f.runs == 1 && f.record_runs == 0 && f.observed_direct);
+    } else if (rule.allowed_cut == expected_cut) {
+        CHECK(status==D2K_SYN_CANDIDATE && out.program_len &&
+              strstr(out.program,expected) && f.record_runs==1 && f.runs==3);
+        CHECK(!strcmp(out.arm_path,"composition"));
+        CHECK(strstr(out.reason,"граница TLS-записи подтверждена")!=NULL);
+    } else {
+        CHECK(status == D2K_SYN_CLOSED && !out.program_len &&
+              f.record_runs == 1 && f.runs == 3 && f.observed_cut == expected_cut);
+    }
+    if (!rule.silent_records && f.record_runs) {
+        char attribution[64];
+        snprintf(attribution,sizeof attribution,"[offset=%zu source=hello/sni]",expected_cut);
+        CHECK(strstr(out.reason,attribution) != NULL);
+    }
+    if (export_record_fixture && status == D2K_SYN_CANDIDATE) {
+        CHECK(fputs(out.program, stdout) >= 0);
+    } else
+    printf("stage4 model: hello=%zu direct_ok=%d allowed_cut=%zu tried_cut=%zu "
+           "trials=%d http_trials=%d first_read_timeout=%d candidate=%s\n", tr.len, rule.direct_ok, rule.allowed_cut,
+           f.observed_cut, f.runs, f.http_trials, f.first_read_timeout, status==D2K_SYN_CANDIDATE?"yes":"no");
+    if (status == D2K_SYN_CANDIDATE) {
+        /* Replay the returned program on fresh mock connections. A previous
+           successful response must not turn a truncated replay into success. */
+        check_record_replay(&e, &tr, out.program, rule, 0, 1);
+        check_record_replay(&e, &tr, out.program, rule, 1, 0);
+    }
+    /* Positive and adjacent negative controls are performed AFTER the search.
+       They cannot supply an answer or feedback to the search under test. */
+    if (rule.allowed_cut && !rule.silent_records) {
+        for (size_t delta = 0; delta <= 1; delta++) {
+            d2k_stream_program *control = d2k_stream_record_boundary_new(&tr, rule.allowed_cut + delta);
+            CHECK(control);
+            if (control) {
+                check_record_replay(&e, &tr, d2k_stream_program_text(control), rule, 0, delta == 0);
+                d2k_stream_program_free(control);
+            }
+        }
+    }
+    d2k_tls_path_session_free(w);d2k_raw_tape_free(f.factory.last);
+    peer_silent_on_two_records = 0;
+    learning_peer_bytes=0;learning_peer_allow_whole=0;episode_reply=NULL;
+}
+
+static void test_application_record_boundary(void)
+{
+    const record_peer_rule rules[] = {
+        {.direct_ok=1}, {0}, {.allowed_cut=62}, {.allowed_cut=63},
+        {.allowed_cut=74}, {.allowed_cut=75}, {.allowed_cut=62,.silent_records=1},
+        {.allowed_cut=74,.silent_records=1}
+    };
+    for (int layout = 0; layout < 2; layout++) {
+        for (size_t n = 0; n < sizeof rules / sizeof rules[0]; n++)
+            check_record_search(layout, rules[n]);
+    }
+}
 static void test_application_prefix_extension(void) {
     for(int mode=0;mode<9;mode++){
     d2k_trigger tr={0};tr.len=167;tr.sni_off=61;tr.sni_len=2;
@@ -1720,7 +1957,7 @@ static void test_application_prefix_extension(void) {
     outgoing_count=0;dial_recv_fd=-1;pending_delay=0;payload_recv_error=0;fail_send_at=0;
     payload_ack=0;payload_silent=0;d2k_raw_rule_hook=test_rule_hook;rule_rc=0;dial_silent=0;peer_timestamps=1;
     d2k_tls_application app={&f,worker_application_prepare,worker_application_run,
-        worker_application_finish,worker_application_accepted,worker_token_question,0};
+        worker_application_finish,worker_application_accepted,worker_token_question,0,0,0};
     d2k_tls_path_session *w=d2k_tls_path_session_new_application(&stream,&e,103,&app);CHECK(w);if(!w)return;
     if((mode>=3 && mode<5) || mode>=7) {
         if(mode>=7) {
@@ -1787,7 +2024,7 @@ static void test_application_mixed_order(void)
         outgoing_count=0;dial_recv_fd=-1;pending_delay=0;payload_recv_error=0;fail_send_at=0;
         payload_ack=0;payload_silent=0;d2k_raw_rule_hook=test_rule_hook;rule_rc=0;dial_silent=0;
         d2k_tls_application app={&f,worker_application_prepare,worker_application_run,
-            worker_application_finish,worker_application_accepted,worker_token_question,mode!=3};
+            worker_application_finish,worker_application_accepted,worker_token_question,mode!=3,0,0};
         d2k_tls_path_session *w=d2k_tls_path_session_new_application(&spec,&base,105,&app);CHECK(w);
         if (!w) continue;
         d2k_vres out;d2k_syn_status got=d2k_tls_path_session_next(w,&out);
@@ -1862,7 +2099,7 @@ static void test_application_worker(void)
         outgoing_count=0;dial_recv_fd=-1;pending_delay=0;payload_recv_error=0;fail_send_at=0;
         payload_ack=0;payload_silent=0;d2k_raw_rule_hook=test_rule_hook;rule_rc=0;dial_silent=0;
         d2k_tls_application app={&f,worker_application_prepare,worker_application_run,
-            worker_application_finish,worker_application_accepted,worker_token_question,0};
+            worker_application_finish,worker_application_accepted,worker_token_question,0,0,0};
         d2k_tls_path_session *w=d2k_tls_path_session_new_application(&spec,&base,103,&app);CHECK(w);
         d2k_vres out;d2k_syn_status result=d2k_tls_path_session_next(w,&out);
         if(mode==3) {
@@ -3576,8 +3813,18 @@ static void test_shaped_reset_failure_cleanup(void)
 #define RUN_SHAPED(test) do { int before=failures; test(); \
     printf("%s: %s\n", #test, before==failures ? "PASS" : "FAIL"); } while(0)
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--record-controller-fixture")) {
+        export_record_fixture = 1;
+        check_record_search(0, (record_peer_rule){.allowed_cut=62});
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--record-model")) {
+        test_application_record_boundary();
+        return failures ? 1 : 0;
+    }
+
     RUN_SHAPED(test_shaped_syn_carries_window_and_scale);
     RUN_SHAPED(test_shaped_sport_is_used);
     RUN_SHAPED(test_data_window_in_acks);
@@ -3663,6 +3910,7 @@ int main(void)
     test_raw_tls_prepared();
     test_application_macro();
     test_application_prefix_extension();
+    test_application_record_boundary();
     test_application_worker();
     test_application_mixed_order();
     test_experiment_tls_continuation();

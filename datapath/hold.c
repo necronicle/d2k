@@ -36,6 +36,7 @@ int d2k_hold_parse(const uint8_t *p, size_t n, d2k_hold_info *v) {
     v->dst = ip.dst;
     if (ip.family == 4) { memcpy(&v->dst_be, ip.dst.bytes, 4); }
     memcpy(&v->sport_be, t, 2);
+    memcpy(&v->dport_be, t + 2, 2);
     return 1;
 }
 d2k_hold *d2k_hold_new(void) { return calloc(1, sizeof(d2k_hold)); }

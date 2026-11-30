@@ -1078,6 +1078,19 @@ static int doh_dns_valid(const uint8_t *question,size_t question_len,const uint8
     return 0;
 }
 
+typedef struct {
+    read_fn read;
+    void *session;
+    int interrupted;
+} doh_http_read;
+
+static long doh_read_response(void *ctx,uint8_t *buf,size_t cap,int wait,char *err,size_t errcap) {
+    doh_http_read *io=ctx;
+    long got=io->read(io->session,buf,cap,wait,err,errcap);
+    if(got<=0)io->interrupted=1;
+    return got;
+}
+
 static void request_doh_question(read_fn rd, write_fn wr, void *sess, const char *host,
                         const char *endpoint_path,const uint8_t *question,size_t question_len,
                         int deadline_ms,int tls12,
@@ -1102,6 +1115,7 @@ static void request_doh_question(read_fn rd, write_fn wr, void *sess, const char
         return;
     }
     if (wr(sess, (const uint8_t *)req, (size_t)n, err, errcap) != 0) {
+        r->doh_transport_failed=1;
         snprintf(r->reason, sizeof r->reason, "DoH request failed: %.150s", err);
         return;
     }
@@ -1113,17 +1127,24 @@ static void request_doh_question(read_fn rd, write_fn wr, void *sess, const char
     }
     body_capture capture = { .data=body, .cap=65535 };
     d2k_http_reply_result http_reply;
-    r->status = read_status_rd(rd, sess, deadline_ms, NULL, &r->body_bytes,
+    doh_http_read io={rd,sess,0};
+    r->status = read_status_rd(doh_read_response, &io, deadline_ms, NULL, &r->body_bytes,
         &r->body_expected, &r->body_complete, &r->body_has_length,
         &r->body_chunked, &r->body_framing_valid, &r->body_encoding,
         r->location, sizeof r->location, NULL, NULL, &http_reply,
         &r->local_limit, &r->conn_close, &capture, err, errcap);
     r->http_outcome = http_reply.outcome;
     snprintf(r->http_evidence, sizeof r->http_evidence, "%s", http_reply.evidence);
-    if (r->status != 200) {
+    r->doh_transport_failed=io.interrupted && !r->body_complete;
+    if (!r->status && r->doh_transport_failed) {
+        snprintf(r->reason,sizeof r->reason,"DoH HTTP read interrupted: %.120s",err);
+    } else if (r->status != 200) {
         snprintf(r->reason, sizeof r->reason, "DoH HTTP status %d", r->status);
     } else if (!r->body_complete) {
         snprintf(r->reason, sizeof r->reason, "incomplete DoH HTTP body: %.100s", err);
+    } else if (!r->body_bytes && r->body_framing_valid) {
+        r->dns_reply_rejected=1;
+        snprintf(r->reason,sizeof r->reason,"DoH: пустой ответ DNS");
     } else if (r->peer_authenticated &&
         (capture.content_type_count!=1 || !capture.dns_content_type ||
          !r->body_framing_valid || r->body_encoding)) {
@@ -1181,8 +1202,10 @@ static void request_doh_h1_session(const d2k_doh_tls_session *session,const char
         if (r->level!=D2K_VER_APPLICATION) {
             if (r->conn_close && r->body_complete)r->dns_session_ended=1;
             if (!r->dns_reply_rejected && !r->dns_session_ended &&
-                verify_now_ms()-began>=timeout && (r->status==0 || r->status==200))
+                verify_now_ms()-began>=timeout && (r->status==0 || r->status==200)) {
                 r->budget=D2K_BUDGET_CUT;
+                r->doh_transport_failed=1;
+            }
             return;
         }
         r->doh_replies++;
@@ -2549,6 +2572,7 @@ d2k_ver_result d2k_verify_doh_question_on(int fd,const char *ip,uint16_t port,co
     int contact=verify_contact(fd,ip,port,mark,r.family,r.local_addr,&r.local_port,&r.fd);
     if (contact) {
         r.local_refusal=contact==-2;
+        r.doh_transport_failed=!r.local_refusal;
         snprintf(r.reason,sizeof r.reason,"%s",r.local_refusal ? "cannot set DoH socket mark" : "DoH TCP connection failed");
         return r;
     }
@@ -2558,6 +2582,7 @@ d2k_ver_result d2k_verify_doh_question_on(int fd,const char *ip,uint16_t port,co
     d2k_doh_tls_session session={0};
     d2k_doh_tls_status status=doh_tls_open(r.fd,host,version,timeout,&session);
     if (status!=D2K_DOH_TLS_OK) {
+        r.doh_transport_failed=status==D2K_DOH_TLS_NETWORK;
         r.peer_auth_failed=status==D2K_DOH_TLS_AUTH;
         r.local_refusal=status==D2K_DOH_TLS_LOCAL;
         r.unsupported=status==D2K_DOH_TLS_PROTOCOL;

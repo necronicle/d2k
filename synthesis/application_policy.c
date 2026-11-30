@@ -77,6 +77,9 @@ static int measured_run(void *ctx,const d2k_tls_io *io) {
     if(m->trial.doh)
         m->result=d2k_verify_doh_observe_io(io,m->seed,m->trial.target,m->trial.resource,
             m->timeout_ms,m->hello_wire,measured_query,m);
+    else if(m->form)
+        m->result=d2k_verify_https_observe_form_probe_io(io,m->form,m->trial.target,
+            m->trial.resource,m->timeout_ms,0,measured_http,m);
     else if(m->trial.shape==D2K_SHAPE_LEGACY) {
         uint8_t random[32];
         if(d2k_tls_probe_seed_random(m->seed,random))return -1;
@@ -159,7 +162,7 @@ static int measured_token_question(void *ctx,uint64_t symbol) {
 }
 d2k_tls_application d2k_application_policy_callbacks(d2k_application_policy *m) {
     return (d2k_tls_application){m,measured_prepare,measured_run,measured_finish,
-        measured_accepted,measured_token_question,m && m->base && !m->base->doh};
+        measured_accepted,measured_token_question,m && m->base && !m->base->doh,0,0};
 }
 void d2k_application_policy_destroy(d2k_application_policy *m) {
     if(!m)return;

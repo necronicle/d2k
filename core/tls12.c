@@ -918,7 +918,7 @@ long d2k_tls12_read(d2k_tls12 *t, uint8_t *buf, size_t cap, int wait_ms,
                 len >= 2 ? t->plain[1] : 0, len >= 1 ? t->plain[0] : 0);
             return -1;
         }
-        if (type != REC_APPDATA) { continue; }
+        if (type != REC_APPDATA || len == 0) { continue; }
         t->plain_len = len;
         t->plain_off = 0;
         {

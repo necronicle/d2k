@@ -25,7 +25,7 @@ static void fail(d2k_app_result *r, d2k_app_state st, const char *why)
 #define H1_MAX (1u << 20)   /* буфер разбора: 1 МиБ — главная страница и больше */
 
 static void get_h1(d2k_tls *t, const char *host, const char *path, int64_t end,
-                   d2k_app_result *r)
+                   d2k_app_request_observer observer,void *context,d2k_app_result *r)
 {
     char req[1400];
     int n = snprintf(req, sizeof(req),
@@ -33,9 +33,15 @@ static void get_h1(d2k_tls *t, const char *host, const char *path, int64_t end,
                      "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", path, host);
     char err[160] = "";
     if (n < 0 || (size_t)n >= sizeof(req)) { fail(r, D2K_APP_LOCAL, "запрос длиннее буфера"); return; }
+    if(observer && observer(context,D2K_APP_REQUEST_BEGIN,(const uint8_t *)req,(size_t)n)) {
+        fail(r,D2K_APP_LOCAL,"наблюдатель отклонил HTTP-запрос");return;
+    }
     if (d2k_tls_write(t, (const uint8_t *)req, (size_t)n, err, sizeof(err)) != 0) {
         fail(r, D2K_APP_CUT, err[0] ? err : "запрос не ушёл");
         return;
+    }
+    if(observer && observer(context,D2K_APP_REQUEST_SENT,(const uint8_t *)req,(size_t)n)) {
+        fail(r,D2K_APP_LOCAL,"наблюдатель отклонил отправку HTTP-запроса");return;
     }
     uint8_t *buf = malloc(H1_MAX);
     if (!buf) { fail(r, D2K_APP_LOCAL, "нет памяти"); return; }
@@ -62,7 +68,11 @@ static void get_h1(d2k_tls *t, const char *host, const char *path, int64_t end,
         long got = d2k_tls_read(t, buf + len, H1_MAX - len, (int)left, err, sizeof(err));
         if (got > 0) len += (size_t)got;
         else if (got == 0) closed = 1;
-        else { closed = 1; }
+        else {
+            fail(r, now_ms() >= end ? D2K_APP_TIMEOUT : D2K_APP_CUT,
+                 err[0] ? err : "ошибка чтения TLS до конца HTTP/1.1");
+            break;
+        }
     }
     free(buf);
 }
@@ -75,6 +85,9 @@ typedef struct {
     size_t pos, len;
     int64_t end;
     int eof;
+    int refused;
+    d2k_app_request_observer observer;
+    void *observer_context;
 } h2io;
 
 static int h2_read(h2io *io, uint8_t *out, size_t n)
@@ -106,8 +119,18 @@ static int h2_frame(h2io *io, uint8_t type, uint8_t flags, uint32_t sid,
     b[3] = type; b[4] = flags;
     b[5] = (uint8_t)(sid >> 24); b[6] = (uint8_t)(sid >> 16); b[7] = (uint8_t)(sid >> 8); b[8] = (uint8_t)sid;
     if (n) memcpy(b + 9, p, n);
+    int request=type==1 && sid==1;
+    if(request && io->observer &&
+       io->observer(io->observer_context,D2K_APP_REQUEST_BEGIN,b,9+n)) {
+        io->refused=1;return -1;
+    }
     char err[120];
-    return d2k_tls_write(io->t, b, 9 + n, err, sizeof(err));
+    if(d2k_tls_write(io->t,b,9+n,err,sizeof err))return -1;
+    if(request && io->observer &&
+       io->observer(io->observer_context,D2K_APP_REQUEST_SENT,b,9+n)) {
+        io->refused=1;return -1;
+    }
+    return 0;
 }
 
 static int hp_int(const uint8_t *b, size_t n, size_t *p, unsigned prefix, uint32_t *out)
@@ -214,13 +237,14 @@ static void put32(uint8_t *b, uint32_t v)
 }
 
 static void get_h2(d2k_tls *t, const char *host, const char *path, int64_t end,
-                   d2k_app_result *r)
+                   d2k_app_request_observer observer,void *context,d2k_app_result *r)
 {
     static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     h2io *io = calloc(1, sizeof(*io));
     if (!io) { fail(r, D2K_APP_LOCAL, "нет памяти"); return; }
     io->t = t;
     io->end = end;
+    io->observer=observer;io->observer_context=context;
     r->http2 = 1;
     char err[120];
     /* SETTINGS: без динамической таблицы и push, окно потока 16 МиБ;
@@ -243,13 +267,14 @@ static void get_h2(d2k_tls *t, const char *host, const char *path, int64_t end,
     if (d2k_tls_write(t, (const uint8_t *)preface, sizeof(preface) - 1, err, sizeof(err)) ||
         h2_frame(io, 4, 0, 0, set, sizeof(set)) || h2_frame(io, 8, 0, 0, wu, 4) ||
         h2_frame(io, 1, 5, 1, hb, hn)) {
-        fail(r, D2K_APP_CUT, "запрос HTTP/2 не ушёл");
+        fail(r, io->refused?D2K_APP_LOCAL:D2K_APP_CUT,
+            io->refused?"наблюдатель отклонил запрос HTTP/2":"запрос HTTP/2 не ушёл");
         free(io);
         return;
     }
     static __thread uint8_t frame[16384], headers[16384];
     size_t hlen = 0;
-    int open_headers = 0, seen = 0;
+    int open_headers = 0, headers_end_stream = 0, seen = 0;
     uint64_t unacked = 0;
     for (;;) {
         uint8_t h[9];
@@ -270,7 +295,12 @@ static void get_h2(d2k_tls *t, const char *host, const char *path, int64_t end,
         size_t off = 0, stop = z;
         if ((type == 0 || type == 1) && (flags & 8)) { if (!z || frame[0] >= z) { fail(r, D2K_APP_MALFORMED, "набивка кадра"); break; } off = 1; stop -= frame[0]; }
         if (type == 1 && (flags & 32)) { if (stop - off < 5) { fail(r, D2K_APP_MALFORMED, "приоритет"); break; } off += 5; }
+        if (type == 9 && !open_headers) {
+            fail(r, D2K_APP_MALFORMED, "CONTINUATION без начала блока заголовков");
+            break;
+        }
         if (type == 1 || type == 9) {
+            if (type == 1) headers_end_stream = flags & 1;
             if (stop - off > sizeof(headers) - hlen) { fail(r, D2K_APP_LOCAL, "заголовки длиннее буфера"); break; }
             memcpy(headers + hlen, frame + off, stop - off);
             hlen += stop - off;
@@ -280,7 +310,7 @@ static void get_h2(d2k_tls *t, const char *host, const char *path, int64_t end,
                 if (hp_status(headers, hlen, &st)) { fail(r, D2K_APP_MALFORMED, "HPACK не разобран"); break; }
                 hlen = 0;
                 if (!seen && st >= 200) { r->status = st; seen = 1; }
-                if (flags & 1) {
+                if (headers_end_stream) {
                     if (seen) { r->state = D2K_APP_COMPLETE; snprintf(r->reason, sizeof r->reason, "полный ответ HTTP/2"); }
                     else fail(r, D2K_APP_MALFORMED, "поток закрыт без окончательного статуса");
                     break;
@@ -305,12 +335,16 @@ static void get_h2(d2k_tls *t, const char *host, const char *path, int64_t end,
     free(io);
 }
 
-void d2k_app_get(d2k_tls *t, const char *host, const char *path, int deadline_ms,
-                 d2k_app_result *r)
+void d2k_app_get_observed(d2k_tls *t,const char *host,const char *path,int deadline_ms,
+    d2k_app_request_observer observer,void *context,d2k_app_result *r)
 {
     memset(r, 0, sizeof(*r));
     if (!t || !host || !path || path[0] != '/') { fail(r, D2K_APP_LOCAL, "нет сессии, имени или пути"); return; }
     int64_t end = now_ms() + (deadline_ms > 0 ? deadline_ms : 10000);
-    if (strcmp(d2k_tls_alpn(t), "h2") == 0) get_h2(t, host, path, end, r);
-    else get_h1(t, host, path, end, r);
+    if (strcmp(d2k_tls_alpn(t), "h2") == 0) get_h2(t,host,path,end,observer,context,r);
+    else get_h1(t,host,path,end,observer,context,r);
+}
+void d2k_app_get(d2k_tls *t,const char *host,const char *path,int deadline_ms,
+    d2k_app_result *r) {
+    d2k_app_get_observed(t,host,path,deadline_ms,NULL,NULL,r);
 }

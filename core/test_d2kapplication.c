@@ -6,6 +6,28 @@
 #include "../synthesis/application_search.h"
 #include "../synthesis/lower.h"
 struct d2k_tls_probe_seed {int unused;};
+struct d2k_tls_form_probe {int unused;};
+static int mode;
+static int form_refusal,form_io_error;
+static struct d2k_tls_form_probe fixed_form;
+static uint8_t prepared_form[1200];
+int d2k_hello_complete(const uint8_t *b,size_t n){assert(mode==106 && b[0]==22 && n==1200);return 1;}
+d2k_shape d2k_hello_shape(const uint8_t *b,size_t n){assert(mode==106 && b[0]==22 && n==1200);return D2K_SHAPE_MODERN;}
+d2k_tls_form_probe *d2k_tls_form_probe_new(const uint8_t *b,size_t n,char *err,size_t cap) {
+    assert(mode==106 && b[0]==22 && n==1200);
+    if(form_refusal){snprintf(err,cap,"unsupported form");return NULL;}
+    memcpy(prepared_form,b,n);prepared_form[11]^=1;return &fixed_form;
+}
+const uint8_t *d2k_tls_form_probe_hello(const d2k_tls_form_probe *p,size_t *n) {
+    assert(mode==106 && p==&fixed_form);*n=1200;return prepared_form;
+}
+void d2k_tls_form_probe_free(d2k_tls_form_probe *p){assert(!p || p==&fixed_form);}
+d2k_ver_result d2k_verify_https_observe_form_probe_io(const d2k_tls_io *io,
+    const d2k_tls_form_probe *p,const char *host,const char *path,int wait,int encoding,
+    d2k_https_observer observer,void *ctx) {
+    (void)io;(void)p;(void)host;(void)path;(void)wait;(void)encoding;(void)observer;(void)ctx;
+    assert(0);return (d2k_ver_result){0};
+}
 static struct d2k_tls_probe_seed fixed;
 int d2k_tls_probe_seed_random(const d2k_tls_probe_seed *seed,uint8_t out[32]) {
     (void)seed;(void)out;assert(!"legacy TLS must use a dedicated fixture");return -1;
@@ -22,8 +44,19 @@ d2k_ver_result d2k_verify_https12_observe_io(const d2k_tls_io *io,const uint8_t 
     assert(!"legacy TLS must use a dedicated fixture");return (d2k_ver_result){.local_refusal=1};
 }
 int d2k_detect_stopped(const d2k_detect_stop *stop) {return stop && stop->fn && stop->fn(stop->ctx);}
-static int mode,queries,searches,application_sessions,confirmation_queries,http_fixture;
+static int queries,searches,application_sessions,confirmation_queries,http_fixture;
 struct d2k_application_model {d2k_application_end end;d2k_application_observation history[3];size_t count;int https;};
+ d2k_verification_status d2k_application_https_learn_form(const d2k_synthesis_feedback *id,
+    uint64_t experience,const d2k_experiment *network,const d2k_tls_form_probe *form,
+    int timeout,size_t wire,d2k_application_model **history,d2k_ver_result *out) {
+    assert(mode==106 && form==&fixed_form && network->port==443 && timeout==5000 && wire==1200);
+    *history=d2k_application_model_new_https(id,experience);
+    (*history)->end=(d2k_application_end){.identity=id,.experience=experience,
+        .input=prepared_form,.input_length=1200,.network_evidence=1,
+        .timeout_ms=timeout,.hello_wire=wire,.result={.level=D2K_VER_TRANSPORT}};
+    if(form_io_error)(*history)->end.result.local_refusal=1;
+    *out=(*history)->end.result;queries++;return D2K_VF_UNKNOWN;
+}
 static int models;
 static d2k_raw_transport finish_transport;
 static int archive_records,archive_fail_at;
@@ -153,7 +186,7 @@ size_t d2k_tls_probe_hello(const d2k_tls_probe_seed *s,const char *name,size_t w
     return 1200;
 }
 int d2k_hello_sni(const uint8_t *b,size_t n,size_t *off,size_t *len) {
-    assert(n==1200 && b[0]==(mode==105?22:0x42));*off=200;*len=11;return 0;
+    assert(n==1200 && b[0]==((mode==105 || mode==106)?22:0x42));*off=200;*len=11;return 0;
 }
 d2k_verification_status d2k_application_doh_probe(const d2k_synthesis_feedback *id,
     uint64_t experience,const d2k_experiment *network,const d2k_tls_probe_seed *seed,
@@ -271,6 +304,13 @@ d2k_tls_path_session *d2k_tls_path_session_new_application(const d2k_tls_stream 
     w->policy=*policy;application_sessions++;return w;
 }
 d2k_syn_status d2k_tls_path_session_next(d2k_tls_path_session *w,d2k_vres *out) {
+    if(mode==106) {
+        d2k_application_policy *policy=w->policy.context;
+        assert(w->policy.record_only && w->policy.allow_record_boundary && policy->form==&fixed_form);
+        assert(w->stream.trigger->payload[11]==prepared_form[11] &&
+            w->network.tls_input==w->stream.trigger->payload);
+        searches++;out->probes=1;return D2K_SYN_CLOSED;
+    }
     if(mode==105){searches++;out->probes=searches;return D2K_SYN_CLOSED;}
     if((mode==103 || mode==104) && !w->initial_prefix) {
         searches++;out->probes=1;return D2K_SYN_CLOSED;
@@ -832,5 +872,33 @@ int main(void) {
     request.ech=1;assert(!d2k_application_search_new(&request,&network,9,5000,1200,NULL));
     request.ech=0;network.ip[3]++;
     assert(!d2k_application_search_new(&request,&network,9,5000,1200,NULL));
+    mode=106;http_fixture=1;queries=searches=application_sessions=0;
+    request.doh=0;request.record_only=1;strcpy(request.resource,"/");
+    network.ip[3]--;
+    d2k_trigger form={0};form.len=1200;form.payload[0]=22;
+    memcpy(form.payload+200,"dns.example",11);
+    form.payload[200]='x';
+    assert(!d2k_application_search_new_form(&request,&network,9,5000,&form,NULL));
+    form.payload[200]='d';
+    search=d2k_application_search_new_form(&request,&network,9,5000,&form,NULL);
+    assert(search && d2k_application_search_matches_form(search,&form));
+    form.payload[30]^=1;
+    assert(!d2k_application_search_matches_form(search,&form));
+    form.payload[30]^=1;
+    assert(d2k_application_search_next(search,&candidate)==D2K_SYN_CLOSED);
+    assert(queries==1 && searches==1 && application_sessions==1 && !candidate.program_len);
+    d2k_application_search_free(search);
+    const d2k_syn_status outcomes[]={D2K_SYN_CLOSED,D2K_SYN_ERROR,D2K_SYN_ERROR};
+    stop=(d2k_detect_stop){cancelled,NULL};network.cancel=&stop;
+    for(size_t i=0;i<sizeof outcomes/sizeof outcomes[0];i++) {
+        form_refusal=i!=1;form_io_error=i==1;interrupted=i==2;
+        queries=0;
+        search=d2k_application_search_new_form(&request,&network,9,5000,&form,NULL);
+        assert(search);
+        assert(d2k_application_search_next(search,&candidate)==outcomes[i]);
+        assert(queries==form_io_error && candidate.probes==queries && !candidate.program_len);
+        d2k_application_search_free(search);
+    }
+    assert(!models && !sessions && !tapes && !owners);
     return 0;
 }

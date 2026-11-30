@@ -58,7 +58,6 @@ int main(void) {
     d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_NAME_BOUND,.num=1u<<8};memcpy(ack.trial_id,entry->token,16);
     ack.execution_binding=(d2k_binding_context){.kind=D2K_BIND_NAME,.family=4,.shape=1,.generation=7};ack.execution_binding.epoch[0]=1;
     d2k_sched_event(s,&ack);assert(d2k_newchain_count(&s->newchain)==1);
-    s->n_force=1;strcpy(s->force_suffixes[0],"blocked.example");
     d2k_ev e=client(D2K_EV_FLOW);d2k_sched_event(s,&e);
     e=client(D2K_EV_HELLO);strcpy(e.name,"blocked.example");d2k_sched_event(s,&e);
     assert(!task_of(s,e.name,6,4));

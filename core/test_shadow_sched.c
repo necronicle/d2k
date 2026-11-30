@@ -150,21 +150,21 @@ static void synthesis_only(void)
     assert(d2k_sched_set_synthesis_only(s,1)<0);
     assert(!d2k_sched_set_shadow(s,path));assert(!d2k_sched_set_newchain(s,"/missing-empty-newchain"));
     assert(!d2k_sched_set_synthesis_only(s,1));
-    s->n_force=1;strcpy(s->force_suffixes[0],"example.net");
     d2k_ev e=wire_event(D2K_EV_HELLO,50000,443);e.client_side=D2K_CLIENT_SIDE_LOW;
-    strcpy(e.name,"force.example.net");d2k_sched_event(s,&e);
+    strcpy(e.name,"ordinary.example.net");d2k_sched_event(s,&e);
     assert(!task_of(s,e.name,6,4));
     d2k_shadow_reader rd={0};d2k_shadow_record r;assert(!d2k_shadow_queue_next(path,&r,&rd));
-    /* Owner HELLO waits for the bytes/options belonging to this flow. */
+    /* A greeting and its bytes alone do not admit an ordinary target. */
     e.kind=D2K_EV_CLIENT_TCP;d2k_sched_event(s,&e);
     e.kind=D2K_EV_SHAPE;e.shape[0]=22;e.shape_len=1;d2k_sched_event(s,&e);
-    assert(d2k_shadow_queue_next(path,&r,&rd)==1 && !strcmp(r.host,"force.example.net"));
-    d2k_shadow_snapshot_remove(path,&r);
+    assert(!d2k_shadow_queue_next(path,&r,&rd));
     e.kind=D2K_EV_SUSPECT;e.code=D2K_SUSPECT_SILENT;e.client_shape=D2K_SHAPE_MODERN;
     d2k_sched_event(s,&e);assert(!task_of(s,e.name,6,4));
+    assert(d2k_shadow_queue_next(path,&r,&rd)==1 && !strcmp(r.host,e.name) && r.priority==0);
+    d2k_shadow_snapshot_remove(path,&r);
     task *t=test_task_at(s, 0);strcpy(t->name,"old.example");t->transport=6;t->family=4;t->state=T_PLANNING;
     assert(start_worker(s,t,JOB_CLASSIFY)<0);assert(!start_search(s,t));task_done(s,t);
-    /* Owner DNS admission does not depend on force-targets or a suspicion. */
+    /* A configured DNS endpoint is eligible once its greeting is observed. */
     s->n_doh=1;strcpy(s->doh[0].host,"tenant.gateway.example.test");
     strcpy(s->doh[0].ip,"192.0.2.5");strcpy(s->doh[0].path,"/dns-query");s->doh[0].port=443;
     e=wire_event(D2K_EV_HELLO,50001,443);e.client_side=D2K_CLIENT_SIDE_LOW;strcpy(e.name,s->doh[0].host);
@@ -360,14 +360,6 @@ static void field_h_clean_admission(void)
         e.flow_epoch[0]=7;e.flow_incarnation=51000+i;d2k_sched_event(s,&e);
     }
     assert(s->shadow.written==0); /* fails on H: clean observations never gate admission */
-    /* Force rule still enters DIRECT even for a context that was clean. */
-    s->n_force=1;strcpy(s->force_suffixes[0],"house.example");
-    h_flow(s,52000,"house.example",443,1);
-    d2k_ev forced=wire_event(D2K_EV_SUSPECT,52000,443);forced.planned=D2K_LINK_PLANNED_NO;
-    forced.flow_epoch[0]=7;forced.flow_incarnation=52000;d2k_sched_event(s,&forced);
-    d2k_shadow_reader rd={0};d2k_shadow_record r;
-    assert(d2k_shadow_queue_next(path,&r,&rd)==1 && r.priority==2 && r.snapshot);
-    d2k_shadow_snapshot_remove(path,&r);
     d2k_sched_free(s);d2k_catalog_free(&cat);unlink(recent);unlink(path);assert(!rmdir(dir));
 }
 /* Virtual time substitutes ONLY the network service clock. Producer,

@@ -381,14 +381,11 @@ int d2k_sched_doh_discover(d2k_sched *s,const char *configuration,const char *ad
     if(rc){errno=rc==D2K_DNS_PARSE_LIMIT?ENOBUFS:EINVAL;return -1;}
     doh_target pending[sizeof s->doh/sizeof *s->doh];size_t used=0;
     memset(pending,0,sizeof pending);
-    for(size_t i=0;i<s->n_doh;i++)if(s->doh[i].sources!=2) {
-        pending[used]=s->doh[i];pending[used++].sources=1;
-    }
     for(size_t i=0;i<count;i++) {
         const d2k_dns_endpoint *e=parsed+i;
         if(e->transport==D2K_DNS_QUIC)continue;
         uint8_t plain=e->transport==D2K_DNS_PLAIN ? 17 : e->transport==D2K_DNS_TCP ? 6 : 0;
-        doh_target d={.port=e->port,.sources=2,.dot=e->transport==D2K_DNS_TLS,.plain=plain};
+        doh_target d={.port=e->port,.dot=e->transport==D2K_DNS_TLS,.plain=plain};
         if(strlen(e->host)>=sizeof d.host || strlen(e->path)>=sizeof d.path){errno=ENOBUFS;return -1;}
         snprintf(d.host,sizeof d.host,"%s",e->host);snprintf(d.path,sizeof d.path,"%s",e->path);
         snprintf(d.ip,sizeof d.ip,"%s",e->address);
@@ -406,7 +403,7 @@ int d2k_sched_doh_discover(d2k_sched *s,const char *configuration,const char *ad
         for(size_t k=0;k<addresses_used;k++) {
             d=rows[k];size_t j;
             for(j=0;j<used;j++)if(dns_same_service(pending+j,&d) && !strcmp(pending[j].ip,d.ip))break;
-            if(j<used){pending[j].sources|=2;continue;}
+            if(j<used)continue;
             for(j=0;j<s->n_doh;j++)if(dns_same_service(s->doh+j,&d) && !strcmp(d.ip,s->doh[j].ip)) {
                 d.next_ms=s->doh[j].next_ms;d.health_ok=s->doh[j].health_ok;d.recovery=s->doh[j].recovery;
                 d.journal_pending=s->doh[j].journal_pending;

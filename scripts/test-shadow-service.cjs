@@ -9,7 +9,7 @@ const tmp = fs.mkdtempSync('/tmp/d2k-shadow-service.');
 try {
   const source = fs.readFileSync(path.join(root, 'files/S99d2k'), 'utf8');
   let funcs = '';
-  for (const name of ['spawn_shadow', 'shadow_reconcile', 'spawn_controller', 'recover', 'engine_stop']) {
+  for (const name of ['spawn_shadow', 'shadow_reconcile', 'spawn_controller', 'recover', 'start', 'start_engine', 'stop', 'engine_stop', 'engine_unwant']) {
     const match = source.match(new RegExp('^' + name + '\\(\\) \\{[\\s\\S]*?^\\}', 'm'));
     assert(match, `missing ${name}`); funcs += match[0] + '\n';
   }
@@ -35,6 +35,27 @@ watch_contract_matches() { :; }; fw_installed() { :; }
 rst_rules_down() { :; }; spawn_datapath() { : > "$DP_PID"; }
 fw_down() { printf 'fw_down\\n' >> "$T/stop"; }; legacy_http_stop() { :; }
 fastnat_restore() { :; }; flowoffload_restore() { :; }; late_chains_down() { :; }
+record_reply_rules_installed() { return 1; }; record_reply_rules_down() { :; }
+preflight_validate() { :; }; watch_validate() { :; }; record_shift_validate() { :; }
+preflight_ipv6_available() { return 1; }; load_modules() { :; }
+start_log_maintenance() { :; }; fw_up() { :; }; fastnat_off() { :; }; flowoffload_off() { :; }
+telegram_start() { :; }; telegram_stop() { :; }; start_panel() { :; }
+die() { echo "$*" >&2; exit 1; }
+die_with_log() { die "$1"; }
+
+# Production start/stop functions with the process and router boundaries mocked.
+DPBIN=/bin/sh; MARK=0x2d; QUEUE_NUM=2000; FW_BACKEND=iptables; CONF=$T/config; : > "$CONF"
+RECOVER_STATE=$RUN/recover; FW_V6_REBUILDING=$RUN/fw6; HEAL=$T/missing
+DNS_SCHEDULER=$T/missing; UPDATER=$T/missing
+DNS_SCHED_PID=$RUN/dns.pid; UPD_PID=$RUN/update.pid; PN_PID=$RUN/panel.pid; LM_PID=$RUN/log.pid
+SHADOW=0; NEWCHAIN=0; SYNTHESIS_ONLY=0; EXP_CONTROL=1
+[ -z "$(ls -A "$STATE_DIR")" ]
+start
+[ -f "$CT_PID" ] && [ -f "$DP_PID" ] && [ -f "$ENGINE_WANT" ] || die "start with empty state failed"
+stop
+[ ! -f "$CT_PID" ] && [ ! -f "$DP_PID" ] && [ ! -f "$ENGINE_WANT" ] || die "stop with empty state failed"
+if grep -Eq -- '--(doh|force)-targets' "$T/calls"; then die "controller received removed options"; fi
+: > "$T/calls"; : > "$T/stop"
 # Default: no queue flag and no shadow process.
 SHADOW=0; NEWCHAIN=0; SYNTHESIS_ONLY=0; EXP_CONTROL=1
 spawn_controller; shadow_reconcile
@@ -79,10 +100,8 @@ if spawn_controller; then exit 1; fi
 SHADOW=1
 spawn_controller
 grep -q -- '--synthesis-only' "$T/calls"
-grep -q -- "--doh-targets $STATE_DIR/doh-targets" "$T/calls"
-grep -q -- "--force-targets $STATE_DIR/force-targets" "$T/calls"
 `;
   const r = spawnSync('/bin/sh', ['-c', script], {env: {...process.env, T: tmp}, encoding:'utf8'});
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  console.log('shadow opt-in, EXP_CONTROL gate, arguments, recovery, stop order: PASS');
+  console.log('empty-state start/stop, shadow opt-in, EXP_CONTROL gate, arguments, recovery, stop order: PASS');
 } finally { fs.rmSync(tmp, {recursive:true,force:true}); }

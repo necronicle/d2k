@@ -67,7 +67,8 @@ enum {
     REC_AFTER_SPLIT = 0x0113,
     REC_PREFLIGHT = 0x0114,
     REC_PREFLIGHT_RESYN = 0x0115,
-    REC_HANDOVER_APPLY = 0x0116
+    REC_HANDOVER_APPLY = 0x0116,
+    REC_RECORD_BOUNDARY = 0x0117
 };
 
 /* Пределы одного плана. Не выдуманы: столько же держит датапат в разобранном
@@ -132,6 +133,7 @@ typedef struct {
     uint8_t preflight, pf_wscale, pf_pieces, pf_hello_own;
     uint16_t pf_window, pf_data;
     uint8_t pf_handover_apply;
+    uint16_t record_boundary_offset;
     uint32_t pf_timeout_ms;
     uint32_t pf_resyn_timeout_ms;
     uint16_t pf_resyn_delay_ms;
@@ -467,6 +469,18 @@ static int parse_text(const char *text, pl_plan *p, char *err, size_t errcap) {
                 say(err,errcap,"after-split requires unique TCP offset, length and interior cut");goto bad;
             }
             p->after_offset=(uint32_t)offset;p->after_length=(uint32_t)length;p->after_cut=(uint32_t)cut;
+        } else if (strcmp(f[0], "record-boundary") == 0) {
+            unsigned long offset;
+            int relative=nf==2 && strncmp(f[1],"sni+",4)==0;
+            if(nf!=2 || p->record_boundary_offset || p->minexec<D2K_EXEC_TLS_RECORD_BOUNDARY ||
+               str_u32(relative?f[1]+4:f[1],&offset) ||
+               (relative ? (offset<1 || offset>253) :
+                           (offset<9 || offset>=D2K_CAPTURE_BYTES))) {
+                say(err,errcap,"record-boundary requires minexec=22 and an interior absolute or SNI-relative ClientHello offset");
+                goto bad;
+            }
+            p->record_boundary_offset=(uint16_t)offset |
+                (relative?D2K_RECORD_BOUNDARY_SNI:0);
         } else if (strcmp(f[0], "stream-offset") == 0) {
             unsigned long offset;
             if(nf!=2 || p->has_stream_offset || str_u32(f[1],&offset) || offset>=0x80000000UL) {
@@ -606,7 +620,7 @@ static int parse_text(const char *text, pl_plan *p, char *err, size_t errcap) {
                 else if (strcmp(f[6], "tlsmod=rnd,fresh") == 0) { v->tls_mod = D2K_TLS_MOD_RND | D2K_TLS_MOD_FRESH; }
                 else { say(err, errcap, "строка %zu: неизвестный tlsmod \"%s\"", lineno, f[6]); goto bad; }
                 if (p->minexec < 8) { say(err, errcap, "строка %zu: tlsmod требует minexec=8", lineno); goto bad; }
-                if ((v->tls_mod & D2K_TLS_MOD_FRESH) && p->minexec < D2K_EXEC_VERSION) {
+                if ((v->tls_mod & D2K_TLS_MOD_FRESH) && p->minexec < D2K_EXEC_EMISSION_ORDER) {
                     say(err, errcap, "строка %zu: fresh требует minexec=21", lineno); goto bad;
                 }
             }
@@ -814,6 +828,14 @@ static int parse_text(const char *text, pl_plan *p, char *err, size_t errcap) {
        p->has_stream_offset || !p->input_len || p->input_len>p->after_offset ||
        (p->wire_profile!=1 && p->wire_profile!=2))) {
         say(err,errcap,"after-split requires minexec=17, exact first input and a TCP wire profile");goto bad;
+    }
+    if(p->record_boundary_offset &&
+       (p->transport!=6 || p->proto!=1 || p->n_splits || p->n_fakes ||
+        p->n_seqovls || p->n_payloads || p->n_poisons || p->order ||
+        p->guards || p->pace_us || p->delay_us || p->segment_size ||
+        p->settle_us || p->after_length || p->preflight || p->qdeny ||
+        p->oob_enabled || p->wire_profile)) {
+        say(err,errcap,"record-boundary requires a standalone TCP/TLS plan");goto bad;
     }
     if (p->input_tls && (p->minexec < 5 || p->transport != 6)) {
         say(err, errcap, "input tls-sni требует TCP и minexec=5"); goto bad;
@@ -1025,7 +1047,7 @@ int d2k_plan_text_to_tlv(const char *text, uint8_t *out, size_t cap,
                        (p.segment_size ? 1u : 0u) + (p.wire_profile ? 1u : 0u) +
                        (p.input_tls ? 1u : 0u) + (p.has_stream_offset ? 1u : 0u) + (p.after_length ? 1u : 0u) + (p.delay_us ? 1u : 0u) +
                        (p.ipfrag ? 1u : 0u) + (p.oob_enabled ? 1u : 0u) +
-                       (p.udplen ? 1u : 0u) + (p.qsplit ? 1u : 0u) + (p.qdeny ? 1u : 0u) + (p.preflight ? 1u : 0u) + (p.pf_resyn_delay_ms ? 1u : 0u) + (p.pf_handover_apply ? 1u : 0u);
+                       (p.udplen ? 1u : 0u) + (p.qsplit ? 1u : 0u) + (p.qdeny ? 1u : 0u) + (p.preflight ? 1u : 0u) + (p.pf_resyn_delay_ms ? 1u : 0u) + (p.pf_handover_apply ? 1u : 0u) + (p.record_boundary_offset ? 1u : 0u);
     if (n_records > 0xFFFFu) {
         plan_free(&p);
         say(err, errcap, "слишком много записей (%zu)", n_records);
@@ -1121,6 +1143,7 @@ int d2k_plan_text_to_tlv(const char *text, uint8_t *out, size_t cap,
     if (p.input_tls) { put_u16(&w, REC_INPUT_TLS); put_u16(&w, 0); }
     if(p.has_stream_offset) {put_u16(&w,REC_STREAM_OFFSET);put_u16(&w,4);put_u32(&w,p.stream_offset);}
     if(p.after_length) {put_u16(&w,REC_AFTER_SPLIT);put_u16(&w,12);put_u32(&w,p.after_offset);put_u32(&w,p.after_length);put_u32(&w,p.after_cut);}
+    if(p.record_boundary_offset) {put_u16(&w,REC_RECORD_BOUNDARY);put_u16(&w,2);put_u16(&w,p.record_boundary_offset);}
     if (p.delay_us) {
         put_u16(&w, REC_DELAY); put_u16(&w, 4); put_u32(&w, p.delay_us);
     }

@@ -35,10 +35,20 @@
 
 # ---- постоянные ------------------------------------------------------------
 # Окна d2k: CONNBYTES 0:8 в каждую сторону, голос 0:4. connskip считает
-# пакеты соединения в обе стороны: 30 >= 2*8 плюс запас на повторы
-# приветствия и ретрансмиссии (scripts/test-ppe-deoffload.sh сверяет это с
-# S99d2k).
+# пакеты соединения в обе стороны. Значение z2k: 30 = 2×8 + 14, где 14 —
+# запас на повторы приветствия и ретрансмиссии.
 D2K_PPE_CONNSKIP=${D2K_PPE_CONNSKIP:-30}
+# ОКНО ОБУЧАЮЩЕГО ПОТОКА ПРИ ГРАНИЦАХ TLS-ЗАПИСЕЙ (ступень 4, поле
+# 29.11.2026). Первое соединение цели, у которой плана ещё нет, наблюдается
+# шире обычного окна: S99d2k при D2K_RECORD_SHIFT=1 ставит в очередь
+# TCP_RECORD_CONNBYTES пакетов в каждую сторону. Ускоритель обязан держать тот
+# же поток на процессоре до конца этого окна, иначе сброс после начала ответа
+# уйдёт мимо netfilter и события не возникнет. Окно ступени 4: 32 = 2×12 + 8.
+# Прежние 140 (2*64) сняты замером цены 29.11.2026: широкое окно стоило
+# 15-19 % скорости и занятости процессора 75 % вместо 22 % (PRICE-20261129.md).
+# Относится к TCP: UDP (QUIC, голос) своим окном не меняется. Явное большее
+# значение владельца сохраняется.
+D2K_PPE_RECORD_CONNSKIP=${D2K_PPE_RECORD_CONNSKIP:-32}
 D2K_PPE_TARGET=${D2K_PPE_TARGET:-PPE}
 D2K_PPE_TAG=${D2K_PPE_TAG:-d2k-ppe}
 # Порты — те же, что у очереди d2k (S99d2k задаёт PORTS/VOICE_PORTS до
@@ -67,6 +77,15 @@ _d2k_ppe_ipt() {
 }
 
 # ---- шлюзы -----------------------------------------------------------------
+# Сколько первых пакетов TCP-соединения держать на процессоре: обычное окно
+# или окно обучающего потока при границах записей — что больше.
+_d2k_ppe_tcp_skip() {
+    if [ "${D2K_RECORD_SHIFT:-0}" = 1 ] && [ "$D2K_PPE_CONNSKIP" -lt "$D2K_PPE_RECORD_CONNSKIP" ]; then
+        echo "$D2K_PPE_RECORD_CONNSKIP"
+    else
+        echo "$D2K_PPE_CONNSKIP"
+    fi
+}
 # Выключил ли владелец (D2K_PPE_DEOFFLOAD=0). Переменная окружения (S99d2k
 # уже прочёл конфигурацию) важнее файла; файл читается разбором, без `.`.
 d2k_ppe_user_disabled() {
@@ -93,14 +112,23 @@ d2k_ppe_available() {
 # Строки «цепочка|аргументы» в порядке вставки. -I ставит в начало, поэтому
 # итоговый порядок в цепочке обратный — для одинаковой цели он не важен.
 _d2k_ppe_rules() {
+    _d2k_ppe_tcp_tail="-m connskip --connskip $(_d2k_ppe_tcp_skip) -m comment --comment $D2K_PPE_TAG -j $D2K_PPE_TARGET"
     _d2k_ppe_tail="-m connskip --connskip $D2K_PPE_CONNSKIP -m comment --comment $D2K_PPE_TAG -j $D2K_PPE_TARGET"
     for _d2k_ppe_p in tcp udp; do
-        if [ "$_d2k_ppe_p" = tcp ]; then _d2k_ppe_ports=$D2K_PPE_TCP_PORTS
-        else _d2k_ppe_ports=$D2K_PPE_UDP_PORTS; fi
-        printf 'PREROUTING|-p %s -m multiport --dports %s %s\n' "$_d2k_ppe_p" "$_d2k_ppe_ports" "$_d2k_ppe_tail"
-        printf 'FORWARD|-p %s -m multiport --dports %s %s\n' "$_d2k_ppe_p" "$_d2k_ppe_ports" "$_d2k_ppe_tail"
-        printf 'FORWARD|-p %s -m multiport --sports %s %s\n' "$_d2k_ppe_p" "$_d2k_ppe_ports" "$_d2k_ppe_tail"
+        if [ "$_d2k_ppe_p" = tcp ]; then _d2k_ppe_ports=$D2K_PPE_TCP_PORTS; _d2k_ppe_use=$_d2k_ppe_tcp_tail
+        else _d2k_ppe_ports=$D2K_PPE_UDP_PORTS; _d2k_ppe_use=$_d2k_ppe_tail; fi
+        printf 'PREROUTING|-p %s -m multiport --dports %s %s\n' "$_d2k_ppe_p" "$_d2k_ppe_ports" "$_d2k_ppe_use"
+        printf 'FORWARD|-p %s -m multiport --dports %s %s\n' "$_d2k_ppe_p" "$_d2k_ppe_ports" "$_d2k_ppe_use"
+        printf 'FORWARD|-p %s -m multiport --sports %s %s\n' "$_d2k_ppe_p" "$_d2k_ppe_ports" "$_d2k_ppe_use"
     done
+    # A TLS record boundary adds five TCP sequence bytes. Every later packet
+    # in both directions needs the coordinate map; the ordinary connskip=30
+    # window would let PPE bypass it in the middle of a live connection.
+    if [ "${D2K_RECORD_SHIFT:-0}" = 1 ] && [ -n "${RSH_CONN_BIT:-}" ]; then
+        _d2k_ppe_tail="-p tcp -m connmark --mark $RSH_CONN_BIT/$RSH_CONN_BIT -m comment --comment $D2K_PPE_TAG -j $D2K_PPE_TARGET"
+        printf 'PREROUTING|%s\n' "$_d2k_ppe_tail"
+        printf 'FORWARD|%s\n' "$_d2k_ppe_tail"
+    fi
     _d2k_ppe_tail="-m connskip --connskip $D2K_PPE_HTTP_CONNSKIP -m comment --comment $D2K_PPE_TAG -j $D2K_PPE_TARGET"
     printf 'PREROUTING|-p tcp -m multiport --dports %s %s\n' "$D2K_PPE_HTTP_PORTS" "$_d2k_ppe_tail"
     printf 'FORWARD|-p tcp -m multiport --dports %s %s\n' "$D2K_PPE_HTTP_PORTS" "$_d2k_ppe_tail"
@@ -197,6 +225,9 @@ d2k_ppe_status() {
         else
             echo "  разгрузка PPE: не стоит ($_d2k_ppe_line)"
         fi
+        _d2k_ppe_tcp=$(_d2k_ppe_tcp_skip)
+        [ "$_d2k_ppe_tcp" = "$D2K_PPE_CONNSKIP" ] ||
+            echo "  границы TLS-записей: TCP-поток держится на процессоре первые $_d2k_ppe_tcp пакетов (окно обучающего потока)"
         echo "  ограничение: после $D2K_PPE_CONNSKIP пакетов поток снова в ускорителе — поздние RST/FIN такого потока d2k не видит"
         echo "  открытый HTTP (порт $D2K_PPE_HTTP_PORTS): сторона клиента мимо ускорителя все $D2K_PPE_HTTP_CONNSKIP пакетов — следующие запросы соединения видны"
     fi

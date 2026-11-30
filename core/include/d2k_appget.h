@@ -30,5 +30,11 @@ typedef struct {
 /* GET path у host на установленной сессии. deadline_ms — на весь ответ. */
 void d2k_app_get(d2k_tls *t, const char *host, const char *path, int deadline_ms,
                  d2k_app_result *r);
+/* BEGIN/SENT bracket the actual HTTP request bytes on this TLS session.
+ * For HTTP/2 they bracket the stream-1 HEADERS frame after connection setup. */
+typedef enum {D2K_APP_REQUEST_BEGIN=1,D2K_APP_REQUEST_SENT=2} d2k_app_request_phase;
+typedef int (*d2k_app_request_observer)(void *,d2k_app_request_phase,const uint8_t *,size_t);
+void d2k_app_get_observed(d2k_tls *,const char *,const char *,int,
+    d2k_app_request_observer,void *,d2k_app_result *);
 
 #endif

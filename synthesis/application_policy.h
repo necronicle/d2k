@@ -21,6 +21,7 @@ typedef struct {
     const d2k_synthesis_feedback *base;
     d2k_synthesis_feedback trial;
     const d2k_tls_probe_seed *seed;
+    const d2k_tls_form_probe *form;
     const uint8_t *input;
     size_t input_length;
     char *program;

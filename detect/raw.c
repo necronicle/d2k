@@ -37,6 +37,9 @@
 #include "d2k_compose.h"
 #include "d2k_plantlv.h"
 #include "d2k_wire.h"
+#include "../datapath/include/d2k_tls_record_boundary.h"
+#include "../datapath/include/d2k_capture.h"
+#include "../synthesis/raw_tls.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -1643,7 +1646,7 @@ int d2k_raw_probe_poison_family(const uint8_t *ip, uint8_t family, uint16_t port
 }
 
 #if defined(__linux__) || defined(D2K_RAW_UNIT_TEST)
-struct d2k_raw_episode { raw_conn conn; uint32_t base, peer_base, sent_end; int active, defer_ack, pending_ack; };
+struct d2k_raw_episode { raw_conn conn; uint32_t base, peer_base, sent_end; int active, defer_ack, pending_ack, record_shift; };
 int d2k_raw_episode_tuple(const d2k_raw_episode *ep,d2k_raw_tuple *out) {
     if(out)memset(out,0,sizeof *out);
     if(!ep || !out)return 0;
@@ -1716,15 +1719,60 @@ int d2k_raw_episode_send(d2k_raw_episode *ep,uint32_t offset,uint32_t next_offse
         if(obs) *obs=c->observed;
         episode_abort(ep);return -1;
     }
-    c->seq=ep->base+offset;
-    int rc=raw_send_program(c,tr,NULL,plan,stop,err,cap);
+    d2k_trigger *record_trigger=NULL;
+    const d2k_trigger *send_trigger=tr;
+    const char *send_plan=plan;
+    int shift=ep->record_shift;
+    int rc=-1;
+    if(strstr(plan,"record-boundary")) {
+        uint8_t tlv[D2K_PLAN_TLV_MAX];size_t tn=0;
+        d2k_plan *parsed=NULL;uint16_t cut=0;
+        if(d2k_plan_text_to_tlv(plan,tlv,sizeof tlv,&tn,err,cap) ||
+           d2k_plan_load(tlv,tn,&parsed,err,cap))goto sent;
+        int has_boundary=d2k_plan_record_boundary_at(parsed,
+            tr->sni_off>=0?(size_t)tr->sni_off:0,
+            tr->sni_len>0?(size_t)tr->sni_len:0,&cut);
+        d2k_plan_free(parsed);
+        if(has_boundary<0) {
+            snprintf(err,cap,"TLS record measurement needs the measured SNI-relative position");
+            goto sent;
+        }
+        if(has_boundary) {
+            if(offset || ep->sent_end || ep->record_shift || next_offset!=tr->len ||
+               tr->len>D2K_CAPTURE_BYTES ||
+               tr->len+5>sizeof tr->payload || next_offset>UINT32_MAX-5u) {
+                snprintf(err,cap,"TLS record measurement needs one complete first TCP segment");
+                goto sent;
+            }
+            record_trigger=calloc(1,sizeof *record_trigger);
+            if(!record_trigger) {snprintf(err,cap,"TLS record measurement allocation failed");goto sent;}
+            size_t produced=0;const char *why=NULL;
+            if(d2k_tls_record_boundary(tr->payload,tr->len,cut,
+               record_trigger->payload,sizeof record_trigger->payload,&produced,&why)) {
+                snprintf(err,cap,"TLS record measurement: %s",why?why:"unsupported ClientHello");
+                goto sent;
+            }
+            record_trigger->len=produced;
+            send_trigger=record_trigger;
+            send_plan=D2K_RAW_TLS_IDENTITY;
+            shift=5;
+        }
+    }
+    if(ep->record_shift && (offset>UINT32_MAX-5u || next_offset>UINT32_MAX-5u)) {
+        snprintf(err,cap,"TLS record measurement stream offset overflow");goto sent;
+    }
+    c->seq=ep->base+offset+(uint32_t)ep->record_shift;
+    rc=raw_send_program(c,send_trigger,NULL,send_plan,stop,err,cap);
+sent:
+    free(record_trigger);
     if(rc) {
         if(d2k_detect_stopped(stop)) c->observed.kind=D2K_RAW_OBS_CANCELLED;
-    } else { c->observed.sent=1;c->seq=ep->base+next_offset;
-        if(next_offset>ep->sent_end) ep->sent_end=next_offset;
-        if(next_offset<UINT32_C(0x80000000) && next_offset>c->transport.sent_end)
-            c->transport.sent_end=next_offset;
-        else if(next_offset>=UINT32_C(0x80000000))c->transport.available=0;
+    } else { ep->record_shift=shift;c->observed.sent=1;c->seq=ep->base+next_offset+(uint32_t)shift;
+        uint32_t wire_end=next_offset+(uint32_t)shift;
+        if(wire_end>ep->sent_end) ep->sent_end=wire_end;
+        if(wire_end<UINT32_C(0x80000000) && wire_end>c->transport.sent_end)
+            c->transport.sent_end=wire_end;
+        else if(wire_end>=UINT32_C(0x80000000))c->transport.available=0;
         c->observed.transport=c->transport; }
     if(obs) *obs=c->observed;
     if(rc) episode_abort(ep);

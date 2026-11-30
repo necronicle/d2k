@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "d2k_ctlsrv.h"
+#include "d2k_rst_log.h"
 #include "plan_internal.h"
 #include "d2k_quicsnap.h"
 #include "d2k_lateobs.h"
@@ -824,6 +825,15 @@ static void exp_release(d2k_ctl *owner,const uint8_t id[D2K_TRIAL_ID_LEN]) {
 }
 
 void d2k_ctlsrv_pump(d2k_ctl *ctl, const d2k_session *s, uint64_t *seen) {
+    static d2k_rst_trace_budget dispatch, journal_gap;
+    static const char *const reasons[] = {
+        [D2K_CTL_EVENT_WRITTEN] = "written",
+        [D2K_CTL_EVENT_QUEUED] = "queued",
+        [D2K_CTL_EVENT_NO_PEER] = "no-peer",
+        [D2K_CTL_EVENT_TOO_LARGE] = "frame-too-large",
+        [D2K_CTL_EVENT_OUT_FULL] = "output-full",
+        [D2K_CTL_EVENT_DISCONNECTED] = "peer-disconnected"
+    };
     const d2k_journal *j = d2k_session_journal(s);
     uint64_t added = d2k_journal_added(j);
     if (added <= *seen) {
@@ -833,6 +843,11 @@ void d2k_ctlsrv_pump(d2k_ctl *ctl, const d2k_session *s, uint64_t *seen) {
     uint64_t fresh = added - *seen;
     if (fresh > have) {
         d2k_ctl_note_dropped(ctl, fresh - have);
+        const d2k_jrn_entry *last = have ? d2k_journal_at(j, have - 1) : NULL;
+        if (last && ctl) d2k_rst_log(&journal_gap, last->at_ns, "dispatch", "journal-gap", NULL,
+                                    "first_seq=%llu last_seq=%llu",
+                                    (unsigned long long)(*seen + 1),
+                                    (unsigned long long)(added - have));
     }
     size_t from = (fresh >= have) ? 0 : (size_t)(have - fresh);
     *seen = added;
@@ -842,6 +857,18 @@ void d2k_ctlsrv_pump(d2k_ctl *ctl, const d2k_session *s, uint64_t *seen) {
         if (!e) {
             continue;
         }
+        int rst_event = e->kind == D2K_JRN_SUSPECT && e->key.proto == 6 &&
+                        (e->code == D2K_SUSPECT_RST_AFTER_APP || e->code == D2K_SUSPECT_RST ||
+                         e->code == D2K_SUSPECT_RST_CUT);
+        unsigned long long seq = (unsigned long long)(added - (have - i - 1));
+        /* A NULL main channel is not a reason to drop an event that belongs
+         * to an experimental peer: the trial owner below is a real socket.
+         * It is still a fact for the trace, because the main control cannot
+         * receive anything. Events without an owner fall through to ctl and
+         * are refused by d2k_ctl_event itself. */
+        if (!ctl && rst_event)
+            d2k_rst_log(&dispatch, e->at_ns, "dispatch", "no-control",
+                        &e->key, "code=%u journal_seq=%llu", e->code, seq);
         /* Хватает и на приветствие целиком: форма приезжает сюда же. */
         uint8_t body[D2K_KEY_WIRE_LEN + D2K_SHAPE_MAX + 8 + D2K_PLAN_ID_LEN + D2K_TRIAL_ID_LEN];
         size_t n = put_key(body, &e->key);
@@ -1055,7 +1082,9 @@ void d2k_ctlsrv_pump(d2k_ctl *ctl, const d2k_session *s, uint64_t *seen) {
             for(unsigned b=0;b<8;b++)body[n++]=(uint8_t)(e->flow_incarnation>>(56-8*b));
         }
         int trial=(type==D2K_EV_APPLIED || type==D2K_EV_REFUSED)?exp_find(e->trial_id):-1;
-        d2k_ctl_event(trial>=0?exp_trials[trial].owner:ctl,type,body,n);
+        d2k_ctl_event_result result = d2k_ctl_event(trial>=0?exp_trials[trial].owner:ctl,type,body,n);
+        if (rst_event) d2k_rst_log(&dispatch, e->at_ns, "dispatch", reasons[result],
+                                   &e->key, "code=%u journal_seq=%llu", e->code, seq);
     }
 }
 

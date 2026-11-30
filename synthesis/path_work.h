@@ -8,10 +8,12 @@
    interrupts current-state inference without discarding the earlier history.
    A direct TLS prefix returns
    immediately for controller application verification. Otherwise synthesized
-   candidates require full original input, representable emissions and observed
-   TLS prefix. Never returns CLEAR or diagnoses blocking from timeout/reset.
+   executed candidates require full original input, representable emissions and
+   observed TLS prefix. A length-changing record question is returned for an
+   exact-flow trial instead. Never returns CLEAR or diagnoses blocking from timeout/reset.
    No stored plan pool or probe budget. Cancellation is inherited from base.
-   Does not install a binding. Current action grammar is stream slices/reads;
+   Does not install a binding. Actions include measured stream slices/reads
+   and compiled protocol transformations;
    CLOSED is relative to this grammar/model, not universal impossibility. */
 d2k_syn_status d2k_tls_path_work(const d2k_tls_stream *,const d2k_experiment *,
     uint64_t generation,d2k_vres *);
@@ -30,11 +32,16 @@ typedef struct {
     /* Composition of a measured TCP partition is enabled for ordinary HTTPS
        application trials. DNS/DoH keeps its existing recovery path. */
     int allow_mixed_order;
+    /* A measured TCP cut failure may become an owned TLS record trial. */
+    int allow_record_boundary;
+    /* In a proven response-volume cut, ask only whole, TCP-cut and record
+       questions; other refinements belong to their separate search path. */
+    int record_only;
 } d2k_tls_application;
 /* Application-led chronological learning: each complete input is followed by
    an owned application trial and actual release. Failure updates the model,
-   not the legacy rejected-partition trie. Current grammar is direction-consistent slices
-   followed by the fixed application experiment; no mid-input reads/pacing.
+   not the legacy rejected-partition trie. A record-boundary question may follow
+   an observed failure of the same cut at the TCP level; no mid-input reads/pacing.
    With token_question enabled, a measured whole-input failure and parsed SNI
    interval can generate an interior cut from a packet-local parser hypothesis.
    Failure of that question ends this refinement branch, without nearby-cut

@@ -38,6 +38,32 @@ int main(void) {
 
     CHECK(loads(good, sizeof good), "правильный план не загрузился");
 
+    /* A five-byte TCP stream change must never be silently ignored by an
+     * older executor or smuggled into a UDP/HTTP plan. */
+    {
+        uint8_t b[]={'D','2','K','P',0,1,0,22,0,0,0,3,
+            0,2,0,2,6,1, 1,3,0,1,0, 1,23,0,2,0,20};
+        CHECK(loads(b,sizeof b),"TLS record-boundary plan accepted by executor 22");
+        d2k_plan *record=NULL; char record_err[160]; uint16_t offset=0;
+        CHECK(d2k_plan_load(b,sizeof b,&record,record_err,sizeof record_err)==0 &&
+              d2k_plan_record_boundary(record,&offset)==1 && offset==20,
+              "TLS record-boundary offset available to stream owner");
+        d2k_plan_free(record);
+        b[27]=0x80;b[28]=2;record=NULL;
+        CHECK(d2k_plan_load(b,sizeof b,&record,record_err,sizeof record_err)==0 && record,
+              "SNI-relative record boundary accepted");
+        CHECK(d2k_plan_record_boundary_at(record,100,20,&offset)==1 && offset==102 &&
+              d2k_plan_record_boundary_at(record,140,20,&offset)==1 && offset==142 &&
+              d2k_plan_record_boundary_at(record,100,2,&offset)==-1,
+              "one measured SNI-relative plan resolves on two ClientHello layouts and refuses short SNI");
+        d2k_plan_free(record);
+        b[27]=0;b[28]=20;
+        b[7]=21;CHECK(!loads(b,sizeof b),"older executor accepts stream-length change");
+        b[7]=22;b[28]=8;CHECK(!loads(b,sizeof b),"boundary inside handshake header accepted");
+        b[28]=20;b[16]=17;CHECK(!loads(b,sizeof b),"UDP record-boundary plan accepted");
+        b[16]=6;b[17]=4;CHECK(!loads(b,sizeof b),"HTTP record-boundary plan accepted");
+    }
+
     {
         uint8_t b[] = {'D','2','K','P',0,1,0,7,0,0,0,2,
                        0,2,0,2,17,2, 1,12,0,1,1};

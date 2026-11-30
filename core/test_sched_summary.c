@@ -2,20 +2,23 @@
 #define pthread_create summary_thread_create
 #define d2k_verify_probe_ech_origin_on summary_ech_probe
 #define d2k_verify_doh_on summary_doh_probe
+#define d2k_verify_family_page_on summary_doh_confirmation_page
 #include "sched.c"
 #include "test_task_slots.h"
 #undef d2k_verify_doh_on
+#undef d2k_verify_family_page_on
 #undef d2k_verify_probe_ech_origin_on
 #undef pthread_create
 #include "d2k_quic_arms.h"
 #include "d2k_plantlv.h"
 
 static int capture_spawn;
+static worker_arg *captured_worker;
 int summary_thread_create(pthread_t *thread, const pthread_attr_t *attr,
                           void *(*start)(void *), void *arg) {
     (void)thread; (void)attr; (void)start; (void)arg;
     /* Аргумент — слот задачи (task_slot.worker): не освобождается. */
-    if (capture_spawn) { (void)arg; return 0; }
+    if (capture_spawn) { captured_worker = arg; return 0; }
     return EAGAIN;
 }
 
@@ -467,6 +470,8 @@ static int doh_calls, doh_mode, doh_classify_calls;
 static int doh_protocol_response;
 static int doh_force_local;
 static int doh_second_mode=-1;
+static int doh_trial_result, doh_trial_fd=-1;
+static const char *doh_candidate;
 static uint32_t doh_last_mark;
 static d2k_vres doh_classify(const char *ip,uint16_t port,d2k_hello a,d2k_hello b,
     uint32_t mark,int repeats,uint32_t gap,uint32_t wait,const volatile sig_atomic_t *stop,const d2k_sched_tcp_extra *extra) {
@@ -474,13 +479,38 @@ static d2k_vres doh_classify(const char *ip,uint16_t port,d2k_hello a,d2k_hello 
     (void)ip;(void)port;(void)a;(void)b;(void)mark;(void)repeats;(void)gap;(void)wait;(void)stop;
     doh_classify_calls++; d2k_vres r={0};
     r.verdict=doh_protocol_response?D2K_V_INCONCLUSIVE:D2K_V_CLEAR;
-    r.protocol_response=doh_protocol_response;return r;
+    r.protocol_response=doh_protocol_response;
+    if (doh_candidate) {
+        r.verdict=D2K_V_INCONCLUSIVE;
+        r.owns_search=1;
+        snprintf(r.program,sizeof r.program,"%s",doh_candidate);
+        r.program_len=strlen(r.program);
+    }
+    return r;
 }
 d2k_ver_result summary_doh_probe(int fd,const char *ip,uint16_t port,const char *name,
     int wait,size_t wire,int tls12,uint32_t mark,const char *path) {
     (void)ip;(void)port;(void)name;(void)wait;(void)wire;(void)tls12;(void)mark;
     CHECK(!strcmp(path,"/dns-query")); doh_calls++;doh_last_mark=mark;
     d2k_ver_result r={0};r.fd=fd;
+    if (fd>=0) {
+        CHECK(fd==doh_trial_fd && !mark && !tls12 && port==443);
+        CHECK(!strcmp(ip,"127.0.0.1") && !strcmp(name,"summary.example") && wire);
+        r.level=D2K_VER_APPLICATION;
+        r.status=200;
+        r.body_complete=doh_trial_result!=2 && doh_trial_result!=3;
+        r.body_framing_valid=1;
+        r.peer_authenticated=1;
+        r.name_ok=1;
+        r.doh_http_version=2;
+        r.budget=doh_trial_result==3?D2K_BUDGET_CUT:D2K_BUDGET_PASSED;
+        r.budget_requests=20;
+        r.doh_replies=doh_trial_result==3?19:20;
+        r.local_port=55001;
+        if(doh_trial_result==3)strcpy(r.reason,"DoH HTTP/2 query 20: TLS read timeout");
+        inet_pton(AF_INET,"127.0.0.2",r.local_ip4);
+        return r;
+    }
     int mode=doh_calls>1 && doh_second_mode>=0?doh_second_mode:doh_mode;
     r.level=mode==0 ? D2K_VER_APPLICATION : D2K_VER_HANDSHAKE;
     r.status=mode==0 ? 200 : mode==2 ? 503 : 0;
@@ -490,8 +520,151 @@ d2k_ver_result summary_doh_probe(int fd,const char *ip,uint16_t port,const char 
     if(mode>=3){r.level=D2K_VER_APPLICATION;r.status=200;r.budget=D2K_BUDGET_CUT;r.budget_packets=mode==4?40:24;}
     if(mode==6){r.status=0;r.budget_requests=5;r.doh_replies=4;}
     if(mode==7){r.status=0;r.budget_packets=32;r.budget_requests=6;r.doh_replies=5;}
+    if(mode==8) {
+        r.level=D2K_VER_TRANSPORT;r.peer_authenticated=0;r.doh_transport_failed=1;
+        r.budget_uncountable=1;
+        strcpy(r.reason,"DoH TLS connection interrupted");
+    }
+    if(mode==9) {
+        r.status=200;r.body_complete=1;r.dns_reply_rejected=1;
+        strcpy(r.reason,"DoH: пустой ответ DNS");
+    }
+    if(mode==10) {
+        r.status=0;r.budget_requests=5;r.doh_replies=4;r.doh_transport_failed=1;
+        strcpy(r.reason,"DoH HTTP/2 query 5 failed: TLS read timeout");
+    }
     r.local_refusal=doh_force_local || mode==5;
     return r;
+}
+static int doh_page_calls;
+d2k_ver_result summary_doh_confirmation_page(int fd,const char *ip,uint16_t port,
+    const char *name,int wait,size_t wire,int tls12) {
+    CHECK(fd==-1 && !strcmp(ip,"127.0.0.1") && port==443);
+    CHECK(!strcmp(name,"summary.example") && wait>0 && wire && !tls12);
+    doh_page_calls++;
+    d2k_ver_result r={.fd=-1,.level=D2K_VER_APPLICATION,.status=200,
+        .peer_authenticated=1,.body_complete=1,.body_framing_valid=1,.body_bytes=42};
+    strcpy(r.reason,"HTTPS response");
+    return r;
+}
+
+static int doh_bind_trial(uint8_t transport,uint8_t family,int *fd,uint16_t *port) {
+    CHECK(transport==6 && family==4);
+    *fd=doh_trial_fd=open("/dev/null",O_RDONLY);
+    *port=htons(55001);
+    return *fd<0?-1:0;
+}
+
+static void collect_doh_outcome(void *ctx,const char *line) {
+    if(strstr(line,"итог поиска:") || strstr(line,"отказ транспорта опроса"))
+        collect(ctx,line);
+}
+
+static void doh_transport_confirmation(void) {
+    d2k_sched_tcp_fn old_classify=d2k_sched_tcp_hook;
+    d2k_sched_bind_fn old_bind=d2k_sched_bind_hook;
+    d2k_sched_tcp_hook=doh_classify;
+    d2k_sched_bind_hook=doh_bind_trial;
+    for(int variant=0;variant<7;variant++) {
+        int sockets[2];
+        int socket_result=socketpair(AF_UNIX,SOCK_STREAM,0,sockets);
+        CHECK(!socket_result);
+        if(socket_result)break;
+        int nonblocking=fcntl(sockets[1],F_SETFL,O_NONBLOCK);
+        CHECK(!nonblocking);
+        if(nonblocking) {
+            close(sockets[0]);close(sockets[1]);
+            break;
+        }
+        int before=fails;
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,sockets[0],0);
+        d2k_sched_set_say(s,collect_doh_outcome,NULL);
+        task *t=fixture(s);t->state=T_ASKING;t->job=JOB_CLASSIFY;
+        strcpy(t->doh_path,"/dns-query");
+        t->trig_snapped=t->researched=1;
+        t->dns_expected_http=2;
+        CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,t->name,t->trig,sizeof t->trig,&t->trig_len));
+        doh_mode=variant==5?9:variant==6?10:8;
+        doh_second_mode=variant==6?8:-1;
+        doh_candidate=variant>0 && variant<5?
+            "d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\nsplit payload_start +1\norder forward\n":"";
+        doh_trial_result=variant;
+        doh_calls=doh_page_calls=doh_classify_calls=0;
+        worker_arg a={.s=s,.t=t,.use_fd=-1,.trig_len=t->trig_len};
+        memcpy(a.trig,t->trig,t->trig_len);
+        worker_run(&a);
+        CHECK(t->res_ready && t->res.verdict==D2K_V_INCONCLUSIVE && !t->vol.rx_direct_complete);
+        CHECK(doh_calls==(variant==6?2:1) && !doh_page_calls);
+        CHECK(doh_classify_calls==(variant!=5));
+        d2k_sched_tick(s,901);
+
+        if(doh_candidate[0])CHECK(t->state==T_TRIAL_SETTLE);
+        for(int attempt=0;attempt<sched_probe_cap(t) && t->state==T_TRIAL_SETTLE;attempt++) {
+            /* Consume commands sent to the simulated datapath. */
+            char discarded[4096];
+            while(read(sockets[1],discarded,sizeof discarded)>0) {}
+            CHECK(t->trial_installed && t->next_plan>0 && t->next_plan<=t->n_plans);
+            CHECK(t->probe_fd==doh_trial_fd && t->probe_sport_be==htons(55001));
+            int calls_before=doh_calls;
+            d2k_ev receipt={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_NAME_PROBE,.num=0x100};
+            memcpy(receipt.trial_id,t->trial_ack_id,sizeof receipt.trial_id);
+            d2k_sched_event(s,&receipt);
+            captured_worker=NULL;capture_spawn=1;
+            d2k_sched_tick(s,s->now_ms+1);
+            capture_spawn=0;
+            CHECK(t->state==T_VERIFY && captured_worker && !t->ver_ok);
+            if(!captured_worker)break;
+            t->th_live=0; /* The worker is run synchronously by the fixture. */
+            worker_run(captured_worker);
+            CHECK(doh_calls==calls_before+1 && t->ver.fd==doh_trial_fd);
+
+            receipt.kind=D2K_EV_APPLIED;receipt.code=0;receipt.family=4;receipt.transport=6;
+            receipt.low_port=variant==4?55002:55001;receipt.high_port=t->port;
+            memcpy(receipt.low_ip,t->ver.local_ip4,4);
+            inet_pton(AF_INET,t->ip,receipt.high_ip);
+            memcpy(receipt.plan_id,t->ver_plan_id,sizeof receipt.plan_id);
+            if(variant==1) {
+                receipt.trial_id[0]^=1;
+                d2k_sched_event(s,&receipt);
+                receipt.trial_id[0]^=1;
+                receipt.plan_id[0]^=1;
+                d2k_sched_event(s,&receipt);
+                receipt.plan_id[0]^=1;
+                CHECK(!t->ver_seen);
+            }
+            d2k_sched_event(s,&receipt);
+            d2k_sched_tick(s,s->now_ms+1);
+            if(variant==4) {
+                CHECK(t->state==T_VERIFY_WAIT && !t->ver_ok && !t->report_closed);
+                d2k_sched_tick(s,t->ver_until_ms);
+            }
+            d2k_sched_tick(s,s->now_ms+1);
+        }
+
+        CHECK(t->report_closed && !strstr(rows,"outcome=probe-direct"));
+        CHECK((strstr(rows,"outcome=probe-confirmed")!=NULL)==(variant==1));
+        CHECK((strstr(rows,"outcome=inconclusive")!=NULL)==(variant!=1));
+        size_t bindings=0;
+        for(size_t i=0;i<cat.n_boxes;i++) {
+            for(size_t j=0;j<cat.boxes[i].n_binds;j++) {
+                CHECK(dns_binding_matches_task(&cat.boxes[i].binds[j],t));
+                bindings++;
+            }
+        }
+        CHECK(bindings==(size_t)(variant==1));
+        if(variant!=5)CHECK(strstr(rows,"отказ транспорта опроса"));
+        if(variant!=1 && variant!=5)CHECK(strstr(rows,"нет подтверждения кандидата"));
+        if(variant==5)CHECK(strstr(rows,"why=DoH: пустой ответ DNS") &&
+            !strstr(rows,"отказ транспорта опроса"));
+        if(fails!=before)fprintf(stderr,"DoH variant %d: %s\n",variant,rows);
+        d2k_sched_free(s);
+        close(sockets[0]);close(sockets[1]);
+        d2k_catalog_free(&cat);
+    }
+    doh_candidate=NULL;doh_trial_fd=-1;doh_second_mode=-1;
+    d2k_sched_bind_hook=old_bind;
+    d2k_sched_tcp_hook=old_classify;
 }
 static void doh_service_gate(d2k_sched *s) {
     d2k_ver_result late={0};late.level=D2K_VER_APPLICATION;
@@ -499,14 +672,6 @@ static void doh_service_gate(d2k_sched *s) {
     CHECK(doh_measured_cut(&late));
     late.doh_replies=0;CHECK(!doh_measured_cut(&late));
     late.doh_replies=4;late.local_refusal=1;CHECK(!doh_measured_cut(&late));
-    char name[]="/tmp/d2k-doh-targets-XXXXXX";
-    int config_fd=mkstemp(name);CHECK(config_fd>=0);
-    const char *config="dns.example 443 /dns-query 192.0.2.1\n";
-    CHECK(write(config_fd,config,strlen(config))==(ssize_t)strlen(config));close(config_fd);
-    CHECK(d2k_sched_doh_load(s,name)==1);
-    CHECK(s->n_doh==1 && !strcmp(s->doh[0].path,"/dns-query"));
-    unlink(name);s->n_doh=0;
-
     d2k_sched_tcp_fn old=d2k_sched_tcp_hook;
     d2k_sched_tcp_hook=doh_classify;
     for (doh_mode=0;doh_mode<4;doh_mode++) {
@@ -707,10 +872,6 @@ static void exact_program_candidate(d2k_sched *s)
     verdict_to_plans(s,t,r);
     CHECK(t->n_plans==1 && !strcmp(t->plans[0],r->program));
     CHECK(t->next_plan==0 && t->n_known==0);
-    strcpy(s->force_suffixes[0],"summary.example");s->n_force=1;
-    tried_add(t,(uint32_t)fnv1a(r->program));
-    verdict_to_plans(s,t,r);CHECK(t->n_plans==0);
-    s->n_force=0;
     r->verdict=D2K_V_CLEAR;verdict_to_plans(s,t,r);CHECK(t->n_plans==0);
     r->verdict=D2K_V_OPAQUE;r->program_len--;
     verdict_to_plans(s,t,r);CHECK(t->n_plans==0);
@@ -895,9 +1056,7 @@ static void synthesis_owned_results(d2k_sched *s) {
         if(mode==16)t->ver.status=302;
         d2k_verification_status expected=mode==14?D2K_VF_NOT_MET:(mode==0 || mode==8 || mode==15)?D2K_VF_OBSERVED:
             (mode==4 || mode==6)?D2K_VF_FOREIGN:(mode==5 || mode==16)?D2K_VF_APP_NOT_MET:D2K_VF_UNKNOWN;
-        if(mode==14){strcpy(s->force_suffixes[0],"summary.example");s->n_force=1;}
         CHECK(synthesis_report(s,t,0)==expected);
-        if(mode==14){CHECK(t->n_tried==1 && t->tried[0]==(uint32_t)fnv1a(t->plans[0]));s->n_force=0;}
         if(mode==0)CHECK(synthesis_report(s,t,0)==D2K_VF_OBSERVED);
         candidate_retire(s,t);
         CHECK(t->synthesis_result==expected);
@@ -1339,6 +1498,7 @@ int main(void) {
     d2k_sched_set_say(s, collect, NULL);
     exact_program_candidate(s);
     doh_service_gate(s);
+    doh_transport_confirmation();
     protocol_response_reaches_application(s);
     protocol_response_http_context(s);
     rx_short_reports_only_final_cumulative(s);
@@ -1660,6 +1820,9 @@ int main(void) {
         CHECK(!rst_guard_wanted(&probe));
 
         snprintf(text, sizeof text, "d2k-plan 1 5\nproto tcp tls\n");
+        char record_plan[128] = "d2k-plan 1 22\nproto tcp tls\nrecord-boundary 20\n";
+        CHECK(plan_arm_rst_guard(record_plan, sizeof record_plan) == 0);
+        CHECK(!strstr(record_plan, "guard "));
         CHECK(plan_arm_rst_guard(text, sizeof text) == 1);
         CHECK(strstr(text, "guard rst_alien\n") != NULL);
         /* Второй раз не дописывается. */

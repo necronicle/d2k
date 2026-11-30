@@ -62,12 +62,14 @@ HDR += include/d2k_boxprops.h include/d2k_shadow_queue.h include/d2k_doh_contrac
 HDR += include/d2k_stunprobe.h
 HDR += include/d2k_stuntrial.h
 HDR += ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h include/d2k_p256.h include/d2k_udpruntime.h
+HDR += ../runtime/d2k_rst_trace.h
 # Заголовки датапата, которые объекты ядра включают через d2k_ctl.h/d2k_ctlsrv.h
 # (список снят с `cc -MM` по всем SRC, не угадан): без них правка d2k_track.h
 # или d2k_session.h оставляла link.o/sched.o со старой раскладкой структур.
 HDR += ../datapath/include/d2k_addr.h ../datapath/include/d2k_ctq.h ../datapath/include/d2k_http80.h \
        ../datapath/include/d2k_journal.h ../datapath/include/d2k_plans.h ../datapath/include/d2k_raw.h \
        ../datapath/include/d2k_session.h ../datapath/include/d2k_track.h ../datapath/include/d2k_wire.h
+HDR += ../datapath/include/d2k_tls_record_boundary.h ../datapath/include/d2k_tls_record_tcp.h
 
 # Общий стенд тестов (петля-мишень в потоке, режимы 0-4). Один на test_meas и
 # test_verdict — второй, отдельный стенд не заводится нигде (см. его шапку).
@@ -707,9 +709,16 @@ test-d2kask: test_d2kask d2kask ../datapath/ctlprobe
 # d2kc обязан останавливаться на чужой версии провода (точное совпадение,
 # задача 19: v8 — SET_NAME_PROBE с trial ID). Запускает "./d2kc" подпроцессом.
 check: test-d2kc-proto
-.PHONY: test-d2kc-proto
-test-d2kc-proto: test_d2kc_proto d2kc
+.PHONY: test-d2kc-proto test-d2kc-args
+test-d2kc-proto: test-d2kc-args test_d2kc_proto d2kc
 	./test_d2kc_proto
+# An impossible log path distinguishes argument rejection (2) from parsing
+# success (1 on opening the log), before any connection can be attempted.
+test-d2kc-args: d2kc
+	@for opt in --doh-targets --force-targets; do \
+		rc=0; ./d2kc --control /unused --log /dev/null/d2k-parse-check "$$opt" /unused >/dev/null 2>&1 || rc=$$?; \
+		if [ "$$rc" -ne 2 ]; then echo "$$opt: expected exit 2, got $$rc" >&2; exit 1; fi; \
+	done
 test_d2kc_proto: test_d2kc_proto.c $(HDR)
 	$(CC) $(CFLAGS) -o $@ test_d2kc_proto.c $(TEST_LDFLAGS)
 
@@ -821,8 +830,9 @@ san-loop: hello_profiles.inc tcp1620_whitelist.inc ../datapath/ctlprobe ../datap
 		if [ "$$t" = test_exp_local ]; then srcs="$(filter-out exp_task.c netarm.c,$(D2KEXP_COMMON_SRC))"; fi; \
 		if [ "$$t" = test_doh_contract ]; then srcs=""; fi; \
 		if [ "$$t" = test_appget ]; then srcs="../model/check.c"; fi; \
+		if [ "$$t" = test_form_verify ]; then srcs="form_verify.c"; fi; \
 		if [ "$$t" = test_d2kapplication ]; then srcs="../synthesis/verification.c ../synthesis/application_search.c ../synthesis/application_policy.c ../synthesis/application_late.c ../synthesis/token_content.c ../synthesis/lower.c ../synthesis/application_history.c plantlv.c"; fi; \
-		if [ "$$t" = test_application_provider ]; then srcs="$$(printf '%s\n' $(SYNTH_SRC) diagnostics.c $(SCHED_TEST_SRC) $(DETECT_OBJ:.o=.c) $(UDP_ENGINE_SRC) $(D2KC_CT_SRC) provider_ips.c | sort -u | tr '\n' ' ')"; fi; \
+		if [ "$$t" = test_application_provider ]; then srcs="$$(printf '%s\n' $(SYNTH_SRC) $(RECORD_APP_SRC) diagnostics.c $(SCHED_TEST_SRC) $(DETECT_OBJ:.o=.c) $(UDP_ENGINE_SRC) $(D2KC_CT_SRC) provider_ips.c | sort -u | tr '\n' ' ')"; fi; \
 		if [ "$$t" = test_provider_ips ]; then srcs="provider_ips.c"; fi; \
 		if [ "$$t" = test_dns_capture ]; then srcs="dns_capture.c"; fi; \
 		if [ "$$t" = test_shadow_daemon ]; then srcs="shadow_queue.c"; fi; \
@@ -980,11 +990,11 @@ cross: hello_profiles.inc tcp1620_whitelist.inc
 		udpplan.c -lpthread || exit 1
 	@echo "== d2kc целиком =="
 	@$(ZIG) cc -target aarch64-linux-musl $(CFLAGS) -I../detect/include -o /tmp/d2k-core-d2kc-a64 \
-		d2kc.c $(SYNTH_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c shadow_queue.c $(NEWCHAIN_SRC) boxprops.c ../synthesis/verification.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c \
+		d2kc.c $(SYNTH_SRC) $(RECORD_APP_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c shadow_queue.c $(NEWCHAIN_SRC) boxprops.c ../synthesis/verification.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c \
 		props.c voice.c voice_discovery.c stun.c hello.c catalog.c groups.c domain.c match.c compose.c measured.c link.c volume.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c tls13core.c x25519.c \
 		verify.c ../datapath/dns_family.c dns_upstreams.c verify_quic_replay.c quicconn.c h3.c $(DETECT_SRC) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(filter-out d2kc.c $(SYNTH_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c props.c voice.c voice_discovery.c stun.c hello.c catalog.c groups.c domain.c match.c compose.c measured.c link.c volume.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c tls13core.c x25519.c verify.c verify_quic_replay.c quicconn.c h3.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
 	@$(MIPSEL_CC) $(CFLAGS) -I../detect/include -o /tmp/d2k-core-d2kc-mipsel \
-		d2kc.c $(SYNTH_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c shadow_queue.c $(NEWCHAIN_SRC) boxprops.c ../synthesis/verification.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c \
+		d2kc.c $(SYNTH_SRC) $(RECORD_APP_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c shadow_queue.c $(NEWCHAIN_SRC) boxprops.c ../synthesis/verification.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c \
 		props.c voice.c voice_discovery.c stun.c hello.c catalog.c groups.c domain.c match.c compose.c measured.c link.c volume.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c tls13core.c x25519.c \
 		verify.c ../datapath/dns_family.c dns_upstreams.c verify_quic_replay.c quicconn.c h3.c $(DETECT_SRC) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(filter-out d2kc.c $(SYNTH_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c props.c voice.c voice_discovery.c stun.c hello.c catalog.c groups.c domain.c match.c compose.c measured.c link.c volume.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c tls13core.c x25519.c verify.c verify_quic_replay.c quicconn.c h3.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
 	@echo "== test_measured целиком =="
@@ -1040,11 +1050,13 @@ SYNTH_SRC += ../synthesis/application_late.c
 SYNTH_SRC += ../synthesis/token_content.c
 SYNTH_SRC += ../synthesis/application_history.c
 SYNTH_OBJ = $(SYNTH_SRC:.c=.o)
+RECORD_APP_SRC = appget.c form_verify.c form_measure.c ../model/check.c
+RECORD_APP_OBJ = appget.o form_verify.o form_measure.o ../model/check.o
 $(SYNTH_OBJ): ../synthesis/%.o: ../synthesis/%.c $(wildcard ../synthesis/*.h) $(HDR)
 	$(CC) $(CFLAGS) -I../detect/include -c $< -o $@
 
 DETECT_SRC = ../detect/bridge.c ../detect/classify.c ../detect/poison.c \
-             ../detect/props.c ../detect/raw.c ../detect/trigger.c ../detect/response.c ../detect/preflight.c
+             ../detect/props.c ../detect/raw.c ../datapath/tls_record_boundary.c ../detect/trigger.c ../detect/response.c ../detect/preflight.c
 
 # Голосовой замер под роутер. Статикой и на musl — по той же причине, что
 # d2kc: на коробке нет ни glibc, ни наших библиотек.
@@ -1096,7 +1108,7 @@ release: fetch-release shadow-release hello_profiles.inc tcp1620_whitelist.inc r
 		if ! test -f "$$ssl_dir/libssl.a"; then ssl_dir="$(ROUTER_OPENSSL)/lib64"; fi; \
 		test -f "$$ssl_dir/libssl.a" && test -f "$$ssl_dir/libcrypto.a" || exit 1; \
 	$(ZIG) cc -target $(TARGET) $(TARGET_FLAGS) $(CFLAGS) -I../detect/include -I"$(ROUTER_OPENSSL)/include" -DD2K_TRUSTED_DOH -static -Wl,-S,--gc-sections \
-		-o $(BUILDDIR)/$(D2KC_OUTPUT)-linux-$(ARCH) $(D2KC_MAIN) $(DOH_TLS_SRC) ../datapath/dns_family.c dns_upstreams.c boxprops.c $(SYNTH_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c shadow_queue.c $(NEWCHAIN_SRC) ../synthesis/verification.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c \
+		-o $(BUILDDIR)/$(D2KC_OUTPUT)-linux-$(ARCH) $(D2KC_MAIN) $(DOH_TLS_SRC) ../datapath/dns_family.c dns_upstreams.c boxprops.c $(SYNTH_SRC) $(RECORD_APP_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c shadow_queue.c $(NEWCHAIN_SRC) ../synthesis/verification.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c \
 		crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c props.c voice.c voice_discovery.c stun.c hello.c catalog.c groups.c domain.c match.c compose.c measured.c link.c \
 		volume.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c tls13core.c x25519.c verify.c verify_quic_replay.c quicconn.c h3.c $(DETECT_SRC) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) ../datapath/wire_udp.c udpplan.c udpruntime.c -L"$$ssl_dir" -lssl -lcrypto -ldl -lpthread
 	@ls -l $(BUILDDIR)/$(D2KC_OUTPUT)-linux-$(ARCH)
@@ -1202,7 +1214,7 @@ test-voice-sched: test_sched sched.o stunprobe.o stuntrial.o quichello.o plantlv
 
 # Все режимы test_sched входят в check (задача 44, раунд 1): режим --groups-only
 # месяц стоял красным, потому что check его не запускал.
-SCHED_MODES = --voice-only --rst-only --rx-volume-only --admission-only --question-only --shape-only --groups-only --retire-only --recheck-only --lifecycle-only --own-first-only --measured-only --ech-only --measure-only
+SCHED_MODES = --voice-only --rst-only --rx-volume-only --admission-only --question-only --shape-only --groups-only --retire-only --recheck-only --lifecycle-only --own-first-only --measured-only --ech-only --measure-only --record-candidate-only
 .PHONY: test-sched-modes
 test-sched-modes: test_sched sched.o stunprobe.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o
 	@for m in $(SCHED_MODES); do echo "== test_sched $$m =="; ./test_sched $$m || exit 1; done
@@ -1214,6 +1226,13 @@ SCHED_TEST_OBJ = dns_family.o dns_upstreams.o shadow_queue.o $(NEWCHAIN_OBJ) box
     quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o \
     hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o \
     x25519.o verify.o tls12.o p256.o quicconn.o h3.o
+TESTS += test_form_verify
+test_form_verify: test_form_verify.c form_verify.c include/d2k_verify.h include/d2k_appget.h
+	$(CC) $(CFLAGS) -o $@ test_form_verify.c form_verify.c
+check: test-form-verify
+.PHONY: test-form-verify
+test-form-verify: test_form_verify
+	./test_form_verify
 SCHED_TEST_SRC = $(filter-out dns_family.c,$(SCHED_TEST_OBJ:.o=.c)) ../datapath/dns_family.c
 TESTS += test_sched_trial
 TESTS += test_application_request
@@ -1239,6 +1258,15 @@ test-sched-trial: test_sched_trial
 
 test_sched: test_sched.c $(SCHED_TEST_OBJ) $(HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(SCHED_TEST_OBJ) $(TEST_LDFLAGS)
+
+test_record_catalog: test_record_catalog.c ../detect/tests/record_hello.h test_sched.c appget.c form_verify.c ../model/check.c $(SCHED_TEST_OBJ) $(HDR)
+	$(CC) $(CFLAGS) -o $@ $< ../model/check.c $(SCHED_TEST_OBJ) $(TEST_LDFLAGS)
+
+# Offline stage-4 controller integration. The helper only accepts its fixed test input.
+.PHONY: test-record-catalog
+test-record-catalog: test_record_catalog
+	$(MAKE) -C ../detect test_raw
+	./test_record_catalog
 
 test_sched_summary: test_sched_summary.c sched.c test_task_slots.h stunprobe.c $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(TEST_LDFLAGS)
@@ -1351,18 +1379,19 @@ test_ip6frag_send_live: test_ip6frag_send_live.c ipfrag.c include/d2k_ip6frag_se
 
 # d2kc — процесс контроллера на C: цикл событий поверх планировщика.
 DETECT_OBJ = ../detect/bridge.o ../detect/classify.o ../detect/poison.o \
-             ../detect/props.o ../detect/raw.o ../detect/trigger.o ../detect/response.o ../detect/preflight.o
+             ../detect/props.o ../detect/raw.o ../detect/trigger.o ../detect/response.o ../detect/preflight.o \
+             ../datapath/tls_record_boundary.o
 
 # Перенесённый измеритель собирается своим Makefile: у него свои флаги и своя
 # кросс-проверка, и второй рецепт сборки тех же файлов здесь означал бы два
 # источника истины о том, как они собраны.
 $(DETECT_OBJ): FORCE
-	$(MAKE) -C ../detect $(notdir $@)
+	$(MAKE) -C $(dir $@) $(notdir $@)
 
-d2kc: d2kc.c $(DOH_TLS_SRC) $(DOH_TLS_HDR) dns_family.o dns_upstreams.o shadow_queue.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o udpplan.o udpruntime.o \
+d2kc: d2kc.c $(DOH_TLS_SRC) $(DOH_TLS_HDR) dns_family.o dns_upstreams.o shadow_queue.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o udpplan.o udpruntime.o \
       hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o verify.o tls12.o p256.o quicconn.o h3.o \
       $(DETECT_OBJ) $(HDR) $(D2KC_CT_SRC) ../datapath/wire_udp.c
-	$(CC) $(CFLAGS) $(OPENSSL_CFLAGS) -DD2K_TRUSTED_DOH -o $@ $< $(DOH_TLS_SRC) dns_family.o dns_upstreams.o shadow_queue.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o \
+	$(CC) $(CFLAGS) $(OPENSSL_CFLAGS) -DD2K_TRUSTED_DOH -o $@ $< $(DOH_TLS_SRC) dns_family.o dns_upstreams.o shadow_queue.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o \
 		voice.o voice_discovery.o stun.o udpplan.o udpruntime.o hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o verify.o tls12.o p256.o quicconn.o h3.o \
 		$(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c ../datapath/wire_udp.c \
 		$(D2KC_CT_SRC) $(OPENSSL_LIBS) $(TEST_LDFLAGS)
@@ -1453,7 +1482,7 @@ LDFLAGS += libd2k_udp.a
 
 # session.c is also included by test_udp_runtime.c (and test_quic_sink.c).
 # Keep its FSM dependency in the shared native/sanitizer/cross source group.
-UDP_SESSION_SRC = ../datapath/preflight.c ../datapath/preflight_lease.c httpup_logic.c provider_ips.c ../datapath/http80.c ../datapath/hold.c ../datapath/capture.c ../datapath/nat.c ../datapath/ctq.c ../datapath/nl.c ../datapath/track.c ../datapath/tls.c ../datapath/journal.c ../datapath/plans.c ../core/stun.c
+UDP_SESSION_SRC = ../datapath/preflight.c ../datapath/preflight_lease.c httpup_logic.c provider_ips.c ../datapath/http80.c ../datapath/hold.c ../datapath/capture.c ../datapath/nat.c ../datapath/ctq.c ../datapath/nl.c ../datapath/track.c ../datapath/tls.c ../datapath/tls_record_boundary.c ../datapath/tls_record_tcp.c ../datapath/tls_record_packet.c ../datapath/journal.c ../datapath/plans.c ../core/stun.c
 # Include-chain and header changes must also invalidate the runtime gates.
 test_udp_runtime test_quic_sink test_http_runtime test_http_live: ../datapath/session.c ../datapath/include/d2k_preflight.h ../datapath/include/d2k_preflight_lease.h ../datapath/include/d2k_preflight_plan.h ../datapath/include/d2k_session.h ../datapath/plan_internal.h
 TESTS += test_udp_runtime
@@ -1541,8 +1570,8 @@ check: test-tls12-live
 .PHONY: test-tls12-live
 test-tls12-live: test_tls12_live
 	./test_tls12_live
-test_tls12_live: test_tls12_live.c verify.o quicconn.o h3.o tls12.o p256.o compose.o measured.o hello.o meas.o link.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o crypto.o quicwire.o dns_upstreams.o domain.o $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_tls12_live.c verify.o quicconn.o h3.o tls12.o p256.o compose.o measured.o hello.o meas.o link.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o crypto.o quicwire.o dns_upstreams.o domain.o $(TEST_LDFLAGS)
+test_tls12_live: test_tls12_live.c verify.o quicconn.o h3.o tls12.o p256.o compose.o measured.o hello.o meas.o link.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o crypto.o quicwire.o dns_upstreams.o domain.o $(RECORD_APP_OBJ) $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_tls12_live.c verify.o quicconn.o h3.o tls12.o p256.o compose.o measured.o hello.o meas.o link.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o crypto.o quicwire.o dns_upstreams.o domain.o $(RECORD_APP_OBJ) $(TEST_LDFLAGS)
 SAN_SKIP += test_tls12_live
 check: test-tls-rx12
 .PHONY: test-tls-rx12 san-tls-rx12 cross-tls-rx12
@@ -1600,10 +1629,10 @@ check: test-diagnostics-runtime
 test-diagnostics-runtime: test_diagnostics_runtime
 	./test_diagnostics_runtime
 # d2kc.c читает conntrack (этап 37) — тот же список, что у сборок d2kc.
-test_diagnostics_runtime: test_diagnostics_runtime.c $(SYNTH_OBJ) d2kc.c diagnostics.o $(SCHED_TEST_OBJ) $(DETECT_OBJ) libd2k_udp.a $(HDR) $(D2KC_CT_SRC)
-	$(CC) $(CFLAGS) -o $@ $< $(SYNTH_OBJ) diagnostics.o $(SCHED_TEST_OBJ) $(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(TEST_LDFLAGS)
-test_application_provider: test_application_provider.c $(SYNTH_OBJ) d2kc.c diagnostics.o $(SCHED_TEST_OBJ) $(DETECT_OBJ) libd2k_udp.a $(HDR) $(D2KC_CT_SRC)
-	$(CC) $(CFLAGS) -o $@ $< $(SYNTH_OBJ) diagnostics.o $(SCHED_TEST_OBJ) $(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(TEST_LDFLAGS)
+test_diagnostics_runtime: test_diagnostics_runtime.c $(SYNTH_OBJ) $(RECORD_APP_OBJ) d2kc.c diagnostics.o $(SCHED_TEST_OBJ) $(DETECT_OBJ) libd2k_udp.a $(HDR) $(D2KC_CT_SRC)
+	$(CC) $(CFLAGS) -o $@ $< $(SYNTH_OBJ) $(RECORD_APP_OBJ) diagnostics.o $(SCHED_TEST_OBJ) $(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(TEST_LDFLAGS)
+test_application_provider: test_application_provider.c $(SYNTH_OBJ) $(RECORD_APP_OBJ) d2kc.c diagnostics.o $(SCHED_TEST_OBJ) $(DETECT_OBJ) libd2k_udp.a $(HDR) $(D2KC_CT_SRC)
+	$(CC) $(CFLAGS) -o $@ $< $(SYNTH_OBJ) $(RECORD_APP_OBJ) diagnostics.o $(SCHED_TEST_OBJ) $(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(TEST_LDFLAGS)
 TESTS += test_application_provider
 .PHONY: test-application-provider
 check: test-application-provider
@@ -1780,14 +1809,6 @@ test_httpsearch_memory: test_httpsearch_memory.c httpsearch.c $(HTTP_READ_OBJ) h
 test-memory-accounting: test_memory_accounting test_httpsearch_memory
 	./test_memory_accounting
 	./test_httpsearch_memory
-
-TESTS += test_sched_force
-.PHONY: test-sched-force
-test_sched_force: test_sched_force.c sched.c test_task_slots.h $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(HDR)
-	$(CC) $(CFLAGS) -o $@ $< $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(TEST_LDFLAGS)
-test-sched-force: test_sched_force
-	./test_sched_force
-check: test-sched-force
 
 # TLS 1.2 PRF/AEAD wire format regression; memory transport, no sockets.
 TESTS += test_tls12_suites

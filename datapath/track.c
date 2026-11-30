@@ -82,7 +82,10 @@ int d2k_key_make_addr(d2k_key *k, uint8_t proto,
     return low;
 }
 
+enum { REPLY_BUCKETS = 64 };
+
 struct d2k_table {
+    d2k_reply_binding *replies[REPLY_BUCKETS];
     uint8_t flow_epoch[16];
     d2k_flow *slots;
     d2k_flow_protocol_storage *storage;
@@ -178,12 +181,51 @@ d2k_flow *d2k_track_find(d2k_table *t, const d2k_key *k) {
     return NULL;
 }
 
+static d2k_reply_binding *reply_binding(d2k_table *table, const d2k_key *external) {
+    size_t bucket = key_hash(external) % REPLY_BUCKETS;
+    for (d2k_reply_binding *b = table->replies[bucket]; b; b = b->next) {
+        if (key_eq(&b->external, external)) return b;
+    }
+    return NULL;
+}
+
+d2k_flow *d2k_track_find_reply(d2k_table *table, const d2k_key *external, int src_low) {
+    d2k_reply_binding *b = reply_binding(table, external);
+    return b && b->server_is_low == src_low ? d2k_track_find(table, &b->owner) : NULL;
+}
+
+void d2k_track_unbind_reply(d2k_flow *flow) {
+    if (!flow || !flow->reply_indexed) return;
+    d2k_reply_binding *b = &flow->storage->reply;
+    *b->previous = b->next;
+    if (b->next) b->next->previous = b->previous;
+    flow->reply_indexed = 0;
+}
+
+int d2k_track_bind_reply(d2k_table *table, d2k_flow *flow,
+                         const d2k_key *external, int server_is_low) {
+    if (!table || !flow || !external || flow->key.proto != 6 || external->proto != 6 ||
+        !flow->storage || flow->reply_indexed || reply_binding(table, external)) return 0;
+    size_t bucket = key_hash(external) % REPLY_BUCKETS;
+    d2k_reply_binding *b = &flow->storage->reply;
+    b->external = *external;
+    b->owner = flow->key;
+    b->server_is_low = server_is_low;
+    b->previous = &table->replies[bucket];
+    b->next = *b->previous;
+    if (b->next) b->next->previous = &b->next;
+    *b->previous = b;
+    flow->reply_indexed = 1;
+    return 1;
+}
+
 /* Удаление сдвигом назад: сдвигаем те записи кластера, которые после освобождения
  * ячейки перестали бы находиться. Инвариант линейного пробирования при этом
  * сохраняется без надгробий. */
 static void remove_at(d2k_table *t, size_t hole) {
     size_t mask = t->cap - 1;
 
+    d2k_track_unbind_reply(&t->slots[hole]);
     t->state[hole] = SLOT_FREE;
     t->slots[hole].in_use = 0;
     t->used--;
@@ -258,6 +300,7 @@ void d2k_track_new_connection(d2k_flow *f) {
     if (!f) {
         return;
     }
+    d2k_track_unbind_reply(f);
     d2k_flow keep = *f;
     memset(f, 0, sizeof *f);
     f->storage = keep.storage;

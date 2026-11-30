@@ -54,6 +54,7 @@
 #include "d2k_latewatch.h"
 #include "d2k_lwexec.h"
 #include "d2k_lwrules.h"
+#include "d2k_record_reply_rules.h"
 #include "d2k_http80.h"
 #include "d2k_http_trace.h"
 #include "d2k_icmpguard.h"
@@ -676,6 +677,25 @@ static int resend_original(hold_context *c, const uint8_t *p, size_t n) {
     return 0;
 }
 
+/* The extra TLS record header may push a captured GSO packet past the route
+   MTU. Emit that translated packet in ordinary TCP pieces, retaining its
+   translated sequence space and checksums. */
+static size_t record_packet_limit(d2k_raw *raw, const uint8_t *p, size_t n) {
+    if (!raw || !p || n < 40) return 0;
+    uint8_t family=p[0]>>4;
+    if (family==4 && n>=20) return d2k_raw_route_maxlen_family(raw,p+16,4);
+    if (family==6 && n>=40) return d2k_raw_route_maxlen_family(raw,p+24,6);
+    return 0;
+}
+
+static int send_record_pieces(d2k_raw *raw, const uint8_t *p, size_t n,
+                              size_t limit, size_t *sent, char *err, size_t cap) {
+    original_sender sender={.raw=raw,.err=""};
+    int rc=d2k_resend_original(p,n,limit,send_original_piece,&sender,sent);
+    if (rc && cap) snprintf(err,cap,"%s",sender.err[0]?sender.err:strerror(errno));
+    return rc;
+}
+
 static int preflight_drop(void *ctx, uint32_t id) {
     hold_context *c = ctx;
     char err[256];
@@ -1214,6 +1234,7 @@ static void usage(void) {
         "  --queue N          номер очереди NFQUEUE (обязательно)\n"
         "  --plan FILE        план в канонической форме TLV\n"
         "  --watch-release-bit M  opt-in firewall watch-release handshake bit\n"
+        "  --record-shift-bit M  exact connmark/NF_REPEAT bit for TLS record translation\n"
         "  --late-watch-mark M  opt-in: бит connmark, которым d2kd помечает через ctnetlink запись\n"
         "                     ТОЧНОГО потока опыта, чтобы его пакеты за окном connbytes шли в очередь\n"
         "                     (правило LATE_WATCH в S99d2k); снимается при снятии опыта или по сроку\n"
@@ -1514,6 +1535,8 @@ static void print_journal(const d2k_session *s, uint64_t start) {
                   судьбе посылок вид пустой, и строка начиналась бы с него. */
                (e->note && jrn_kind(e->kind)[0]) ? ": " : "",
                e->note ? e->note : "");
+        if (e->kind == D2K_JRN_PLAN_APPLIED && e->num)
+            printf("    TLS record boundary=%u\n", e->num);
     }
     fflush(stdout);
 }
@@ -1909,6 +1932,97 @@ static int postnat_begin(postnat_context *c, const d2k_nl_pkt *np,
 /* Приём существующих потоков (этап 13): список портов сервера «a,b:c», до 16
    диапазонов; принимаются TCP/UDP потоки с таким портом назначения. */
 typedef struct { d2k_session *sess; uint64_t now_ns; size_t adopted; size_t n; uint16_t lo[16], hi[16]; } adopt_ctx;
+/* Packets on this queue already belong to a length-changing TCP stream.
+ * A lost or unrecognised packet must be retransmitted in its own coordinates. */
+static void read_record_queue(d2k_nfq *queue, d2k_session *session, d2k_raw *raw, uint32_t bit,
+                              uint8_t *buffer, size_t capacity) {
+    char error[192];
+    ssize_t n = d2k_nfq_recv(queue, buffer, capacity, error, sizeof error);
+    if (n <= 0) {
+        if (n < 0) st.recv_err++;
+        return;
+    }
+    d2k_nl_iter it;
+    d2k_nl_msg message;
+    d2k_nl_iter_init(&it, buffer, (size_t)n);
+    while (d2k_nl_next(&it, &message)) {
+        int32_t kernel_error = 0;
+        if (d2k_nl_errno(&message, &kernel_error) == 0) {
+            if (kernel_error) fprintf(stderr,"d2kd: record queue verdict: %s\n",strerror(-kernel_error));
+            continue;
+        }
+        if ((message.type & 0xff) != D2K_NFQNL_MSG_PACKET) continue;
+        d2k_nl_pkt pkt;
+        if (d2k_nl_packet(&message, &pkt) || !pkt.have_hdr) {
+            st.no_hdr++;
+            continue;
+        }
+        st.seen++;
+        st.bytes += pkt.payload_len;
+        uint8_t shifted[MAX_PKT+5];
+        size_t length = 0;
+        int reply = 0;
+        const char *why = NULL;
+        int shifted_packet = pkt.have_payload && !pkt.truncated &&
+            d2k_session_record_shift_packet(session,pkt.payload,pkt.payload_len,shifted,
+                                           sizeof shifted,&length,&reply,&why) == 1;
+        int marked = pkt.have_mark && (pkt.mark & bit);
+        /* A reply may traverse both raw PREROUTING and mangle FORWARD/INPUT.
+           Mark the early translation so the later hook consumes it once. */
+        uint32_t mark = pkt.have_mark ? pkt.mark : 0;
+        uint32_t next_mark = reply && pkt.hook == D2K_HOOK_PREROUTING ?
+                             (mark | bit) : (mark & ~bit);
+        size_t limit=shifted_packet && !reply ?
+            record_packet_limit(raw,shifted,length) : 0;
+        int split=shifted_packet && !reply && limit && length>limit;
+        size_t pieces_sent=0;
+        int delivered=0;
+        if (shifted_packet && (marked || reply) && split) {
+            if (!send_record_pieces(raw,shifted,length,limit,&pieces_sent,error,sizeof error) &&
+                !d2k_nfq_verdict(queue,pkt.id,D2K_NF_DROP,error,sizeof error))
+                delivered=1;
+        } else if (shifted_packet && (marked || reply) &&
+                   !d2k_nfq_verdict_payload_mark(queue,pkt.id,shifted,length,
+                                                 next_mark,error,sizeof error)) {
+            delivered=1;
+        }
+        if (delivered) {
+            if (reply) d2k_session_observe_record_reply(session,shifted,length,now_ns());
+            else d2k_session_observe_tcp(session,pkt.payload,pkt.payload_len,now_ns());
+            st.accepted++;
+        } else {
+            (void)d2k_nfq_verdict(queue,pkt.id,D2K_NF_DROP,error,sizeof error);
+            st.dropped++;
+            static unsigned refused;
+            if (refused < 16) {
+                refused++;
+                fprintf(stderr,"d2kd: record queue dropped packet: %s\n",
+                        why ? why : "missing binding, payload, mark or successful verdict");
+            }
+        }
+    }
+}
+
+static void sweep_record_reply_rules(d2k_session *session, d2k_ct_tuple *installed,
+                                     size_t *count, uint16_t queue) {
+    for (size_t i=0; i<*count;) {
+        if (d2k_session_record_reply_active(session,&installed[i]) ||
+            d2k_record_reply_rules_remove(&installed[i],queue)!=0) {
+            ++i;
+        } else {
+            installed[i]=installed[--*count];
+        }
+    }
+}
+
+static int tcp_new_syn(const uint8_t *packet,size_t length) {
+    d2k_packet_view ip;
+    if (!packet || !d2k_packet_parse(packet,length,&ip) ||
+        ip.protocol!=6 || ip.l4+20>length) return 0;
+    uint8_t flags=packet[ip.l4+13];
+    return (flags & 0x12u)==0x02u;
+}
+
 static int adopt_parse_ports(const char *list, adopt_ctx *c) {
     const char *p = list;
     while (*p) {
@@ -1960,6 +2074,7 @@ int main(int argc, char **argv) {
     uint32_t mark = 0;
     uint32_t probe_mark = 0;
     uint32_t release_bit = 0;
+    uint32_t record_shift_bit = 0;
     uint32_t late_mark = 0;
     const char *adopt_ports = NULL; /* этап 13: принять существующие потоки на старте */
     uint32_t flows = 2048, qlen = 1024, copy_range = MAX_PKT;
@@ -1980,6 +2095,7 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--health-file") == 0) { NEEDV(); health_path = v; }
         else if (strcmp(a, "--queue") == 0)            { NEEDV(); if (arg_u32(v, &queue)) goto badval; have_queue = 1; }
         else if (strcmp(a, "--watch-release-bit") == 0) { NEEDV(); if (arg_u32(v, &release_bit) || !release_bit || (release_bit & (release_bit-1))) goto badval; }
+        else if (strcmp(a, "--record-shift-bit") == 0) { NEEDV(); if (arg_u32(v, &record_shift_bit) || !record_shift_bit || (record_shift_bit & (record_shift_bit-1))) goto badval; }
         else if (strcmp(a, "--late-watch-mark") == 0) { NEEDV(); if (arg_u32(v, &late_mark) || !late_mark || (late_mark & (late_mark-1))) goto badval; }
         else if (strcmp(a, "--late-rules") == 0) { late_rules = 1; }
         else if (strcmp(a, "--late-backend") == 0) { NEEDV(); if (strcmp(v, "rules") != 0) goto badval; late_rules = late_force_rules = 1; }
@@ -2084,6 +2200,10 @@ int main(int argc, char **argv) {
                 (unsigned)late_mark, (unsigned)mark, (unsigned)probe_mark, (unsigned)release_bit);
         return 2;
     }
+    if(record_shift_bit && (record_shift_bit & (mark | probe_mark | release_bit | late_mark))) {
+        fprintf(stderr,"--record-shift-bit пересекается с другими метками службы\n");
+        return 2;
+    }
     late_bit = late_mark;
 
     if (log_path) {
@@ -2159,6 +2279,41 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    d2k_nfq *record_queue = NULL;
+    d2k_raw *record_raw = NULL;
+    int record_rules_ready = 0;
+    d2k_ct_tuple *record_installed = NULL;
+    size_t record_installed_count = 0;
+    if (mode == MODE_APPLY && record_shift_bit) {
+        d2k_nfq_cfg strict = cfg;
+        strict.queue ^= 0x8000u;
+        strict.fail_open = 0;
+        strict.copy_range = MAX_PKT;
+        record_queue = d2k_nfq_open(&strict, err, sizeof err);
+        if (!record_queue)
+            fprintf(stderr,"d2kd: TLS record boundary unavailable, queue %u: %s\n",strict.queue,err);
+        else if (d2k_record_reply_rules_open()==0) {
+            record_installed = calloc(flows,sizeof *record_installed);
+            if (record_installed) {
+                /* Mark the first raw TCP pieces before POSTROUTING so the
+                   existing record rules arm conntrack for later packets. */
+                record_raw=d2k_raw_open(mark|record_shift_bit,ifname,err,sizeof err);
+                if (record_raw) record_rules_ready=1;
+                else {
+                    fprintf(stderr,"d2kd: TLS record raw sender unavailable: %s\n",err);
+                    d2k_record_reply_rules_close();
+                    free(record_installed);
+                    record_installed=NULL;
+                }
+            }
+            else d2k_record_reply_rules_close();
+        }
+        else {
+            d2k_record_reply_rules_close();
+            fprintf(stderr,"d2kd: TLS record boundary unavailable: cannot prepare raw reply rules\n");
+        }
+    }
+
     /* Метки времени приёма у пакетов очереди (NFQA_TIMESTAMP): ядро ставит
        их, только когда кто-то включил SO_TIMESTAMP. По ним http80 меряет RTT
        без задержки очереди и самой службы (задача 51, ревью M1). Отказ — не
@@ -2176,6 +2331,10 @@ int main(int argc, char **argv) {
         ctl = d2k_ctl_open(ctl_path, err, sizeof err);
         if (!ctl) {
             fprintf(stderr, "управляющий сокет: %s\n", err);
+            if (record_rules_ready) d2k_record_reply_rules_close();
+            free(record_installed);
+            d2k_raw_close(record_raw);
+            d2k_nfq_close(record_queue);
             d2k_nfq_close(q);
             d2k_raw_close(raw);
             d2k_plan_free(plan);
@@ -2184,6 +2343,8 @@ int main(int argc, char **argv) {
     }
 
     d2k_session *sess = d2k_session_new(flows, journal);
+    if(sess && record_queue && record_rules_ready)
+        d2k_session_set_record_shift(sess,1);
     if (sess && preflight && mode == MODE_APPLY &&
         d2k_session_set_preflight(sess, 1) != 0)
         fprintf(stderr, "d2kd: preflight выключен: не удалось создать таблицу\n");
@@ -2228,6 +2389,10 @@ int main(int argc, char **argv) {
         d2k_ctl_close(ctl);
         d2k_sched_free(sched);
         d2k_session_free(sess);
+        if (record_rules_ready) d2k_record_reply_rules_close();
+        free(record_installed);
+        d2k_raw_close(record_raw);
+        d2k_nfq_close(record_queue);
         d2k_nfq_close(q);
         d2k_raw_close(raw);
         d2k_plan_free(plan);
@@ -2513,12 +2678,14 @@ int main(int argc, char **argv) {
         }
 
         if (pn && postnat_pending(pn) && timeout_ms > 2) timeout_ms = 2;
-        struct pollfd pfd[8+D2K_EXP_PEERS_MAX];
+        struct pollfd pfd[9+D2K_EXP_PEERS_MAX];
         nfds_t nfd = 0;
         pfd[nfd].fd = d2k_nfq_fd(q);
         pfd[nfd].events = POLLIN;
         pfd[nfd].revents = 0;
         const nfds_t iq = nfd++;
+        const nfds_t ir = nfd;
+        if (record_queue) pfd[nfd++] = (struct pollfd){d2k_nfq_fd(record_queue),POLLIN,0};
         nfds_t iw = (nfds_t)-1;
         if (routes_fd >= 0) {
             pfd[nfd].fd = routes_fd;
@@ -2624,6 +2791,8 @@ int main(int argc, char **argv) {
         /* Номер следующего чтения истёкшая ячейка получает, только если это
            чтение будет в этом же проходе: иначе её окно открылось бы для
            чтения через сколько угодно времени (ревью N2). */
+        if (record_queue && pr > 0 && (pfd[ir].revents & (POLLIN | POLLERR)))
+            read_record_queue(record_queue,sess,record_raw,record_shift_bit,rbuf,sizeof rbuf);
         int read_follows = pr > 0 && (pfd[iq].revents & POLLIN);
         (void)d2k_udp_path_expire(&udp_path, now_ns(), read_follows);
         if (read_follows) {
@@ -2668,6 +2837,7 @@ int main(int argc, char **argv) {
                     }
 
                     d2k_nfq_release_packet(q, np.id, np.have_mark ? np.mark : 0, 0);
+                    d2k_session_trace_nfq_rst(sess, &np, t);
                     /* Release requests never reach discovery, hold or the
                      * normal fake sender. ACCEPT encodes NF_REPEAT with the
                      * temporary bit; the firewall consumes control tokens. */
@@ -2985,6 +3155,13 @@ int main(int argc, char **argv) {
                         res.skipped = "split QUIC hold исчез до replay";
                     }
 
+                    /* The normal queue observes a fresh SYN before any reply
+                     * from the reused tuple. Drop its previous raw hook now. */
+                    if (record_installed_count &&
+                        tcp_new_syn(np.payload,np.payload_len))
+                        sweep_record_reply_rules(sess,record_installed,
+                            &record_installed_count,(uint16_t)(queue ^ 0x8000u));
+
                     if (res.routed_first) {
                         uint64_t rf = d2k_session_routed_flows(sess);
                         if (rf <= 16 && res.routed_mark == D2K_ROUTE_OTHER_DEV) {
@@ -3004,6 +3181,74 @@ int main(int argc, char **argv) {
                     }
                     if (res.skipped) {
                         count_reason(res.skipped);
+                    }
+
+                    if(mode==MODE_APPLY && res.record_shift_new) {
+                        int committed=0;
+                        int verdict_sent=0;
+                        err[0]='\0';
+                        size_t limit=record_packet_limit(record_raw,obuf,res.record_shift_len);
+                        int split=batch_owned || (limit && res.record_shift_len>limit);
+                        size_t pieces_sent=0;
+                        if(((!batch.count && !batch_owned) ||
+                            (batch.count && batch_owned)) &&
+                           limit && record_rules_ready && record_installed_count<flows &&
+                           d2k_record_reply_rules_add(&res.record_reply,
+                                                       (uint16_t)(queue ^ 0x8000u))==0) {
+                            int emitted=0;
+                            if(split) {
+                                emitted=send_record_pieces(record_raw,obuf,res.record_shift_len,
+                                    limit,&pieces_sent,err,sizeof err)==0;
+                                if(batch_owned) {
+                                    verdict_sent=emitted;
+                                } else if(emitted || pieces_sent) {
+                                    d2k_nfq_release_packet(q,np.id,0,0);
+                                    emitted=d2k_nfq_verdict(q,np.id,D2K_NF_DROP,
+                                        err,sizeof err)==0;
+                                }
+                            } else {
+                                d2k_nfq_release_packet(q,np.id,
+                                    np.have_mark?np.mark:0,record_shift_bit);
+                                emitted=d2k_nfq_verdict_payload(q,np.id,D2K_NF_ACCEPT,
+                                    obuf,res.record_shift_len,err,sizeof err)==0;
+                            }
+                            if(emitted) {
+                                verdict_sent=1;
+                                committed=d2k_session_record_shift_commit(sess,&res);
+                                if(committed) {
+                                    record_installed[record_installed_count++] = res.record_reply;
+                                    d2k_session_sent(sess,t,&res.key,res.execution_id);
+                                    st.accepted++;
+                                }
+                            }
+                        }
+                        if(!committed) {
+                            if (record_rules_ready)
+                                (void)d2k_record_reply_rules_remove(&res.record_reply,
+                                                                     (uint16_t)(queue ^ 0x8000u));
+                            (void)d2k_session_exec_failed(sess,t,&res.key,res.plan_id,
+                                D2K_REFUSE_SEND,res.execution_id,0,0);
+                            if(verdict_sent) {
+                                fprintf(stderr,"d2kd: TLS record coordinate map commit failed after kernel verdict\n");
+                            } else if(batch_owned && !pieces_sent) {
+                                (void)resend_originals(&hc,&batch);
+                            } else if(!batch.count && !pieces_sent) {
+                                /* The fallback accepts the original bytes. A failed
+                                 * replacement must not arm connmark on that verdict. */
+                                d2k_nfq_release_packet(q,np.id,0,0);
+                                (void)d2k_nfq_verdict(q,np.id,D2K_NF_ACCEPT,err,sizeof err);
+                            } else if(pieces_sent) {
+                                /* Part of the translated stream has left; accepting
+                                   original bytes would corrupt TCP coordinates. */
+                                d2k_nfq_release_packet(q,np.id,0,0);
+                                (void)d2k_nfq_verdict(q,np.id,D2K_NF_DROP,err,sizeof err);
+                            } else
+                                (void)d2k_hold_verdicts(batch.ids,batch.count,
+                                    D2K_NF_ACCEPT,send_original_verdict,&hc);
+                            if(!verdict_sent)fprintf(stderr,"d2kd: TLS record replacement not committed: %s; original released when still owned\n",
+                                err[0]?err:"no send or verdict");
+                        }
+                        continue;
                     }
 
                     if (mode == MODE_APPLY) {
@@ -3339,6 +3584,8 @@ int main(int argc, char **argv) {
             d2k_session_sweep(sess, t);
             if (http80) { (void)d2k_http80_sweep(http80, t, http80_cut, ctl); }
             d2k_session_expire(sess, t, idle_ns);
+            sweep_record_reply_rules(sess,record_installed,&record_installed_count,
+                                     (uint16_t)(queue ^ 0x8000u));
             if (lwx) {
                 d2k_lw_done lwd;
                 while (d2k_lwexec_poll(lwx, &lwd)) { d2k_lw_complete(&lwt, &lwd, t); }
@@ -3349,9 +3596,7 @@ int main(int argc, char **argv) {
             d2k_udp_follow_age(udp_follow, t, udp_path.rseq + 1);
             next_expire = t + NS_PER_S;
         }
-        if (ctl) {
-            d2k_ctlsrv_pump(ctl, sess, &events_seen);
-        }
+        d2k_ctlsrv_pump(ctl, sess, &events_seen);
         if (ctl && t >= next_ctl_stats) {
             /* Счётчики потерь канала — раз в секунду (тело и ключ — в ctlsrv,
                рядом с приветствием: один формат событий без потока). */
@@ -3493,6 +3738,10 @@ int main(int argc, char **argv) {
     udp_follow = NULL;
     d2k_http80_free(http80);
     d2k_session_free(sess);
+    if (record_rules_ready) d2k_record_reply_rules_close();
+    free(record_installed);
+    d2k_raw_close(record_raw);
+    d2k_nfq_close(record_queue);
     d2k_nfq_close(q);
     for (unsigned i=0;i<3;i++) { d2k_raw_close(preflight_raw[i]); preflight_raw[i]=NULL; }
     d2k_raw_close(raw);

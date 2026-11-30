@@ -336,8 +336,17 @@ void d2k_ctl_accept(d2k_ctl *c);
  * the number of peers and owns close; the listener keeps no peer/buffers. */
 d2k_ctl *d2k_ctl_accept_peer(d2k_ctl *listener);
 
-/* Отправляет событие. Не блокирует. */
-void d2k_ctl_event(d2k_ctl *c, uint16_t type, const uint8_t *body, size_t len);
+/* Nonblocking dispatch. WRITTEN describes the local socket write, and QUEUED
+ * means bytes remain in the outbound ring for a later flush. */
+typedef enum {
+    D2K_CTL_EVENT_WRITTEN,
+    D2K_CTL_EVENT_QUEUED,
+    D2K_CTL_EVENT_NO_PEER,
+    D2K_CTL_EVENT_TOO_LARGE,
+    D2K_CTL_EVENT_OUT_FULL,
+    D2K_CTL_EVENT_DISCONNECTED
+} d2k_ctl_event_result;
+d2k_ctl_event_result d2k_ctl_event(d2k_ctl *c, uint16_t type, const uint8_t *body, size_t len);
 
 /* Дописывает недоотправленный хвост, если он есть. */
 void d2k_ctl_flush(d2k_ctl *c);
