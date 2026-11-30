@@ -195,7 +195,7 @@ typedef struct {
     /* ЧЕМ ГОВОРИЛ ЗАМЕР, ИЗ КОТОРОГО ВЫВЕДЕН ЭТОТ ПЛАН. D2K_INPUT_* ниже,
        0 — не записано (файл снят до появления поля). */
     uint8_t  input;
-    char probe_path[512]; /* checked HTTP/DoH resource; empty means legacy / */
+    char probe_path[1024]; /* checked HTTP/DoH resource; empty means legacy / */
     char preflight_name[256]; /* name used by the preflight application verifier */
     /* Exact endpoint of a successful DNS-contract probe, alongside probe_path.
        Zero/empty means no DNS witness; HTTP success alone never sets these.

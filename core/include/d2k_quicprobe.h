@@ -706,7 +706,7 @@ typedef struct {
        планировщиком (select_resource_path). Пусто — «/». Берётся, только
        если это законченная строка и d2k_resource_path_ok; d2k_quic_run и
        d2k_quic_run_seeded сохраняют его, обнуляя остальной результат. */
-    char              probe_path[512];
+    char              probe_path[1024];
     /* Задача 40: ответы вопросов стратегии (D2K_PROP_*) и источник
        результата. */
     int8_t            clearance;

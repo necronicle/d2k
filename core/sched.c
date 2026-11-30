@@ -1052,7 +1052,7 @@ typedef struct {
     int        reasked;
     int        trial_installed;
     int synthesis_resume_pending;
-    char synthesis_context_resource[512];
+    char synthesis_context_resource[1024];
     void *synthesis_context;
     void (*synthesis_release)(void *);
     d2k_synthesis_continuation_feedback synthesis_feedback;
