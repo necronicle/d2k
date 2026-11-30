@@ -6003,9 +6003,10 @@ admission_only_run:
     }
     {
         /* Рост до ёмкости слотов задач при запасе всех ресурсов; затем
-           нехватка памяти (20 % от 512 МБ = 102 МБ > 32 МБ) — предел вдвое
-           на каждом снимке до 1; идущие не прерываются; один замер
-           разрешён всегда. */
+           нехватка памяти — предел вдвое на каждом снимке до 1; идущие не
+           прерываются; один замер разрешён всегда. Нехватка здесь — ниже
+           пола 32 МБ (5 % от 512 МБ = 25.6 МБ, пол выше; доля была 20 % до
+           30.11.2026, см. поле 489 МБ в соседней проверке). */
         d2k_catalog c = {0};
         d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
         res_ok(1);
@@ -6034,8 +6035,8 @@ admission_only_run:
                             "\"free_pct\": 90, \"mem_avail_mb\": 400, \"mem_total_mb\": 512, "
                             "\"conntrack_pct\": 10, \"limited_by\": \"слоты\"}") != NULL,
                   "aimd: live JSON не показывает ресурсы и причину предела");
-            /* Память: 100 МБ доступно из 512 — меньше 20 % (102 МБ). */
-            mem_avail_kb_v = 100u * 1024;
+            /* Память: 20 МБ доступно из 512 — меньше пола запаса (32 МБ). */
+            mem_avail_kb_v = 20u * 1024;
             int seq[8], k = 0;
             for (int i = 0; i < 8; i++) { skip_ahead(s, 1000); seq[k++] = live_limit(s); }
             CHECK(seq[0] == 32 && seq[1] == 16 && seq[2] == 8 && seq[3] == 4 &&
@@ -6079,6 +6080,48 @@ admission_only_run:
             spin(s, 20);
             CHECK(tcp_calls == 1 && d2k_sched_active(s) == 2,
                   "min: при пределе 1 идёт не ровно один замер (второй не в очереди)");
+            tcp_release_waiters = 1; spin(s, 60); tcp_release_waiters = 0;
+            d2k_sched_free(s);
+        }
+        tcp_wait_until_stop = 0; tcp_release_waiters = 0;
+        tcp_answer = D2K_V_OPAQUE;
+        res_ok(0);
+        d2k_catalog_free(&c);
+    }
+    {
+        /* ПОЛЕ 30.11.2026, Keenetic 489 МБ: MemAvailable 67 МБ — обычное
+           состояние устройства (кэш ядра держит остальное), а не нехватка.
+           Живой JSON при этом показывал active 1, queued 16, limit 1,
+           limited_by «память», хотя процессор был свободен на 95 %, а
+           conntrack занят на 1 %. Запас, взятый как 20 % MemTotal (98 МБ),
+           на таком роутере не достигается никогда: предел навсегда 1,
+           очередь стоит, процессор простаивает.
+
+           Запас под роутер — доля устройства, а не доля его свободной
+           памяти: 5 % MemTotal (24 МБ) меньше пола 32 МБ, то есть здесь
+           действует пол, и 67 МБ доступной памяти — запас с избытком. */
+        d2k_catalog c = {0};
+        d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+        res_ok(1);
+        mem_total_kb_v = 489u * 1024;
+        mem_avail_kb_v = 67u * 1024;
+        ct_count_v = 418; ct_max_v = 32768;
+        tcp_calls = 0; tcp_stop_count = 0;
+        tcp_wait_until_stop = 1; tcp_release_waiters = 0;
+        tcp_answer = D2K_V_INCONCLUSIVE;
+        CHECK(s != NULL, "поле 30.11: планировщик не завёлся");
+        if (s) {
+            d2k_sched_set_say(s, collect_say, NULL);
+            saidbuf[0] = '\0';
+            for (int i = 0; i < 4; i++) skip_ahead(s, 1000);
+            int top = meas_ramp(s, "field489", 44000, 20);
+            char m[512];
+            (void)live_meas(s, m, sizeof m);
+            CHECK(top > 1,
+                  "поле 30.11: при 67 МБ доступной памяти из 489 МБ и свободном "
+                  "процессоре предел остался 1 — очередь стоит, процессор простаивает");
+            CHECK(!strstr(m, "\"limited_by\": \"память\""),
+                  "поле 30.11: обычное состояние памяти названо нехваткой");
             tcp_release_waiters = 1; spin(s, 60); tcp_release_waiters = 0;
             d2k_sched_free(s);
         }
