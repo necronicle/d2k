@@ -2861,7 +2861,19 @@ start_panel() {
     fi
 }
 
+# Временные копии каталога синтеза (.application-XXXXXX) снимаются при
+# создании (см. core/d2kc.c), но после прежних версий они оставались в
+# state: поле 30.11.2026 — 254 файла, 2.6 МБ. Здесь подметаем оставшееся:
+# служба в этот момент остановлена, открытых дескрипторов нет.
+sweep_synthesis_temps() {
+    for f in "$STATE_DIR"/catalog.json.application-*; do
+        [ -e "$f" ] || continue
+        rm -f "$f"
+    done
+}
+
 start() {
+    sweep_synthesis_temps
     start_engine || return $?
     telegram_start || say "Telegram tunnel не поднят; D2K продолжает работу независимо"
     start_panel

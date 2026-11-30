@@ -117,7 +117,13 @@ static d2k_syn_status application_search_provider(const d2k_application_request 
     if(length>SIZE_MAX-sizeof suffix)goto fail;
     path=malloc(length+sizeof suffix);if(!path)goto fail;
     memcpy(path,synthesis_catalog_path,length);memcpy(path+length,suffix,sizeof suffix);
-    int fd=mkstemp(path);free(path);path=NULL;
+    /* Временная копия каталога нужна только как дескриптор: путь снимаем
+       сразу. Иначе после остановки службы в /opt/d2k/state остаются
+       catalog.json.application-XXXXXX (поле 30.11.2026: 254 файла, 2.6 МБ).
+       Данные не теряются — файл живёт, пока открыт fd, и исчезает с него. */
+    int fd=mkstemp(path);
+    if(fd>=0)unlink(path);
+    free(path);path=NULL;
     if(fd<0)goto fail;
     owner->archive=fdopen(fd,"w+b");
     if(!owner->archive){close(fd);goto fail;}
