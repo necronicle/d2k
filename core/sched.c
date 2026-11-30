@@ -8917,6 +8917,125 @@ static size_t plan_text_max_emit(const char *text) {
     return m;
 }
 
+/* ---------------------------------------------------------------------
+   УСТАНОВКА ПРИВЯЗКИ ИМЕНИ — ОДИН ВЛАДЕЛЕЦ ДЛЯ ДВУХ ВЫЗЫВАЮЩИХ.
+
+   Привязку имени ставят двое: проход каталога и подтверждение собственным
+   зондом. Раньше ставил только проход, и подтверждение лишь заказывало его
+   (sync_pending) — а проход начинается на следующем тике, TICK_MS = 3 с.
+   Поле 30.11.2026 (окно 3): зонд подтвердил план в 15:34:20, привязка ушла
+   в датапат в 15:34:23, а 15 ресурсов клиента с одного локального порта
+   пошли между этими моментами и получили «плана для этой цели нет» — обрыв
+   около 19 КБ на каждой. Подтверждение, после которого клиент остаётся без
+   обхода, — не подтверждение: оно обязано означать, что план уже на проводе.
+
+   Поэтому оба вызывающих идут одной дорогой: шлюзы (годность записи, защита
+   от вброшенного сброса, идентичность плана, предел посылки датапата) не
+   имеют права разойтись между проходом и подтверждением.
+
+   Счётчики прохода (sync_skipped/sync_unfit) увеличивает только проход:
+   у подтверждения своих счётчиков нет, а его отказ называется вслух. */
+
+/* Годится ли запись к установке. Те же шлюзы, что у прохода каталога, и по
+   той же причине: слабое доказательство, непомерная форма, чужая более
+   новая привязка и защищённый режим не должны проехать в датапат мимо них. */
+static int name_binding_installable(d2k_sched *s, const d2k_cat_binding *bd) {
+    if (!bd || !bd->enabled || strcmp(bd->kind, "name") || bd->server_port) return 0;
+    if (bd->recheck_since) return 0;
+    if (bd->level > 0 && bd->level < 3) return 0;
+    if ((bd->family ? bd->family : 4) != 4 && (bd->family ? bd->family : 4) != 6) return 0;
+    if ((bd->transport ? bd->transport : 6) == 17 &&
+        quic_deny_active(s, bd->target, bd->family ? bd->family : 4)) return 0;
+    if (d2k_newchain_protects(&s->newchain, bd->target,
+                              bd->transport ? bd->transport : 6,
+                              bd->family ? bd->family : 4, bd->shape)) return 0;
+    if (newer_target_binding(s->cat, bd)) return 0;
+    return 1;
+}
+
+/* Ставит одну привязку имени той же дорогой, что проход каталога.
+   0 — команда ушла; 1 — не поставлено, причина названа (counts — увеличить
+   счётчики прохода: у подтверждения их нет). */
+static int name_binding_install(d2k_sched *s, d2k_cat_box *b, d2k_cat_binding *bd,
+                                int counts) {
+    static char hex[2 * D2K_PLAN_TLV_MAX + 1];
+    static char guarded[sizeof ((d2k_sched *)0)->tasks[0]->plans[0]];
+    static char stamped[sizeof ((d2k_sched *)0)->tasks[0]->plans[0]];
+    char err[200];
+    uint8_t family = bd->family ? bd->family : 4;
+    uint8_t tr = bd->transport ? bd->transport : 6;
+    /* Форма — ИЗ ЗАПИСИ КАТАЛОГА, а не из текущего наблюдения: план подтверждён
+       на той форме, и применять его к другой нельзя. Формы в записи нет — это
+       каталог, заведённый до появления поля: шлём явное дедушкино право, а не
+       ноль, потому что ноль означает «сказать нечего», совместимости не даёт,
+       и такой план молча перестал бы применяться у человека (0009, U5-R3).
+       Две привязки одной цели разными формами законны: зондов два (TLS 1.3 и
+       TLS 1.2), и каждая уезжает под своей формой отдельной записью. */
+    uint8_t wire_shape = bd->shape ? (uint8_t)bd->shape
+                                   : (uint8_t)D2K_LINK_SHAPE_GRANDFATHER;
+    const d2k_cat_plan *p = plan_by_id(b, bd->plan_id);
+    if (!p || !p->text) {
+        if (counts) { s->sync_skipped++; }
+        return 1;
+    }
+    /* ЗАЩИТА ОТ ВБРОШЕННОГО СБРОСА — И КЛИЕНТСКИМ ПОТОКАМ, не только зонду
+       (поле 13.10.2026: план применён ко всем 133 потокам браузера, сервер
+       ответил всем, коробка вбросила сброс в 132 из них). Дописывается в
+       ПРОВОДНУЮ копию по измеренной примете «rst» у коробки. */
+    const char *text = p->text;
+    if (preflight_text(text) && !preflight_family_enabled(family)) { return 1; }
+    if (tr == 6 && box_injects_rst(b) && strlen(p->text) < sizeof guarded) {
+        memcpy(guarded, p->text, strlen(p->text) + 1);
+        if (plan_arm_rst_guard(guarded, sizeof guarded)) { text = guarded; }
+    }
+    /* ИДЕНТИЧНОСТЬ ИСПОЛНЕНИЯ (этап 36): в проводную копию — идентификатор
+       плана каталога, текст в каталоге не меняется. */
+    if (strlen(text) < sizeof stamped) {
+        uint8_t wid[D2K_PLAN_ID_LEN] = {0};
+        size_t idn = strlen(p->id);
+        memcpy(wid, p->id, idn < sizeof wid ? idn : sizeof wid);
+        memmove(stamped, text, strlen(text) + 1);
+        if (stamp_plan_id(stamped, wid) == 0) { text = stamped; }
+    }
+    if (d2k_plan_text_to_hex(text, hex, sizeof hex, err, sizeof err) != 0) {
+        say(s, "план %s коробки %s не собирается: %s", p->id, b->id, err);
+        if (counts) { s->sync_skipped++; }
+        return 1;
+    }
+    /* ПЛАН, КОТОРЫЙ ДАТАПАТ НЕ УНЕСЁТ, НА ПРОВОД НЕ ЕДЕТ (поле 22.10.2026,
+       issue #5/#7): предел посылки объявлен приветствием (send_cap), и план
+       сверх него датапат отвергнет на активации — на каждый проход. Такой
+       план снимается с провода, а привязка помечается на повторную проверку:
+       следующее подозрение перемерит цель сегментом под предел. */
+    if (s->send_cap > 0) {
+        size_t need = plan_text_max_emit(text);
+        if (need > s->send_cap) {
+            bd->recheck_since = wall_s(s, s->now_ms);
+            bd->recheck_mono_ms = s->now_ms ? s->now_ms : 1;
+            b->updated = bd->recheck_since;
+            s->cat->revision++;
+            if (counts) { s->sync_unfit++; }
+            if (d2k_link_del_name_family(s->link_fd, bd->target, tr, wire_shape,
+                                         family, err, sizeof err) != 0) {
+                say(s, "по %s привязку %s не удалось снять с провода: %s",
+                    bd->target, bd->plan_id, err);
+            }
+            say(s, "план %s для %s не влезает в посылку датапата (%zu байт при "
+                   "пределе %u) — не ставлю, привязка помечена на повторную проверку: "
+                   "следующее подозрение перемерит цель сегментом под предел",
+                p->id, bd->target, need, (unsigned)s->send_cap);
+            return 1;
+        }
+    }
+    if (d2k_link_set_name_family(s->link_fd, bd->target, tr, hex, wire_shape, 0,
+                                 family, err, sizeof err) != 0) {
+        say(s, "план для %s не отправился: %s", bd->target, err);
+        if (counts) { s->sync_skipped++; }
+        return 1;
+    }
+    return 0;
+}
+
 int d2k_sched_sync_step(d2k_sched *s) {
     if (!s) { return 0; }
     if(s->synthesis_only) {s->sync_active=s->sync_pending=0;return 0;}
@@ -9008,6 +9127,16 @@ int d2k_sched_sync_step(d2k_sched *s) {
          * право (d2k_cat_shape_fits). Отвергается только ИЗМЕРЕННОЕ слабым. */
         if (bd->level > 0 && bd->level < 3) {
             s->sync_weak++;
+            continue;
+        }
+        /* ИМЯ ставится тем же владельцем, что и подтверждение собственным
+           зондом (name_binding_install): шлюзы у двух путей одни — иначе
+           подтверждение и проход разошлись бы в том, что можно ставить. */
+        if (!strcmp(bd->kind, "name")) {
+            if (name_binding_install(s, &s->cat->boxes[s->sync_box],
+                                     (d2k_cat_binding *)bd, 1) != 0) { continue; }
+            s->sync_sent++;
+            sent_now++;
             continue;
         }
         const d2k_cat_plan *p = plan_by_id(b, bd->plan_id);
@@ -9130,33 +9259,10 @@ int d2k_sched_sync_step(d2k_sched *s) {
                 rc = d2k_link_set_addr_family(s->link_fd, addr, family, addr_shape,
                                               hex, err, sizeof err);
         } else {
-            /* transport привязки проверяется, но на провод не едет: у SET_NAME
-               сегодня нет места под него (d2k_link.h). Ноль — старый файл,
-               снятый до появления поля; принимаем как TCP, потому что до
-               задачи 5 иных привязок не заводилось.
-
-               ФОРМА ПРИВЕТСТВИЯ С 12.09 ЕДЕТ, и датапат держит запись на
-               ИМЯ + ФОРМУ (d2k_plantab_set_name_probe): план не отдаётся
-               приветствию другой объявленной формы, а неизвестная форма не
-               подходит ни к одной измеренной (shape_fits в plans.c).
-
-               Две привязки одной цели, различающиеся формой, законны: зондов
-               два (TLS 1.3 и TLS 1.2, d2k_verify_probe12_on), и браузер со
-               старым клиентом одного имени получают каждый свою. Каждая
-               уезжает под своей формой и ложится в датапате отдельной записью
-               — проверено test_sched («две формы одной цели») и test_plans. */
-            uint8_t tr = bd->transport ? bd->transport : 6;
-            /* Форма — ИЗ ЗАПИСИ КАТАЛОГА, а не из текущего наблюдения: план
-               подтверждён на той форме, и применять его к другой нельзя.
-
-               Формы в записи нет — это весь каталог, заведённый до появления
-               поля. Шлём явное дедушкино право, а не ноль: ноль означает
-               «сказать нечего», совместимости не даёт, и такой план молча
-               перестал бы применяться у человека (0009, U5-R3). */
-            uint8_t wire_shape = bd->shape ? (uint8_t)bd->shape
-                                           : (uint8_t)D2K_LINK_SHAPE_GRANDFATHER;
-            rc = d2k_link_set_name_family(s->link_fd, bd->target, tr, hex,
-                                          wire_shape, 0, family, err, sizeof err);
+            /* Прочих видов привязок проход не знает: годность вида проверена
+               выше (name/addr/service). Сюда попадает только то, чего нет. */
+            s->sync_skipped++;
+            continue;
         }
         if (rc != 0) {
             say(s, "каталог: план для %s не отправился: %s", bd->target, err);
@@ -13160,6 +13266,39 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
             if (!err[0]) { snprintf(err, sizeof err, "неверный адрес цели или отсутствует REC_ID"); }
             say(s, "по %s адресный план подтверждён, но не удалось продвинуть его в постоянную таблицу: %s",
                 t->name, err);
+        }
+    }
+    /* ИМЯ: привязка ставится СЕЙЧАС, а не следующим проходом каталога.
+       Полевое окно 30.11.2026 (окно 3): зонд подтвердил план, а клиентские
+       15 ресурсов с одного локального порта пошли раньше прохода каталога
+       (тот начинается на следующем тике, TICK_MS = 3 с) и получили «плана для
+       этой цели нет» — обрыв около 19 КБ на каждом. Подтверждение, после
+       которого клиент остался без обхода, — не подтверждение. Ставим той же
+       дорогой, что проход (name_binding_install), с теми же шлюзами; если
+       шлюз не пускает, привязку поставит проход и скажет причину. */
+    if (!binding_rc && !strcmp(rec_kind, "name")) {
+        d2k_cat_box *b = box_ensure(s->cat, box_id);
+        d2k_cat_binding *bd = NULL;
+        for (size_t i = 0; b && i < b->n_binds; i++) {
+            d2k_cat_binding *c = &b->binds[i];
+            if (strcmp(c->target, rec_target) || strcmp(c->kind, rec_kind) ||
+                strcmp(c->plan_id, plan_id) || c->server_port) { continue; }
+            if ((c->transport ? c->transport : 6) !=
+                (t->transport ? t->transport : 6)) { continue; }
+            if ((c->family ? c->family : 4) != t->family) { continue; }
+            if (!d2k_cat_shape_fits(c->shape, rec_shape)) { continue; }
+            bd = c;
+            break;
+        }
+        if (!bd || !name_binding_installable(s, bd)) {
+            say(s, "по %s план подтверждён, но сразу привязку не ставлю: %s; "
+                   "поставит проход каталога", t->name,
+                bd ? "запись не проходит шлюзы прохода" : "записи привязки в каталоге нет");
+            s->sync_pending = 1;
+        } else if (name_binding_install(s, b, bd, 0) != 0) {
+            say(s, "по %s план подтверждён, но сразу в датапат не установлен; "
+                   "поставит проход каталога", t->name);
+            s->sync_pending = 1;
         }
     }
     /* Запоминаем владельца подтверждённого плана. */

@@ -2833,6 +2833,77 @@ static void raw_measured_suspect_fixture(d2k_sched *s,d2k_ev *ev) {
         memcpy(installed.trial_id,trial,16);d2k_sched_event(s,&installed);
     }
 }
+/* Сколько раз на провод ушла постоянная установка ИМЕНИ (SET_NAME) для этой
+   цели. Отличается от name_probe_tally тем, что считает не пробные записи
+   зонда (SET_NAME_PROBE), а именно привязку, которой живут клиентские потоки. */
+static size_t set_name_count_for(const char *name) {
+    size_t count = 0, nl = strlen(name);
+    for (size_t off = 0; off + 6 <= sent_len;) {
+        const uint8_t *p = sentbuf + off;
+        uint32_t n = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
+                     (uint32_t)p[2] << 8 | p[3];
+        if (n < 2 || n > sent_len - off - 4) break;
+        uint16_t cmd = (uint16_t)((uint16_t)p[4] << 8 | p[5]);
+        const uint8_t *body = p + 6;
+        size_t blen = n - 2;
+        if (cmd == D2K_CMD_SET_NAME && blen >= 1 + nl &&
+            body[0] == nl && !memcmp(body + 1, name, nl)) {
+            count++;
+        }
+        off += 4 + n;
+    }
+    return count;
+}
+
+/* ПОДТВЕРЖДЕНИЕ = УСТАНОВКА (поле 30.11.2026, окно 3).
+ *
+ * Что стоило: зонд подтвердил план, «ПОДТВЕРЖДЕНО» ушло в журнал, а сама
+ * привязка приезжала в датапат следующим проходом каталога — на следующем
+ * тике, через TICK_MS = 3 с. Пятнадцать ресурсов клиента, пошедшие в это
+ * окно одним локальным портом, получили «плана для этой цели нет» и обрыв
+ * около 19 КБ каждый. Человек видел подтверждённое окно и мёртвый клиент.
+ *
+ * Поэтому проверка судит по проводу и по моменту: сразу после события
+ * применения (verify_confirm) установка обязана быть в отправленном, без
+ * единого дополнительного тика. Тик здесь не прокручивается намеренно —
+ * именно он и был тем окном. */
+static void test_confirm_installs_name_now(int *sv) {
+    const char *name = "подтверждение.сразу";
+    d2k_catalog cr = {0};
+    d2k_sched *s = d2k_sched_new(&cr, sv[0], 0x2d);
+    CHECK(s != NULL, "confirm-install: планировщик не поднялся");
+    if (!s) { d2k_catalog_free(&cr); return; }
+    saidbuf[0] = '\0';
+    d2k_sched_set_say(s, collect_say, NULL);
+    tcp_answer = D2K_V_PREFIX; tcp_owns_search = 0; tcp_found_arm = 0;
+    ver_answer = D2K_VER_APPLICATION; ver_fail_first = 0;
+    ver_answer_port = 40230; ver_calls = 0;
+    forget_sent();
+    d2k_ev h = ev_hello(6, 40230, name);
+    d2k_sched_event(s, &h);
+    d2k_ev su = ev_suspect(6, 40230);
+    d2k_sched_event(s, &su);
+    settle(s);
+    d2k_ev ap = ev_applied(6, 40230);
+    d2k_sched_event(s, &ap);
+    /* Крутим ровно до подтверждения и НИ ОДНОГО круга больше: проход каталога
+       начинается с начала следующего круга (d2k_sched_tick), и следующий круг
+       и был бы тем трёхсекундным окном, в котором клиент остаётся без плана. */
+    int confirmed = 0;
+    for (int i = 0; i < 60; i++) {
+        tick_once(s);
+        if (said("ПОДТВЕРЖДЕНО")) { confirmed = 1; break; }
+    }
+    CHECK(confirmed,
+          "confirm-install: подтверждения не случилось — проверять нечего");
+    size_t sets = set_name_count_for(name);
+    printf("confirm/install: set_name=%zu pending=%d\n", sets, d2k_sched_sync_pending(s));
+    CHECK(sets >= 1,
+          "подтверждение объявлено, а привязка в датапат сразу не поставлена");
+    d2k_sched_free(s);
+    d2k_catalog_free(&cr);
+}
+
 static int test_rst_diagnostics(void) {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 1;
@@ -2948,6 +3019,8 @@ int main(int argc, char **argv) {
         int fl = fcntl(drain_fd, F_GETFL, 0);
     if (fl >= 0) { (void)fcntl(drain_fd, F_SETFL, fl | O_NONBLOCK); }
     }
+    /* Полевое окно 30.11.2026: подтверждение обязано ставить привязку сразу. */
+    test_confirm_installs_name_now(sv);
 
     if (measure_only) { stage23_measurement_tests(sv); printf(fails ? "ПРОВАЛОВ: %d\n" : "этап 23: все проверки прошли\n", fails); close(sv[0]); close(sv[1]); return fails ? 1 : 0; }
     if (record_only) {
