@@ -511,6 +511,18 @@ d2k_sched_mark_fn d2k_sched_mark_hook = mark_default;
 d2k_sched_vol_fn  d2k_sched_vol_hook  = d2k_volume_probe;
 d2k_sched_vol_path_fn d2k_sched_vol_path_hook = d2k_volume_probe_path;
 d2k_sched_path_ver_fn d2k_sched_path_ver_hook = d2k_verify_probe_path_on;
+/* По умолчанию диапазон спрашивает настоящий зонд; если проверку подменили
+   (стенд, другой зонд), управление идёт к подменённому — он и решает. */
+static d2k_ver_result path_ver_range_default(int fd, const char *ip, uint16_t port,
+    const char *name, int deadline, size_t hello, int tls12, int enc,
+    uint32_t mark, const char *path, int range_len) {
+    if (range_len > 0 && d2k_sched_path_ver_hook == d2k_verify_probe_path_on)
+        return d2k_verify_probe_path_range_on(fd, ip, port, name, deadline, hello,
+                                              tls12, enc, mark, path, range_len);
+    return d2k_sched_path_ver_hook(fd, ip, port, name, deadline, hello, tls12, enc,
+                                   mark, path);
+}
+d2k_sched_path_ver_range_fn d2k_sched_path_ver_range_hook = path_ver_range_default;
 static d2k_ver_result form_ver_unavailable(int fd,const char *ip,uint16_t port,
     const char *name,int deadline,const uint8_t *form,size_t length,const char *path) {
     (void)ip;(void)port;(void)name;(void)deadline;(void)form;(void)length;(void)path;
@@ -1223,6 +1235,7 @@ typedef struct {
        НАБЛЮДАВШЕГОСЯ пути нет, и выдумывать его нечем. Выбирается до пуска
        потока, вместе с measure_path: память планировщика — не его дело. */
     char       measure_alt[1024];
+    uint64_t   measure_range;    /* длина Range, которой мерили (T006) */
     int        measure_contract; /* путь пришёл от прибора: в журнал не пишется */
     int        ech_offer;
     int        ech_trial; /* failed baseline permits hypotheses, not a DPI verdict */
@@ -3809,6 +3822,10 @@ static void worker_volume(d2k_sched *s, task *t, d2k_hello trig) {
         }
     }
     t->vol = t->vol_measured;
+    /* ДИАПАЗОН ВМЕСТЕ С ПУТЁМ (T006): дальше по этому пути идут зонд
+       кандидата и следующий эпизод — они обязаны спросить ту же длину, на
+       которой обрыв измерен, а не выводить её заново. */
+    if (t->vol.range_len) t->measure_range = t->vol.range_len;
 }
 
 /* Обрыв объёма: 1 — результат задачи уже выложен, поток кончает работу. */
@@ -4176,9 +4193,9 @@ static int worker_protocol_response(d2k_sched *s,task *t,d2k_hello trigger,d2k_v
         int need_volume=is_late_volume_suspicion(t->trigger_code) || t->vol.rx_cut ||
                         t->vol.verdict==D2K_VOL_CUT;
         d2k_verify_budget_set(need_volume?D2K_TCP_STALL_FIELD_BUDGET:0);
-        d2k_ver_result http=d2k_sched_path_ver_hook(-1,t->ip,t->port,t->name,
+        d2k_ver_result http=d2k_sched_path_ver_range_hook(-1,t->ip,t->port,t->name,
             SCHED_VERIFY_STEP_MS,trigger.len,shape==D2K_SHAPE_LEGACY,0,
-            s->measure_mark,t->measure_path);
+            s->measure_mark,t->measure_path,(int)t->measure_range);
         d2k_verify_budget_set(0);
         int local=http.local_refusal || http.local_limit || http.unsupported || http.budget_uncountable;
         int ok=!t->stop && !local && http.level==D2K_VER_APPLICATION && http.body_complete &&
@@ -4480,10 +4497,10 @@ static void *worker_run(void *vp) {
         } else if (t->transport == 6 && t->measure_path[0]) {
 
             int encoding = t->rx_phase == 2 ? 1 : 0;
-            vr = d2k_sched_path_ver_hook(a_use_fd, t->ip, t->port, t->name,
+            vr = d2k_sched_path_ver_range_hook(a_use_fd, t->ip, t->port, t->name,
                 SCHED_VERIFY_STEP_MS, trig.len,
                 d2k_hello_shape(t->trig, t->trig_len) == D2K_SHAPE_LEGACY,
-                encoding, 0, t->measure_path);
+                encoding, 0, t->measure_path, (int)t->measure_range);
         } else if (t->transport == 17 && t->measure_path[0]) {
             /* For QUIC `verifier` is always d2k_sched_ver_hook: rx_phase
                moves only in layered_rx_result, which requires a modern TLS
@@ -9469,6 +9486,7 @@ static void select_resource_path(d2k_sched *s, task *t) {
         snprintf(t->measure_path, sizeof t->measure_path, "%s", s->contracts[ci].path);
         t->measure_alt[0] = '\0';
         t->measure_contract = 1;
+        t->measure_range = d2k_volume_range_for_path(t->measure_path);
         unsigned h = 2166136261u;
         for (const char *pc = t->measure_path; *pc; pc++) {
             h ^= (unsigned char)*pc; h *= 16777619u;

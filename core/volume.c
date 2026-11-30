@@ -623,6 +623,10 @@ static int vol_range_len(const char *path) {
     return path && path[0] && strcmp(path, "/") ? D2K_VOL_RANGE_BYTES : 0;
 }
 
+uint64_t d2k_volume_range_for_path(const char *path) {
+    return (uint64_t)vol_range_len(path);
+}
+
 static d2k_ver_result rx_probe(d2k_vol_result *res, const char *ip, uint16_t port, const char *sni,
                                size_t hello_wire, int tls12, int encoding,
                                uint32_t mark, const char *path) {
@@ -664,6 +668,8 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
                                    char *retry, size_t retry_cap) {
     if (!res || !ip || !sni || !sni[0] || port == 80) { return 0; }
     d2k_ver_result a = rx_probe(res, ip, port, sni, hello_wire, tls12, 0, mark, path);
+    /* Длина диапазона, которой мерили, — вместе с путём (T006). */
+    res->range_len = d2k_volume_range_for_path(path);
     /* ДИАПАЗОН БЕЗ ОПОРЫ (поле 30.11.2026): ответ 206 обязан назвать свой
        диапазон. Без Content-Range или со стартом не с 0 частичное тело не
        отличить от полного короткого — вывод в любую сторону был бы выдумкой,

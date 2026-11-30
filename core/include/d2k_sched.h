@@ -285,6 +285,12 @@ extern d2k_sched_ver12hs_fn d2k_sched_ver12hs_hook;
 typedef d2k_ver_result (*d2k_sched_path_ver_fn)(int, const char *, uint16_t,
     const char *, int, size_t, int, int, uint32_t, const char *);
 extern d2k_sched_path_ver_fn d2k_sched_path_ver_hook;
+/* Зонд проверки по пути С ДИАПАЗОНОМ (T006): длина последним аргументом.
+   0 — мерить без Range, как раньше. */
+typedef d2k_ver_result (*d2k_sched_path_ver_range_fn)(int use_fd, const char *ip,
+    uint16_t port, const char *name, int deadline_ms, size_t hello_wire, int tls12,
+    int encoding, uint32_t mark, const char *path, int range_len);
+extern d2k_sched_path_ver_range_fn d2k_sched_path_ver_range_hook;
 typedef d2k_ver_result (*d2k_sched_form_ver_fn)(int,const char *,uint16_t,
     const char *,int,const uint8_t *,size_t,const char *);
 extern d2k_sched_form_ver_fn d2k_sched_form_ver_hook;

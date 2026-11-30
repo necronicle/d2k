@@ -640,6 +640,12 @@ int main(void) {
     CHECK(media.rx_cut && media.rx_at_kb == 15);
     CHECK(!strcmp(media.measured_path, "/media/clip.m4a"));
     CHECK(!media.rx_short);
+    /* T006: длина диапазона — одно правило для зонда, повтора и кандидата;
+       она же несётся в результате замера вместе с путём. */
+    CHECK(d2k_volume_range_for_path("/") == 0);
+    CHECK(d2k_volume_range_for_path(NULL) == 0);
+    CHECK(d2k_volume_range_for_path("/media/clip.m4a") == 2 * D2K_VOL_MIN_KB * 1024);
+    CHECK(media.range_len == d2k_volume_range_for_path("/media/clip.m4a"));
     CHECK(last_range == 2 * D2K_VOL_MIN_KB * 1024); /* ресурс спрашивается диапазоном */
     /* Контрактный путь: подписанный сегмент с длинной query принимается,
        а обрезание подписи, чужие символы и переходы каталога — нет. */

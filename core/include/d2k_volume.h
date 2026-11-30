@@ -118,12 +118,20 @@ typedef struct {
      * и про путь ресурса не говорит ничего — её обрыв (verdict) к пути не
      * привязан. */
     char     measured_path[1024];
+    /* ДЛИНА ДИАПАЗОНА, которой мерили (T006). Несётся вместе с путём: зонд
+     * кандидата и следующий эпизод обязаны спросить ТУ ЖЕ длину, на которой
+     * обрыв измерен, а не выводить её заново из полосы. 0 — без диапазона. */
+    uint64_t range_len;
     int      rx_direct_complete; /* identity response fully received with matching certificate */
     uint64_t rx_partial_bytes; /* first framed partial RX body; not a paired verdict */
     uint64_t rx_partial_wire_bytes; /* first incomplete TLS record progress; separate domain */
     d2k_resource resources[D2K_RESOURCE_COUNT];
     size_t n_resources;
 } d2k_vol_result;
+
+/* Длина диапазона для пути: 0 — мерить без Range, иначе 2 × полоса обрыва.
+ * Одно правило на всех, кто спрашивает ресурс: зонд, повтор, кандидат. */
+uint64_t d2k_volume_range_for_path(const char *path);
 
 /* Гоняет TX-лестницу, затем для HTTPS — парное RX-измерение тела ответа.
  * ip:port, имя sni предъявляется в TLS (пустое — идём по адресу). plain != 0
