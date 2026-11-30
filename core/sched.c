@@ -149,8 +149,14 @@
 #define SCHED_DEFAULT_ACTIVE_MEASUREMENTS 2
 #define SCHED_CPU_GROW_FREE_U   400000 /* 40 % в миллионных долях */
 #define SCHED_CPU_SHRINK_FREE_U 250000 /* 25 % */
-#define SCHED_MEM_RESERVE_MIN_KB (32u * 1024) /* 32 МБ */
-#define SCHED_MEM_RESERVE_PCT   5
+/* ЗАПАС ПОД РОУТЕР — СОБСТВЕННЫЙ РАСХОД ЗАМЕРОВ, А НЕ ДОЛЯ ВСЕГО ОБЪЁМА.
+   Поле 30.11.2026, Keenetic 489 МБ: MemAvailable держится на 24-26 МБ (кэш
+   ядра занимает 267 МБ), а замер стоит 1-2 МБ на поток. Доля 20 % (98 МБ)
+   там недостижима, доля 5 % с полом 32 МБ — тоже: предел оставался 1 при
+   свободном процессоре, очередь росла. Порог «память меньше доли устройства»
+   говорил о размере устройства, а не о нужде замера. */
+#define SCHED_MEM_RESERVE_MIN_KB (16u * 1024)  /* пол под ядро и чужие службы */
+#define SCHED_MEM_PER_MEASURE_KB (2u * 1024)   /* поток зонда с сокетами */
 #define SCHED_CT_LIMIT_PCT      60
 #define SCHED_CPU_SAMPLE_MS 1000
 #define SCHED_CPU_EWMA_MS 10000
@@ -10545,8 +10551,10 @@ static int cpu_free_pct(const d2k_sched *s) {
 }
 
 static uint64_t mem_reserve_kb(const d2k_sched *s) {
-    uint64_t r = s->mem_total_kb * SCHED_MEM_RESERVE_PCT / 100;
-    return r > SCHED_MEM_RESERVE_MIN_KB ? r : SCHED_MEM_RESERVE_MIN_KB;
+    /* Свободная память нужна ОДНОМУ замеру — потоку зонда и его сокетам;
+       общий объём устройства об этом не говорит ничего (поле 30.11.2026). */
+    return (uint64_t)SCHED_MEM_RESERVE_MIN_KB +
+           (uint64_t)SCHED_MEM_PER_MEASURE_KB * measurements_in_flight(s);
 }
 
 static int mem_short(const d2k_sched *s) {

@@ -6061,7 +6061,7 @@ admission_only_run:
         d2k_catalog c = {0};
         d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
         res_ok(1);
-        mem_avail_kb_v = 20u * 1024;
+        mem_avail_kb_v = 10u * 1024;   /* ниже пола запаса 16 МБ */
         tcp_calls = 0; tcp_stop_count = 0;
         tcp_wait_until_stop = 1; tcp_release_waiters = 0;
         tcp_answer = D2K_V_INCONCLUSIVE;

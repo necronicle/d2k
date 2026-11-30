@@ -1,6 +1,7 @@
 /* Exercise production TX/RX sequencing. TCP is localhost-only; TLS and
  * baseline replies are deterministic, so no public service is probed. */
 #include "volume.c"
+#include "d2k_contract.h"
 
 static int failures, legacy_calls, modern_calls, baseline_calls;
 static int expected_legacy;
@@ -653,6 +654,28 @@ int main(void) {
         CHECK(!d2k_resource_contract_ok("/hls/seg.ts?bad=<x>"));
         CHECK(!d2k_resource_contract_ok("/hls/../etc/passwd"));
         CHECK(!d2k_resource_contract_ok("/hls/seg.ts?q=\n"));
+    }
+    /* КОНТРАКТ ОТ ПРИБОРА (поле 30.11.2026): подписанный сегмент 717 символов
+       в query принимается только вместе с целью и сроком; истёкший, чужая
+       цель, лишние поля и обрезанный путь — отбрасываются. */
+    {
+        char line[2048], url[1024];
+        size_t k = (size_t)snprintf(url, sizeof url, "/hls/seg-00001.ts?Policy=AAA&");
+        while (k < 717) url[k++] = 'B';
+        snprintf(url + k, sizeof url - k, "&Signature=x%%2Fy&Key-Pair-Id=K1");
+        snprintf(line, sizeof line, "65.9.130.68 443 i1.sndcdn.com 1900000000 %s\n", url);
+        d2k_contract c;
+        CHECK(d2k_contract_parse(line, 1700000000, &c));
+        CHECK(c.port == 443 && c.expires_unix == 1900000000 && !strcmp(c.path, url));
+        CHECK(d2k_contract_matches(&c, "65.9.130.68", 443, "i1.sndcdn.com", 1700000000));
+        CHECK(!d2k_contract_matches(&c, "65.9.130.69", 443, "i1.sndcdn.com", 1700000000));
+        CHECK(!d2k_contract_matches(&c, "65.9.130.68", 443, "other.example", 1700000000));
+        CHECK(!d2k_contract_parse(line, 1900000001, &c));      /* истёк */
+        CHECK(!d2k_contract_parse("65.9.130.68 443 i1.sndcdn.com 1900000000 /a.ts?x=1 extra",
+                                 1700000000, &c));              /* лишнее поле */
+        CHECK(!d2k_contract_parse("65.9.130.68 70000 i1.sndcdn.com 1900000000 /a.ts",
+                                 1700000000, &c));              /* порт */
+        CHECK(!d2k_contract_parse("# комментарий", 1700000000, &c));
     }
     hint_for_path = "/css/soehne-web.css"; cut_path = hint_for_path;
 
