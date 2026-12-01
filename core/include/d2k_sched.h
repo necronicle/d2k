@@ -79,7 +79,7 @@ typedef struct {
 } d2k_application_control;
 typedef struct {
     uint64_t search_id;
-    char target[256],ip[64],resource[512],ech_origin[256];
+    char target[256],ip[64],resource[1024],ech_origin[256];
     uint16_t port;
     uint8_t family,transport,shape,by_addr;
     int doh,ech,record_only;
