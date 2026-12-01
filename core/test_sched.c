@@ -856,7 +856,7 @@ static d2k_ver_result stub_quic_path_ver(int use_fd, const char *ip, uint16_t po
 }
 
 /* Задача 39: путь, которым этап данных плеча спрашивает цель (вход в arm). */
-static char quic_last_path[512];
+static char quic_last_path[1024];
 static int quic_last_data_cut = -1;
 static unsigned quic_last_budget;
 static int quic_arm_none = 0; /* OPAQUE без найденного плеча */
