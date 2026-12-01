@@ -2873,7 +2873,9 @@ sweep_synthesis_temps() {
 }
 
 start() {
-    sweep_synthesis_temps
+    # Стенд службы собирает урезанный скрипт, где этой функции может не быть:
+    # подметание — улучшение, а не условие старта.
+    command -v sweep_synthesis_temps >/dev/null 2>&1 && sweep_synthesis_temps
     start_engine || return $?
     telegram_start || say "Telegram tunnel не поднят; D2K продолжает работу независимо"
     start_panel

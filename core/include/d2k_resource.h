@@ -7,7 +7,10 @@
 /* Hints from OUR anonymous, identity HTML response, not from encrypted client
  * requests. They never schedule a target: only an already observed SNI may
  * use a hint. Keep just public stylesheet paths, without queries or tokens. */
-#define D2K_RESOURCE_COUNT 2
+/* Сколько публичных ресурсов держим из одного ответа. Два было мало, когда
+   ресурсом стал не только стиль (поле 30.11.2026): картинка или скрипт
+   вытесняли стиль из списка, и зонд терял единственный крупный путь. */
+#define D2K_RESOURCE_COUNT 4
 typedef struct { char host[256], path[512]; } d2k_resource;
 typedef struct {
     char tag[2048];

@@ -848,11 +848,18 @@ int main(int argc,char **argv) {
                 if (take > chunk) take = chunk;
                 d2k_resource_feed(&scan, (const uint8_t *)css + i, take);
             }
-            CHECK(scan.count == 2 &&
+            /* РЕСУРС — НЕ ТОЛЬКО СТИЛЬ (поле 30.11.2026): требование «.css»
+               снято, потому что медиа, скрипт и шрифт так же публичны и
+               крупнее стиля. Картинка p.png теперь законная подсказка, а
+               ссылка с query по-прежнему нет: подпись чужого сеанса не
+               становится адресом замера. */
+            CHECK(scan.count == 3 &&
                   !strcmp(scan.refs[0].host, "fonts.example") &&
                   !strcmp(scan.refs[0].path, "/soehne-6ee1b930.css") &&
-                  !strcmp(scan.refs[1].host, "second.example") &&
-                  !strcmp(scan.refs[1].path, "/late.css"),
+                  !strcmp(scan.refs[1].host, "img.example") &&
+                  !strcmp(scan.refs[1].path, "/p.png") &&
+                  !strcmp(scan.refs[2].host, "second.example") &&
+                  !strcmp(scan.refs[2].path, "/late.css"),
                   "CSS body hints are missed, chunk-dependent or include unsafe context");
         }
     }
