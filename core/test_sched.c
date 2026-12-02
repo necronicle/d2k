@@ -57,7 +57,7 @@
 #include "d2k_plantlv.h"
 #include "d2k_quichello.h"
 #include "d2k_sched.h"
-#include "ct_proc.inc"
+#include "ct_proc.h"
 #include "d2k_quic.h"
 #include "d2k_quicsnap.h"
 #include "test_quic_pq.h"
