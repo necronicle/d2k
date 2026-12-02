@@ -702,9 +702,15 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
         return 0;
     }
     res->rx_tls_unavailable = a.level == D2K_VER_TRANSPORT && a.status == 0;
+    /* ПОЛНЫЙ ОТВЕТ — ЭТО И ЗАПРОШЕННЫЙ ОБЪЁМ (ревью 02.12.2026): короткий 206
+       с Content-Length=4 при запросе 32 КБ раньше проходил как «напрямую»
+       (rx_direct_complete=1). Тело обязано покрывать запрошенный диапазон и
+       полосу обрыва; иначе это короткий ответ, а не проверенный бюджет. */
     if (a.body_complete && a.status >= 200 && a.status < 300 &&
         a.http_outcome != D2K_HTTP_BLOCKED && a.http_outcome != D2K_HTTP_LEGAL_DENIAL) {
-        res->rx_direct_complete = a.level == D2K_VER_APPLICATION;
+        res->rx_direct_complete = a.level == D2K_VER_APPLICATION &&
+            a.body_bytes >= res->range_len &&
+            a.body_bytes >= (uint64_t)D2K_VOL_MIN_KB * 1024;
         memcpy(res->resources, a.resources, sizeof res->resources);
         res->n_resources = a.n_resources;
     }

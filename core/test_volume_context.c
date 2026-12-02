@@ -27,6 +27,7 @@ static int retry_outcome;
    при этом остальные identity режутся на ~23 КБ. Ответ не начался — мерить
    было нечем. Маска номеров вызовов, которые вернут пустой ответ. */
 static unsigned unstarted;
+static int short_206;
 /* Поле 17.10.2026, LR-rx8-1, rua.gr: «identity-1 HTTP 200, тело 4497/0,
    complete=0» — поток встал на ~6 КБ, ниже полосы: тоже нечем мерить. */
 static unsigned early_cut;
@@ -207,6 +208,17 @@ d2k_ver_result d2k_verify_probe_baseline(const char *ip, uint16_t port,
         r.level = D2K_VER_HANDSHAKE; r.name_ok = 1; r.negotiated_tls = 0x0304;
         snprintf(r.reason, sizeof r.reason,
                  "нет полных заголовков окончательного HTTP-ответа: не дождались 5 байт");
+    }
+    if (short_206) {
+        /* Короткий 206: Content-Length=4 при запрошенном диапазоне. Полнота
+           тела есть, но запрошенный объём не покрыт. */
+        memset(&r, 0, sizeof r); r.fd = -1;
+        r.level = D2K_VER_APPLICATION; r.name_ok = 1;
+        r.negotiated_tls = expected_legacy ? 0x0303 : 0x0304;
+        r.status = 206; r.body_has_length = 1; r.body_framing_valid = 1;
+        r.has_content_range = 1; r.range_start = 0;
+        r.body_complete = 1; r.body_bytes = r.body_expected = 4;
+        r.rx_tls_wire_bytes = 100;
     }
     if (early_cut & (1u << baseline_calls)) {
         memset(&r, 0, sizeof r); r.fd = -1;
@@ -743,6 +755,13 @@ int main(void) {
     probe_response_volume(&mute, "127.0.0.1", 443, "context.test", 0, 1536, 0x2f, NULL);
     CHECK(baseline_calls == 2 && mute.rx_cut && mute.rx_silent_after_handshake && !mute.rx_unmeasured);
     CHECK(strstr(mute.rx_reason, "ответа нет") != NULL);
+    /* КОРОТКИЙ 206 — НЕ ПОЛНЫЙ ОТВЕТ (ревью 02.12.2026): Content-Length=4 при
+       запрошенном диапазоне не делает ответ «напрямую пройденным». */
+    short_206 = 1; baseline_calls = 0; expected_path = "/media/clip.m4a";
+    d2k_vol_result short206 = {0};
+    probe_response_volume(&short206, "127.0.0.1", 443, "context.test", 0, 1536, 0x2f, "/media/clip.m4a");
+    CHECK(!short206.rx_direct_complete && !short206.rx_cut);
+    short_206 = 0; expected_path = NULL;
     /* Поле 17.10.2026, LR-rx2-1, rua.gr: пара identity сошлась (22577/22292),
        а gzip-контроль вернул 0 байт — и замер пропал. Пустой контроль, как и
        пустой identity-2, — не ответ: один повтор того же вопроса. */

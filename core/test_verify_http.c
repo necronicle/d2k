@@ -69,6 +69,42 @@ static int fetch_capture(void *ctx, const uint8_t *buf, size_t n, char *err, siz
     return 0;
 }
 
+/* ДИАПАЗОН В ОБЕИХ ВЕТКАХ (ревью 02.12.2026): медиа-хост отдаёт тело только
+   на Range, поэтому запрос обязан нести его и под TLS 1.2 — иначе тот же
+   замер по той же цели мерил другое. Проверяется сам запрос на проводе. */
+static int range_request_checks(void) {
+    int fails = 0;
+    fixture f = {"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-24575/202369\r\n"
+                 "Content-Length: 4\r\n\r\nbody", 0, 64, 0, 0};
+    d2k_ver_result r = {0}; char err[200] = "";
+    request_page_budget(fixture_read, fetch_capture, &f, "media.example", 0, "/clip.m4a",
+                        200, 1, NULL, 0, &r, err, sizeof err, 0, 24576);
+    if (!strstr(fetch_request, "Range: bytes=0-24575\r\n")) {
+        fprintf(stderr, "TLS 1.2 path dropped the Range header: [%.80s]\n", fetch_request);
+        fails++;
+    }
+    fixture g = {"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-24575/202369\r\n"
+                 "Content-Length: 4\r\n\r\nbody", 0, 64, 0, 0};
+    d2k_ver_result r2 = {0};
+    request_page_budget(fixture_read, fetch_capture, &g, "media.example", 0, "/clip.m4a",
+                        200, 0, NULL, 0, &r2, err, sizeof err, 0, 24576);
+    if (!strstr(fetch_request, "Range: bytes=0-24575\r\n")) {
+        fprintf(stderr, "TLS 1.3 path dropped the Range header: [%.80s]\n", fetch_request);
+        fails++;
+    }
+    /* Без диапазона заголовка быть не должно: Range на «/» — не наш вопрос. */
+    fixture h = {"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody", 0, 64, 0, 0};
+    d2k_ver_result r3 = {0};
+    request_page_budget(fixture_read, fetch_capture, &h, "example.com", 0, NULL,
+                        200, 0, NULL, 0, &r3, err, sizeof err, 0, 0);
+    if (strstr(fetch_request, "Range:")) {
+        fprintf(stderr, "Range header sent without a range request\n");
+        fails++;
+    }
+    return fails;
+}
+
+
 /* Задача 44: поток HTTP/3 с кадром HEADERS заданной длины, кусками по step. */
 typedef struct { uint8_t *data; size_t len, pos, step; } h3_fixture;
 static long h3_fixture_recv(void *ctx, uint8_t *buf, size_t cap, char *err, size_t errcap) {
@@ -822,6 +858,7 @@ int main(void) {
     fails += budget_checks();
     fails += read_body_checks();
     fails += range_checks();
+    fails += range_request_checks();
     if (fails) return 1;
     puts("Production HTTP reader: 76 fragments + 4 stylesheet + 4 ECH + long-header (TCP 4+limit, H3 3) + 6 failure-reason + 15 flow-budget (TCP 11, QUIC 4) checks passed without sockets");
     return 0;

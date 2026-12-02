@@ -725,6 +725,18 @@ static d2k_vol_result stub_resource_volume(const char *ip, uint16_t port,
     return r;
 }
 
+/* Контрактный путь — с подписью; зонд видит ПОЛНЫЙ путь, а в каталог идёт
+   только базовый (см. sched.c, подтверждение привязки). */
+static d2k_vol_result stub_contract_volume(const char *ip, uint16_t port,
+    const char *name, int plain, int tls12, size_t wire, uint32_t mark, const char *path) {
+    resource_volume_calls++;
+    CHECK(!strcmp(path, "/public/app.min.css?token=SECRET") && !strcmp(name, "assets.example"),
+          "contract volume worker changed resource context");
+    d2k_vol_result r = stub_vol(ip, port, name, plain, tls12, wire, mark);
+    r.rx_cut = r.rx_compressed_complete = 1;
+    return r;
+}
+
 /* Зонд кандидата, который НЕ сверяет путь, а запоминает его: предмет задачи 26
    — именно то, каким путём планировщик проверяет воздействие. */
 static int proven_ver_calls;
@@ -737,6 +749,21 @@ static d2k_ver_result stub_proven_verify(int fd, const char *ip, uint16_t port,
     snprintf(proven_ver_path, sizeof proven_ver_path, "%s", path ? path : "");
     d2k_ver_result r = stub_ver(fd, ip, port, 6, name, deadline, wire,
                                 tls12 ? D2K_SHAPE_LEGACY : D2K_SHAPE_MODERN);
+    r.body_complete = r.body_framing_valid = r.body_has_length = 1;
+    r.body_bytes = r.body_expected = 40000;
+    return r;
+}
+
+/* Кандидат под контрактом проверяется ТЕМ ЖЕ полным путём с подписью:
+   иначе подпись проверялась бы не на том ресурсе, который мерили. */
+static d2k_ver_result stub_contract_verify(int fd, const char *ip, uint16_t port,
+    const char *name, int deadline, size_t wire, int tls12, int encoding,
+    uint32_t mark, const char *path) {
+    resource_verify_calls++;
+    CHECK(!strcmp(path, "/public/app.min.css?token=SECRET") && encoding == 0 && mark == 0,
+          "contract candidate did not prove the signed resource");
+    d2k_ver_result r = stub_ver(fd, ip, port, 6, name, deadline, wire,
+                              tls12 ? D2K_SHAPE_LEGACY : D2K_SHAPE_MODERN);
     r.body_complete = r.body_framing_valid = r.body_has_length = 1;
     r.body_bytes = r.body_expected = 40000;
     return r;
@@ -11964,6 +11991,92 @@ rx_volume_tests:
         d2k_sched_vol_path_hook = d2k_volume_probe_path;
         d2k_sched_path_ver_hook = d2k_verify_probe_path_on;
         vol_rx_cut = 0;
+    }
+
+    /* §4.5: ЯВНЫЕ ЦЕЛИ ВЛАДЕЛЬЦА (ревью 02.12.2026). Ступень 5 убрала
+       загрузку force-targets/doh-targets и закрепила отказ тестом — это была
+       регрессия: doh-targets дополняет автообнаружение, force-targets ставит
+       опыт по первому потоку без подозрения. Здесь проверяется и разбор
+       файлов, и то, что суффикс совпадает по метке, а не по хвосту строки. */
+    {
+        const char *td = getenv("TMPDIR");
+        if (!td || !td[0]) td = "/tmp";
+        char dp[512], fp[512], bp[512];
+        snprintf(dp, sizeof dp, "%s/d2k-doh-test-%d", td, (int)getpid());
+        snprintf(fp, sizeof fp, "%s/d2k-force-test-%d", td, (int)getpid());
+        snprintf(bp, sizeof bp, "%s/d2k-force-bad-%d", td, (int)getpid());
+        FILE *f = fopen(dp, "w");
+        CHECK(f != NULL, "force/doh: файл DoH не создался");
+        if (f) { fputs("# комментарий\ndns.example 443 /dns-query 8.8.8.8\n", f); fclose(f); }
+        f = fopen(fp, "w");
+        if (f) { fputs("forced.example\nother.example.\n", f); fclose(f); }
+        f = fopen(bp, "w");
+        if (f) { fputs("bad..name\n", f); fclose(f); }
+        d2k_catalog c = {0};
+        d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+        CHECK(s != NULL, "force/doh: планировщик не завёлся");
+        if (s) {
+            CHECK(d2k_sched_doh_load(s, dp) == 1, "doh-targets: строка не принята");
+            CHECK(d2k_sched_force_load(s, fp) == 2, "force-targets: суффиксы не приняты");
+            /* Отсутствующий файл — не ошибка: правил просто нет. */
+            CHECK(d2k_sched_doh_load(s, "/nonexistent/d2k-doh") == 0,
+                  "doh-targets: отсутствующий файл объявлен ошибкой");
+            CHECK(d2k_sched_force_load(s, bp) == -1,
+                  "force-targets: испорченная строка принята");
+            d2k_sched_free(s);
+        }
+        d2k_catalog_free(&c);
+        unlink(dp); unlink(fp); unlink(bp);
+    }
+    /* ПОДПИСЬ НЕ ЖИВЁТ В КАТАЛОГЕ (ревью 02.12.2026): путь контракта с query
+       — подписанный URL; зонд видит полный путь, а в каталог идёт только
+       базовый путь без query, чтобы подпись не переживала контракт на диске. */
+    {
+        /* Каталог пуст: коробку и привязку заводит само подтверждение замера.
+           Готовая привязка заранее сделала бы проверку бессмысленной. */
+        d2k_catalog cS = {0};
+        uint16_t saved = g_server_port;
+        g_server_port = 443;
+        d2k_sched *s = d2k_sched_new(&cS, sv[0], 0x2d);
+        CHECK(s != NULL, "sig: планировщик не завёлся");
+        if (s) {
+            d2k_sched_set_say(s, collect_say, NULL);
+            CHECK(d2k_sched_contracts_set(s, "8.8.8.8 443 assets.example 2000000000 /public/app.min.css?token=SECRET", 1796000000) == 1,
+                  "sig: контракт не загружен");
+            d2k_sched_vol_path_hook = stub_contract_volume;
+            d2k_sched_path_ver_hook = stub_contract_verify;
+            resource_volume_calls = resource_verify_calls = 0;
+            ver_calls = 0; ver_fail_first = 0;
+            ver_answer = D2K_VER_APPLICATION; ver_answer_port = 40382;
+            d2k_ev h = ev_hello(6, 40382, "assets.example"), sh;
+            inet_pton(AF_INET, "8.8.8.8", h.low_ip);
+            d2k_sched_event(s, &h);
+            CHECK(tls_shape_event(&sh, h.name, D2K_SHAPE_MODERN) == 0, "sig TLS fixture");
+            d2k_sched_event(s, &sh);
+            d2k_ev su = h; su.kind = D2K_EV_SUSPECT; su.code = D2K_SUSPECT_FIN_RETRY;
+            d2k_sched_event(s, &su);
+            size_t installed = 0;
+            for (int i = 0; i < 2000 && !total_bindings(&cS); i++) {
+                tick_once(s);
+                size_t n = sent_command_count(D2K_CMD_SET_NAME_PROBE, NULL, 0);
+                if (n > installed) {
+                    installed = n;
+                    d2k_ev ap = ev_applied(6, 40382);
+                    memcpy(ap.low_ip, h.low_ip, 4);
+                    d2k_sched_event(s, &ap);
+                }
+            }
+            CHECK(total_bindings(&cS) == 1 &&
+                  !strcmp(cS.boxes[0].binds[0].probe_path, "/public/app.min.css"),
+                  "sig: подпись URL попала в probe_path каталога");
+            CHECK(resource_volume_calls >= 1 && resource_verify_calls >= 1,
+                  "sig: замер по контракту не состоялся");
+            d2k_sched_free(s); d2k_catalog_free(&cS); g_server_port = saved;
+            d2k_sched_vol_path_hook = d2k_volume_probe_path;
+            d2k_sched_path_ver_hook = d2k_verify_probe_path_on;
+        } else {
+            d2k_catalog_free(&cS);
+        }
     }
     /* ЗАДАЧА 26: ИЗМЕРЕННЫЙ ПУТЬ ОБЪЁМА ДОХОДИТ ДО ПЛАНИРОВЩИКА. Поле
        12.10.2026, style.sndcdn.com: на «/» хост отдаёт завершённый 403 на

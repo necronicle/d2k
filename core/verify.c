@@ -1724,12 +1724,17 @@ static d2k_ver_result verify_probe12_internal(int use_fd, const char *ip, uint16
                                              const char *sni, int deadline_ms,
                                              size_t hello_wire, int encoding,
                                              uint32_t mark, const char *path,
-                                             int explicit_fetch, int doh) {
+                                             int explicit_fetch, int doh,
+                                             int range_len) {
     d2k_ver_result r;
     memset(&r, 0, sizeof r);
     r.fd = -1;
     r.name_ok = -1;
-    if (path && !(explicit_fetch ? fetch_target_ok(path) : d2k_resource_path_ok(path))) {
+    /* Диапазон идёт и в TLS 1.2 (ревью 02.12.2026): медиа-хост отдаёт тело
+       только на Range, и без него замер по той же цели мерил другое. */
+    if (path && !(explicit_fetch ? fetch_target_ok(path) :
+                  (d2k_resource_path_ok(path) ||
+                   (range_len > 0 && d2k_resource_contract_ok(path))))) {
         if (use_fd >= 0) close(use_fd);
         r.local_refusal = 1;
         snprintf(r.reason, sizeof r.reason, "%s", explicit_fetch ?
@@ -1780,7 +1785,8 @@ static d2k_ver_result verify_probe12_internal(int use_fd, const char *ip, uint16
         request_doh(read12, write12, t, host, path, deadline_ms, 1, &r, err, sizeof err);
     } else {
         request_page_budget(read12, write12, t, host, encoding, path,
-                            deadline_ms, 1, &io, g_verify_budget, &r, err, sizeof err, explicit_fetch, 0);
+                            deadline_ms, 1, &io, g_verify_budget, &r, err, sizeof err,
+                            explicit_fetch, range_len);
     }
     r.rx_tls_wire_bytes=d2k_tls12_rx_wire_bytes(t)-wire_before;
     r.rx_tls_record_missing=d2k_tls12_rx_record_missing(t);
@@ -1841,20 +1847,20 @@ d2k_ver_result d2k_verify_probe12_on(int use_fd, const char *ip, uint16_t port,
                                      const char *sni, int deadline_ms,
                                      size_t hello_wire) {
     return verify_probe12_internal(use_fd, ip, port, sni, deadline_ms,
-                                   hello_wire, 2, 0, NULL, 0, 0);
+                                   hello_wire, 2, 0, NULL, 0, 0, 0);
 }
 
 d2k_ver_result d2k_verify_probe_identity_on(int use_fd, const char *ip, uint16_t port,
     const char *sni, int deadline_ms, size_t hello_wire, int tls12) {
     if (tls12) return verify_probe12_internal(use_fd, ip, port, sni, deadline_ms,
-                                             hello_wire, 0, 0, NULL, 0, 0);
+                                             hello_wire, 0, 0, NULL, 0, 0, 0);
     return verify_probe13_on(use_fd, ip, port, sni, deadline_ms, hello_wire, 0, 0, NULL);
 }
 
 d2k_ver_result d2k_verify_probe_gzip_on(int use_fd, const char *ip, uint16_t port,
     const char *sni, int deadline_ms, size_t hello_wire, int tls12) {
     if (tls12) return verify_probe12_internal(use_fd, ip, port, sni, deadline_ms,
-                                             hello_wire, 1, 0, NULL, 0, 0);
+                                             hello_wire, 1, 0, NULL, 0, 0, 0);
     return verify_probe13_on(use_fd, ip, port, sni, deadline_ms, hello_wire, 1, 0, NULL);
 }
 
@@ -1872,7 +1878,7 @@ d2k_ver_result d2k_verify_probe_baseline(const char *ip, uint16_t port,
     }
     if (tls12) {
         return verify_probe12_internal(-1, ip, port, sni, deadline_ms,
-                                       hello_wire, encoding, mark, NULL, 0, 0);
+                                       hello_wire, encoding, mark, NULL, 0, 0, 0);
     }
     return verify_probe13_on(-1, ip, port, sni, deadline_ms,
                              hello_wire, encoding, mark, NULL);
@@ -1888,7 +1894,7 @@ d2k_ver_result d2k_verify_probe_path_on(int use_fd, const char *ip, uint16_t por
         return r;
     }
     return tls12 ? verify_probe12_internal(use_fd, ip, port, sni, deadline_ms,
-                                            hello_wire, encoding, mark, path, 0, 0)
+                                            hello_wire, encoding, mark, path, 0, 0, 0)
                  : verify_probe13_on(use_fd, ip, port, sni, deadline_ms,
                                        hello_wire, encoding, mark, path);
 }
@@ -1904,7 +1910,7 @@ d2k_ver_result d2k_verify_probe_path_range_on(int use_fd, const char *ip, uint16
     }
     if (tls12)
         return verify_probe12_internal(use_fd, ip, port, sni, deadline_ms,
-                                        hello_wire, encoding, mark, path, 0, 0);
+                                        hello_wire, encoding, mark, path, 0, 0, range_len);
     return verify_probe13_internal(use_fd, ip, port, sni, deadline_ms,
                                    hello_wire, encoding, mark, path, NULL, 0, range_len);
 }
@@ -1913,7 +1919,7 @@ d2k_ver_result d2k_verify_fetch_tcp_on(int use_fd, const char *ip, uint16_t port
     const char *sni, int deadline_ms, size_t hello_wire, int tls12,
     uint32_t mark, const char *path) {
     return tls12 ? verify_probe12_internal(use_fd, ip, port, sni, deadline_ms,
-                                            hello_wire, 0, mark, path, 1, 0)
+                                            hello_wire, 0, mark, path, 1, 0, 0)
                  : verify_probe13_internal(use_fd, ip, port, sni, deadline_ms,
                                             hello_wire, 0, mark, path, NULL, 1, 0);
 }

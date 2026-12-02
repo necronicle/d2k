@@ -406,6 +406,12 @@ int d2k_sched_meminfo_parse(const char *text, uint64_t *avail_kb, uint64_t *tota
  * датапатом. Владения ни тем, ни другим НЕ берёт: каталог переживает
  * планировщик (его пишет на диск вызывающий, он же решает когда — см.
  * d2k_catalog_save), связь закрывает тот, кто открыл. */
+/* §4.5: явные цели владельца. force-targets — суффиксы имён, по которым опыт
+ * ставится первым потоком без подозрения; doh-targets — дополнение к
+ * автообнаружению DNS-апстримов, а не разрешающий список (§20). Оба файла
+ * читаются при старте; ошибка в строке отвергает файл целиком. */
+int d2k_sched_force_load(d2k_sched *s, const char *path);
+int d2k_sched_doh_load(d2k_sched *s, const char *path);
 /* Main-loop only. Merge configured DNS endpoints with the router's
  * own numeric address observations. Invalid/incomplete files keep the old
  * registry; unresolved identities wait without lookup/provider substitution. */

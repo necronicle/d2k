@@ -819,10 +819,40 @@ static void usage(void) {
         "  --synthesis-record: ask measured TLS record questions in the working controller\n"
         "  --newchain-store PATH: opt-in working bindings from SHADOW (default disabled)\n"
         "  --shadow-queue ограниченная очередь TLS-подозрений для тени (умолчание — выключено)\n"
+        "  --doh-targets явное дополнение владельца к автообнаруженным DNS-апстримам\n"
+        "  --force-targets суффиксы имён: опыт по первому потоку без подозрения\n"
         "  --dns-upstreams снимок текущих DNS-апстримов; изменения подхватываются автоматически\n"
         "  --dns-addresses собственные наблюдения адресов апстримов, без смены TLS-имени\n"
         "  --dns-routes частный снимок разрешений для восстановления настроенных DNS\n"
         "  --measure-mark метка измерений; обычно обходит собственную NFQUEUE (по умолчанию --mark)\n");
+}
+
+/* КОНТРАКТ ПРИБОРА ПЕРЕЧИТЫВАЕТСЯ НА ХОДУ (ревью 02.12.2026): подпись
+   обновляется без перезапуска службы, а истёкшая перестаёт действовать в ту
+   же секунду. Читается только при изменении файла: mtime+размер. */
+static int64_t contract_mtime;
+static long contract_size;
+static void volume_contract_reload(d2k_sched *s, const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        /* Файла нет — контрактов нет: прежняя подпись не должна переживать
+           свой файл. */
+        if (contract_size) {
+            (void)d2k_sched_contracts_set(s, "", (int64_t)time(NULL));
+            contract_size = 0; contract_mtime = 0;
+        }
+        return;
+    }
+    int64_t mt = (int64_t)st.st_mtime;
+    if (mt == contract_mtime && (long)st.st_size == contract_size) return;
+    FILE *cf = fopen(path, "r");
+    if (!cf) return;
+    static char cbuf[D2K_CONTRACT_PATH_MAX * 8 + 2048];
+    size_t got = fread(cbuf, 1, sizeof cbuf - 1, cf);
+    cbuf[got] = '\0';
+    fclose(cf);
+    (void)d2k_sched_contracts_set(s, cbuf, (int64_t)time(NULL));
+    contract_mtime = mt; contract_size = (long)st.st_size;
 }
 
 static int offline_self_check(void) {
@@ -934,6 +964,7 @@ int main(int argc, char **argv) {
     int have_measure_mark = 0;
     const char *dns_configuration = NULL,*dns_addresses=NULL,*dns_routes=NULL;
     const char *shadow_queue = NULL,*newchain_store=NULL;
+    const char *doh_path = NULL, *force_path = NULL;
     const char *synthesis_https_env=getenv("D2K_SYNTHESIS_HTTPS");
     const char *synthesis_record_env=getenv("D2K_SYNTHESIS_RECORD");
     int synthesis_only=0,synthesis_https=synthesis_https_env && !strcmp(synthesis_https_env,"1");
@@ -948,6 +979,8 @@ int main(int argc, char **argv) {
         else if (strcmp(f, "--control") == 0 && i + 1 < argc) { sock = argv[++i]; }
         else if (strcmp(f, "--newchain-store") == 0 && i + 1 < argc) { newchain_store = argv[++i]; }
         else if (strcmp(f, "--shadow-queue") == 0 && i + 1 < argc) { shadow_queue = argv[++i]; }
+        else if (strcmp(f,"--force-targets")==0 && i+1<argc) {force_path=argv[++i];}
+        else if (strcmp(f,"--doh-targets")==0 && i+1<argc) {doh_path=argv[++i];}
         else if (strcmp(f,"--dns-upstreams")==0 && i+1<argc) {dns_configuration=argv[++i];}
         else if (strcmp(f,"--dns-addresses")==0 && i+1<argc) {dns_addresses=argv[++i];}
         else if (strcmp(f,"--dns-routes")==0 && i+1<argc) {dns_routes=argv[++i];}
@@ -1065,24 +1098,21 @@ int main(int argc, char **argv) {
     }
     /* КОНТРАКТЫ ПРИБОРА (§20, поле 30.11.2026): файл рядом с каталогом,
        права 0600. Полный подписанный путь живёт только здесь и в памяти
-       планировщика; в журнал идёт лишь число записей (см. d2k_sched). */
+       планировщика; в журнал идёт лишь число записей (см. d2k_sched).
+       Файл перечитывается на ходу (ревью 02.12.2026): подпись истекает и
+       обновляется без перезапуска службы, а срок сравнивается с Unix-временем,
+       а не со временем с запуска процесса. */
+    char contract_path[512];
+    contract_path[0] = '\0';
     {
-        char cpath[512];
         const char *slash = strrchr(catpath, '/');
         size_t dir = slash ? (size_t)(slash - catpath + 1) : 0;
-        if (dir + sizeof "volume-contract" <= sizeof cpath) {
-            memcpy(cpath, catpath, dir);
-            memcpy(cpath + dir, "volume-contract", sizeof "volume-contract");
-            FILE *cf = fopen(cpath, "r");
-            if (cf) {
-                static char cbuf[D2K_CONTRACT_PATH_MAX * 8 + 2048];
-                size_t got = fread(cbuf, 1, sizeof cbuf - 1, cf);
-                cbuf[got] = '\0';
-                fclose(cf);
-                d2k_sched_contracts_set(s, cbuf, (int64_t)time(NULL));
-            }
+        if (dir + sizeof "volume-contract" <= sizeof contract_path) {
+            memcpy(contract_path, catpath, dir);
+            memcpy(contract_path + dir, "volume-contract", sizeof "volume-contract");
         }
     }
+    if (contract_path[0]) volume_contract_reload(s, contract_path);
     char family_path[512];
     const char *family_slash=strrchr(catpath,'/');
     size_t family_dir=family_slash?(size_t)(family_slash-catpath+1):0;
@@ -1099,6 +1129,14 @@ int main(int argc, char **argv) {
         d2k_sched_free(s);d2k_link_close(fd);d2k_catalog_free(&cat);return 2;
     }
     d2k_sched_set_measure_mark(s, have_measure_mark ? measure_mark : mark);
+    if (doh_path && d2k_sched_doh_load(s, doh_path) < 0) {
+        fprintf(stderr, "d2kc: invalid DoH targets file\n");
+        d2k_sched_free(s); d2k_link_close(fd); d2k_catalog_free(&cat); return 2;
+    }
+    if (force_path && d2k_sched_force_load(s, force_path) < 0) {
+        fprintf(stderr, "d2kc: invalid force targets file\n");
+        d2k_sched_free(s); d2k_link_close(fd); d2k_catalog_free(&cat); return 2;
+    }
     int dns_reload_error=0;
     if(dns_configuration && d2k_sched_doh_discover(s,dns_configuration,dns_addresses)<0) {
         dns_reload_error=1;
@@ -1302,6 +1340,7 @@ int main(int argc, char **argv) {
     int link_lost = 0;
 
     int64_t dns_reload_at=0;
+    int64_t contract_reload_at=0;
     int journal_pipe[2]={-1,-1};pthread_t journal_thread;int journal_started=0;
     dns_journal_reader journal_reader={.output=-1};
     journal_reader.openwrt=access("/etc/openwrt_release",F_OK)==0 && access("/bin/ndmc",X_OK)!=0;
@@ -1328,6 +1367,10 @@ int main(int argc, char **argv) {
             last_ip_save=dns_now;
         }
 #endif
+        if(contract_path[0] && dns_now>=contract_reload_at) {
+            volume_contract_reload(s, contract_path);
+            contract_reload_at=dns_now+1000;
+        }
         if(dns_configuration && dns_now>=dns_reload_at) {
             int failed=d2k_sched_doh_discover(s,dns_configuration,dns_addresses)<0;
             if(failed && !dns_reload_error)

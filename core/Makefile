@@ -714,13 +714,20 @@ check: test-d2kc-proto
 .PHONY: test-d2kc-proto test-d2kc-args
 test-d2kc-proto: test-d2kc-args test_d2kc_proto d2kc
 	./test_d2kc_proto
-# An impossible log path distinguishes argument rejection (2) from parsing
-# success (1 on opening the log), before any connection can be attempted.
+# §4.5: оба аргумента ОБЯЗАНЫ приниматься. Отказ от них был регрессией
+# ступени 5 (ревью 02.12.2026): doh-targets дополняет автообнаружение,
+# force-targets ставит опыт по первому потоку. Здесь проверяется разбор
+# аргументов; семантика загрузки — в test_sched (rc=1 значит «аргумент
+# принят, дальше не пустила заглушка связи»).
 test-d2kc-args: d2kc
-	@for opt in --doh-targets --force-targets; do \
-		rc=0; ./d2kc --control /unused --log /dev/null/d2k-parse-check "$$opt" /unused >/dev/null 2>&1 || rc=$$?; \
-		if [ "$$rc" -ne 2 ]; then echo "$$opt: expected exit 2, got $$rc" >&2; exit 1; fi; \
-	done
+	@tmp=$$(mktemp -d); \
+	printf 'dns.example 443 /dns-query 8.8.8.8\n' > $$tmp/doh; \
+	printf 'forced.example\n' > $$tmp/force; \
+	for opt in "--doh-targets $$tmp/doh" "--force-targets $$tmp/force"; do \
+		rc=0; ./d2kc --control /unused --log /dev/null/d2k-parse-check $$opt >/dev/null 2>&1 || rc=$$?; \
+		if [ "$$rc" -eq 2 ]; then echo "$$opt: argument rejected" >&2; rm -rf $$tmp; exit 1; fi; \
+	done; \
+	rm -rf $$tmp
 test_d2kc_proto: test_d2kc_proto.c $(HDR)
 	$(CC) $(CFLAGS) -o $@ test_d2kc_proto.c $(TEST_LDFLAGS)
 
@@ -1562,8 +1569,8 @@ cross-runtime-gates: hello_profiles.inc
 		$(ZIG) cc -target aarch64-linux-musl $(CFLAGS) -o /tmp/d2k-$$t-a64 $$t.c $(UDP_SESSION_SRC) quicarms.c quichello.c hello.c tls13core.c x25519.c meas.c $$extra $(filter-out udpruntime.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1; \
 		$(MIPSEL_CC) $(CFLAGS) -o /tmp/d2k-$$t-mipsel $$t.c $(UDP_SESSION_SRC) quicarms.c quichello.c hello.c tls13core.c x25519.c meas.c $$extra $(filter-out udpruntime.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1; \
 	done
-	$(ZIG) cc -target aarch64-linux-musl $(CFLAGS) -o /tmp/d2k-http-runtime-a64 test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c $(filter-out test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c udpruntime.c udpplan.c,$(UDP_ENGINE_SRC)) $(HTTP_READ_SRC) -lpthread
-	$(MIPSEL_CC) $(CFLAGS) -o /tmp/d2k-http-runtime-mipsel test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c $(filter-out test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c udpruntime.c udpplan.c,$(UDP_ENGINE_SRC)) $(HTTP_READ_SRC) -lpthread
+	$(ZIG) cc -target aarch64-linux-musl $(CFLAGS) -o /tmp/d2k-http-runtime-a64 test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c $(filter-out test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c udpruntime.c udpplan.c,$(UDP_ENGINE_SRC)) $(HTTP_READ_SRC) ../synthesis/http_compose.c ../synthesis/http_props.c -lpthread
+	$(MIPSEL_CC) $(CFLAGS) -o /tmp/d2k-http-runtime-mipsel test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c $(filter-out test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c udpruntime.c udpplan.c,$(UDP_ENGINE_SRC)) $(HTTP_READ_SRC) ../synthesis/http_compose.c ../synthesis/http_props.c -lpthread
 
 # TLS record progress is observable independently of successful decryption.
 TESTS += test_tls_rx12
