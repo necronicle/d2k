@@ -135,6 +135,8 @@ typedef struct {
     size_t n_resources;
 } d2k_vol_result;
 
+void d2k_volume_apply_rx_verdict(d2k_vol_result *res);
+
 /* Длина диапазона для пути: 0 — мерить без Range, иначе 2 × полоса обрыва.
  * Одно правило на всех, кто спрашивает ресурс: зонд, повтор, кандидат. */
 uint64_t d2k_volume_range_for_path(const char *path);

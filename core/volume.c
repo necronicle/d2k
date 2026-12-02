@@ -871,6 +871,12 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
     return 0;
 }
 
+void d2k_volume_apply_rx_verdict(d2k_vol_result *res) {
+    if (res != NULL && res->rx_cut != 0) {
+        res->verdict = D2K_VOL_CUT;
+    }
+}
+
 /* ОДИН ПОВТОР ПО НАЗВАННОЙ ПРИЧИНЕ: на первом пути мерить было нечем. Не
    лестница — повторное измерение само либо входит в полосу, либо честно
    возвращает тот же непроверенный бюджет; третий путь спрашивать не о чем,
@@ -883,7 +889,10 @@ static void probe_response_volume(d2k_vol_result *res, const char *ip,
     char retry[sizeof ((d2k_resource *)0)->path];
     retry[0] = '\0';
     if (!measure_response_volume(res, ip, port, sni, tls12, hello_wire, mark, path,
-                                 retry, sizeof retry)) { return; }
+                                 retry, sizeof retry)) {
+        d2k_volume_apply_rx_verdict(res);
+        return;
+    }
     uint64_t was = res->rx_short_bytes;
     res->rx_short = 0;
     res->rx_short_bytes = 0;
@@ -911,6 +920,7 @@ static void probe_response_volume(d2k_vol_result *res, const char *ip,
              retry, (unsigned long long)was);
     snprintf(measured, sizeof measured, "%s", res->rx_reason);
     snprintf(res->rx_reason, sizeof res->rx_reason, "%.102s: %.150s", lead, measured);
+    d2k_volume_apply_rx_verdict(res);
 }
 
 static d2k_vol_result volume_probe_path(const char *ip, uint16_t port, const char *sni,
