@@ -179,7 +179,11 @@ int d2k_volume_rx_evidence(const d2k_ver_result *a,
     uint64_t delta = a->body_bytes > b->body_bytes
                    ? a->body_bytes - b->body_bytes : b->body_bytes - a->body_bytes;
     if (gzip->status < 200 || gzip->status >= 300 || !gzip->body_framing_valid ||
-        gzip->body_encoding != 1 || gzip->body_bytes == 0) { return 0; }
+        gzip->body_bytes == 0) { return 0; }
+    int compressed = gzip->body_encoding == 1;
+    if (!compressed && (gzip->body_complete || !a->body_has_length ||
+        !((gzip->body_has_length == 1 && gzip->body_chunked == 0) ||
+          gzip->status == 206))) { return 0; }
     /* ДВЕ ПРИМЕТЫ ОДНОГО И ТОГО ЖЕ: ОБРЫВ ПО БАЙТАМ И ОБРЫВ ПО ПАКЕТАМ.
        Байтовая — identity рвётся, а gzip той же страницы, меньший по
        объёму, доходит. Пакетная (поле 04.10, task-55-facts §1.2: Cloudflare
@@ -190,7 +194,7 @@ int d2k_volume_rx_evidence(const d2k_ver_result *a,
        это как «блока нет». Пакеты считает ядро (TCP_INFO data_segs); не
        посчитаны все три — остаётся только байтовое правило. */
     int packet_budget = 0;
-    if (!gzip->body_complete) {
+    if (compressed && !gzip->body_complete) {
         unsigned pa = a->data_packets, pb = b->data_packets, pg = gzip->data_packets;
         unsigned lo = pa, hi = pa;
         if (!pa || !pb || !pg) { return 0; }
@@ -215,7 +219,7 @@ int d2k_volume_rx_evidence(const d2k_ver_result *a,
     if (a->body_has_length && a->body_expected <= (uint64_t)INT_MAX * 1024) {
         out->rx_expected_kb = (int)(a->body_expected / 1024);
     }
-    out->rx_compressed_complete = !packet_budget;
+    out->rx_compressed_complete = compressed && gzip->body_complete;
     /* Бюджет потока коробки (задача 55): пакеты с данными обеих сторон, на
        которых identity оборвался. Из двух посчитанных — меньший: коробка
        режет не позже него. Не посчитан ни один — 0, бюджета не выдумываем.
@@ -228,6 +232,10 @@ int d2k_volume_rx_evidence(const d2k_ver_result *a,
         snprintf(out->reason, sizeof out->reason,
                  "identity (около %d КБ) и gzip оборвались на одном бюджете: ~%u пакетов "
                  "с данными на поток", out->rx_at_kb, pk);
+    } else if (!compressed) {
+        snprintf(out->reason, sizeof out->reason,
+                 "Два identity-замера оборвались около %d КБ, gzip-спутник обрыв не подтвердил",
+                 out->rx_at_kb);
     } else if (out->rx_expected_kb > 0) {
         snprintf(out->reason, sizeof out->reason,
                  "identity-тело повторно оборвалось около %d/%d КБ; gzip завершился",

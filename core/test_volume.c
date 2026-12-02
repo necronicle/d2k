@@ -290,6 +290,27 @@ int main(void) {
     CHECK(!d2k_volume_rx_silent_after_handshake(&limit),
           "местный предел зонда признан блокировкой");
 
+    /* ПОЛЕ 02.12.2026, images.siliconangle.com (ТСПУ): два identity-замера
+       встали на одной границе — 16384 и 15856 байт при объявленных 22546,
+       complete=0 в обоих; gzip-спутник вернул 206 с encoding=0, то есть
+       сервер сжатие не дал. Два независимых замера одного обрыва — это
+       измерение, а не «короткий ответ»: вердикт обязан быть обрывом около
+       16 КБ с явной пометкой, что gzip-спутник его не подтверждал. */
+    a = identity_cut(16384, 22546, 1, 0);
+    b = identity_cut(15856, 22546, 1, 0);
+    gz = identity_cut(16384, 22546, 1, 0);
+    gz.status = 206;
+    gz.body_encoding = 0;
+    memset(&out, 0, sizeof out);
+    CHECK(d2k_volume_rx_evidence(&a, &b, &gz, &out) && out.rx_cut,
+          "два сошедшихся identity-обрыва без gzip-спутника не распознаны");
+    CHECK(out.rx_at_kb >= 15 && out.rx_at_kb <= 16,
+          "граница обрыва не взята из двух сошедшихся замеров");
+    CHECK(out.rx_expected_kb == 22,
+          "объявленный полный размер не записан в вердикт");
+    CHECK(strstr(out.reason, "gzip") != NULL,
+          "вердикт скрывает, что gzip-спутник обрыв не подтверждал");
+
     if (fails) {
         printf("test_volume: %d failure(s)\n", fails);
         return 1;
