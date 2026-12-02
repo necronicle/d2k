@@ -3864,7 +3864,12 @@ static int worker_volume_cut(d2k_sched *s, task *t) {
            conntrack того же потока — измерение на настоящем пути, и оно
            даёт точку остановки. Чистый ответ зонда сильнее приметы: если он
            дошёл целиком, примета устарела и решения не даёт. */
-        if (t->flow_cut_kb <= 0 || t->vol.verdict == D2K_VOL_PASSED) { return 0; }
+        if (t->flow_cut_kb <= 0 || t->vol.verdict == D2K_VOL_PASSED) {
+            if (t->rx_volume_only)
+                say(s, "по %s примета не решила: вердикт зонда %d, приём %d, примета потока %d КБ",
+                    t->name, (int)t->vol.verdict, t->vol.rx_cut, t->flow_cut_kb);
+            return 0;
+        }
         if (!d2k_flow_cut_decides(t->vol.verdict, t->vol.rx_cut, t->flow_cut_kb)) { return 0; }
         pthread_mutex_lock(&s->mu);
         memset(&t->res, 0, sizeof t->res);
