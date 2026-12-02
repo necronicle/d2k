@@ -8,8 +8,11 @@
  */
 /* Время файла ставится utime() с точностью до секунды — ровно та точность,
    с которой сравнивал прежний код, и ровно тот случай, что пропускал замену. */
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/resource.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -79,7 +82,43 @@ int main(void) {
     CHECK(d2k_contract_file_sync(a, &cache, &text) == D2K_CONTRACT_CHANGED);
     CHECK(strcmp(text, first) == 0);
 
-    /* 5. Файл исчез: контрактов больше нет, повтор молчит. */
+    /* 5. EMFILE после успешной загрузки (ревью 02.12.2026): файл на диске, но
+       fopen не может его открыть. Прежняя подпись обязана остаться в работе:
+       раньше любой отказ открытия очищал кэш и новые замеры шли без URL. */
+    {
+        struct rlimit saved, low;
+        CHECK(getrlimit(RLIMIT_NOFILE, &saved) == 0);
+        low = saved;
+        low.rlim_cur = 64;
+        if (low.rlim_cur > saved.rlim_cur) low.rlim_cur = saved.rlim_cur;
+        CHECK(setrlimit(RLIMIT_NOFILE, &low) == 0);
+        int fds[256], nfds = 0;
+        while (nfds < (int)(sizeof fds / sizeof fds[0]) &&
+               (fds[nfds] = open("/dev/null", O_RDONLY)) >= 0) nfds++;
+        CHECK(errno == EMFILE || errno == ENFILE);
+        CHECK(d2k_contract_file_sync(a, &cache, &text) == D2K_CONTRACT_SAME);
+        CHECK(strcmp(text, first) == 0);
+        for (int i = 0; i < nfds; i++) close(fds[i]);
+        CHECK(setrlimit(RLIMIT_NOFILE, &saved) == 0);
+    }
+
+    /* 6. Чтение восстановилось — новая подпись подхватывается. */
+    CHECK(write_bytes(a, second, 128) == 0);
+    CHECK(d2k_contract_file_sync(a, &cache, &text) == D2K_CONTRACT_CHANGED);
+    CHECK(strcmp(text, second) == 0);
+
+    /* 7. Ошибка чтения не подменяет рабочий контракт (каталог вместо файла:
+       fopen проходит, fread возвращает ошибку). */
+    {
+        char d[600];
+        snprintf(d, sizeof d, "%s/as-dir", dir);
+        CHECK(mkdir(d, 0700) == 0);
+        CHECK(d2k_contract_file_sync(d, &cache, &text) == D2K_CONTRACT_SAME);
+        CHECK(strcmp(text, second) == 0);
+        rmdir(d);
+    }
+
+    /* 8. Файл исчез: контрактов больше нет, повтор молчит. */
     CHECK(rename(a, c) == 0);
     CHECK(d2k_contract_file_sync(a, &cache, &text) == D2K_CONTRACT_GONE);
     CHECK(text && text[0] == '\0');
