@@ -782,7 +782,10 @@ san-volume-context:
 
 # Исходники вне SRC, которые нужны тестам общего цикла (HTTPS-зонд и логика
 # вставки провайдера); без них цикл не линковал test_httpsprobe и соседей.
-SAN_EXTRA_SRC = httpsprobe.c httpup_logic.c
+# httpsearch.c тянет синтезатор плана из свобод (H1..H6), поэтому цикл
+# санитайзеров линкует и его модули: без них test_httpsearch_memory падает на
+# undefined reference d2k_http_compose_candidates (CI 02.12.2026).
+SAN_EXTRA_SRC = httpsprobe.c httpup_logic.c ../synthesis/http_compose.c ../synthesis/http_props.c
 # test_quicconn_fc гонит 1 МБ по UDP-петле без повторов: под ASan клиент
 # читает медленнее, на Linux приёмный буфер петли (208 КБ) переполняется,
 # датаграммы теряются, и ответ «не доходит». Это свойство стенда, а не кода;
@@ -1235,7 +1238,8 @@ test-sched-modes: test_sched sched.o stunprobe.o stuntrial.o quichello.o plantlv
 # verify.o tls12.o quicconn.o quicwire.o h3.o — с 12.09 планировщик испытывает кандидата САМ (d2k_sched_ver_hook,
 # умолчание verify_default зовёт d2k_verify_probe). Тест зонд подменяет, но
 # умолчание всё равно линкуется: крючок — точка подмены, а не условная сборка.
-SCHED_TEST_OBJ = dns_family.o dns_upstreams.o shadow_queue.o $(NEWCHAIN_OBJ) boxprops.o ../synthesis/verification.o ../synthesis/http_props.o ../synthesis/http_compose.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o \
+HTTP_SYNTH_OBJ = ../synthesis/http_props.o ../synthesis/http_compose.o
+SCHED_TEST_OBJ = dns_family.o dns_upstreams.o shadow_queue.o $(NEWCHAIN_OBJ) boxprops.o ../synthesis/verification.o $(HTTP_SYNTH_OBJ) httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o \
     quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o \
     hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o \
     x25519.o verify.o tls12.o p256.o quicconn.o h3.o
@@ -1642,10 +1646,13 @@ check: test-diagnostics-runtime
 test-diagnostics-runtime: test_diagnostics_runtime
 	./test_diagnostics_runtime
 # d2kc.c читает conntrack (этап 37) — тот же список, что у сборок d2kc.
-test_diagnostics_runtime: test_diagnostics_runtime.c $(SYNTH_OBJ) $(RECORD_APP_OBJ) d2kc.c diagnostics.o $(SCHED_TEST_OBJ) $(DETECT_OBJ) libd2k_udp.a $(HDR) $(D2KC_CT_SRC)
-	$(CC) $(CFLAGS) -o $@ $< $(SYNTH_OBJ) $(RECORD_APP_OBJ) diagnostics.o $(SCHED_TEST_OBJ) $(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(TEST_LDFLAGS)
-test_application_provider: test_application_provider.c $(SYNTH_OBJ) $(RECORD_APP_OBJ) d2kc.c diagnostics.o $(SCHED_TEST_OBJ) $(DETECT_OBJ) libd2k_udp.a $(HDR) $(D2KC_CT_SRC)
-	$(CC) $(CFLAGS) -o $@ $< $(SYNTH_OBJ) $(RECORD_APP_OBJ) diagnostics.o $(SCHED_TEST_OBJ) $(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(TEST_LDFLAGS)
+# SYNTH_OBJ и SCHED_TEST_OBJ оба содержат ../synthesis/http_props.o и
+# http_compose.o: в этих двух целях объекты берутся один раз, иначе GNU ld
+# падает на multiple definition (CI 02.12.2026).
+test_diagnostics_runtime: test_diagnostics_runtime.c $(SYNTH_OBJ) $(RECORD_APP_OBJ) d2kc.c diagnostics.o $(filter-out $(HTTP_SYNTH_OBJ),$(SCHED_TEST_OBJ)) $(DETECT_OBJ) libd2k_udp.a $(HDR) $(D2KC_CT_SRC)
+	$(CC) $(CFLAGS) -o $@ $< $(SYNTH_OBJ) $(RECORD_APP_OBJ) diagnostics.o $(filter-out $(HTTP_SYNTH_OBJ),$(SCHED_TEST_OBJ)) $(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(TEST_LDFLAGS)
+test_application_provider: test_application_provider.c $(SYNTH_OBJ) $(RECORD_APP_OBJ) d2kc.c diagnostics.o $(filter-out $(HTTP_SYNTH_OBJ),$(SCHED_TEST_OBJ)) $(DETECT_OBJ) libd2k_udp.a $(HDR) $(D2KC_CT_SRC)
+	$(CC) $(CFLAGS) -o $@ $< $(SYNTH_OBJ) $(RECORD_APP_OBJ) diagnostics.o $(filter-out $(HTTP_SYNTH_OBJ),$(SCHED_TEST_OBJ)) $(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(TEST_LDFLAGS)
 TESTS += test_application_provider
 .PHONY: test-application-provider
 check: test-application-provider
