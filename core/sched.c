@@ -3871,17 +3871,19 @@ static int worker_volume_cut(d2k_sched *s, task *t) {
             return 0;
         }
         if (!d2k_flow_cut_decides(t->vol.verdict, t->vol.rx_cut, t->flow_cut_kb)) { return 0; }
-        pthread_mutex_lock(&s->mu);
-        memset(&t->res, 0, sizeof t->res);
-        t->res.verdict = D2K_V_INCONCLUSIVE;
-        snprintf(t->res.reason, sizeof t->res.reason,
+        /* ПРИМЕТА РЕШАЕТ, НО НЕ ЗАКРЫВАЕТ ЗАДАЧУ (поле 03.12.2026): раньше
+           здесь выкладывался итог и задача кончалась «не подтвердилось», не
+           попробовав ни одного кандидата. Примета — измеренный обрыв, значит
+           она записывается как обрыв объёма, а поиск идёт обычным путём:
+           ветка rx_volume_only снимается, иначе она закрывает задачу до
+           первого кандидата. */
+        t->vol.verdict = D2K_VOL_CUT;
+        t->vol.rx_at_kb = t->flow_cut_kb;
+        snprintf(t->vol.reason, sizeof t->vol.reason,
                  "обрыв по потоку клиента: сервер встал на %d КБ, клиент продолжает",
                  t->flow_cut_kb);
-        t->res_ready = 1;
-        pthread_mutex_unlock(&s->mu);
-        ssize_t ign_f = write(s->wake[1], "w", 1);
-        (void)ign_f;
-        return 1;
+        t->rx_volume_only = 0;
+        return 0;
     }
     /* Объёмное измерение не даёт честного ответа на старые вопросы
        про имя/адрес: оборванный поток исказит их вердикт. Вместо этого
