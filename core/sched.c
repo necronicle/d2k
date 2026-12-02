@@ -2835,6 +2835,37 @@ static void flowwatch_add(d2k_sched *s, const d2k_ev *ev, const char *name, int 
     flowwatch_identity(w, ev);
 }
 
+/* НАБЛЮДАТЕЛЬ ТОГО ЖЕ ПОТОКА ПО СОБЫТИЮ — только чтение. Событие датапата
+   байтов не несёт (формат события ради одного числа не меняем), а счётчики
+   conntrack по этому кортежу уже лежат в flowwatch: оттуда и берётся
+   измеренная точка остановки для приметы обрыва по потоку клиента. */
+static const flow_watch *flowwatch_find_ev(const d2k_sched *s, const d2k_ev *ev,
+                                          d2k_ct_tuple *out_tuple) {
+    if (!ev || (ev->transport != 6 && ev->transport != 17)) return NULL;
+    uint8_t family = ev->family ? ev->family : 4;
+    char srv[INET6_ADDRSTRLEN];
+    uint16_t sport = 0;
+    server_of(ev, srv, sizeof srv, &sport);
+    char low[INET6_ADDRSTRLEN] = "";
+    (void)inet_ntop(family == 6 ? AF_INET6 : AF_INET, ev->low_ip, low, sizeof low);
+    int server_low = ev->low_port == sport && !strcmp(low, srv);
+    d2k_ct_tuple t;
+    memset(&t, 0, sizeof t);
+    t.family = family;
+    t.proto = ev->transport;
+    memcpy(t.src, server_low ? ev->high_ip : ev->low_ip, family == 6 ? 16 : 4);
+    memcpy(t.dst, server_low ? ev->low_ip : ev->high_ip, family == 6 ? 16 : 4);
+    uint16_t cport = server_low ? ev->high_port : ev->low_port;
+    t.sport_be[0] = (uint8_t)(cport >> 8); t.sport_be[1] = (uint8_t)cport;
+    t.dport_be[0] = (uint8_t)(sport >> 8); t.dport_be[1] = (uint8_t)sport;
+    if (out_tuple) *out_tuple = t;
+    for (size_t i = 0; i < SCHED_FLOWWATCH_SLOTS; i++) {
+        const flow_watch *c = &s->flowwatch[i];
+        if (c->used && !memcmp(&c->tuple, &t, sizeof t)) return c;
+    }
+    return NULL;
+}
+
 /* КАНДИДАТ ПОЗДНЕЙ ТИШИНЫ (этап 49): TCP, сервер уже отвечал,
    SCHED_FLOWWATCH_STALL_STEPS шагов подряд от него ни одного пакета, клиент за
    это время послал не меньше трёх, ядро говорит ESTABLISHED. Это только
@@ -12199,6 +12230,38 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     if (s->pending_flow_cut_kb > 0) {
         t->flow_cut_kb = s->pending_flow_cut_kb;
         s->pending_flow_cut_kb = 0;
+    } else {
+        /* ТОТ ЖЕ ИСТОЧНИК ДЛЯ ВСЕХ ПРОЧИХ ВХОДОВ (TCP_STALL, позднее
+           закрытие, RST): событие датапата байтов не несёт, но наблюдатель
+           этого потока их уже собрал по conntrack. */
+        d2k_ct_tuple tup;
+        memset(&tup, 0, sizeof tup);
+        const flow_watch *fw = flowwatch_find_ev(s, ev, &tup);
+        uint64_t reply = fw ? fw->reply_bytes : 0;
+        uint64_t orig = fw ? fw->orig_bytes : 0;
+        unsigned sil = fw ? fw->sil_steps : 0;
+        int had = fw ? fw->had_reply : 0;
+        /* СНИМОК В МОМЕНТ СОБЫТИЯ, А НЕ ПОСЛЕДНИЙ ШАГ НАБЛЮДАТЕЛЯ: застой
+           приходит через секунды после начала тишины, а шаг выборки бывает
+           позже — у наблюдателя тогда нули (поле 03.12.2026). */
+        if (s->ct_query && tup.family) {
+            d2k_ct_info ci;
+            memset(&ci, 0, sizeof ci);
+            if (s->ct_query(&tup, &ci) > 0) {
+                if (ci.reply_bytes > reply) reply = ci.reply_bytes;
+                if (ci.orig_bytes > orig) orig = ci.orig_bytes;
+            }
+        }
+        /* ТИШИНУ УЖЕ ДОКАЗАЛ ДАТАПАТ: событие «встал на бюджете» требует трёх
+           пакетов клиента без единого пакета сервера. Свой счёт шагов тишины
+           у планировщика может быть меньше — он выбирает реже. */
+        if (ev->code == D2K_SUSPECT_TCP_STALL && sil < 2) sil = 2;
+        int kb = d2k_flow_cut_kb(reply, orig, sil, had, 1);
+        if (kb > 0) t->flow_cut_kb = kb;
+        else say(s, "по %s примета потока не сложилась: ответ %llu Б, клиент %llu Б, "
+                    "шагов тишины %u, сервер отвечал %d, подозрение %u",
+                 t->name, (unsigned long long)reply, (unsigned long long)orig, sil, had,
+                 (unsigned)ev->code);
     }
     /* Голос, QUIC по адресу и TLS идут через одну общую очередь: иначе
        ограничение только одного транспорта оставило бы остальные источником
