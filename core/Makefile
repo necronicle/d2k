@@ -714,20 +714,14 @@ check: test-d2kc-proto
 .PHONY: test-d2kc-proto test-d2kc-args
 test-d2kc-proto: test-d2kc-args test_d2kc_proto d2kc
 	./test_d2kc_proto
-# §4.5: оба аргумента ОБЯЗАНЫ приниматься. Отказ от них был регрессией
-# ступени 5 (ревью 02.12.2026): doh-targets дополняет автообнаружение,
-# force-targets ставит опыт по первому потоку. Здесь проверяется разбор
-# аргументов; семантика загрузки — в test_sched (rc=1 значит «аргумент
-# принят, дальше не пустила заглушка связи»).
+# Ручные списки целей удалены (ревью 02.12.2026): контроллер обязан отвергать
+# обе опции, а не читать файлы. Невозможный путь журнала отличает отказ
+# аргумента (2) от успешного разбора (1 на открытии журнала), до всякой связи.
 test-d2kc-args: d2kc
-	@tmp=$$(mktemp -d); \
-	printf 'dns.example 443 /dns-query 8.8.8.8\n' > $$tmp/doh; \
-	printf 'forced.example\n' > $$tmp/force; \
-	for opt in "--doh-targets $$tmp/doh" "--force-targets $$tmp/force"; do \
-		rc=0; ./d2kc --control /unused --log /dev/null/d2k-parse-check $$opt >/dev/null 2>&1 || rc=$$?; \
-		if [ "$$rc" -eq 2 ]; then echo "$$opt: argument rejected" >&2; rm -rf $$tmp; exit 1; fi; \
-	done; \
-	rm -rf $$tmp
+	@for opt in --doh-targets --force-targets; do \
+		rc=0; ./d2kc --control /unused --log /dev/null/d2k-parse-check "$$opt" /unused >/dev/null 2>&1 || rc=$$?; \
+		if [ "$$rc" -ne 2 ]; then echo "$$opt: expected exit 2, got $$rc" >&2; exit 1; fi; \
+	done
 test_d2kc_proto: test_d2kc_proto.c $(HDR)
 	$(CC) $(CFLAGS) -o $@ test_d2kc_proto.c $(TEST_LDFLAGS)
 
@@ -767,7 +761,7 @@ san-measured: hello_profiles.inc
 # test_httpsearch, как и test_measured, берёт исполнитель плана датапата:
 # общий цикл ниже его не слинкует.
 san-httpsearch:
-	$(CC) $(SANFLAGS) -o /tmp/d2k-core-san-test_httpsearch test_httpsearch.c httpsearch.c httpup_logic.c plantlv.c quic.c quicwire.c crypto.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_SRC) -lpthread
+	$(CC) $(SANFLAGS) -o /tmp/d2k-core-san-test_httpsearch test_httpsearch.c httpsearch.c httpup_logic.c plantlv.c quic.c quicwire.c crypto.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c ../synthesis/http_compose.c ../synthesis/http_props.c $(HTTP_READ_SRC) -lpthread
 	/tmp/d2k-core-san-test_httpsearch
 
 # test_volume_context подставляет свои заглушки verify/tls12 вместо
@@ -1556,10 +1550,10 @@ san-http-live: /tmp/d2k-san-http-live
 	$(CC) $(SANFLAGS) -o /tmp/d2k-san-quic-sink test_quic_sink.c $(UDP_SESSION_SRC) $(filter-out udpruntime.c,$(UDP_ENGINE_SRC)) quicarms.c quichello.c hello.c tls13core.c x25519.c meas.c quicconn.c h3.c net4.c props.c quicsnap_reseal.c -lpthread
 .PHONY: /tmp/d2k-san-http-runtime
 /tmp/d2k-san-http-runtime: hello_profiles.inc
-	$(CC) $(SANFLAGS) -o /tmp/d2k-san-http-runtime test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c $(filter-out udpruntime.c udpplan.c,$(UDP_ENGINE_SRC)) $(HTTP_READ_SRC) -lpthread
+	$(CC) $(SANFLAGS) -o /tmp/d2k-san-http-runtime test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c $(filter-out udpruntime.c udpplan.c,$(UDP_ENGINE_SRC)) $(HTTP_READ_SRC) ../synthesis/http_compose.c ../synthesis/http_props.c -lpthread
 .PHONY: /tmp/d2k-san-http-live
 /tmp/d2k-san-http-live: hello_profiles.inc d2kc
-	$(CC) $(SANFLAGS) -o /tmp/d2k-san-http-live test_http_live.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c ../datapath/ctl.c ../datapath/ctlsrv.c $(filter-out udpruntime.c udpplan.c,$(UDP_ENGINE_SRC)) $(HTTP_READ_SRC) -lpthread
+	$(CC) $(SANFLAGS) -o /tmp/d2k-san-http-live test_http_live.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c ../datapath/ctl.c ../datapath/ctlsrv.c $(filter-out udpruntime.c udpplan.c,$(UDP_ENGINE_SRC)) $(HTTP_READ_SRC) ../synthesis/http_compose.c ../synthesis/http_props.c -lpthread
 
 .PHONY: cross-runtime-gates
 cross: cross-runtime-gates

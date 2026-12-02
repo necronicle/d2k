@@ -650,8 +650,9 @@ uint64_t d2k_volume_range_for_path(const char *path) {
 
 static d2k_ver_result rx_probe(d2k_vol_result *res, const char *ip, uint16_t port, const char *sni,
                                size_t hello_wire, int tls12, int encoding,
-                               uint32_t mark, const char *path) {
+                               uint32_t mark, const char *path, int *retried) {
     res->probes++;
+    if (retried) *retried = 0;
     d2k_ver_result r = d2k_verify_probe_path_range_on(-1, ip, port, sni, 6000,
                                                   hello_wire, tls12, encoding, mark, path,
                                                   vol_range_len(path));
@@ -665,6 +666,7 @@ static d2k_ver_result rx_probe(d2k_vol_result *res, const char *ip, uint16_t por
         d2k_verify_close(&r);
         nap_ms(RESPONSE_PROBE_GAP_MS);
         res->probes++;
+        if (retried) *retried = 1;
         r = d2k_verify_probe_path_range_on(-1, ip, port, sni, 6000,
                                      hello_wire, tls12, encoding, mark, path,
                                      vol_range_len(path));
@@ -688,7 +690,9 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
                                    size_t hello_wire, uint32_t mark, const char *path,
                                    char *retry, size_t retry_cap) {
     if (!res || !ip || !sni || !sni[0] || port == 80) { return 0; }
-    d2k_ver_result a = rx_probe(res, ip, port, sni, hello_wire, tls12, 0, mark, path);
+    int retried_after_failure = 0;
+    d2k_ver_result a = rx_probe(res, ip, port, sni, hello_wire, tls12, 0, mark, path,
+                                &retried_after_failure);
     /* Длина диапазона, которой мерили, — вместе с путём (T006). */
     res->range_len = d2k_volume_range_for_path(path);
     /* ДИАПАЗОН БЕЗ ОПОРЫ (поле 30.11.2026): ответ 206 обязан назвать свой
@@ -749,13 +753,34 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
              * режет не рукопожатие, а ответ за ним. Иначе коробка, режущая тело
              * загрузки, для поиска невидима как блок. */
             if (d2k_volume_rx_silent_after_handshake(&a)) {
-                res->rx_cut = 1;
-                res->rx_wire_basis = 1;
-                res->rx_silent_after_handshake = 1;
-                res->rx_at_kb = 0;
-                snprintf(res->rx_reason, sizeof res->rx_reason,
-                         "TLS %04x: рукопожатие прошло, ответа нет (wire %llu)",
-                         a.negotiated_tls, (unsigned long long)a.rx_tls_wire_bytes);
+                /* СЕРВИС НЕ ПОДТВЕРЖДЁН КОНТРОЛЬНОЙ ПЕРЕДАЧЕЙ (ревью
+                   02.12.2026). Если первая попытка оборвалась на TCP/TLS, а
+                   вторая дошла до рукопожатия и замолчала, тишина одинаково
+                   объясняется и коробкой, и недоступным сервисом. Пока
+                   контрольная передача того же вопроса не повторила тишину,
+                   обрыв не засчитывается: исход остаётся неопределённым
+                   (§2.4 — «не измерено» не равно «нет»). */
+                int confirmed = 1;
+                if (retried_after_failure) {
+                    d2k_ver_result ctl = rx_probe(res, ip, port, sni, hello_wire,
+                                                  tls12, 0, mark, path, NULL);
+                    confirmed = d2k_volume_rx_silent_after_handshake(&ctl);
+                    d2k_verify_close(&ctl);
+                }
+                if (!confirmed) {
+                    res->rx_unmeasured = 1;
+                    snprintf(res->rx_reason, sizeof res->rx_reason,
+                             "тишина за рукопожатием после сбоя первой попытки, "
+                             "контрольная передача её не повторила — сервис не подтверждён");
+                } else {
+                    res->rx_cut = 1;
+                    res->rx_wire_basis = 1;
+                    res->rx_silent_after_handshake = 1;
+                    res->rx_at_kb = 0;
+                    snprintf(res->rx_reason, sizeof res->rx_reason,
+                             "TLS %04x: рукопожатие прошло, ответа нет (wire %llu)",
+                             a.negotiated_tls, (unsigned long long)a.rx_tls_wire_bytes);
+                }
             } else {
                 res->rx_unmeasured = 1;
             }
@@ -766,7 +791,7 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
     if (rx_wire_partial(&a)) res->rx_partial_wire_bytes = a.rx_tls_wire_bytes;
     else res->rx_partial_bytes = a.body_bytes;
     nap_ms(RESPONSE_PROBE_GAP_MS);
-    d2k_ver_result b = rx_probe(res, ip, port, sni, hello_wire, tls12, 0, mark, path);
+    d2k_ver_result b = rx_probe(res, ip, port, sni, hello_wire, tls12, 0, mark, path, NULL);
     snprintf(res->rx_reason, sizeof res->rx_reason,
              "identity-1 partial=%llu/%llu TLS=%04x wire=%llu missing=%u; "
              "identity-2 HTTP %d body=%llu complete=%d TLS=%04x wire=%llu missing=%u: %.40s",
@@ -785,7 +810,7 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
         /* Повтор дошёл до конца, пройдя полосу: измерения РАСХОДЯТСЯ. Судит
            третий identity-прогон того же домена — см. d2k_volume_rx_needs_repeat. */
         nap_ms(RESPONSE_PROBE_GAP_MS);
-        d2k_ver_result c = rx_probe(res, ip, port, sni, hello_wire, tls12, 0, mark, path);
+        d2k_ver_result c = rx_probe(res, ip, port, sni, hello_wire, tls12, 0, mark, path, NULL);
         int agreed = d2k_volume_rx_pair_agrees(&a, &c);
         snprintf(res->rx_reason, sizeof res->rx_reason,
                  "identity-1 partial=%llu wire=%llu; identity-2 HTTP %d body=%llu "
@@ -809,7 +834,7 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
         settled_by_third = "; пару решил identity-3";
     }
     nap_ms(RESPONSE_PROBE_GAP_MS);
-    d2k_ver_result gz = rx_probe(res, ip, port, sni, hello_wire, tls12, 1, mark, path);
+    d2k_ver_result gz = rx_probe(res, ip, port, sni, hello_wire, tls12, 1, mark, path, NULL);
     snprintf(res->rx_reason, sizeof res->rx_reason,
              "identity %llu/%llu (пакетов %u/%u); gzip HTTP %d, тело %llu, complete=%d, "
              "encoding=%d, пакетов %u; TLS RX wire=%llu/%llu/%llu missing=%u/%u/%u%s",

@@ -1412,7 +1412,39 @@ static void request_page_budget(read_fn rd, write_fn wr, void *sess,
                      "HTTP %d redirect не является подтверждением страницы этой цели", code);
             return;
         }
+        /* ЧАСТИЧНЫЙ ОТВЕТ ПОДТВЕРЖДАЕТ ТОЛЬКО ЗАПРОШЕННЫЙ ОБЪЁМ (ревью
+           02.12.2026): 206, объявивший Content-Range на 24 КБ и приславший
+           четыре байта с Content-Length: 4, — не «полностью переданный
+           ответ», и кандидат не может считаться рабочим после четырёх байт.
+           Проверяются три вещи: объявленный диапазон начинается с нуля,
+           объявленная длина совпадает с принятым телом, и диапазон либо
+           покрывает запрос, либо доходит до конца ресурса. */
+        int partial_short = 0;
+        if (range_len > 0 && code == 206) {
+            uint64_t want = (uint64_t)range_len;
+            if (!r->has_content_range || r->range_end < r->range_start) {
+                partial_short = 1;
+            } else if (r->range_start != 0 ||
+                       r->range_end - r->range_start + 1 != r->body_bytes) {
+                partial_short = 1;
+            } else if (r->range_total > want) {
+                if (r->range_end + 1 < want) { partial_short = 1; }
+            } else if (r->range_total && r->range_end + 1 != r->range_total) {
+                partial_short = 1;
+            }
+        }
         if (code && r->body_complete) {
+            if (partial_short) {
+                r->level = D2K_VER_HANDSHAKE;
+                snprintf(r->reason, sizeof r->reason,
+                         "HTTP 206 объявил %llu-%llu/%llu, тело %llu байт при "
+                         "запрошенных %d — передача не подтверждена",
+                         (unsigned long long)r->range_start,
+                         (unsigned long long)r->range_end,
+                         (unsigned long long)r->range_total,
+                         (unsigned long long)r->body_bytes, range_len);
+                return;
+            }
             r->level = D2K_VER_APPLICATION;
             snprintf(r->reason, sizeof r->reason,
                      "HTTP %d, тело загружено полностью (%llu байт)%s", code,

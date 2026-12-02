@@ -69,6 +69,48 @@ static int fetch_capture(void *ctx, const uint8_t *buf, size_t n, char *err, siz
     return 0;
 }
 
+
+/* ЧАСТИЧНАЯ ПЕРЕДАЧА — НЕ ПОДТВЕРЖДЕНИЕ (ревью 02.12.2026). Сервер объявил
+   Content-Range на весь запрошенный диапазон, прислал Content-Length: 4 и
+   четыре байта. Раньше общая проверка ставила APPLICATION и complete, и
+   кандидат считался рабочим после четырёх байт. */
+static int partial_range_confirm_checks(void) {
+    int fails = 0;
+    char body64[65];
+    memset(body64, 'x', 64); body64[64] = 0;
+    struct { const char *head; const char *body; int want_app; const char *what; } cases[] = {
+        {"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-63/1000\r\n"
+         "Content-Length: 64\r\n\r\n", body64, 1, "полный запрошенный диапазон"},
+        {"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-63/1000\r\n"
+         "Content-Length: 4\r\n\r\n", "abcd", 0, "4 байта при объявленных 64"},
+        {"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/1000\r\n"
+         "Content-Length: 4\r\n\r\n", "abcd", 0, "объявлен диапазон короче запроса"},
+        {"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\n",
+         "abcd", 0, "206 без Content-Range"},
+        {"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\n"
+         "Content-Length: 4\r\n\r\n", "abcd", 1, "весь ресурс короче запроса"},
+        {"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n", "abcd", 1,
+         "полный ресурс на запрос диапазона"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        static char reply[512];
+        snprintf(reply, sizeof reply, "%s%s", cases[i].head, cases[i].body);
+        fixture f = {0};
+        f.reply = reply; f.fragment = 64;
+        d2k_ver_result r = {0};
+        char err[200] = "";
+        request_page_budget(fixture_read, fixture_write, &f, "media.example", 0, NULL,
+                            200, 0, NULL, 0, &r, err, sizeof err, 0, 64);
+        int app = r.level == D2K_VER_APPLICATION;
+        if (app != cases[i].want_app) {
+            fprintf(stderr, "partial range case %zu (%s): level=%d want_app=%d reason=%.80s\n",
+                    i, cases[i].what, r.level, cases[i].want_app, r.reason);
+            fails++;
+        }
+    }
+    return fails;
+}
+
 /* ДИАПАЗОН В ОБЕИХ ВЕТКАХ (ревью 02.12.2026): медиа-хост отдаёт тело только
    на Range, поэтому запрос обязан нести его и под TLS 1.2 — иначе тот же
    замер по той же цели мерил другое. Проверяется сам запрос на проводе. */
@@ -859,6 +901,7 @@ int main(void) {
     fails += read_body_checks();
     fails += range_checks();
     fails += range_request_checks();
+    fails += partial_range_confirm_checks();
     if (fails) return 1;
     puts("Production HTTP reader: 76 fragments + 4 stylesheet + 4 ECH + long-header (TCP 4+limit, H3 3) + 6 failure-reason + 15 flow-budget (TCP 11, QUIC 4) checks passed without sockets");
     return 0;

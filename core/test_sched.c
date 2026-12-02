@@ -11993,41 +11993,6 @@ rx_volume_tests:
         vol_rx_cut = 0;
     }
 
-    /* §4.5: ЯВНЫЕ ЦЕЛИ ВЛАДЕЛЬЦА (ревью 02.12.2026). Ступень 5 убрала
-       загрузку force-targets/doh-targets и закрепила отказ тестом — это была
-       регрессия: doh-targets дополняет автообнаружение, force-targets ставит
-       опыт по первому потоку без подозрения. Здесь проверяется и разбор
-       файлов, и то, что суффикс совпадает по метке, а не по хвосту строки. */
-    {
-        const char *td = getenv("TMPDIR");
-        if (!td || !td[0]) td = "/tmp";
-        char dp[512], fp[512], bp[512];
-        snprintf(dp, sizeof dp, "%s/d2k-doh-test-%d", td, (int)getpid());
-        snprintf(fp, sizeof fp, "%s/d2k-force-test-%d", td, (int)getpid());
-        snprintf(bp, sizeof bp, "%s/d2k-force-bad-%d", td, (int)getpid());
-        FILE *f = fopen(dp, "w");
-        CHECK(f != NULL, "force/doh: файл DoH не создался");
-        if (f) { fputs("# комментарий\ndns.example 443 /dns-query 8.8.8.8\n", f); fclose(f); }
-        f = fopen(fp, "w");
-        if (f) { fputs("forced.example\nother.example.\n", f); fclose(f); }
-        f = fopen(bp, "w");
-        if (f) { fputs("bad..name\n", f); fclose(f); }
-        d2k_catalog c = {0};
-        d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
-        CHECK(s != NULL, "force/doh: планировщик не завёлся");
-        if (s) {
-            CHECK(d2k_sched_doh_load(s, dp) == 1, "doh-targets: строка не принята");
-            CHECK(d2k_sched_force_load(s, fp) == 2, "force-targets: суффиксы не приняты");
-            /* Отсутствующий файл — не ошибка: правил просто нет. */
-            CHECK(d2k_sched_doh_load(s, "/nonexistent/d2k-doh") == 0,
-                  "doh-targets: отсутствующий файл объявлен ошибкой");
-            CHECK(d2k_sched_force_load(s, bp) == -1,
-                  "force-targets: испорченная строка принята");
-            d2k_sched_free(s);
-        }
-        d2k_catalog_free(&c);
-        unlink(dp); unlink(fp); unlink(bp);
-    }
     /* ПОДПИСЬ НЕ ЖИВЁТ В КАТАЛОГЕ (ревью 02.12.2026): путь контракта с query
        — подписанный URL; зонд видит полный путь, а в каталог идёт только
        базовый путь без query, чтобы подпись не переживала контракт на диске. */

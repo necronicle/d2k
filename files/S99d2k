@@ -2687,11 +2687,6 @@ spawn_controller() {
     if [ "${NEWCHAIN:-0}" = 1 ]; then
         set -- "$@" --newchain-store "$DIR/state/shadow.d2km"
     fi
-    # §4.5: явные правила владельца идут всегда, если файл есть. doh-targets
-    # дополняет автообнаружение (а не ограничивает его), force-targets ставит
-    # опыт по первому потоку. Их отсутствие — не ошибка, а отсутствие правил.
-    set -- "$@" \
-        --doh-targets "$STATE_DIR/doh-targets" --force-targets "$STATE_DIR/force-targets"
     spawn_daemon -S -b -m -p "$CT_PID" -x "$BIN" -- \
         --control "$SOCK" --catalog "$DIR/state/catalog.json" --live "$LIVE" --mark "$PROBE_MARK" \
         --measure-mark "$MEASURE_MARK" \

@@ -40,6 +40,11 @@ pid_stamp() { return 0; }
 CT_PID="$RUN/controller.pid" BIN=/fixture/d2kc SOCK="$RUN/control" DIR="$task_tmp"
 LIVE="$RUN/live.json" LOG="$RUN" RUNTIME_DIR="$RUN" STATE_DIR="$task_tmp/state"
 PROBE_MARK=46 MEASURE_MARK=47 D2K_PREFLIGHT=0 NEWCHAIN=0 SHADOW=0 EXP_CONTROL=0 SYNTHESIS_ONLY=0 MODE=apply
+# СТАРЫЕ РУЧНЫЕ СПИСКИ НА ДИСКЕ НЕ ВЛИЯЮТ (ревью 02.12.2026): файлы остались
+# после прежних выпусков, но ни служба их не передаёт, ни контроллер не читает.
+mkdir -p "$STATE_DIR"
+printf '%s\n' 'stale.example 443 /stale 192.0.2.1' > "$STATE_DIR/doh-targets"
+printf '%s\n' 'stale.example' > "$STATE_DIR/force-targets"
 spawn_controller
 python3 - "$RUN" <<'PY'
 import pathlib,sys
@@ -47,5 +52,7 @@ root=pathlib.Path(sys.argv[1]);args=(root/'controller-arguments').read_text().sp
 assert args[args.index('--dns-upstreams')+1]==str(root/'dns-upstreams')
 assert args[args.index('--dns-addresses')+1]==str(root/'dns-excl')
 assert '--synthesis-only' not in args
+assert '--doh-targets' not in args, 'stale doh-targets must not be passed'
+assert '--force-targets' not in args, 'stale force-targets must not be passed'
 PY
 printf '%s\n' 'DNS discovery service: private exact snapshot, existing endpoint protection parser, failed-refresh retention'

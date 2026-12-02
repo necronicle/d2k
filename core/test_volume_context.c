@@ -28,6 +28,7 @@ static int retry_outcome;
    было нечем. Маска номеров вызовов, которые вернут пустой ответ. */
 static unsigned unstarted;
 static int short_206;
+static int complete_ok;
 /* Поле 17.10.2026, LR-rx8-1, rua.gr: «identity-1 HTTP 200, тело 4497/0,
    complete=0» — поток встал на ~6 КБ, ниже полосы: тоже нечем мерить. */
 static unsigned early_cut;
@@ -219,6 +220,16 @@ d2k_ver_result d2k_verify_probe_baseline(const char *ip, uint16_t port,
         r.has_content_range = 1; r.range_start = 0;
         r.body_complete = 1; r.body_bytes = r.body_expected = 4;
         r.rx_tls_wire_bytes = 100;
+    }
+    if (complete_ok && !(unstarted & (1u << baseline_calls))) {
+        /* Полная передача, покрывающая запрошенный диапазон — контрольный
+           ответ, которым проверяется, что сервис вообще доступен. */
+        memset(&r, 0, sizeof r); r.fd = -1;
+        r.level = D2K_VER_APPLICATION; r.name_ok = 1;
+        r.negotiated_tls = expected_legacy ? 0x0303 : 0x0304;
+        r.status = 200; r.body_has_length = 1; r.body_framing_valid = 1;
+        r.body_complete = 1; r.body_bytes = r.body_expected = 65536;
+        r.rx_tls_wire_bytes = 66000;
     }
     if (early_cut & (1u << baseline_calls)) {
         memset(&r, 0, sizeof r); r.fd = -1;
@@ -750,11 +761,28 @@ int main(void) {
     /* Повтор тоже пуст — и теперь это НЕ «не измерено»: рукопожатие TLS
        прошло, а HTTP-ответа нет вовсе — блокировка в другой форме (поле
        Switch 2, 02.12.2026). Обрыв, а не пустой вопрос. */
-    unstarted = 0x3; expected_gzip_call = 2; baseline_calls = 0;
+    /* Контроль добавлен ревью 02.12.2026: тишина засчитывается, только если
+       её повторяет контрольная передача того же вопроса. */
+    unstarted = 0xF; expected_gzip_call = -1; baseline_calls = 0;
     d2k_vol_result mute = {0};
     probe_response_volume(&mute, "127.0.0.1", 443, "context.test", 0, 1536, 0x2f, NULL);
-    CHECK(baseline_calls == 2 && mute.rx_cut && mute.rx_silent_after_handshake && !mute.rx_unmeasured);
+    CHECK(baseline_calls == 4 && mute.rx_cut && mute.rx_silent_after_handshake && !mute.rx_unmeasured);
     CHECK(strstr(mute.rx_reason, "ответа нет") != NULL);
+    /* ТИШИНА ПОСЛЕ СБОЯ — ТОЛЬКО ПРИ ПОВТОРЕ КОНТРОЛЕМ (ревью 02.12.2026).
+       Первая попытка сорвалась, вторая дошла до рукопожатия и замолчала.
+       Пока контрольная передача не повторила тишину, это не обрыв: сервис мог
+       быть просто недоступен. */
+    {
+        unstarted = 0x3u; baseline_calls = 0; complete_ok = 1;
+        expected_path = "/media/clip.m4a"; expected_gzip_call = -1;
+        d2k_vol_result silent_then_ok = {0};
+        probe_response_volume(&silent_then_ok, "127.0.0.1", 443, "context.test", 0, 1536, 0x2f,
+                              "/media/clip.m4a");
+        CHECK(!silent_then_ok.rx_cut);
+        CHECK(silent_then_ok.rx_unmeasured);
+        CHECK(strstr(silent_then_ok.rx_reason, "сервис не подтверждён") != NULL);
+    }
+    unstarted = 0; complete_ok = 0; expected_path = NULL;
     /* КОРОТКИЙ 206 — НЕ ПОЛНЫЙ ОТВЕТ (ревью 02.12.2026): Content-Length=4 при
        запрошенном диапазоне не делает ответ «напрямую пройденным». */
     short_206 = 1; baseline_calls = 0; expected_path = "/media/clip.m4a";
