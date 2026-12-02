@@ -12179,6 +12179,14 @@ static int on_suspect(d2k_sched *s, const d2k_ev *ev) {
     return on_suspect_as(s, ev, recall(s, ev), recall_noname(s, ev));
 }
 
+int d2k_flow_cut_kb(uint64_t reply_bytes, uint64_t orig_bytes, unsigned sil_steps,
+                    int had_reply, unsigned repeats) {
+    if (!repeats || !had_reply || sil_steps < 2 || !orig_bytes ||
+        reply_bytes < (uint64_t)D2K_VOL_MIN_KB * 1024)
+        return 0;
+    return (int)(reply_bytes / 1024);
+}
+
 /* ПОЗДНЯЯ ТИШИНА → УТОЧНЕНИЕ, НЕ ВЫВОД (этап 49). Только после свидетельства
    с самого потока: клиент повторил сегмент с данными, от сервера ни пакета.
    Поток TLS с именем или по адресу — подозрение того же потока (ключ и
@@ -12226,7 +12234,11 @@ static void late_silence(d2k_sched *s, flow_watch *w, unsigned repeats) {
     say(s, "по %s поздняя тишина: сервер отвечал, затем от него ни одного пакета не меньше %lld с, на самом "
            "потоке клиент повторил сегмент с данными (%u раз) — это подозрение, не блок: проверяю ответ "
            "своим замером", w->target, secs, repeats);
+    int flow_kb = d2k_flow_cut_kb(w->reply_bytes, w->orig_bytes, w->sil_steps, w->had_reply, repeats);
     (void)on_suspect_as(s, &ev, named ? w->target : NULL, w->tls_noname);
+    if (flow_kb > 0)
+        say(s, "по %s обрыв по потоку клиента: сервер встал на %d КБ, клиент продолжает (повторов %u)",
+            w->target, flow_kb, repeats);
 }
 
 /* Наблюдение того же потока под тем же токеном (этап 49). */

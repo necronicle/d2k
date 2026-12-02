@@ -69,6 +69,9 @@
 
 #include "d2k_diagnostics.h"
 typedef struct d2k_sched d2k_sched;
+
+int d2k_flow_cut_kb(uint64_t reply_bytes, uint64_t orig_bytes, unsigned sil_steps,
+                    int had_reply, unsigned repeats);
 /* Passive transport observation, only a source of a content hypothesis. */
 typedef struct {
     char name[256];

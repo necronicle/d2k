@@ -2962,6 +2962,14 @@ static int test_rst_diagnostics(void) {
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--rst-diagnostics-only")) return test_rst_diagnostics();
     if (test_rst_diagnostics()) return 1;
+    const uint64_t min_bytes = (uint64_t)D2K_VOL_MIN_KB * 1024;
+    CHECK(d2k_flow_cut_kb(min_bytes, 1, 2, 1, 0) == 0, "обрыв без повтора");
+    CHECK(d2k_flow_cut_kb(min_bytes, 1, 1, 1, 1) == 0, "обрыв после одного шага тишины");
+    CHECK(d2k_flow_cut_kb(min_bytes, 1, 2, 0, 1) == 0, "обрыв без ответа сервера");
+    CHECK(d2k_flow_cut_kb(min_bytes, 0, 2, 1, 1) == 0, "обрыв без байтов клиента");
+    CHECK(d2k_flow_cut_kb(min_bytes - 1, 1, 2, 1, 1) == 0, "обрыв ниже порога");
+    CHECK(d2k_flow_cut_kb(min_bytes, 1, 2, 1, 1) == D2K_VOL_MIN_KB, "потерян обрыв на пороге");
+    CHECK(d2k_flow_cut_kb(16385, 1, 2, 1, 1) == 16, "неверное число полных КБ");
     /* A scheduler without the measured packet runtime must never silently
        substitute the legacy socket-write classifier and export its cuts. */
     {
