@@ -2959,6 +2959,47 @@ static int test_rst_diagnostics(void) {
     return fails != 0;
 }
 
+static d2k_ct_tuple snapshot_tuple;
+static int snapshot_query(const d2k_ct_tuple *tuple, d2k_ct_info *info) {
+    snapshot_tuple = *tuple;
+    *info = (d2k_ct_info){.counters_known = 1, .orig_bytes = 700, .reply_bytes = 900};
+    return 0;
+}
+
+static void test_stall_snapshot(int server_low) {
+    d2k_catalog cat = {0};
+    d2k_sched *s = d2k_sched_new(&cat, -1, 0x2d);
+    CHECK(s != NULL, "планировщик для проверки кортежа");
+    if (!s) return;
+    const uint8_t server[4] = {127, 0, 0, 1}, client[4] = {192, 168, 1, 67};
+    d2k_ev e = ev_hello(6, 50000, "stall.snapshot.test");
+    e.family = 4;
+    e.client_side = server_low ? D2K_CLIENT_SIDE_HIGH : D2K_CLIENT_SIDE_LOW;
+    memcpy(e.low_ip, server_low ? server : client, 4);
+    memcpy(e.high_ip, server_low ? client : server, 4);
+    e.low_port = server_low ? 443 : 50000;
+    e.high_port = server_low ? 50000 : 443;
+    saidbuf[0] = '\0';
+    memset(&snapshot_tuple, 0, sizeof snapshot_tuple);
+    d2k_sched_set_say(s, collect_say, NULL);
+    d2k_sched_set_ct_query(s, snapshot_query);
+    d2k_sched_event(s, &e);
+    e.kind = D2K_EV_SUSPECT;
+    e.name[0] = '\0';
+    e.code = D2K_SUSPECT_TCP_STALL;
+    e.planned = D2K_LINK_PLANNED_NO;
+    e.num = 24;
+    d2k_sched_event(s, &e);
+    CHECK(snapshot_tuple.family == 4 && snapshot_tuple.proto == 6 &&
+          !memcmp(snapshot_tuple.src, client, 4) && !memcmp(snapshot_tuple.dst, server, 4) &&
+          !memcmp(snapshot_tuple.sport_be, "\xc3\x50", 2) &&
+          !memcmp(snapshot_tuple.dport_be, "\x01\xbb", 2),
+          "неверный orig-кортеж TCP_STALL");
+    CHECK(said("ответ 900 Б, клиент 700 Б"), "потеряны счётчики успешного запроса TCP_STALL");
+    d2k_sched_free(s);
+    d2k_catalog_free(&cat);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--rst-diagnostics-only")) return test_rst_diagnostics();
     if (test_rst_diagnostics()) return 1;
@@ -2990,6 +3031,8 @@ int main(int argc, char **argv) {
         CHECK(r.verdict == D2K_V_FLAKY && r.owns_search && !r.probes && !r.have_arm && !r.split_pos,
               "unconfigured scheduler must refuse socket-only bypass measurement");
     }
+    test_stall_snapshot(1);
+    test_stall_snapshot(0);
     if (argc == 2 && !strcmp(argv[1], "--runtime-default-only")) return fails ? 1 : 0;
     d2k_sched_mark_fn saved_mark = d2k_sched_mark_hook;
     int sync_report_only = argc == 2 && !strcmp(argv[1], "--sync-report-only");

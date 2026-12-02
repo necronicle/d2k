@@ -2526,18 +2526,17 @@ static int box_volume_bucket_agrees(const d2k_cat_fp *box, const d2k_cat_fp *fp)
  * Go-сторона решает это же place'ом `if k.LowPort == 443` (controller.go,
  * serverOf) — то есть зашитым номером порта. Повторять это здесь нельзя:
  * охват d2k — весь IP-трафик, все порты всегда, а не 443. */
-static void server_of(const d2k_ev *ev, char *ip, size_t ipcap, uint16_t *port) {
-    int low_eph  = ev->low_port  >= EPHEMERAL_FROM;
+static int server_is_low(const d2k_ev *ev) {
+    if (ev->client_side == D2K_CLIENT_SIDE_LOW || ev->client_side == D2K_CLIENT_SIDE_HIGH)
+        return ev->client_side == D2K_CLIENT_SIDE_HIGH;
+    int low_eph = ev->low_port >= EPHEMERAL_FROM;
     int high_eph = ev->high_port >= EPHEMERAL_FROM;
-    int server_is_low;
-    if (ev->client_side == D2K_CLIENT_SIDE_LOW || ev->client_side == D2K_CLIENT_SIDE_HIGH) {
-        server_is_low = ev->client_side == D2K_CLIENT_SIDE_HIGH;
-    } else if (low_eph != high_eph) {
-        server_is_low = high_eph; /* эфемерный — клиент, значит сервер другой */
-    } else {
-        server_is_low = ev->low_port <= ev->high_port;
-    }
-    if (server_is_low) {
+    if (low_eph != high_eph) return high_eph;
+    return ev->low_port <= ev->high_port;
+}
+
+static void server_of(const d2k_ev *ev, char *ip, size_t ipcap, uint16_t *port) {
+    if (server_is_low(ev)) {
         (void)inet_ntop(ev->family == 6 ? AF_INET6 : AF_INET, ev->low_ip, ip, (socklen_t)ipcap);
         *port = ev->low_port;
     } else {
@@ -2755,6 +2754,22 @@ static void flowwatch_identity(flow_watch *w, const d2k_ev *ev) {
     }
 }
 
+static void flow_tuple_from_ev(const d2k_ev *ev, d2k_ct_tuple *out) {
+    int low = server_is_low(ev);
+    uint16_t sport = low ? ev->high_port : ev->low_port;
+    uint16_t dport = low ? ev->low_port : ev->high_port;
+    size_t len = ev->family == 6 ? 16 : 4;
+    memset(out, 0, sizeof *out);
+    out->family = ev->family ? ev->family : 4;
+    out->proto = ev->transport;
+    memcpy(out->src, low ? ev->high_ip : ev->low_ip, len);
+    memcpy(out->dst, low ? ev->low_ip : ev->high_ip, len);
+    out->sport_be[0] = (uint8_t)(sport >> 8);
+    out->sport_be[1] = (uint8_t)sport;
+    out->dport_be[0] = (uint8_t)(dport >> 8);
+    out->dport_be[1] = (uint8_t)dport;
+}
+
 /* Поток из приветствия — под наблюдение счётчиков (этап 37), если есть чем
    спрашивать conntrack. Кортеж orig — клиент → сервер (сервер — по
    наблюдённой стороне клиента, иначе конец с не эфемерным портом,
@@ -2765,24 +2780,8 @@ static void flowwatch_identity(flow_watch *w, const d2k_ev *ev) {
 static void flowwatch_add(d2k_sched *s, const d2k_ev *ev, const char *name, int passive) {
     if (!name) name = "";
     if (!s->ct_query || (ev->transport != 6 && ev->transport != 17)) return;
-    uint8_t family = ev->family ? ev->family : 4;
-    char srv[INET6_ADDRSTRLEN];
-    uint16_t sport = 0;
-    server_of(ev, srv, sizeof srv, &sport);
-    char low[INET6_ADDRSTRLEN] = "";
-    (void)inet_ntop(family == 6 ? AF_INET6 : AF_INET, ev->low_ip, low, sizeof low);
-    int server_low = ev->low_port == sport && !strcmp(low, srv);
-    const uint8_t *cip = server_low ? ev->high_ip : ev->low_ip;
-    const uint8_t *sip = server_low ? ev->low_ip : ev->high_ip;
-    uint16_t cport = server_low ? ev->high_port : ev->low_port;
     d2k_ct_tuple t;
-    memset(&t, 0, sizeof t);
-    t.family = family;
-    t.proto = ev->transport;
-    memcpy(t.src, cip, family == 6 ? 16 : 4);
-    memcpy(t.dst, sip, family == 6 ? 16 : 4);
-    t.sport_be[0] = (uint8_t)(cport >> 8); t.sport_be[1] = (uint8_t)cport;
-    t.dport_be[0] = (uint8_t)(sport >> 8); t.dport_be[1] = (uint8_t)sport;
+    flow_tuple_from_ev(ev, &t);
     flow_watch *w = NULL;
     for (size_t i = 0; i < SCHED_FLOWWATCH_SLOTS; i++) {
         flow_watch *c = &s->flowwatch[i];
@@ -2826,7 +2825,7 @@ static void flowwatch_add(d2k_sched *s, const d2k_ev *ev, const char *name, int 
     w->passive = passive;
     w->tuple = t;
     w->transport = ev->transport;
-    w->family = family;
+    w->family = t.family;
     w->added_ms = s->now_ms;
     memcpy(w->low_ip, ev->low_ip, 16); memcpy(w->high_ip, ev->high_ip, 16);
     w->low_port = ev->low_port; w->high_port = ev->high_port;
@@ -2842,22 +2841,8 @@ static void flowwatch_add(d2k_sched *s, const d2k_ev *ev, const char *name, int 
 static const flow_watch *flowwatch_find_ev(const d2k_sched *s, const d2k_ev *ev,
                                           d2k_ct_tuple *out_tuple) {
     if (!ev || (ev->transport != 6 && ev->transport != 17)) return NULL;
-    uint8_t family = ev->family ? ev->family : 4;
-    char srv[INET6_ADDRSTRLEN];
-    uint16_t sport = 0;
-    server_of(ev, srv, sizeof srv, &sport);
-    char low[INET6_ADDRSTRLEN] = "";
-    (void)inet_ntop(family == 6 ? AF_INET6 : AF_INET, ev->low_ip, low, sizeof low);
-    int server_low = ev->low_port == sport && !strcmp(low, srv);
     d2k_ct_tuple t;
-    memset(&t, 0, sizeof t);
-    t.family = family;
-    t.proto = ev->transport;
-    memcpy(t.src, server_low ? ev->high_ip : ev->low_ip, family == 6 ? 16 : 4);
-    memcpy(t.dst, server_low ? ev->low_ip : ev->high_ip, family == 6 ? 16 : 4);
-    uint16_t cport = server_low ? ev->high_port : ev->low_port;
-    t.sport_be[0] = (uint8_t)(cport >> 8); t.sport_be[1] = (uint8_t)cport;
-    t.dport_be[0] = (uint8_t)(sport >> 8); t.dport_be[1] = (uint8_t)sport;
+    flow_tuple_from_ev(ev, &t);
     if (out_tuple) *out_tuple = t;
     for (size_t i = 0; i < SCHED_FLOWWATCH_SLOTS; i++) {
         const flow_watch *c = &s->flowwatch[i];
@@ -12247,7 +12232,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         if (s->ct_query && tup.family) {
             d2k_ct_info ci;
             memset(&ci, 0, sizeof ci);
-            if (s->ct_query(&tup, &ci) > 0) {
+            if (s->ct_query(&tup, &ci) == 0 && ci.counters_known) {
                 if (ci.reply_bytes > reply) reply = ci.reply_bytes;
                 if (ci.orig_bytes > orig) orig = ci.orig_bytes;
             }
