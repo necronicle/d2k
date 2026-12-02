@@ -33,6 +33,39 @@ enum {
     D2K_CONTRACT_GONE    = 2  /* файл исчез: контрактов больше нет */
 };
 
+/* Чтение уже открытого потока. Отделено от открытия, чтобы стенд мог
+   подставить ошибку последнего чтения: на файловой системе такую ошибку не
+   вызвать, а именно она отличает «файл кончился» от «чтение сорвалось». */
+static inline int d2k_contract_file_take(FILE *cf, d2k_contract_cache *c,
+                                        const char **text) {
+    char buf[D2K_CONTRACT_FILE_MAX];
+    size_t got = fread(buf, 1, sizeof buf - 1, cf);
+    int failed = ferror(cf);
+    int too_long = 0;
+    if (!failed && got == sizeof buf - 1) {
+        /* Буфер полон: конец файла или ещё данные. Ошибка этого последнего
+           чтения — тоже не конец: fgetc вернёт EOF и выставит ferror
+           (ревью 02.12.2026). Иначе первые 10 239 байт заменяли рабочий
+           контракт. */
+        int last = fgetc(cf);
+        if (ferror(cf)) failed = 1;
+        else if (last != EOF) too_long = 1;
+    }
+    if (failed || too_long) {
+        *text = c->text;
+        return D2K_CONTRACT_SAME;
+    }
+    buf[got] = '\0';
+    if (got == c->len && (got == 0 || memcmp(buf, c->text, got) == 0)) {
+        *text = c->text;
+        return D2K_CONTRACT_SAME;
+    }
+    memcpy(c->text, buf, got + 1);
+    c->len = got;
+    *text = c->text;
+    return D2K_CONTRACT_CHANGED;
+}
+
 /* 0 — менять нечего; 1 — text содержит новое содержимое; 2 — файла нет,
    text == "". Указатель *text всегда валиден для чтения.
 
@@ -62,25 +95,9 @@ static inline int d2k_contract_file_sync(const char *path, d2k_contract_cache *c
         *text = "";
         return D2K_CONTRACT_SAME;
     }
-    char buf[D2K_CONTRACT_FILE_MAX];
-    size_t got = fread(buf, 1, sizeof buf - 1, cf);
-    int failed = ferror(cf);
-    /* Файл длиннее буфера: частично прочитанное не подменяет рабочий контракт. */
-    int too_long = (!failed && got == sizeof buf - 1) ? (fgetc(cf) != EOF) : 0;
+    int ev = d2k_contract_file_take(cf, c, text);
     fclose(cf);
-    if (failed || too_long) {
-        *text = c->text;
-        return D2K_CONTRACT_SAME;
-    }
-    buf[got] = '\0';
-    if (got == c->len && (got == 0 || memcmp(buf, c->text, got) == 0)) {
-        *text = c->text;
-        return D2K_CONTRACT_SAME;
-    }
-    memcpy(c->text, buf, got + 1);
-    c->len = got;
-    *text = c->text;
-    return D2K_CONTRACT_CHANGED;
+    return ev;
 }
 
 #endif /* D2K_CONTRACT_FILE_H */

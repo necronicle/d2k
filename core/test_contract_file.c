@@ -6,6 +6,15 @@
  * повтор без изменений, замена ТОЙ ЖЕ длины с ТЕМ ЖЕ mtime (и через rename,
  * и записью на месте), исчезновение файла.
  */
+/* funopen (macOS) и fopencookie (glibc/musl) видны только при расширенном
+   наборе объявлений, а -std=c99 его прячет. Нужны они стенду: ошибку
+   последнего чтения на обычной файловой системе не вызвать. */
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1
+#else
+#define _GNU_SOURCE 1
+#endif
+
 /* Время файла ставится utime() с точностью до секунды — ровно та точность,
    с которой сравнивал прежний код, и ровно тот случай, что пропускал замену. */
 #include <errno.h>
@@ -24,6 +33,49 @@
 
 static int fails;
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "contract-file:%d: %s\n", __LINE__, #expr); fails++; } } while (0)
+
+
+/* Поток с подставленным чтением: данные отдаются из памяти, а после них —
+   либо конец файла, либо ошибка EIO. Ошибка нужна ровно в той точке, где
+   контроллер проверяет «файл кончился или в нём есть ещё данные». */
+typedef struct {
+    const char *data;
+    size_t len, pos;
+    int error_after;
+} cookie_state;
+
+static ssize_t cookie_read_impl(cookie_state *st, char *buf, size_t n) {
+    if (st->pos >= st->len) {
+        if (st->error_after) { errno = EIO; return -1; }
+        return 0;
+    }
+    size_t left = st->len - st->pos;
+    if (n > left) n = left;
+    memcpy(buf, st->data + st->pos, n);
+    st->pos += n;
+    return (ssize_t)n;
+}
+
+#if defined(__APPLE__)
+/* У funopen чтение объявлено как int (*)(void *, char *, int). */
+static int cookie_read_cb(void *ctx, char *buf, int n) {
+    if (n <= 0) return 0;
+    return (int)cookie_read_impl((cookie_state *)ctx, buf, (size_t)n);
+}
+static FILE *cookie_stream(cookie_state *st) {
+    return funopen(st, cookie_read_cb, NULL, NULL, NULL);
+}
+#else
+static ssize_t cookie_read_cb(void *ctx, char *buf, size_t n) {
+    return cookie_read_impl((cookie_state *)ctx, buf, n);
+}
+static FILE *cookie_stream(cookie_state *st) {
+    cookie_io_functions_t fns;
+    memset(&fns, 0, sizeof fns);
+    fns.read = cookie_read_cb;
+    return fopencookie(st, "r", fns);
+}
+#endif
 
 static int write_bytes(const char *path, const char *data, size_t n) {
     FILE *f = fopen(path, "wb");
@@ -118,7 +170,40 @@ int main(void) {
         rmdir(d);
     }
 
-    /* 8. Файл исчез: контрактов больше нет, повтор молчит. */
+    /* 8. Ошибка ПОСЛЕДНЕГО чтения при заполненном буфере (ревью 02.12.2026).
+       Контроллер добирает один байт, чтобы понять, кончился ли файл; ошибка
+       этого чтения возвращает EOF, и раньше она принималась за конец файла —
+       рабочий контракт заменялся первыми 10 239 байтами. */
+    {
+        static char big[D2K_CONTRACT_FILE_MAX];
+        memset(big, 'C', sizeof big - 1);
+        cookie_state st = { big, sizeof big - 1, 0, 1 };
+        FILE *cf = cookie_stream(&st);
+        CHECK(cf != NULL);
+        const char *t = NULL;
+        size_t keep_len = cache.len;
+        CHECK(d2k_contract_file_take(cf, &cache, &t) == D2K_CONTRACT_SAME);
+        CHECK(strcmp(t, second) == 0);
+        CHECK(cache.len == keep_len);
+        fclose(cf);
+    }
+
+    /* 9. Тот же поток без ошибки: конец файла ровно на границе буфера —
+       законное содержимое, оно принимается. */
+    {
+        static char big2[D2K_CONTRACT_FILE_MAX];
+        memset(big2, 'D', sizeof big2 - 1);
+        cookie_state st = { big2, sizeof big2 - 1, 0, 0 };
+        FILE *cf = cookie_stream(&st);
+        CHECK(cf != NULL);
+        const char *t = NULL;
+        CHECK(d2k_contract_file_take(cf, &cache, &t) == D2K_CONTRACT_CHANGED);
+        CHECK(cache.len == sizeof big2 - 1);
+        CHECK(t[0] == 'D');
+        fclose(cf);
+    }
+
+    /* 10. Файл исчез: контрактов больше нет, повтор молчит. */
     CHECK(rename(a, c) == 0);
     CHECK(d2k_contract_file_sync(a, &cache, &text) == D2K_CONTRACT_GONE);
     CHECK(text && text[0] == '\0');
