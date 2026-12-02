@@ -72,6 +72,7 @@ typedef struct d2k_sched d2k_sched;
 
 int d2k_flow_cut_kb(uint64_t reply_bytes, uint64_t orig_bytes, unsigned sil_steps,
                     int had_reply, unsigned repeats);
+int d2k_flow_cut_decides(int verdict, int rx_cut, int flow_cut_kb);
 /* Passive transport observation, only a source of a content hypothesis. */
 typedef struct {
     char name[256];

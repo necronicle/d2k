@@ -1226,6 +1226,12 @@ typedef struct {
     int        doh_transport_failed;
     int        doh_synthesis_owned;
     char       measure_path[1024]; /* selected before worker start, never guessed from ciphertext */
+    /* ОБРЫВ ПО ПОТОКУ КЛИЕНТА (03.12.2026): прибор своим соединением померить
+       не смог (путь запроса в TLS не виден, служебные пути дают отказ), но
+       счётчики conntrack самого потока дали измеренную точку остановки.
+       Это примета того же веса, что rx_cut, и она ведёт к кандидату, пока
+       зонд не сказал «ответ дошёл целиком». */
+    int        flow_cut_kb;
     /* ВТОРОЙ УЖЕ НАБЛЮДАВШИЙСЯ ПУБЛИЧНЫЙ ПУТЬ ЭТОГО ИМЕНИ (задача 26): на него
        уходит ОДИН повтор замера, когда по measure_path мерить было нечем
        (завершённый ответ меньше измеряемой полосы). Хост, отдающий 403/401 на
@@ -1831,6 +1837,11 @@ struct d2k_sched {
     unknown_target  unknowns[SCHED_UNKNOWN_SLOTS];
     plan_obs        planobs[SCHED_PLANOBS_SLOTS];
     flow_watch      flowwatch[SCHED_FLOWWATCH_SLOTS];
+    /* ПРИМЕТА ПОТОКА КЛИЕНТА НА ОДИН ВЫЗОВ on_suspect_as: late_silence кладёт
+       сюда измеренную точку остановки, on_suspect_as переносит её в задачу и
+       обнуляет. Отдельное поле, потому что событие датапата этой величины не
+       несёт, а менять формат события ради одного числа нельзя. */
+    int             pending_flow_cut_kb;
     d2k_sched_flow_ct_fn ct_query;
     d2k_sched_peers_fn ct_peers;
     int64_t         flowwatch_ms;
@@ -3830,7 +3841,27 @@ static void worker_volume(d2k_sched *s, task *t, d2k_hello trig) {
 
 /* Обрыв объёма: 1 — результат задачи уже выложен, поток кончает работу. */
 static int worker_volume_cut(d2k_sched *s, task *t) {
-    if (t->vol.verdict != D2K_VOL_CUT && !t->vol.rx_cut) { return 0; }
+    if (t->vol.verdict != D2K_VOL_CUT && !t->vol.rx_cut) {
+        /* ЗОНД ПОМЕРИТЬ НЕ СМОГ, А ПОТОК КЛИЕНТА ИЗМЕРЕН (03.12.2026).
+           Своё соединение прибора идёт по пути, которого правило не знает:
+           путь запроса в TLS не виден, служебные пути отдают отказ. Счётчики
+           conntrack того же потока — измерение на настоящем пути, и оно
+           даёт точку остановки. Чистый ответ зонда сильнее приметы: если он
+           дошёл целиком, примета устарела и решения не даёт. */
+        if (t->flow_cut_kb <= 0 || t->vol.verdict == D2K_VOL_PASSED) { return 0; }
+        if (!d2k_flow_cut_decides(t->vol.verdict, t->vol.rx_cut, t->flow_cut_kb)) { return 0; }
+        pthread_mutex_lock(&s->mu);
+        memset(&t->res, 0, sizeof t->res);
+        t->res.verdict = D2K_V_INCONCLUSIVE;
+        snprintf(t->res.reason, sizeof t->res.reason,
+                 "обрыв по потоку клиента: сервер встал на %d КБ, клиент продолжает",
+                 t->flow_cut_kb);
+        t->res_ready = 1;
+        pthread_mutex_unlock(&s->mu);
+        ssize_t ign_f = write(s->wake[1], "w", 1);
+        (void)ign_f;
+        return 1;
+    }
     /* Объёмное измерение не даёт честного ответа на старые вопросы
        про имя/адрес: оборванный поток исказит их вердикт. Вместо этого
        записываем направленную улику и сразу идём к соответствующему
@@ -12162,6 +12193,13 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         }
     }
     t->started_ms = 0;
+    /* ПРИМЕТА ПОТОКА КЛИЕНТА ПЕРЕЕЗЖАЕТ В ЗАДАЧУ ЗДЕСЬ, на единственном пути,
+       где задача уже выбрана, а решение ещё не принято. Чистый ответ зонда
+       сильнее приметы: его проверит worker_volume_cut. */
+    if (s->pending_flow_cut_kb > 0) {
+        t->flow_cut_kb = s->pending_flow_cut_kb;
+        s->pending_flow_cut_kb = 0;
+    }
     /* Голос, QUIC по адресу и TLS идут через одну общую очередь: иначе
        ограничение только одного транспорта оставило бы остальные источником
        неограниченных параллельных сетевых измерений. */
@@ -12185,6 +12223,16 @@ int d2k_flow_cut_kb(uint64_t reply_bytes, uint64_t orig_bytes, unsigned sil_step
         reply_bytes < (uint64_t)D2K_VOL_MIN_KB * 1024)
         return 0;
     return (int)(reply_bytes / 1024);
+}
+
+/* РЕШАЕТ ЛИ ПРИМЕТА ПОТОКА КЛИЕНТА, КОГДА ЗОНД МОЛЧИТ. Отдельной чистой
+   функцией, чтобы правило было видно и проверяемо без планировщика: обрыв
+   зонда и его чистый ответ сильнее приметы, а примета сильнее «вердикта нет». */
+int d2k_flow_cut_decides(int verdict, int rx_cut, int flow_cut_kb) {
+    if (verdict == D2K_VOL_CUT || rx_cut) return 0;
+    if (flow_cut_kb <= 0) return 0;
+    if (verdict == D2K_VOL_PASSED) return 0;
+    return 1;
 }
 
 /* ПОЗДНЯЯ ТИШИНА → УТОЧНЕНИЕ, НЕ ВЫВОД (этап 49). Только после свидетельства
@@ -12235,7 +12283,9 @@ static void late_silence(d2k_sched *s, flow_watch *w, unsigned repeats) {
            "потоке клиент повторил сегмент с данными (%u раз) — это подозрение, не блок: проверяю ответ "
            "своим замером", w->target, secs, repeats);
     int flow_kb = d2k_flow_cut_kb(w->reply_bytes, w->orig_bytes, w->sil_steps, w->had_reply, repeats);
+    if (flow_kb > 0) s->pending_flow_cut_kb = flow_kb;
     (void)on_suspect_as(s, &ev, named ? w->target : NULL, w->tls_noname);
+    s->pending_flow_cut_kb = 0;
     if (flow_kb > 0)
         say(s, "по %s обрыв по потоку клиента: сервер встал на %d КБ, клиент продолжает (повторов %u)",
             w->target, flow_kb, repeats);

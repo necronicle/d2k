@@ -2970,6 +2970,18 @@ int main(int argc, char **argv) {
     CHECK(d2k_flow_cut_kb(min_bytes - 1, 1, 2, 1, 1) == 0, "обрыв ниже порога");
     CHECK(d2k_flow_cut_kb(min_bytes, 1, 2, 1, 1) == D2K_VOL_MIN_KB, "потерян обрыв на пороге");
     CHECK(d2k_flow_cut_kb(16385, 1, 2, 1, 1) == 16, "неверное число полных КБ");
+    /* ПРИМЕТА ПОТОКА КЛИЕНТА РЕШАЕТ ТОЛЬКО ТАМ, ГДЕ ЗОНД МОЛЧИТ. Обрыв зонда
+       и его чистый ответ сильнее приметы, а «вердикта нет» — слабее. */
+    CHECK(d2k_flow_cut_decides(D2K_VOL_SHORT, 0, 16) == 1,
+          "примета потока не запускает поиск при молчащем зонде");
+    CHECK(d2k_flow_cut_decides(D2K_VOL_SHORT, 0, 0) == 0,
+          "примета без точки остановки запускает поиск");
+    CHECK(d2k_flow_cut_decides(D2K_VOL_PASSED, 0, 16) == 0,
+          "примета перебивает чистый ответ зонда");
+    CHECK(d2k_flow_cut_decides(D2K_VOL_CUT, 0, 16) == 0,
+          "примета дублирует уже доказанный обрыв зонда");
+    CHECK(d2k_flow_cut_decides(D2K_VOL_UNREACHABLE, 1, 16) == 0,
+          "примета перебивает обрыв, доказанный приёмом");
     /* A scheduler without the measured packet runtime must never silently
        substitute the legacy socket-write classifier and export its cuts. */
     {
