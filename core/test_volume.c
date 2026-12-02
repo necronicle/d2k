@@ -261,6 +261,30 @@ int main(void) {
     CHECK(!d2k_volume_rx_pair_agrees(&lenp, &p1),
           "Content-Length и chunked склеены в одну пару");
 
+    /* РУКОПОЖАТИЕ ПРОШЛО, А ОТВЕТА НЕТ ВОВСЕ (поле Switch 2, 01.12.2026,
+       *.srv.nintendo.net): TLS=0304, статус 0, тело 0/0, wire≈24. Это
+       воспроизведённая блокировка в другой форме, а не пустое измерение. */
+    d2k_ver_result silent_handshake = {0};
+    silent_handshake.level = D2K_VER_HANDSHAKE; silent_handshake.name_ok = 1;
+    silent_handshake.negotiated_tls = 0x0304; silent_handshake.rx_tls_wire_bytes = 24;
+    CHECK(d2k_volume_rx_silent_after_handshake(&silent_handshake),
+          "тишина за рукопожатием не признана блокировкой в другой форме");
+    d2k_ver_result notls = silent_handshake; notls.negotiated_tls = 0;
+    CHECK(!d2k_volume_rx_silent_after_handshake(&notls),
+          "без согласованного TLS тишина признана блокировкой");
+    d2k_ver_result started = silent_handshake; started.status = 200;
+    CHECK(!d2k_volume_rx_silent_after_handshake(&started),
+          "начавшийся ответ признан тишиной за рукопожатием");
+    d2k_ver_result body = silent_handshake; body.body_bytes = 100;
+    CHECK(!d2k_volume_rx_silent_after_handshake(&body),
+          "ответ с телом признан тишиной за рукопожатием");
+    d2k_ver_result wirebig = silent_handshake; wirebig.rx_tls_wire_bytes = 20000;
+    CHECK(!d2k_volume_rx_silent_after_handshake(&wirebig),
+          "обрыв записи TLS признан тишиной за рукопожатием (домены смешаны)");
+    d2k_ver_result limit = silent_handshake; limit.local_limit = 1;
+    CHECK(!d2k_volume_rx_silent_after_handshake(&limit),
+          "местный предел зонда признан блокировкой");
+
     if (fails) {
         printf("test_volume: %d failure(s)\n", fails);
         return 1;

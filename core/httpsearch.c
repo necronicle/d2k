@@ -21,6 +21,7 @@
 #include "d2k_httpup.h"
 #include "d2k_verify.h"
 #include "d2k_plantlv.h"
+#include "../synthesis/http_compose.h"   /* сборка HTTP-плана из свобод (H1..H6) */
 
 uint16_t d2k_hs_probe_port = 80;
 int d2k_hs_probe_ms = 6000;
@@ -430,11 +431,51 @@ static int poison_key_spec(const char *key, char *spec, size_t cap) {
     return pos ? 0 : -1;
 }
 
+/* Допустимые для HTTP якоря разреза (record_end — только TLS). */
+static int anchor_valid(const char *a) {
+    return !strcmp(a, "payload_start") || !strcmp(a, "sni_start") ||
+           !strcmp(a, "sni_end") || !strcmp(a, "hello_middle") ||
+           !strcmp(a, "sni_middle") || !strcmp(a, "sld_middle");
+}
+
+/* «split:<anchor>» | «disorder:<anchor>» — разрез по ИЗМЕРЕННОМУ якорю.
+   Ключ короткий (влезает в запись http-plans.txt), а план из него
+   восстанавливается тем же d2k_hs_candidate_text. */
+static int split_key_anchor(const char *k, const char **anchor, int *disorder) {
+    const char *p;
+    if (!strncmp(k, "split:", 6)) { p = k + 6; *disorder = 0; }
+    else if (!strncmp(k, "disorder:", 9)) { p = k + 9; *disorder = 1; }
+    else { return 0; }
+    if (!anchor_valid(p)) { return 0; }
+    *anchor = p;
+    return 1;
+}
+
+/* Разбор ключа приманки: «fake-badsum», «fake-seqshift», «fake-badsum-whole»,
+   «fake:<порча>» (измеренная) и с ИЗМЕРЕННЫМ якорем разреза —
+   «fake-badsum:<anchor>», «fake-seqshift:<anchor>». Возвращает 1, заполняя
+   spec, anchor (NULL — по умолчанию середина имени) и whole (без разреза). */
+static int fake_key_parts(const char *k, char *spec, size_t cap,
+                          const char **anchor, int *whole) {
+    *whole = 0; *anchor = NULL;
+    if (!strcmp(k, "fake-badsum-whole")) { snprintf(spec, cap, "badsum"); *whole = 1; return 1; }
+    const char *p;
+    if (!strncmp(k, "fake-badsum", 11)) { snprintf(spec, cap, "badsum"); p = k + 11; }
+    else if (!strncmp(k, "fake-seqshift", 13)) { snprintf(spec, cap, "seqshift=-66000"); p = k + 13; }
+    else if (!strncmp(k, "fake:", 5)) { return poison_key_spec(k, spec, cap) == 0; }
+    else { return 0; }
+    if (!*p) { return 1; }
+    if (*p != ':' || !anchor_valid(p + 1)) { return 0; }
+    *anchor = p + 1;
+    return 1;
+}
+
 static int known_key(const char *k) {
-    if (!strcmp(k,"fake-badsum-whole")) return 1;
     for (size_t i = 0; i < N_CANDS; i++) { if (!strcmp(CANDS[i], k)) return 1; }
-    char spec[64];
-    return poison_key_spec(k, spec, sizeof spec) == 0;
+    const char *a; int d;
+    if (split_key_anchor(k, &a, &d)) return 1;
+    char spec[64]; const char *fa; int whole;
+    return fake_key_parts(k, spec, sizeof spec, &fa, &whole);
 }
 
 int d2k_hs_candidate_text(const char *key, const uint8_t id[16], char *buf, size_t cap) {
@@ -447,23 +488,31 @@ int d2k_hs_candidate_text(const char *key, const uint8_t id[16], char *buf, size
 #define ADD(...) do { int k_ = snprintf(buf + pos, cap - pos, __VA_ARGS__); \
                       if (k_ < 0 || (size_t)k_ >= cap - pos) { return -1; } \
                       pos += (size_t)k_; } while (0)
-    if (!strncmp(key, "fake-", 5) || !strncmp(key, "fake:", 5)) {
+    const char *anchor = "sni_middle";
+    int disorder = !strcmp(key, "disorder");
+    int whole = 0;
+    char spec[64];
+    const char *fa = NULL;
+    int is_fake = fake_key_parts(key, spec, sizeof spec, &fa, &whole);
+    if (is_fake) {
         static const char fake[] = "GET / HTTP/1.1\r\nHost: " HS_DECOY "\r\n\r\n";
-        char spec[64];
-        if (!strcmp(key, "fake-badsum") || !strcmp(key,"fake-badsum-whole")) { snprintf(spec, sizeof spec, "badsum"); }
-        else if (!strcmp(key, "fake-seqshift")) { snprintf(spec, sizeof spec, "seqshift=-66000"); }
-        else if (poison_key_spec(key, spec, sizeof spec) != 0) { return -1; }
+        if (fa) { anchor = fa; }
         ADD("payload 1 ");
         for (size_t i = 0; i < sizeof fake - 1; i++) { ADD("%02x", (unsigned char)fake[i]); }
         ADD("\n");
         ADD("poison 1 %s\n", spec);
         ADD("fake payload=1 poison=1 repeats=1 gap_us=0 place=before\n");
+    } else {
+        const char *a; int d;
+        if (split_key_anchor(key, &a, &d)) { anchor = a; disorder = d; }
     }
-    if(strcmp(key,"fake-badsum-whole")) ADD("split sni_middle +0\n");
-    if (!strcmp(key, "disorder")) {
-        /* Та же пауза между кусками, что у вопроса порядка в TLS-поиске
-           (D2K_PACE_PIECE_US, compose.h). */
-        ADD("order reverse\npace 12000\n");
+    if (!whole) {
+        ADD("split %s +0\n", anchor);
+        if (disorder) {
+            /* Та же пауза между кусками, что у вопроса порядка в TLS-поиске
+               (D2K_PACE_PIECE_US, compose.h). */
+            ADD("order reverse\npace 12000\n");
+        }
     }
 #undef ADD
     return 0;
@@ -548,7 +597,7 @@ typedef struct { char host[256]; uint8_t family, addr[16]; } pend;
 #define HS_FAILURES_MAX 32
 
 enum { PH_IDLE = 0, PH_BASE, PH_ACK, PH_RUN, PH_APPLIED };
-enum { HQ_OWN=0, HQ_SPLIT, HQ_CHECKSUM, HQ_PRODUCT, HQ_FALLBACK, HQ_END };
+enum { HQ_OWN=0, HQ_SPLIT, HQ_CHECKSUM, HQ_PRODUCT, HQ_ORDER, HQ_SEQ, HQ_FALLBACK, HQ_END };
 
 struct d2k_httpsearch {
     d2k_diag_observer diagnostic;
@@ -579,6 +628,7 @@ struct d2k_httpsearch {
         int question, next_question;
         int split_no, checksum_no;
         int split_conflict, checksum_conflict; /* not negative probe controls */
+        d2k_http_props props;  /* подтверждённые свойства коробки (H1..H6) */
         int judged;        /* судимых испытаний: ответ сервера или вставка под планом */
         size_t conflicts;  /* passing probes contradicted by owned live failures */
         uint32_t job_seq;  /* номер текущего запуска зонда */
@@ -831,6 +881,12 @@ const char *d2k_httpsearch_plan_of(const d2k_httpsearch *hs, const char *host, u
     return r && r->key[0] && !r->revoked ? r->key : NULL;
 }
 
+int d2k_httpsearch_props(const d2k_httpsearch *hs, d2k_http_props *out) {
+    if (!hs || !out) { return 0; }
+    *out = hs->cur.props;
+    return d2k_http_props_measured(out);
+}
+
 static void start_next(d2k_httpsearch *hs, int64_t now);
 
 void d2k_httpsearch_diagnostic_counts(d2k_httpsearch *hs,d2k_diag_counts *c) {
@@ -1042,6 +1098,32 @@ static int trial_executed(const d2k_httpsearch *hs,const d2k_hs_result *r) {
         !memcmp(r->local_ip,hs->cur.proof_client,hs->cur.family==6?16:4);
 }
 
+/* Записать подтверждённое свойство коробки из победившего кандидата: какой
+   вопрос (разрез/порядок/сумма/номер) и на каком якоре дал настоящий ответ.
+   Эмпирический успех — «подтверждено на этой линии», а не факт об устройстве
+   DPI (ТЗ §3); свойство нужно для происхождения плана и порядка очереди. */
+static void note_property(d2k_httpsearch *hs, const char *key) {
+    d2k_http_props *p = &hs->cur.props;
+    const char *anchor = "sni_middle";
+    const char *a; int d;
+    if (split_key_anchor(key, &a, &d)) { anchor = a; }
+    char spec[64]; const char *fa; int whole = 0;
+    if (fake_key_parts(key, spec, sizeof spec, &fa, &whole) && fa) { anchor = fa; }
+    int is_split    = !strcmp(key, "split") || !strncmp(key, "split:", 6);
+    int is_disorder = !strcmp(key, "disorder") || !strncmp(key, "disorder:", 9);
+    int is_badsum   = !strcmp(key, "fake-badsum-whole") || !strncmp(key, "fake-badsum", 11) ||
+                      (!strncmp(key, "fake:", 5) && strstr(key, "badsum"));
+    int is_seq      = !strncmp(key, "fake-seqshift", 13) ||
+                      (!strncmp(key, "fake:", 5) && strstr(key, "seqshift"));
+    if (is_split || is_disorder || is_seq || (is_badsum && !whole)) {
+        p->host_single_segment = D2K_HTTP_PROP_YES;
+        snprintf(p->winning_anchor, sizeof p->winning_anchor, "%s", anchor);
+    }
+    if (is_disorder) { p->arrival_order = D2K_HTTP_PROP_YES; }
+    if (is_badsum) { p->no_checksum_check = D2K_HTTP_PROP_YES; }
+    if (is_seq) { p->ignores_seq = D2K_HTTP_PROP_YES; }
+}
+
 static void judge_trial(d2k_httpsearch *hs, const d2k_hs_result *r, int64_t now) {
     const char *key = hs->cur.cands[hs->cur.idx];
     if (!trial_executed(hs,r)) {
@@ -1059,6 +1141,7 @@ static void judge_trial(d2k_httpsearch *hs, const d2k_hs_result *r, int64_t now)
         hs->cur.cand_had_real = 1;
         hs->cur.any_had_real = 1;
         hs->cur.ok++;
+        note_property(hs, key);
         say(hs, "HTTP %s: «%s» — ответ сервера (%s), RTT %lld мкс, ответ через %lld мкс",
             hs->cur.host, key, r->status, (long long)r->rtt_us, (long long)r->reply_us);
         if (hs->cur.ok >= HS_CONFIRM) { confirmed(hs, now); return; }
@@ -1087,8 +1170,24 @@ static void judge_trial(d2k_httpsearch *hs, const d2k_hs_result *r, int64_t now)
     if(r->answer!=D2K_HS_REAL && r->answer!=D2K_HS_CONNECT_FAIL && r->answer!=D2K_HS_NONE) {
         if(!strcmp(key,"split")) hs->cur.split_no=1;
         if(!strcmp(key,"fake-badsum-whole")) hs->cur.checksum_no=1;
-        if(hs->cur.question==HQ_SPLIT) hs->cur.next_question=HQ_CHECKSUM;
-        else if(hs->cur.question==HQ_CHECKSUM) hs->cur.next_question=HQ_PRODUCT;
+        /* Дифференциальный замер: отрицательный исход вопроса — такое же
+           измерение свойства, как и положительный (ТЗ §3). Свойство NO не
+           значит «коробки нет»; значит «этим приёмом на этой линии не
+           подтверждено», и композер это учитывает в порядке очереди. */
+        if(hs->cur.question==HQ_SPLIT) {
+            hs->cur.props.host_single_segment = D2K_HTTP_PROP_NO;
+            hs->cur.next_question=HQ_CHECKSUM;
+        } else if(hs->cur.question==HQ_CHECKSUM) {
+            hs->cur.props.no_checksum_check = D2K_HTTP_PROP_NO;
+            hs->cur.next_question=HQ_PRODUCT;
+        } else if(hs->cur.question==HQ_PRODUCT) {
+            hs->cur.next_question=HQ_ORDER;
+        } else if(hs->cur.question==HQ_ORDER) {
+            hs->cur.props.arrival_order = D2K_HTTP_PROP_NO;
+            hs->cur.next_question=HQ_SEQ;
+        } else if(hs->cur.question==HQ_SEQ) {
+            hs->cur.props.ignores_seq = D2K_HTTP_PROP_NO;
+        }
     }
     hs->cur.ok = 0;
     hs->cur.idx++;
@@ -1107,6 +1206,12 @@ static void next_candidate(d2k_httpsearch *hs, int64_t now) {
         case HQ_SPLIT: add_cand(hs,"split"); break;
         case HQ_CHECKSUM: add_cand(hs,"fake-badsum-whole"); break;
         case HQ_PRODUCT: add_cand(hs,"fake-badsum"); break;
+        case HQ_ORDER:
+            say(hs, "HTTP %s: вопрос H2 — тот же разрез, хвост первым (порядок прихода)", hs->cur.host);
+            add_cand(hs,"disorder"); break;
+        case HQ_SEQ:
+            say(hs, "HTTP %s: вопрос H4 — приманка с номером вне окна", hs->cur.host);
+            add_cand(hs,"fake-seqshift"); break;
         case HQ_FALLBACK: build_fallback(hs); hs->cur.next_question=HQ_END; break;
         default: break;
         }
@@ -1182,16 +1287,19 @@ static void build_cands(d2k_httpsearch *hs) {
 }
 
 static void build_fallback(d2k_httpsearch *hs) {
-    add_cand(hs, "split");
-    add_cand(hs, "disorder");
+    /* Порча, измеренная на этой линии, — сильнейший сигнал, первой. */
     if (hs->n_measured) {
-        /* Порча, измеренная на этой линии, — вместо заготовок. */
         for (size_t i = 0; i < hs->n_measured; i++) { add_cand(hs, hs->measured[i]); }
-    } else {
-        /* Измеренной нет — заготовки (гипотезы TLS-поиска). */
-        add_cand(hs, "fake-badsum");
-        add_cand(hs, "fake-seqshift");
     }
+    /* Очередь свобод — целиком из модели свойств (http_compose), без
+       фиксированной лестницы: замер на середине имени, другие якоря разреза
+       и их сочетания со свободой порядка и приманки. Набор и порядок
+       собирает композер из подтверждённых свойств, а ключи короткие
+       (влезают в http-plans.txt) и восстанавливаются тем же
+       d2k_hs_candidate_text при загрузке. */
+    char keys[16][40];
+    size_t nk = d2k_http_compose_candidates(&hs->cur.props, keys, 16);
+    for (size_t i = 0; i < nk; i++) { add_cand(hs, keys[i]); }
 }
 
 static void start(d2k_httpsearch *hs, const char *host, uint8_t family, const uint8_t *addr,
@@ -1469,6 +1577,15 @@ void d2k_httpsearch_result(d2k_httpsearch *hs, const d2k_hs_result *r, int64_t n
     }
     if (hs->cur.phase == PH_BASE) {
         drop_socket(hs);
+        /* H5 keepalive_reinspect: первый keep-alive подзапрос получил полный
+           ответ, а второй — вставку или обрыв. Оба полных — H5 = NO. Один
+           запрос (сервер сам закрыл соединение) — не измерено. */
+        if (r->requests_sent >= 2 && r->complete_responses == 1 &&
+            (r->answer == D2K_HS_INJECTED || r->answer == D2K_HS_CUT)) {
+            hs->cur.props.keepalive_reinspect = D2K_HTTP_PROP_YES;
+        } else if (r->requests_sent >= 2 && r->complete_responses >= 2) {
+            hs->cur.props.keepalive_reinspect = D2K_HTTP_PROP_NO;
+        }
         int no_answer = r->answer == D2K_HS_SILENT ||
             (r->answer == D2K_HS_CLOSED && r->requests_sent > 0 && !r->complete_responses);
         /* Поле 16.10.2026, fast-torrent: клиент получил заглушку провайдера,

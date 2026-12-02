@@ -413,6 +413,7 @@ static int vol_rx_packet_only; /* gzip оборван на том же бюдж�
 static int vol_rx_short;              /* ответ завершён, но короче полосы */
 static uint64_t vol_rx_short_bytes;   /* его тело */
 static int vol_rx_unmeasured;         /* ответ не начался/не дошёл до статуса */
+static int vol_rx_silent_after_handshake; /* TLS прошёл, HTTP-ответа нет вовсе */
 /* ОБРЫВ ДОКАЗАН ТОЛЬКО ПЕРВЫМ ПРОГОНОМ. Поле 12.10.2026,
    www.tampermonkey.net: парная проба сошлась (identity 15627/15627), а
    назначенный следом повтор дал непарный результат — одно измерение
@@ -458,6 +459,7 @@ static d2k_vol_result stub_vol(const char *ip, uint16_t port, const char *sni,
     r.rx_short_bytes = vol_rx_short_bytes;
     r.rx_direct_complete = vol_direct_complete;
     r.rx_unmeasured = vol_rx_unmeasured;
+    r.rx_silent_after_handshake = vol_rx_silent_after_handshake;
     r.rx_partial_bytes = vol_partial_bytes;
     r.rx_partial_wire_bytes = vol_partial_wire_bytes;
     r.rx_at_kb = vol_rx_at_kb;
@@ -4792,6 +4794,41 @@ exact_program_test:
         if (fails) fprintf(stderr, "%s\n", saidbuf);
         d2k_sched_free(s); d2k_catalog_free(&cr);
         vol_rx_cut = 0; vol_rx_packet_only = 0; vol_rx_packets = 0; vol_rx_at_kb = 24;
+    }
+
+    /* ПОЛЕ SWITCH 2, 01.12.2026, *.srv.nintendo.net: рукопожатие TLS прошло,
+       а HTTP-ответа нет вовсе (статус 0, тело 0/0, wire≈24). Это блокировка
+       в другой форме, а не «не подтвердилось»: подбор открывается, и причина
+       названа отдельно от парного обрыва тела. */
+    {
+        d2k_catalog cr = {0};
+        net_name_known(&cr, "hcaptcha.com");
+        d2k_sched *s = d2k_sched_new(&cr, sv[0], 0x2d);
+        saidbuf[0] = '\0';
+        d2k_sched_set_say(s, collect_say, NULL);
+        vol_calls = tcp_calls = ver_calls = 0;
+        vol_answer = D2K_VOL_PASSED;
+        vol_rx_cut = 1; vol_rx_packet_only = 0; vol_rx_packets = 0; vol_rx_at_kb = 0;
+        vol_rx_silent_after_handshake = 1;
+        const char *name = "silent.nintendo.example";
+        for (uint16_t port = 41090; port <= 41091; port++) {
+            d2k_ev hh = ev_hello(6, port, name);
+            d2k_sched_event(s, &hh);
+            d2k_ev rr = ev_suspect(6, port);
+            rr.code = D2K_SUSPECT_RST_AFTER_APP;
+            d2k_sched_event(s, &rr);
+        }
+        settle(s); spin(s, 200);
+        CHECK(vol_calls >= 1, "Switch 2: объёмный замер не начался");
+        CHECK(!said("позднее закрытие не подтвердилось"),
+              "Switch 2: тишина за рукопожатием прочитана как «не подтвердилось»");
+        CHECK(said("подтверждён обрыв ответа за рукопожатием"),
+              "Switch 2: блокировка за рукопожатием не названа");
+        CHECK(said("fake-SNI") && said("поставил план 1 из"),
+              "Switch 2: после блокировки за рукопожатием не начат поиск");
+        if (fails) fprintf(stderr, "%s\n", saidbuf);
+        d2k_sched_free(s); d2k_catalog_free(&cr);
+        vol_rx_cut = 0; vol_rx_silent_after_handshake = 0; vol_rx_at_kb = 24;
     }
 
 rx_short_test:
@@ -14207,7 +14244,8 @@ addr_block:
                 CHECK(sent_command_count(D2K_CMD_SET_NAME_PROBE, NULL, 0) == 0 && !d2k_sched_active(s) &&
                       tcp_calls == 0 && ver_calls == 0 && alpn_ver_calls == 0,
                       "raw rst: на сброс потока без протокола поставлен опыт или замер");
-                CHECK(said("не блок"), "raw rst: сброс назван иначе, чем диагностический факт");
+                CHECK(said("остаётся подозрением"),
+                      "raw rst: сброс назван иначе, чем подозрение (нет опознания потока — замер не поставлен)");
                 CHECK(!d2k_sched_write_live(s, rlive, "catalog.json"), "raw rst: live write");
                 FILE *rf = fopen(rlive, "rb");
                 size_t rn = rf ? fread(rbuf, 1, sizeof rbuf - 1, rf) : 0;
@@ -14223,6 +14261,33 @@ addr_block:
             }
             d2k_catalog_free(&cR);
             (void)remove(rlive);
+        }
+
+        /* --- СБРОС БЕЗ ПРОТОКОЛА С ОПОЗНАНИЕМ ПОТОКА (поле Switch 2,
+         * 02.12.2026, *.srv.nintendo.net): одиночный RST в ответ на первый
+         * сегмент без ответа сервера — не «факт для диагностики», а
+         * ПОДОЗРЕНИЕ: ставится замер на повторе клиента, а не молчаливый
+         * пропуск. */
+        {
+            d2k_catalog cE = {0};
+            d2k_sched *s = d2k_sched_new(&cE, sv[0], 0x2d);
+            CHECK(s != NULL, "raw rst identity: планировщик не завёлся");
+            if (s) {
+                d2k_sched_set_say(s, collect_say, NULL);
+                saidbuf[0] = '\0'; forget_sent();
+                d2k_ev su = ev_suspect(6, 40760);
+                su.code = D2K_SUSPECT_RST; su.client_shape = D2K_LINK_SHAPE_RAW;
+                su.client_side = D2K_CLIENT_SIDE_HIGH; su.planned = D2K_LINK_PLANNED_NO;
+                su.ttl = 64; su.ref_ttl = 0;
+                su.flow_epoch[0] = 1; su.flow_incarnation = 4242;
+                d2k_sched_event(s, &su); spin(s, 5); drain();
+                CHECK(said("ставлю замер на повторе"),
+                      "raw rst identity: подозрение не превращено в замер");
+                CHECK(!said("это факт для диагностики"),
+                      "raw rst identity: сброс всё ещё назван фактом без замера");
+                d2k_sched_free(s);
+            }
+            d2k_catalog_free(&cE);
         }
 
         /* --- UDP БЕЗ РАСПОЗНАННОГО ПРОТОКОЛА (этап 16): исполнитель на продолжении

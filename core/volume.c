@@ -67,6 +67,24 @@ static int rx_wire_partial(const d2k_ver_result *r) {
         r->rx_tls_wire_bytes >= (uint64_t)D2K_VOL_MIN_KB * 1024;
 }
 
+/* РУКОПОЖАТИЕ ПРОШЛО, А ОТВЕТА НЕТ ВОВСЕ (поле Switch 2, 01.12.2026,
+   *.srv.nintendo.net): TLS согласован (0303/0304), HTTP-статуса нет, тело 0/0,
+   и по TLS пришло меньше полосы обрыва — ответ не начался. Это та же
+   блокировка в другой форме, что «тишина на свой GET» в HTTP-поиске (поле
+   media5): коробка режет не рукопожатие, а ответ за ним.
+
+   Отличать от rx_wire_partial (там запись УЖЕ пошла и оборвалась на полосе)
+   и от пустого измерения (там TLS не согласован). Без этого правила коробка,
+   режущая тело загрузки, для поиска невидима как блок: обрыв читается как
+   «не измерено», и подбор не открывается. */
+int d2k_volume_rx_silent_after_handshake(const d2k_ver_result *r) {
+    return r && r->level == D2K_VER_HANDSHAKE && r->name_ok == 1 &&
+        !r->local_limit && !r->replay_proof &&
+        (r->negotiated_tls == 0x0303 || r->negotiated_tls == 0x0304) &&
+        r->status == 0 && r->body_bytes == 0 &&
+        r->rx_tls_wire_bytes < (uint64_t)D2K_VOL_MIN_KB * 1024;
+}
+
 int d2k_volume_rx_partial(const d2k_ver_result *r) {
     return rx_wire_partial(r) || (r && r->status >= 200 && r->status < 300 && !r->body_complete &&
         r->body_encoding == 0 && r->body_framing_valid &&
@@ -714,8 +732,24 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
                    !res->rx_direct_complete && !res->rx_tls_unavailable && !a.local_limit) {
             /* ОТВЕТ НЕ НАЧАЛСЯ ИЛИ НЕ ДОШЁЛ ДО ПОЛНЫХ ЗАГОЛОВКОВ (поле 19.10.2026,
              * mailsuite.com): статус 0 или обрыв до заголовков при согласованном TLS.
-             * Бюджет не проверен, и выдавать это за «проходит напрямую» нельзя. */
-            res->rx_unmeasured = 1;
+             * Бюджет не проверен, и выдавать это за «проходит напрямую» нельзя.
+             *
+             * НО ЕСЛИ РУКОПОЖАТИЕ ПРОШЛО, А ОТВЕТА НЕТ ВОВСЕ (поле Switch 2,
+             * 01.12.2026, *.srv.nintendo.net) — это блокировка в другой форме,
+             * как «тишина на свой GET» в HTTP-поиске (поле media5): коробка
+             * режет не рукопожатие, а ответ за ним. Иначе коробка, режущая тело
+             * загрузки, для поиска невидима как блок. */
+            if (d2k_volume_rx_silent_after_handshake(&a)) {
+                res->rx_cut = 1;
+                res->rx_wire_basis = 1;
+                res->rx_silent_after_handshake = 1;
+                res->rx_at_kb = 0;
+                snprintf(res->rx_reason, sizeof res->rx_reason,
+                         "TLS %04x: рукопожатие прошло, ответа нет (wire %llu)",
+                         a.negotiated_tls, (unsigned long long)a.rx_tls_wire_bytes);
+            } else {
+                res->rx_unmeasured = 1;
+            }
         }
         d2k_verify_close(&a);
         return 0;

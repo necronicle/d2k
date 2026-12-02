@@ -55,6 +55,7 @@
 #include <stdint.h>
 #include "d2k_plans.h"
 #include "d2k_link.h"
+#include "../../synthesis/http_props.h"
 
 typedef enum {
     D2K_HS_NONE = 0,
@@ -211,6 +212,9 @@ void d2k_httpsearch_tick(d2k_httpsearch *hs, int64_t now_ms);
 int d2k_httpsearch_busy(const d2k_httpsearch *hs);
 /* Подтверждённый кандидат имени или NULL. */
 const char *d2k_httpsearch_plan_of(const d2k_httpsearch *hs, const char *host, uint8_t family);
+/* Измеренные свойства коробки на текущей линии (H1..H5) — для происхождения
+ * плана, порядка очереди и проверок. Возвращает 1, если что-то измерено. */
+int d2k_httpsearch_props(const d2k_httpsearch *hs, d2k_http_props *out);
 
 /* Подтверждённые планы на диске: «d2k-http-plans 1», затем
  * «<имя> <семейство> <кандидат> <когда, unix>». Пишется атомарно. load

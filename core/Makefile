@@ -143,13 +143,15 @@ TESTS += test_groups_catalog
 TESTS += test_http_reply
 HTTP_READ_SRC = verify.c dns_upstreams.c domain.c quicconn.c h3.c tls12.c p256.c compose.c measured.c hello.c meas.c link.c tls13.c suite.c mlkem.c keccak.c tls13core.c x25519.c
 HTTP_READ_OBJ = dns_upstreams.o domain.o verify.o quicconn.o h3.o tls12.o p256.o compose.o measured.o hello.o meas.o link.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o
+# Сборка HTTP-плана из свобод (модель свойств + композер), чистые модули.
+HTTP_SYNTH_OBJ = ../synthesis/http_props.o ../synthesis/http_compose.o
 # Поиск обхода открытого HTTP (задача 51, шаг 4): исполнитель — настоящий
 # датапатовский, планы кандидатов проверяются на нём.
 TESTS += test_httpsearch
 check: test-httpsearch
 .PHONY: test-httpsearch
-test_httpsearch: $(HTTP_READ_OBJ) test_httpsearch.c httpsearch.c httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c include/d2k_httpsearch.h
-	$(CC) $(CFLAGS) -o $@ test_httpsearch.c httpsearch.c httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(TEST_LDFLAGS)
+test_httpsearch: $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) test_httpsearch.c httpsearch.c httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c include/d2k_httpsearch.h
+	$(CC) $(CFLAGS) -o $@ test_httpsearch.c httpsearch.c httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) $(TEST_LDFLAGS)
 test-httpsearch: test_httpsearch
 	./test_httpsearch
 
@@ -158,8 +160,8 @@ check: test-http-compare-failure
 .PHONY: test-http-compare-failure
 httpsearch_compare_test.o: httpsearch.c include/d2k_httpsearch.h include/d2k_httpup.h $(HDR)
 	$(CC) $(CFLAGS) -Dd2k_plan_text_to_tlv=d2k_test_compare_tlv -c httpsearch.c -o $@
-test_http_compare_failure: $(HTTP_READ_OBJ) test_http_compare_failure.c test_httpsearch.c httpsearch_compare_test.o httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c include/d2k_httpsearch.h include/d2k_httpup.h $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_http_compare_failure.c httpsearch_compare_test.o httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(TEST_LDFLAGS)
+test_http_compare_failure: $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) test_http_compare_failure.c test_httpsearch.c httpsearch_compare_test.o httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c include/d2k_httpsearch.h include/d2k_httpup.h $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_http_compare_failure.c httpsearch_compare_test.o httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) $(TEST_LDFLAGS)
 test-http-compare-failure: test_http_compare_failure
 	./test_http_compare_failure
 
@@ -185,8 +187,8 @@ httpsearch_mips_pipe.o: httpsearch.c include/d2k_httpsearch.h include/d2k_httpup
 	$(CC) $(CFLAGS) -Dpipe=d2k_test_mips_pipe -c httpsearch.c -o $@
 httpsprobe_mips_pipe.o: httpsprobe.c include/d2k_httpsprobe.h $(HDR)
 	$(CC) $(CFLAGS) -Dpipe=d2k_test_mips_pipe -c httpsprobe.c -o $@
-test_mips_pipe: test_mips_pipe.c httpsearch_mips_pipe.o httpsprobe_mips_pipe.o httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) include/d2k_httpsearch.h include/d2k_httpsprobe.h
-	$(CC) $(CFLAGS) -o $@ test_mips_pipe.c httpsearch_mips_pipe.o httpsprobe_mips_pipe.o httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(TEST_LDFLAGS)
+test_mips_pipe: test_mips_pipe.c httpsearch_mips_pipe.o httpsprobe_mips_pipe.o httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) include/d2k_httpsearch.h include/d2k_httpsprobe.h
+	$(CC) $(CFLAGS) -o $@ test_mips_pipe.c httpsearch_mips_pipe.o httpsprobe_mips_pipe.o httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) $(TEST_LDFLAGS)
 test-mips-pipe: test_mips_pipe
 	./test_mips_pipe
 
@@ -209,7 +211,7 @@ cross-mips-pipe: hello_profiles.inc
 			$(ZIG) cc $$triple $(CFLAGS) -o "$$pipe_dir/test_mips_pipe" test_mips_pipe.c \
 				"$$pipe_dir/httpsearch.o" "$$pipe_dir/httpsprobe.o" httpup_logic.c plantlv.c \
 				quic.c quicwire.c crypto.c ../datapath/plan_parse.c ../datapath/plan_apply.c \
-				../datapath/wire.c $(HTTP_READ_SRC) -lpthread; \
+				../datapath/wire.c ../synthesis/http_compose.c ../synthesis/http_props.c $(HTTP_READ_SRC) -lpthread; \
 		done; \
 		echo "test_mips_pipe: оба порядка байт mips линкуются"
 TESTS += test_verify_http
@@ -1049,6 +1051,7 @@ SYNTH_SRC += ../synthesis/application_refine.c ../synthesis/prefix_refine.c
 SYNTH_SRC += ../synthesis/application_late.c
 SYNTH_SRC += ../synthesis/token_content.c
 SYNTH_SRC += ../synthesis/application_history.c
+SYNTH_SRC += ../synthesis/http_props.c ../synthesis/http_compose.c
 SYNTH_OBJ = $(SYNTH_SRC:.c=.o)
 RECORD_APP_SRC = appget.c form_verify.c form_measure.c ../model/check.c
 RECORD_APP_OBJ = appget.o form_verify.o form_measure.o ../model/check.o
@@ -1222,7 +1225,7 @@ test-sched-modes: test_sched sched.o stunprobe.o stuntrial.o quichello.o plantlv
 # verify.o tls12.o quicconn.o quicwire.o h3.o — с 12.09 планировщик испытывает кандидата САМ (d2k_sched_ver_hook,
 # умолчание verify_default зовёт d2k_verify_probe). Тест зонд подменяет, но
 # умолчание всё равно линкуется: крючок — точка подмены, а не условная сборка.
-SCHED_TEST_OBJ = dns_family.o dns_upstreams.o shadow_queue.o $(NEWCHAIN_OBJ) boxprops.o ../synthesis/verification.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o \
+SCHED_TEST_OBJ = dns_family.o dns_upstreams.o shadow_queue.o $(NEWCHAIN_OBJ) boxprops.o ../synthesis/verification.o ../synthesis/http_props.o ../synthesis/http_compose.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o \
     quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o \
     hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o \
     x25519.o verify.o tls12.o p256.o quicconn.o h3.o
@@ -1503,16 +1506,16 @@ test-udp-compose-exact: test_udp_compose_exact
 TESTS += test_http_runtime
 check: test-http-runtime
 .PHONY: test-http-runtime
-test_http_runtime: $(HTTP_READ_OBJ) ../datapath/test_runtime_trace.h test_http_runtime.c test_httpsearch.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c libd2k_udp.a tls13core.o x25519.o
-	$(CC) $(CFLAGS) -o $@ test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c $(HTTP_READ_OBJ) $(TEST_LDFLAGS)
+test_http_runtime: $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) ../datapath/test_runtime_trace.h test_http_runtime.c test_httpsearch.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c libd2k_udp.a tls13core.o x25519.o
+	$(CC) $(CFLAGS) -o $@ test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) $(TEST_LDFLAGS)
 test-http-runtime: test_http_runtime
 	./test_http_runtime
 
 TESTS += test_http_live
 check: test-http-live
 .PHONY: test-http-live
-test_http_live: $(HTTP_READ_OBJ) test_http_live.c test_httpsearch.c ../datapath/test_runtime_trace.h d2kc httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c ../datapath/ctl.c ../datapath/ctlsrv.c libd2k_udp.a tls13core.o x25519.o link.o
-	$(CC) $(CFLAGS) -o $@ test_http_live.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c ../datapath/ctl.c ../datapath/ctlsrv.c $(HTTP_READ_OBJ) $(TEST_LDFLAGS)
+test_http_live: $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) test_http_live.c test_httpsearch.c ../datapath/test_runtime_trace.h d2kc httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c ../datapath/ctl.c ../datapath/ctlsrv.c libd2k_udp.a tls13core.o x25519.o link.o
+	$(CC) $(CFLAGS) -o $@ test_http_live.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c ../datapath/ctl.c ../datapath/ctlsrv.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) $(TEST_LDFLAGS)
 test-http-live: test_http_live
 	./test_http_live
 
@@ -1804,8 +1807,8 @@ TESTS += test_memory_accounting test_httpsearch_memory
 check: test-memory-accounting
 test_memory_accounting: test_memory_accounting.c sched.c test_task_slots.h $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(TEST_LDFLAGS)
-test_httpsearch_memory: test_httpsearch_memory.c httpsearch.c $(HTTP_READ_OBJ) httpup_logic.c plantlv.o quic.o quicwire.o crypto.o $(HDR)
-	$(CC) $(CFLAGS) -o $@ $< httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(TEST_LDFLAGS)
+test_httpsearch_memory: test_httpsearch_memory.c httpsearch.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) httpup_logic.c plantlv.o quic.o quicwire.o crypto.o $(HDR)
+	$(CC) $(CFLAGS) -o $@ $< httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) $(TEST_LDFLAGS)
 test-memory-accounting: test_memory_accounting test_httpsearch_memory
 	./test_memory_accounting
 	./test_httpsearch_memory

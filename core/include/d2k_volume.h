@@ -101,6 +101,12 @@ typedef struct {
      * проба RX не завершилась и не дала определённого измерения (не rx_cut,
      * не rx_direct_complete, не rx_short, не rx_tls_unavailable, не local_limit). */
     int      rx_unmeasured;
+    /* РУКОПОЖАТИЕ ПРОШЛО, А ОТВЕТА НЕТ ВОВСЕ (поле Switch 2, 01.12.2026):
+     * TLS согласован, HTTP-статуса нет, тело 0/0, по TLS меньше полосы
+     * обрыва. Блокировка в другой форме, как «тишина на свой GET» в HTTP.
+     * Выставляется вместе с rx_cut: планировщик открывает подбор и называет
+     * причину отдельно от парного обрыва тела. */
+    int      rx_silent_after_handshake;
     /* ПУТЬ, НА КОТОРОМ ОБРЫВ ИЗМЕРЕН. Заполняется вместе с rx_cut и только
      * тем путём, который зонд действительно спрашивал, — в том числе путём
      * повтора по подсказке (resource_retry_path): дальше по ЭТОМУ пути обязаны
@@ -168,6 +174,10 @@ int d2k_volume_rx_evidence(const d2k_ver_result *identity_a,
                            d2k_vol_result *out);
 /* Suspicion only, never a blocking verdict without repeat + gzip control. */
 int d2k_volume_rx_partial(const d2k_ver_result *identity);
+/* Рукопожатие прошло, HTTP-ответа нет вовсе (статус 0, тело 0/0, по TLS меньше
+ * полосы обрыва). Это воспроизведённая блокировка в другой форме, а не пустое
+ * измерение: коробка режет ответ за рукопожатием. */
+int d2k_volume_rx_silent_after_handshake(const d2k_ver_result *identity);
 
 /* Оба измерения оборваны в одном домене и в одном его контексте, то есть
  * сопоставимы. Байты и допуск — дело d2k_volume_rx_evidence. */

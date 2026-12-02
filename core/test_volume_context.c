@@ -735,13 +735,14 @@ int main(void) {
     d2k_vol_result late = {0};
     probe_response_volume(&late, "127.0.0.1", 443, "context.test", 0, 1536, 0x2f, NULL);
     CHECK(baseline_calls == 4 && late.rx_cut && late.rx_at_kb == 23 && !late.rx_unmeasured);
-    /* Повтор тоже пуст — измерения нет, третьего вопроса не задаём; это не
-       отрицание и не непроверенный бюджет завершённого ответа. */
+    /* Повтор тоже пуст — и теперь это НЕ «не измерено»: рукопожатие TLS
+       прошло, а HTTP-ответа нет вовсе — блокировка в другой форме (поле
+       Switch 2, 02.12.2026). Обрыв, а не пустой вопрос. */
     unstarted = 0x3; expected_gzip_call = 2; baseline_calls = 0;
     d2k_vol_result mute = {0};
     probe_response_volume(&mute, "127.0.0.1", 443, "context.test", 0, 1536, 0x2f, NULL);
-    CHECK(baseline_calls == 2 && !mute.rx_cut && !mute.rx_short && mute.rx_unmeasured);
-    CHECK(strstr(mute.rx_reason, "HTTP 0") != NULL);
+    CHECK(baseline_calls == 2 && mute.rx_cut && mute.rx_silent_after_handshake && !mute.rx_unmeasured);
+    CHECK(strstr(mute.rx_reason, "ответа нет") != NULL);
     /* Поле 17.10.2026, LR-rx2-1, rua.gr: пара identity сошлась (22577/22292),
        а gzip-контроль вернул 0 байт — и замер пропал. Пустой контроль, как и
        пустой identity-2, — не ответ: один повтор того же вопроса. */

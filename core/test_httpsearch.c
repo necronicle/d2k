@@ -132,6 +132,20 @@ static void test_candidates(void) {
     }
     char text[2048];
     CHECK(d2k_hs_candidate_text("nonsense", id, text, sizeof text) != 0, "неизвестный кандидат собран");
+    CHECK(d2k_hs_candidate_text("fake-badsum:sld_middle", id, text, sizeof text) == 0 &&
+          strstr(text, "split sld_middle +0") && strstr(text, "poison 1 badsum"),
+          "приманка с измеренным якорем не собирается в план");
+    CHECK(d2k_hs_candidate_text("disorder:sld_middle", id, text, sizeof text) == 0 &&
+          strstr(text, "split sld_middle +0") && strstr(text, "order reverse"),
+          "обратный порядок с измеренным якорем не собирается в план");
+    CHECK(d2k_hs_candidate_text("fake-badsum:record_end", id, text, sizeof text) != 0,
+          "TLS-якорь record_end принят для HTTP-приманки");
+    {
+        uint8_t tlv[4096]; size_t tl = 0; char err[200];
+        CHECK(d2k_hs_candidate_text("fake-seqshift:sld_middle", id, text, sizeof text) == 0 &&
+              d2k_plan_text_to_tlv(text, tlv, sizeof tlv, &tl, err, sizeof err) == 0 && tl > 0,
+              "план с измеренным якорем не принят разборщиком");
+    }
 }
 
 /* --- настоящий зонд против местного сервера -------------------------------- */
@@ -399,6 +413,26 @@ static void trial(d2k_httpsearch *hs, fake *f, int64_t *now, int applied, d2k_hs
     if(!f->hold_install_ack)d2k_httpsearch_install_ack(hs,f->install_id,1,&f->binding);
 }
 
+/* Испытание, где исход выбирает КОРОБКА по тексту плана: REAL, если план
+   содержит оба образца (a и b; NULL — не требовать). Так моделируется
+   коробка, которую берёт только определённая форма запроса. */
+static void trial_box_match(d2k_httpsearch *hs, fake *f, int64_t *now,
+                            const char *a, const char *b) {
+    int before = f->start_n;
+    d2k_httpsearch_ack(hs, f->trial, 1, *now += 10);
+    CHECK(f->start_n == before + 1 && f->job.fd >= 100, "зонд не запущен своим сокетом");
+    applied_pair(hs, f);
+    int ok = (!a || strstr(f->last_probe_plan, a)) && (!b || strstr(f->last_probe_plan, b));
+    d2k_hs_answer ans = ok ? D2K_HS_REAL : D2K_HS_INJECTED;
+    d2k_hs_result r = res(f, ans);
+    r.seq = f->job.seq; r.fd = f->job.fd;
+    d2k_httpsearch_result(hs, &r, *now += 100);
+    if (!f->hold_install_ack) d2k_httpsearch_install_ack(hs, f->install_id, 1, &f->binding);
+}
+static void trial_box(d2k_httpsearch *hs, fake *f, int64_t *now, const char *needle) {
+    trial_box_match(hs, f, now, needle, NULL);
+}
+
 static unsigned diag_failed,diag_confirmed,diag_direct;
 static void diagnostic_capture(void *ctx,const d2k_diag_event *e) {
     (void)ctx;CHECK(!strcmp(e->protocol,"http"),"HTTP diagnostics protocol");
@@ -485,7 +519,7 @@ static void test_search(void) {
     d2k_httpsearch_result(hs, &r, now += 100);
     CHECK(f.set_probe_n == sp + 1 && strstr(f.last_probe_plan, "seqshift"), "перепроверка не начата своим планом");
     /* Все вопросы мимо — план снят, имя ждёт D2K_HS_RETRY_MS. */
-    for (int i = 0; i < 8 && d2k_httpsearch_busy(hs); i++) { trial(hs, &f, &now, 1, D2K_HS_INJECTED); }
+    for (int i = 0; i < 24 && d2k_httpsearch_busy(hs); i++) { trial(hs, &f, &now, 1, D2K_HS_INJECTED); }
     CHECK(!d2k_httpsearch_busy(hs) && f.del_plan_n == 1 && !d2k_httpsearch_plan_of(hs, "rutracker.org", 4),
           "неработающий план не снят после перепроверки");
     CHECK(diag_failed>0 && diag_confirmed>0,"both HTTP terminal outcomes observed");
@@ -713,7 +747,7 @@ static void test_inconclusive(void) {
     /* Первый поиск: датапат отверг все пробы — не измерено. */
     d2k_httpsearch_portal(hs, "a.example", 4, IP, now);
     base_injected(hs, &f, &now);
-    for (int i = 0; i < 8 && d2k_httpsearch_busy(hs); i++) {
+    for (int i = 0; i < 24 && d2k_httpsearch_busy(hs); i++) {
         d2k_httpsearch_ack(hs, f.trial, 0, now += 10);
     }
     CHECK(!d2k_httpsearch_busy(hs) && strstr(f.said, "не измерен") && !strstr(f.said, "обход не найден"),
@@ -733,7 +767,7 @@ static void test_inconclusive(void) {
     CHECK(d2k_httpsearch_plan_of(hs, "b.example", 4) != NULL, "план b.example не подтверждён");
     d2k_httpsearch_portal(hs, "b.example", 4, IP, now += D2K_HS_RECHECK_MS + 1);
     base_injected(hs, &f, &now);
-    for (int i = 0; i < 8 && d2k_httpsearch_busy(hs); i++) {
+    for (int i = 0; i < 24 && d2k_httpsearch_busy(hs); i++) {
         trial(hs, &f, &now, 0, D2K_HS_INJECTED);
         d2k_httpsearch_tick(hs, now += 1000);
     }
@@ -760,17 +794,42 @@ static void test_measured_poison(void) {
     d2k_httpsearch_portal(hs, "c.example", 4, IP, now);
     base_injected(hs, &f, &now);
     trial(hs, &f, &now, 1, D2K_HS_CONNECT_FAIL);   /* split unmeasured -> fallback */
-    trial(hs, &f, &now, 1, D2K_HS_INJECTED);   /* disorder */
+    /* Порча, измеренная на этой линии, идёт первой — до свобод. */
     CHECK(strstr(f.last_probe_plan, "fake payload=1") && strstr(f.last_probe_plan, "ttl=5") &&
-          strstr(f.last_probe_plan, "badsum"), "третий вопрос — не измеренная порча");
+          strstr(f.last_probe_plan, "badsum"), "первый кандидат после split — не измеренная порча");
     trial(hs, &f, &now, 1, D2K_HS_INJECTED);
     CHECK(strstr(f.last_probe_plan, "ttl=6") && strstr(f.last_probe_plan, "seqshift=-66000"),
-          "четвёртый вопрос — не вторая измеренная порча");
+          "второй кандидат — не вторая измеренная порча");
     trial(hs, &f, &now, 1, D2K_HS_INJECTED);
     CHECK(strstr(f.last_probe_plan, "badsum") && !strstr(f.last_probe_plan, "ttl="),
-          "пятый вопрос — не третья измеренная порча");
+          "третий кандидат — не третья измеренная порча");
     trial(hs, &f, &now, 1, D2K_HS_INJECTED);
-    CHECK(!d2k_httpsearch_busy(hs), "при измеренной порче заданы и заготовки");
+    /* Измеренная порча не взяла — дальше не заготовки, а свободные формы из
+       модели свойств: обратный порядок на середине имени. */
+    CHECK(strstr(f.last_probe_plan, "split sni_middle") && strstr(f.last_probe_plan, "order reverse"),
+          "после измеренной порчи — не свободный обратный порядок");
+    trial(hs, &f, &now, 1, D2K_HS_INJECTED);
+    /* Ключ «fake-badsum» уже занят третьей измеренной порчей, поэтому
+       композерная приманка badsum на середине имени не повторяется; следующая
+       свободная форма — приманка с номером вне окна. */
+    CHECK(strstr(f.last_probe_plan, "split sni_middle") && strstr(f.last_probe_plan, "seqshift"),
+          "после обратного порядка — не свободная приманка seqshift");
+    trial(hs, &f, &now, 1, D2K_HS_INJECTED);
+    CHECK(strstr(f.last_probe_plan, "split sld_middle") && !strstr(f.last_probe_plan, "fake payload=1"),
+          "не проверен свободный якорь sld_middle");
+    trial(hs, &f, &now, 1, D2K_HS_INJECTED);
+    CHECK(strstr(f.last_probe_plan, "split sld_middle") && strstr(f.last_probe_plan, "order reverse"),
+          "не проверено сочетание якоря sld_middle с обратным порядком");
+    trial(hs, &f, &now, 1, D2K_HS_INJECTED);
+    CHECK(strstr(f.last_probe_plan, "split hello_middle"), "не проверен свободный якорь hello_middle");
+    trial(hs, &f, &now, 1, D2K_HS_INJECTED);
+    CHECK(strstr(f.last_probe_plan, "split sld_middle") && strstr(f.last_probe_plan, "poison 1 badsum"),
+          "не проверено сочетание якоря sld_middle с приманкой badsum");
+    trial(hs, &f, &now, 1, D2K_HS_INJECTED);
+    CHECK(strstr(f.last_probe_plan, "split sld_middle") && strstr(f.last_probe_plan, "seqshift"),
+          "не проверено сочетание якоря sld_middle с приманкой seqshift");
+    trial(hs, &f, &now, 1, D2K_HS_INJECTED);
+    CHECK(!d2k_httpsearch_busy(hs), "поиск не закончился после всех свобод");
     /* Извлечение из текста подтверждённого TLS-плана (как в каталоге). */
     static const char tls[] = "d2k-plan 1 1\nid 00\nproto tcp tls\npayload 1 16\npayload 2 41\n"
         "poison 1 badsum\npoison 2 ttl=4\nsplit hello_middle +0\n"
@@ -847,6 +906,17 @@ static void test_persist(void) {
     hs = d2k_httpsearch_new(&ops);
     CHECK(d2k_httpsearch_load(hs, path, &n, err, sizeof err) == 0 && n == 1 && f.set_plan_n == 1,
           "негодные строки не пропущены");
+    d2k_httpsearch_free(hs);
+    /* Сочетание измеренного якоря и приманки восстанавливается из короткого
+       ключа в http-plans.txt тем же генератором. */
+    g = fopen(path, "w");
+    fprintf(g, "d2k-http-plans 1\ncombo.example 4 fake-badsum:sld_middle 1700000000\n");
+    fclose(g);
+    memset(&f, 0, sizeof f);
+    hs = d2k_httpsearch_new(&ops);
+    CHECK(d2k_httpsearch_load(hs, path, &n, err, sizeof err) == 0 && n == 1 &&
+          strstr(f.last_plan, "split sld_middle") && strstr(f.last_plan, "poison 1 badsum"),
+          "сочетание якоря и приманки не восстановлено из короткого ключа");
     d2k_httpsearch_free(hs);
     g = fopen(path, "w");
     fprintf(g, "{}\n");
@@ -982,7 +1052,7 @@ static void test_live_failure_history(void) {
     d2k_httpsearch_portal(hs,"history.example",4,IP,now);base_injected(hs,&f,&now);
     /* Every simplified probe passes. Each newly installed program is then
        disproved by its exact live portal. Search must not cycle A -> B -> A. */
-    for(size_t round=0;round<8;round++) {
+    for(size_t round=0;round<24;round++) {
         for(size_t attempts=0;d2k_httpsearch_busy(hs)&&attempts<32;attempts++)
             trial(hs,&f,&now,1,D2K_HS_REAL);
         CHECK(!d2k_httpsearch_busy(hs),"finite candidate set terminates each search");
@@ -1434,7 +1504,163 @@ static void test_baseline_close_and_local(void) {
           "local limit at baseline is unmeasured: no search, no verdict");
     d2k_httpsearch_free(hs);
 }
+/* Коробка, которую фиксированная лестница не берёт: она видит Host только
+   при разрезе по середине домена 2-го уровня (sld_middle), а не по середине
+   имени (sni_middle). Сборка из свобод добавляет этот якорь в резервный
+   подбор; план должен быть найден и запомнен под коротким ключом. */
+static void test_anchor_variant(void) {
+    fake f;
+    memset(&f, 0, sizeof f);
+    d2k_hs_ops ops = ops_of(&f);
+    d2k_httpsearch *hs = d2k_httpsearch_new(&ops);
+    int64_t now = 1000;
+    d2k_httpsearch_portal(hs, "anchor.example", 4, IP, now);
+    d2k_hs_result r = res(&f, D2K_HS_INJECTED);
+    r.seq = f.job.seq; r.fd = f.job.fd;
+    d2k_httpsearch_result(hs, &r, now += 100);
+    int guard = 0;
+    while (d2k_httpsearch_busy(hs) && guard++ < 32) {
+        trial_box(hs, &f, &now, "split sld_middle");
+    }
+    CHECK(f.set_plan_n == 1 && strstr(f.last_plan, "split sld_middle") != NULL,
+          "коробка, которую берёт только разрез по sld_middle, не обойдена");
+    CHECK(!d2k_httpsearch_busy(hs), "поиск не закончился");
+    CHECK(d2k_httpsearch_plan_of(hs, "anchor.example", 4) &&
+          !strcmp(d2k_httpsearch_plan_of(hs, "anchor.example", 4), "split:sld_middle"),
+          "победивший якорь не запомнен под коротким ключом");
+    CHECK(f.open_n == f.close_n, "сокеты зондов не закрыты");
+    d2k_httpsearch_free(hs);
+}
+
+/* Коробка, которую берёт только СОЧЕТАНИЕ: приманка с испорченной суммой
+   И разрез по середине домена 2-го уровня. Ни одиночный разрез, ни целая
+   приманка её не берут; сборка из свобод перебирает сочетания и находит
+   fake-badsum:sld_middle. */
+static void test_anchor_poison_variant(void) {
+    fake f;
+    memset(&f, 0, sizeof f);
+    d2k_hs_ops ops = ops_of(&f);
+    d2k_httpsearch *hs = d2k_httpsearch_new(&ops);
+    int64_t now = 1000;
+    d2k_httpsearch_portal(hs, "anchorpoison.example", 4, IP, now);
+    d2k_hs_result r = res(&f, D2K_HS_INJECTED);
+    r.seq = f.job.seq; r.fd = f.job.fd;
+    d2k_httpsearch_result(hs, &r, now += 100);
+    int guard = 0;
+    while (d2k_httpsearch_busy(hs) && guard++ < 48) {
+        trial_box_match(hs, &f, &now, "split sld_middle", "poison 1 badsum");
+    }
+    CHECK(f.set_plan_n == 1 && strstr(f.last_plan, "split sld_middle") &&
+          strstr(f.last_plan, "poison 1 badsum"),
+          "коробка, которую берёт только приманка badsum с разрезом по sld_middle, не обойдена");
+    CHECK(!d2k_httpsearch_busy(hs), "поиск не закончился");
+    CHECK(d2k_httpsearch_plan_of(hs, "anchorpoison.example", 4) &&
+          !strcmp(d2k_httpsearch_plan_of(hs, "anchorpoison.example", 4), "fake-badsum:sld_middle"),
+          "сочетание якоря и приманки не запомнено под коротким ключом");
+    CHECK(f.open_n == f.close_n, "сокеты зондов не закрыты");
+    d2k_httpsearch_free(hs);
+}
+
+/* H2 (порядок прихода) — самостоятельный вопрос зонда: коробка берётся
+   обратным порядком сегментов, и свойство подтверждается одним опытом. */
+static void test_order_question(void) {
+    fake f;
+    memset(&f, 0, sizeof f);
+    d2k_hs_ops ops = ops_of(&f);
+    d2k_httpsearch *hs = d2k_httpsearch_new(&ops);
+    int64_t now = 1000;
+    d2k_httpsearch_portal(hs, "order.example", 4, IP, now);
+    d2k_hs_result r = res(&f, D2K_HS_INJECTED);
+    r.seq = f.job.seq; r.fd = f.job.fd;
+    d2k_httpsearch_result(hs, &r, now += 100);
+    int guard = 0;
+    while (d2k_httpsearch_busy(hs) && guard++ < 48) {
+        trial_box_match(hs, &f, &now, "order reverse", NULL);
+    }
+    CHECK(f.set_plan_n == 1 && strstr(f.last_plan, "order reverse"),
+          "коробка, которую берёт только обратный порядок (H2), не обойдена");
+    CHECK(!d2k_httpsearch_busy(hs), "поиск не закончился");
+    CHECK(d2k_httpsearch_plan_of(hs, "order.example", 4) &&
+          !strcmp(d2k_httpsearch_plan_of(hs, "order.example", 4), "disorder"),
+          "порядок прихода не запомнен под ключом disorder");
+    CHECK(strstr(f.said, "вопрос H2"), "H2 не задан как самостоятельный вопрос зонда");
+    CHECK(f.open_n == f.close_n, "сокеты зондов не закрыты");
+    d2k_httpsearch_free(hs);
+}
+
+/* H4 (номер вне окна) — самостоятельный вопрос зонда: коробка читает приманку
+   с номером вне окна, и свойство подтверждается одним опытом. */
+static void test_seq_question(void) {
+    fake f;
+    memset(&f, 0, sizeof f);
+    d2k_hs_ops ops = ops_of(&f);
+    d2k_httpsearch *hs = d2k_httpsearch_new(&ops);
+    int64_t now = 1000;
+    d2k_httpsearch_portal(hs, "seq.example", 4, IP, now);
+    d2k_hs_result r = res(&f, D2K_HS_INJECTED);
+    r.seq = f.job.seq; r.fd = f.job.fd;
+    d2k_httpsearch_result(hs, &r, now += 100);
+    int guard = 0;
+    while (d2k_httpsearch_busy(hs) && guard++ < 48) {
+        trial_box_match(hs, &f, &now, "seqshift", NULL);
+    }
+    CHECK(f.set_plan_n == 1 && strstr(f.last_plan, "seqshift"),
+          "коробка, которую берёт только приманка вне окна (H4), не обойдена");
+    CHECK(!d2k_httpsearch_busy(hs), "поиск не закончился");
+    CHECK(d2k_httpsearch_plan_of(hs, "seq.example", 4) &&
+          !strcmp(d2k_httpsearch_plan_of(hs, "seq.example", 4), "fake-seqshift"),
+          "номер вне окна не запомнен под ключом fake-seqshift");
+    CHECK(strstr(f.said, "вопрос H4"), "H4 не задан как самостоятельный вопрос зонда");
+    CHECK(f.open_n == f.close_n, "сокеты зондов не закрыты");
+    d2k_httpsearch_free(hs);
+}
+
+/* Отрицательный исход вопроса — тоже замер свойства (ТЗ §3): после пяти
+   вставок H1/H2/H3/H4 = NO, а не «неизвестно». */
+static void test_props_negative(void) {
+    fake f;
+    memset(&f, 0, sizeof f);
+    d2k_hs_ops ops = ops_of(&f);
+    d2k_httpsearch *hs = d2k_httpsearch_new(&ops);
+    int64_t now = 1000;
+    d2k_httpsearch_portal(hs, "neg.example", 4, IP, now);
+    base_injected(hs, &f, &now);
+    for (int i = 0; i < 5; i++) { trial(hs, &f, &now, 1, D2K_HS_INJECTED); }
+    d2k_http_props p;
+    CHECK(d2k_httpsearch_props(hs, &p) == 1, "свойства не измерены после отрицательных вопросов");
+    CHECK(p.host_single_segment == D2K_HTTP_PROP_NO, "H1 не измерен NO");
+    CHECK(p.no_checksum_check == D2K_HTTP_PROP_NO, "H3 не измерен NO");
+    CHECK(p.arrival_order == D2K_HTTP_PROP_NO, "H2 не измерен NO");
+    CHECK(p.ignores_seq == D2K_HTTP_PROP_NO, "H4 не измерен NO");
+    d2k_httpsearch_free(hs);
+}
+
+/* H5: первый keep-alive подзапрос получил полный ответ, второй — вставку.
+   Это измерение переинспекции каждого подзапроса, а не «блока нет». */
+static void test_keepalive_measured(void) {
+    fake f;
+    memset(&f, 0, sizeof f);
+    d2k_hs_ops ops = ops_of(&f);
+    d2k_httpsearch *hs = d2k_httpsearch_new(&ops);
+    int64_t now = 1000;
+    d2k_httpsearch_portal(hs, "ka.example", 4, IP, now);
+    d2k_hs_result r = res(&f, D2K_HS_INJECTED);
+    r.requests_sent = 2; r.complete_responses = 1;
+    r.seq = f.job.seq; r.fd = f.job.fd;
+    d2k_httpsearch_result(hs, &r, now += 100);
+    d2k_http_props p;
+    CHECK(d2k_httpsearch_props(hs, &p) == 1, "свойства не измерены после базы keep-alive");
+    CHECK(p.keepalive_reinspect == D2K_HTTP_PROP_YES,
+          "H5 не измерен: переинспекция второго keep-alive подзапроса не замечена");
+    CHECK(d2k_httpsearch_busy(hs), "поиск не начался после переинспекции keep-alive");
+    d2k_httpsearch_free(hs);
+}
+
 int main(void) {
+    test_anchor_variant();
+    test_anchor_poison_variant();
+    test_order_question();
+    test_seq_question();
     test_reset_before_response_starts_direct_check();
     test_probe_interim_large_header();
     test_server_close_probe();
@@ -1468,6 +1694,8 @@ int main(void) {
     test_persist();
     test_inconclusive();
     test_measured_poison();
+    test_props_negative();
+    test_keepalive_measured();
     test_stale_result();
     if (fails) { printf("test_httpsearch: провалов %d\n", fails); return 1; }
     printf("test_httpsearch: все проверки прошли\n");
