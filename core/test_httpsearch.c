@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "d2k_httpsearch.h"
+#include "../synthesis/http_compose.h"
 #include "d2k_plantlv.h"
 #include "d2k_plan.h"
 
@@ -628,6 +629,73 @@ static void permanent_id(const fake *f,uint8_t id[16]) {
     CHECK(p!=NULL,"installed plan has identity");
     memset(id,0,16);
     if(p)for(int i=0;i<16;i++)id[i]=(uint8_t)(hexval(p[4+2*i])*16+hexval(p[5+2*i]));
+}
+
+
+/* P1 ревью 02.12.2026: свойство коробки фиксируется только после обязательного
+   подтверждения. Один удачный обмен записывал H1 как подтверждённый и сужал
+   очередь свобод (synthesis/http_compose.c:113); повтор срывался, и поиск
+   заканчивался без рабочего плана. */
+static void test_property_needs_confirmation(void) {
+    fake f;
+    memset(&f, 0, sizeof f);
+    d2k_hs_ops ops = ops_of(&f);
+    d2k_httpsearch *hs = d2k_httpsearch_new(&ops);
+    int64_t now = 1000;
+    d2k_httpsearch_portal(hs, "prop.example", 4, IP, now);
+    base_injected(hs, &f, &now);
+    CHECK(f.set_probe_n == 1 && strstr(f.last_probe_plan, "split"), "первый кандидат split");
+
+    trial(hs, &f, &now, 1, D2K_HS_REAL);         /* первому обмену повезло */
+    d2k_http_props p;
+    memset(&p, 0, sizeof p);
+    (void)d2k_httpsearch_props(hs, &p);
+    CHECK(p.host_single_segment != D2K_HTTP_PROP_YES,
+          "свойство H1 записано до подтверждения — очередь свобод сузится");
+
+    trial(hs, &f, &now, 0, D2K_HS_CONNECT_FAIL);  /* повтор не установил соединение */
+    (void)d2k_httpsearch_props(hs, &p);
+    CHECK(p.host_single_segment != D2K_HTTP_PROP_YES,
+          "H1 осталось подтверждённым после срыва повтора");
+    CHECK(d2k_httpsearch_busy(hs), "поиск закончился без рабочего плана после одного срыва");
+
+    /* Очередь свобод не сужена: композер по-прежнему предлагает и простой
+       разрез, и свободный якорь sld_middle, а не только «победивший» якорь. */
+    char keys[16][40];
+    size_t n = d2k_http_compose_candidates(&p, keys, sizeof keys / sizeof keys[0]);
+    int has_plain = 0, has_sld = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!strcmp(keys[i], "split")) has_plain = 1;
+        if (!strcmp(keys[i], "split:sld_middle")) has_sld = 1;
+    }
+    CHECK(has_plain && has_sld, "очередь свобод сужена до неподтверждённого якоря");
+    d2k_httpsearch_free(hs);
+
+    /* Два полных ответа подряд — вот это подтверждение: свойство записано. */
+    fake f2;
+    memset(&f2, 0, sizeof f2);
+    d2k_hs_ops ops2 = ops_of(&f2);
+    d2k_httpsearch *hs2 = d2k_httpsearch_new(&ops2);
+    int64_t now2 = 1000;
+    d2k_httpsearch_portal(hs2, "prop2.example", 4, IP, now2);
+    base_injected(hs2, &f2, &now2);
+    trial(hs2, &f2, &now2, 1, D2K_HS_REAL);
+    /* Второй REAL закрывает поиск: нового зонда нет, поэтому не trial(), а
+       те же шаги вручную. */
+    int before = f2.start_n;
+    d2k_httpsearch_ack(hs2, f2.trial, 1, now2 += 10);
+    CHECK(f2.start_n == before + 1, "повтор того же кандидата не запущен");
+    applied_pair(hs2, &f2);
+    d2k_hs_result r2 = res(&f2, D2K_HS_REAL);
+    r2.seq = f2.job.seq;
+    r2.fd = f2.job.fd;
+    d2k_httpsearch_result(hs2, &r2, now2 += 100);
+    d2k_httpsearch_install_ack(hs2, f2.install_id, 1, &f2.binding);
+    memset(&p, 0, sizeof p);
+    (void)d2k_httpsearch_props(hs2, &p);
+    CHECK(p.host_single_segment == D2K_HTTP_PROP_YES,
+          "свойство не записано после подтверждённого кандидата");
+    d2k_httpsearch_free(hs2);
 }
 
 /* Обрыв тела после полноценного ответа сервера: один диагностический повтор,
@@ -1672,6 +1740,7 @@ int main(void) {
     test_probe_cut();
     test_cut_search();
     test_cut_retry_and_inconclusive();
+    test_property_needs_confirmation();
     test_execution_identity();
     test_each_request_execution();
 #ifdef D2K_HS_KEEPALIVE_PROOF

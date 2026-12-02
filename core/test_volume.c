@@ -267,8 +267,13 @@ int main(void) {
     d2k_ver_result silent_handshake = {0};
     silent_handshake.level = D2K_VER_HANDSHAKE; silent_handshake.name_ok = 1;
     silent_handshake.negotiated_tls = 0x0304; silent_handshake.rx_tls_wire_bytes = 24;
+    silent_handshake.http_request_sent = 1;   /* запрос ушёл и пропал в ответе */
     CHECK(d2k_volume_rx_silent_after_handshake(&silent_handshake),
           "тишина за рукопожатием не признана блокировкой в другой форме");
+    /* Ревью 02.12.2026: сорвавшаяся запись запроса — не молчание сервера. */
+    d2k_ver_result notsent = silent_handshake; notsent.http_request_sent = 0;
+    CHECK(!d2k_volume_rx_silent_after_handshake(&notsent),
+          "сорвавшаяся запись запроса признана молчанием сервера");
     d2k_ver_result notls = silent_handshake; notls.negotiated_tls = 0;
     CHECK(!d2k_volume_rx_silent_after_handshake(&notls),
           "без согласованного TLS тишина признана блокировкой");

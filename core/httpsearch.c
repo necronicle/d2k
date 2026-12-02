@@ -1038,6 +1038,8 @@ void d2k_httpsearch_install_ack(d2k_httpsearch *hs,const uint8_t token[16],int o
     }
 }
 
+static void note_property(d2k_httpsearch *hs, const char *key);
+
 static void confirmed(d2k_httpsearch *hs, int64_t now) {
     const char *key = hs->cur.cands[hs->cur.idx];
     uint8_t id[16];
@@ -1069,6 +1071,11 @@ static void confirmed(d2k_httpsearch *hs, int64_t now) {
         return;
     }
     snprintf(r->key, sizeof r->key, "%s", key);
+    /* Свойство коробки фиксируется только здесь — после обязательного
+       подтверждения (ревью 02.12.2026). Прежняя запись на первом успешном
+       обмене сужала очередь следующих вариантов ещё до того, как план был
+       доказан: повтор срывался, а поиск уже считал вопрос решённым. */
+    note_property(hs, key);
     r->installed_ms = now;
     r->revoked = 0;
     r->seq = ++hs->seq;
@@ -1141,7 +1148,6 @@ static void judge_trial(d2k_httpsearch *hs, const d2k_hs_result *r, int64_t now)
         hs->cur.cand_had_real = 1;
         hs->cur.any_had_real = 1;
         hs->cur.ok++;
-        note_property(hs, key);
         say(hs, "HTTP %s: «%s» — ответ сервера (%s), RTT %lld мкс, ответ через %lld мкс",
             hs->cur.host, key, r->status, (long long)r->rtt_us, (long long)r->reply_us);
         if (hs->cur.ok >= HS_CONFIRM) { confirmed(hs, now); return; }

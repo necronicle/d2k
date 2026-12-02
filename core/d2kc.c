@@ -40,6 +40,7 @@
 
 #include "d2k_contract.h"
 #include "d2k_sched.h"
+#include "d2k_contract_file.h"
 #include "dns_journal.inc"
 #ifdef D2K_TRUSTED_DOH
 #include "d2k_dns_capture.h"
@@ -827,30 +828,15 @@ static void usage(void) {
 
 /* КОНТРАКТ ПРИБОРА ПЕРЕЧИТЫВАЕТСЯ НА ХОДУ (ревью 02.12.2026): подпись
    обновляется без перезапуска службы, а истёкшая перестаёт действовать в ту
-   же секунду. Читается только при изменении файла: mtime+размер. */
-static int64_t contract_mtime;
-static long contract_size;
+   же секунду. Решение «изменился ли файл» принимает d2k_contract_file_sync:
+   по содержимому, а не по mtime+размеру — атомарная замена в ту же секунду
+   при той же длине иначе оставляла в работе прежнюю подпись. */
+static d2k_contract_cache contract_cache;
 static void volume_contract_reload(d2k_sched *s, const char *path) {
-    struct stat st;
-    if (stat(path, &st) != 0) {
-        /* Файла нет — контрактов нет: прежняя подпись не должна переживать
-           свой файл. */
-        if (contract_size) {
-            (void)d2k_sched_contracts_set(s, "", (int64_t)time(NULL));
-            contract_size = 0; contract_mtime = 0;
-        }
-        return;
-    }
-    int64_t mt = (int64_t)st.st_mtime;
-    if (mt == contract_mtime && (long)st.st_size == contract_size) return;
-    FILE *cf = fopen(path, "r");
-    if (!cf) return;
-    static char cbuf[D2K_CONTRACT_PATH_MAX * 8 + 2048];
-    size_t got = fread(cbuf, 1, sizeof cbuf - 1, cf);
-    cbuf[got] = '\0';
-    fclose(cf);
-    (void)d2k_sched_contracts_set(s, cbuf, (int64_t)time(NULL));
-    contract_mtime = mt; contract_size = (long)st.st_size;
+    const char *text = "";
+    int ev = d2k_contract_file_sync(path, &contract_cache, &text);
+    if (ev == D2K_CONTRACT_SAME) return;
+    (void)d2k_sched_contracts_set(s, text, (int64_t)time(NULL));
 }
 
 static int offline_self_check(void) {

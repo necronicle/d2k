@@ -155,6 +155,14 @@ test_httpsearch: $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) test_httpsearch.c httpsearch
 test-httpsearch: test_httpsearch
 	./test_httpsearch
 
+TESTS += test_contract_file
+check: test-contract-file
+.PHONY: test-contract-file
+test_contract_file: test_contract_file.c include/d2k_contract_file.h include/d2k_contract.h
+	$(CC) $(CFLAGS) -o $@ test_contract_file.c
+test-contract-file: test_contract_file
+	./test_contract_file
+
 TESTS += test_http_compare_failure
 check: test-http-compare-failure
 .PHONY: test-http-compare-failure
@@ -795,7 +803,8 @@ san-mips-pipe:
 		$(CC) $(SANFLAGS) -Dpipe=d2k_test_mips_pipe -c httpsprobe.c -o "$$mips_dir/httpsprobe.o"; \
 		$(CC) $(SANFLAGS) -o "$$mips_dir/test" test_mips_pipe.c "$$mips_dir/httpsearch.o" \
 			"$$mips_dir/httpsprobe.o" httpup_logic.c plantlv.c quic.c quicwire.c crypto.c \
-			../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_SRC) -lpthread; \
+			../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c \
+			../synthesis/http_compose.c ../synthesis/http_props.c $(HTTP_READ_SRC) -lpthread; \
 		"$$mips_dir/test"
 
 .PHONY: san-http-compare-failure
@@ -804,7 +813,7 @@ san-http-compare-failure:
 	@set -eu; compare_dir=$$(mktemp -d "$${TMPDIR:-/tmp}/d2k-http-compare-san.XXXXXX"); \
 		trap 'rm -rf "$$compare_dir"' EXIT HUP INT TERM; \
 		$(CC) $(SANFLAGS) -Dd2k_plan_text_to_tlv=d2k_test_compare_tlv -c httpsearch.c -o "$$compare_dir/httpsearch.o"; \
-		$(CC) $(SANFLAGS) -o "$$compare_dir/test" test_http_compare_failure.c "$$compare_dir/httpsearch.o" httpup_logic.c plantlv.c quic.c quicwire.c crypto.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_SRC) -lpthread; \
+		$(CC) $(SANFLAGS) -o "$$compare_dir/test" test_http_compare_failure.c "$$compare_dir/httpsearch.o" httpup_logic.c plantlv.c quic.c quicwire.c crypto.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c ../synthesis/http_compose.c ../synthesis/http_props.c $(HTTP_READ_SRC) -lpthread; \
 		"$$compare_dir/test"
 
 # Цикл тестов под санитайзером — отдельной целью, чтобы CI мог делить его на

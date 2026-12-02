@@ -575,7 +575,7 @@ static int read_status_buf(uint8_t *buf, size_t capacity,
                                не отличить от полного короткого. Неоднозначный
                                заголовок не даёт опоры — поля остаются нулями. */
                             uint64_t a0 = 0, a1 = 0, a2 = 0;
-                            int ok = 1, dg;
+                            int ok = 1, dg, total_known = 0;
                             size_t k = v;
                             if (!(ln > k + 5 && span_eq_ascii_ci(line + k, 5, "bytes"))) ok = 0;
                             else {
@@ -595,22 +595,37 @@ static int read_status_buf(uint8_t *buf, size_t capacity,
                                         k++;
                                     }
                                 }
-                                if (ok && k < ln && line[k] == '/') {
-                                    k++; dg = 0;
-                                    while (k < ln && line[k] >= '0' && line[k] <= '9') {
-                                        a2 = a2 * 10 + (uint64_t)(line[k] - '0'); k++; dg++;
+                                /* RFC 9110 §14.4: range-resp = incl-range "/"
+                                   ( complete-length / "*" ). Форма без «/» —
+                                   не Content-Range, а «*» означает, что
+                                   полная длина ресурса серверу неизвестна. */
+                                if (!ok || k >= ln || line[k] != '/') ok = 0;
+                                else {
+                                    k++;
+                                    while (k < ln && (line[k] == ' ' || line[k] == '\t')) k++;
+                                    if (k < ln && line[k] == '*') { k++; }
+                                    else {
+                                        dg = 0;
+                                        while (k < ln && line[k] >= '0' && line[k] <= '9') {
+                                            if (a2 > (UINT64_MAX - (uint64_t)(line[k] - '0')) / 10) { ok = 0; break; }
+                                            a2 = a2 * 10 + (uint64_t)(line[k] - '0'); k++; dg++;
+                                        }
+                                        if (!dg) ok = 0; else total_known = 1;
                                     }
-                                    if (!dg) ok = 0;
                                 }
                                 while (k < ln && (line[k] == ' ' || line[k] == '\t')) k++;
                                 if (k != ln) ok = 0;
                                 if (ok && a1 < a0) ok = 0;
+                                /* Объявленная полная длина не может быть
+                                   меньше конца диапазона: «0-3/0» ложно. */
+                                if (ok && total_known && a2 < a1 + 1) ok = 0;
                             }
                             if (ok && out) {
                                 out->has_content_range = 1;
                                 out->range_start = a0;
                                 out->range_end = a1;
                                 out->range_total = a2;
+                                out->range_total_known = total_known;
                             }
                         } else if (span_eq_ascii_ci(line, kn, "content-length")) {
                             uint64_t x = 0; size_t digits = 0;
@@ -1328,9 +1343,14 @@ static void request_page_budget(read_fn rd, write_fn wr, void *sess,
             return;
         }
         if (wr(sess, (const uint8_t *)req, (size_t)n, err, errcap) != 0) {
+            /* Запись сорвалась: HTTP-статуса нет потому, что запроса не было,
+               а не потому, что сервер молчит. Признак нужен тому, кто читает
+               пустой ответ как тишину после рукопожатия (ревью 02.12.2026). */
+            r->http_request_sent = 0;
             snprintf(r->reason, sizeof r->reason, "запрос не ушёл: %.150s", err);
             return;
         }
+        r->http_request_sent = 1;
         r->location[0] = '\0';
         d2k_http_reply_result http_reply;
         int code = read_status_rd(rd, sess, deadline_ms,
@@ -1427,9 +1447,14 @@ static void request_page_budget(read_fn rd, write_fn wr, void *sess,
             } else if (r->range_start != 0 ||
                        r->range_end - r->range_start + 1 != r->body_bytes) {
                 partial_short = 1;
-            } else if (r->range_total > want) {
+            } else if (!r->range_total_known) {
+                /* Полная длина неизвестна («*»): доказать можно только то, что
+                   пришли все запрошенные байты. 24 КБ с телом в 4 байта сюда
+                   не проходят — их конец диапазона меньше запроса. */
                 if (r->range_end + 1 < want) { partial_short = 1; }
-            } else if (r->range_total && r->range_end + 1 != r->range_total) {
+            } else if (r->range_end + 1 < want &&
+                       r->range_end + 1 != r->range_total) {
+                /* Ни запрос не покрыт, ни ресурс не кончился. */
                 partial_short = 1;
             }
         }

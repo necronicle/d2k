@@ -78,8 +78,11 @@ static int rx_wire_partial(const d2k_ver_result *r) {
    режущая тело загрузки, для поиска невидима как блок: обрыв читается как
    «не измерено», и подбор не открывается. */
 int d2k_volume_rx_silent_after_handshake(const d2k_ver_result *r) {
+    /* Молчание считается молчанием ТОЛЬКО когда запрос ушёл (ревью
+       02.12.2026): нулевой статус после сорвавшейся записи в TLS — это
+       «запроса не было», и обрывом ответа такой исход называть нельзя. */
     return r && r->level == D2K_VER_HANDSHAKE && r->name_ok == 1 &&
-        !r->local_limit && !r->replay_proof &&
+        !r->local_limit && !r->replay_proof && r->http_request_sent &&
         (r->negotiated_tls == 0x0303 || r->negotiated_tls == 0x0304) &&
         r->status == 0 && r->body_bytes == 0 &&
         r->rx_tls_wire_bytes < (uint64_t)D2K_VOL_MIN_KB * 1024;

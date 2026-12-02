@@ -91,6 +91,15 @@ static int partial_range_confirm_checks(void) {
          "Content-Length: 4\r\n\r\n", "abcd", 1, "весь ресурс короче запроса"},
         {"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n", "abcd", 1,
          "полный ресурс на запрос диапазона"},
+        /* RFC 9110 §14.4: без «/complete-length» это не Content-Range,
+           «/0» противоречит собственному диапазону, а звёздочка вместо
+           полной длины — законная форма, когда сервер её не знает. */
+        {"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3\r\n"
+         "Content-Length: 4\r\n\r\n", "abcd", 0, "форма без полной длины (bytes 0-3)"},
+        {"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/0\r\n"
+         "Content-Length: 4\r\n\r\n", "abcd", 0, "полная длина 0 при диапазоне 0-3"},
+        {"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-63/*\r\n"
+         "Content-Length: 64\r\n\r\n", body64, 1, "неизвестная полная длина с полными 64 байтами"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         static char reply[512];

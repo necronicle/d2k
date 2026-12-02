@@ -29,6 +29,7 @@ static int retry_outcome;
 static unsigned unstarted;
 static int short_206;
 static int complete_ok;
+static int send_fail;
 /* Поле 17.10.2026, LR-rx8-1, rua.gr: «identity-1 HTTP 200, тело 4497/0,
    complete=0» — поток встал на ~6 КБ, ниже полосы: тоже нечем мерить. */
 static unsigned early_cut;
@@ -207,14 +208,25 @@ d2k_ver_result d2k_verify_probe_baseline(const char *ip, uint16_t port,
     if (unstarted & (1u << baseline_calls)) {
         memset(&r, 0, sizeof r); r.fd = -1;
         r.level = D2K_VER_HANDSHAKE; r.name_ok = 1; r.negotiated_tls = 0x0304;
+        r.http_request_sent = 1;   /* запрос ушёл, ответа нет — молчание сервера */
         snprintf(r.reason, sizeof r.reason,
                  "нет полных заголовков окончательного HTTP-ответа: не дождались 5 байт");
+    }
+    if (send_fail) {
+        /* TLS прошёл, но запись запроса сорвалась: статуса нет потому, что
+           запроса не было. Раньше это выглядело как «тишина после
+           рукопожатия» (ревью 02.12.2026). */
+        memset(&r, 0, sizeof r); r.fd = -1;
+        r.level = D2K_VER_HANDSHAKE; r.name_ok = 1; r.negotiated_tls = 0x0304;
+        r.http_request_sent = 0;
+        snprintf(r.reason, sizeof r.reason, "запрос не ушёл: обрыв записи");
     }
     if (short_206) {
         /* Короткий 206: Content-Length=4 при запрошенном диапазоне. Полнота
            тела есть, но запрошенный объём не покрыт. */
         memset(&r, 0, sizeof r); r.fd = -1;
         r.level = D2K_VER_APPLICATION; r.name_ok = 1;
+        r.http_request_sent = 1;
         r.negotiated_tls = expected_legacy ? 0x0303 : 0x0304;
         r.status = 206; r.body_has_length = 1; r.body_framing_valid = 1;
         r.has_content_range = 1; r.range_start = 0;
@@ -226,6 +238,7 @@ d2k_ver_result d2k_verify_probe_baseline(const char *ip, uint16_t port,
            ответ, которым проверяется, что сервис вообще доступен. */
         memset(&r, 0, sizeof r); r.fd = -1;
         r.level = D2K_VER_APPLICATION; r.name_ok = 1;
+        r.http_request_sent = 1;
         r.negotiated_tls = expected_legacy ? 0x0303 : 0x0304;
         r.status = 200; r.body_has_length = 1; r.body_framing_valid = 1;
         r.body_complete = 1; r.body_bytes = r.body_expected = 65536;
@@ -234,6 +247,7 @@ d2k_ver_result d2k_verify_probe_baseline(const char *ip, uint16_t port,
     if (early_cut & (1u << baseline_calls)) {
         memset(&r, 0, sizeof r); r.fd = -1;
         r.level = D2K_VER_HANDSHAKE; r.name_ok = 1; r.negotiated_tls = 0x0304;
+        r.http_request_sent = 1;
         r.status = 200; r.body_framing_valid = 1; r.body_chunked = 1;
         r.body_bytes = 4497; r.rx_tls_wire_bytes = 6063; r.rx_tls_record_missing = 1342;
     }
@@ -781,6 +795,20 @@ int main(void) {
         CHECK(!silent_then_ok.rx_cut);
         CHECK(silent_then_ok.rx_unmeasured);
         CHECK(strstr(silent_then_ok.rx_reason, "сервис не подтверждён") != NULL);
+    }
+    /* ЗАПИСЬ ЗАПРОСА СОРВАЛАСЬ — НЕ ОБРЫВ (ревью 02.12.2026). TLS прошёл,
+       но запрос не ушёл: статуса нет потому, что вопроса не было. Контроль
+       повторяет тот же сбой, и оба раза это не «тишина после рукопожатия». */
+    {
+        unstarted = 0; complete_ok = 0; send_fail = 1;
+        expected_path = "/media/clip.m4a"; expected_gzip_call = -1; baseline_calls = 0;
+        d2k_vol_result send_err = {0};
+        probe_response_volume(&send_err, "127.0.0.1", 443, "context.test", 0, 1536, 0x2f,
+                              "/media/clip.m4a");
+        CHECK(!send_err.rx_cut);
+        CHECK(!send_err.rx_silent_after_handshake);
+        CHECK(send_err.rx_unmeasured);
+        send_fail = 0;
     }
     unstarted = 0; complete_ok = 0; expected_path = NULL;
     /* КОРОТКИЙ 206 — НЕ ПОЛНЫЙ ОТВЕТ (ревью 02.12.2026): Content-Length=4 при
