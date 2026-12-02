@@ -42,6 +42,7 @@
 #include "d2k_sched.h"
 #include "d2k_contract_file.h"
 #include "dns_journal.inc"
+#include "ct_proc.h"
 #ifdef D2K_TRUSTED_DOH
 #include "d2k_dns_capture.h"
 #include "d2k_provider_ips.h"
@@ -848,13 +849,28 @@ static int offline_self_check(void) {
 
 /* Bounded optional observer. Its state never participates in search decisions. */
 /* НАБЛЮДЕНИЕ ПОТОКОВ ПО CONNTRACK (этап 37): счётчики записи по кортежу.
-   Только чтение (GET); поток не меняется. Нет ctnetlink — наблюдения нет. */
+   Только чтение: ctnetlink GET, запасной источник — /proc/net/nf_conntrack. */
 static int g_ct_fd = -1;
 static uint32_t g_ct_seq;
 static int ct_query_live(const d2k_ct_tuple *t, d2k_ct_info *out) {
-    if (g_ct_fd < 0) return -1;
-    if (++g_ct_seq == 0) g_ct_seq = 1;
-    int rc = d2k_ct_query_info_fd(g_ct_fd, g_ct_seq, t, out);
+    int rc = -1;
+    if (g_ct_fd >= 0) {
+        if (++g_ct_seq == 0) g_ct_seq = 1;
+        rc = d2k_ct_query_info_fd(g_ct_fd, g_ct_seq, t, out);
+        if (rc == 0 && out->counters_known) return 0;
+    }
+    if (rc != 0 && rc != 2) memset(out, 0, sizeof *out);
+    FILE *fp = fopen("/proc/net/nf_conntrack", "r");
+    if (fp) {
+        char *line = NULL;
+        size_t cap = 0;
+        int found = 0;
+        while (!found && getline(&line, &cap, fp) >= 0)
+            found = d2k_ct_proc_line_match(line, t, out);
+        free(line);
+        fclose(fp);
+        if (found) return 0;
+    }
     /* 2 — запись есть, счётчиков нет (учёт conntrack выключен): это «данных
        нет» для наблюдения (counters_known = 0), а не «недоступно». */
     if (rc == 2) { out->counters_known = 0; return 0; }
@@ -1115,13 +1131,13 @@ int main(int argc, char **argv) {
         dns_reload_error=1;
         fprintf(stderr,"d2kc: DNS configuration snapshot rejected; previous registry retained\n");
     }
+    d2k_sched_set_ct_query(s, ct_query_live);
     g_ct_fd = d2k_ct_open();
     if (g_ct_fd >= 0 && d2k_ct_probe_fd(g_ct_fd, ++g_ct_seq, 200) == 1) {
-        d2k_sched_set_ct_query(s, ct_query_live);
         d2k_sched_set_ct_peers(s, ct_peers_live);
         printf("d2kc: наблюдение потоков по conntrack включено (только чтение счётчиков)\n");
     } else {
-        printf("d2kc: conntrack по netlink недоступен — наблюдения скорости и застоя потоков нет\n");
+        printf("d2kc: ctnetlink недоступен, источник счётчиков — /proc/net/nf_conntrack\n");
         if (g_ct_fd >= 0) { close(g_ct_fd); g_ct_fd = -1; }
     }
     d2k_sched_set_send_cap(s, greeting.send_maxlen);

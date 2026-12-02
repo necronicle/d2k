@@ -57,6 +57,7 @@
 #include "d2k_plantlv.h"
 #include "d2k_quichello.h"
 #include "d2k_sched.h"
+#include "ct_proc.inc"
 #include "d2k_quic.h"
 #include "d2k_quicsnap.h"
 #include "test_quic_pq.h"
@@ -3000,6 +3001,39 @@ static void test_stall_snapshot(int server_low) {
     d2k_catalog_free(&cat);
 }
 
+static void test_ct_proc_counters(void) {
+    const char *nat = "ipv4 2 tcp 6 1164 ESTABLISHED "
+        "src=192.168.1.94 dst=46.8.177.87 sport=55637 dport=8883 packets=4702 bytes=358437 "
+        "src=46.8.177.87 dst=88.87.93.11 sport=8883 dport=60000 packets=31 bytes=5000000000 [ASSURED]";
+    const char *udp = "ipv6 10 udp 17 20 src=2001:db8::1 dst=2001:db8::2 "
+        "sport=55637 dport=8883 packets=1 bytes=70 [UNREPLIED] "
+        "src=2001:db8::2 dst=2001:db8::1 sport=8883 dport=55637 packets=0 bytes=0";
+    d2k_ct_tuple t = {.family=4, .proto=6, .sport_be={0xd9,0x55}, .dport_be={0x22,0xb3}};
+    d2k_ct_info info = {0};
+    inet_pton(AF_INET, "192.168.1.94", t.src);
+    inet_pton(AF_INET, "46.8.177.87", t.dst);
+    CHECK(d2k_ct_proc_line_match(nat, &t, &info) && info.counters_known &&
+          info.orig_pkts == 4702 && info.orig_bytes == 358437 &&
+          info.reply_pkts == 31 && info.reply_bytes == 5000000000ULL, "счётчики клиента за NAT");
+    t.dport_be[1]++;
+    CHECK(!d2k_ct_proc_line_match(nat, &t, &info), "чужой порт при тех же адресах");
+    t.sport_be[0]=0x22; t.sport_be[1]=0xb3;
+    t.dport_be[0]=0xea; t.dport_be[1]=0x60;
+    inet_pton(AF_INET, "46.8.177.87", t.src);
+    inet_pton(AF_INET, "88.87.93.11", t.dst);
+    CHECK(d2k_ct_proc_line_match(nat, &t, &info) && info.orig_pkts == 31 &&
+          info.orig_bytes == 5000000000ULL && info.reply_pkts == 4702 &&
+          info.reply_bytes == 358437, "счётчики со стороны ответного кортежа NAT");
+    t.family=6; t.proto=17; t.dport_be[0]=0xd9; t.dport_be[1]=0x55;
+    inet_pton(AF_INET6, "2001:db8::2", t.src);
+    inet_pton(AF_INET6, "2001:db8::1", t.dst);
+    CHECK(d2k_ct_proc_line_match(udp, &t, &info) && info.counters_known &&
+          !info.orig_pkts && !info.orig_bytes && info.reply_pkts == 1 && info.reply_bytes == 70,
+          "известные нулевые счётчики UDP IPv6");
+    t.proto=6;
+    CHECK(!d2k_ct_proc_line_match(udp, &t, &info), "чужой транспорт");
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--rst-diagnostics-only")) return test_rst_diagnostics();
     if (test_rst_diagnostics()) return 1;
@@ -3031,6 +3065,7 @@ int main(int argc, char **argv) {
         CHECK(r.verdict == D2K_V_FLAKY && r.owns_search && !r.probes && !r.have_arm && !r.split_pos,
               "unconfigured scheduler must refuse socket-only bypass measurement");
     }
+    test_ct_proc_counters();
     test_stall_snapshot(1);
     test_stall_snapshot(0);
     if (argc == 2 && !strcmp(argv[1], "--runtime-default-only")) return fails ? 1 : 0;
