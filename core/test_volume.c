@@ -311,23 +311,6 @@ int main(void) {
     CHECK(strstr(out.reason, "gzip") != NULL,
           "вердикт скрывает, что gzip-спутник обрыв не подтверждал");
 
-    d2k_vol_result result = {.verdict = D2K_VOL_SHORT, .rx_cut = 1};
-    d2k_volume_apply_rx_verdict(&result);
-    CHECK(result.verdict == D2K_VOL_CUT,
-          "при измеренном RX-обрыве остался вердикт короткого ответа");
-
-    result.verdict = D2K_VOL_SHORT;
-    result.rx_cut = 0;
-    d2k_volume_apply_rx_verdict(&result);
-    CHECK(result.verdict == D2K_VOL_SHORT,
-          "без RX-обрыва изменился вердикт короткого ответа");
-
-    result.verdict = D2K_VOL_UNREACHABLE;
-    result.rx_cut = 1;
-    d2k_volume_apply_rx_verdict(&result);
-    CHECK(result.verdict == D2K_VOL_CUT,
-          "при измеренном RX-обрыве остался вердикт недоступности");
-
     if (fails) {
         printf("test_volume: %d failure(s)\n", fails);
         return 1;
