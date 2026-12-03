@@ -864,12 +864,25 @@ static int ct_query_live(const d2k_ct_tuple *t, d2k_ct_info *out) {
     if (fp) {
         char *line = NULL;
         size_t cap = 0;
+        d2k_ct_info best;
+        memset(&best, 0, sizeof best);
         int found = 0;
-        while (!found && getline(&line, &cap, fp) >= 0)
-            found = d2k_ct_proc_line_match(line, t, out);
+        /* ОДИН КОРТЕЖ МОЖЕТ ВСТРЕТИТЬСЯ ДВАЖДЫ — в разных зонах (ревью п.6).
+           Берём запись с большим объёмом: у живой он растёт, у остывшей
+           остаётся малым; первое совпадение дало бы чужой счёт. */
+        while (getline(&line, &cap, fp) >= 0) {
+            d2k_ct_info one;
+            memset(&one, 0, sizeof one);
+            if (!d2k_ct_proc_line_match(line, t, &one)) continue;
+            if (!found || one.orig_bytes + one.reply_bytes >
+                          best.orig_bytes + best.reply_bytes) {
+                best = one;
+                found = 1;
+            }
+        }
         free(line);
         fclose(fp);
-        if (found) return 0;
+        if (found) { *out = best; return 0; }
     }
     /* 2 — запись есть, счётчиков нет (учёт conntrack выключен): это «данных
        нет» для наблюдения (counters_known = 0), а не «недоступно». */
