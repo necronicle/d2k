@@ -667,7 +667,8 @@ static inline int d2k_prop_majority(int pass, int repeats)
 }
 
 int d2k_run_properties_family(const uint8_t *ip, uint8_t family, uint16_t port,
-    const d2k_trigger *tr, const d2k_opts *opt, d2k_result *res, d2k_poison *hit);
+    const d2k_trigger *tr, const d2k_opts *opt, d2k_result *res, d2k_poison *hit,
+    int64_t limit_ms);
 /* Каждый сырой зонд отравления отдаёт сюда свой код возврата: счёт прогона
  * и общий на процесс счёт подряд идущих локальных ошибок (rc<0). Серия таких
  * ошибок снимает кэш самопроверки — следующий прогон проверит слой заново. */

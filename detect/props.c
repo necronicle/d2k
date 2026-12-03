@@ -553,7 +553,7 @@ int d2k_hop_search(const uint8_t *ip4, uint8_t family, uint16_t port,
 int d2k_run_properties(const uint8_t ip4[4], uint16_t port,
     const d2k_trigger *tr, const d2k_opts *opt, d2k_result *res, d2k_poison *hit)
 {
-    return d2k_run_properties_family(ip4, 4, port, tr, opt, res, hit);
+    return d2k_run_properties_family(ip4, 4, port, tr, opt, res, hit, 0);
 }
 
 /* Ответ этого вопроса уже получен прежним прогоном того же входа (этап 25):
@@ -574,7 +574,7 @@ static const d2k_known_prop *known_answer(const d2k_opts *opt, const char *label
 
 int d2k_run_properties_family(const uint8_t *ip4, uint8_t family, uint16_t port,
                        const d2k_trigger *tr, const d2k_opts *opt,
-                       d2k_result *res, d2k_poison *hit)
+                       d2k_result *res, d2k_poison *hit, int64_t limit_ms)
 {
     prop_probe pp[PROP_QUESTIONS];
     int n = prop_probes(pp, PROP_QUESTIONS);
@@ -589,6 +589,16 @@ int d2k_run_properties_family(const uint8_t *ip4, uint8_t family, uint16_t port,
         int decoy_cloned = 0;
 
         if (d2k_detect_stopped(&opt->cancel)) {
+            break;
+        }
+        if (limit_ms > 0 && d2k_now_ms() >= limit_ms) {
+            /* Срок замера кончился. Каждый вопрос стоит полного ожидания
+             * ответа, и на глухом адресе их набирается на минуты. Остановка
+             * объявляется в трассе, а не выдаётся за «свойства нет». */
+            d2k_obs *o = d2k_trace_add(res, "свойства:срок");
+            snprintf(o->err, sizeof(o->err),
+                     "срок замера истёк — вопросы о свойствах не досказаны");
+            if (opt->on_obs) { opt->on_obs(opt->on_obs_ctx, o); }
             break;
         }
         if (d2k_opts_skipped(opt, p.name)) {

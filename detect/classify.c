@@ -1012,7 +1012,8 @@ static void candidate_save(const d2k_opts *opt, const d2k_poison *p, const d2k_o
 }
 
 static int sweep_poisons(const char *host, const char *port, const d2k_trigger *tr,
-                         const d2k_opts *opt, d2k_result *res, d2k_poison *hit)
+                         const d2k_opts *opt, d2k_result *res, d2k_poison *hit,
+                         int64_t limit_ms)
 {
     struct addrinfo hints, *ai = NULL;
     uint8_t ip4[16] = {0};
@@ -1079,7 +1080,7 @@ static int sweep_poisons(const char *host, const char *port, const d2k_trigger *
      * попыток. Перебор ниже остаётся, но уже запасным путём. */
     props0 = res->props;
     if (opt->only[0] == '\0') {
-        if (d2k_run_properties_family(ip4, family, pnum, tr, opt, res, hit)) {
+        if (d2k_run_properties_family(ip4, family, pnum, tr, opt, res, hit, limit_ms)) {
             if (d2k_opts_acceptable(opt, hit)) {
                 snprintf(res->path, sizeof(res->path), "свойство");
                 return 1;
@@ -1097,6 +1098,9 @@ static int sweep_poisons(const char *host, const char *port, const d2k_trigger *
             d2k_obs *obs;
             int pass = 0, done = 0;
             if (d2k_detect_stopped(&opt->cancel)) {
+                break;
+            }
+            if (limit_ms > 0 && d2k_now_ms() >= limit_ms) {
                 break;
             }
             if (!d2k_poison_supports_family(&cands[k], family) ||
@@ -1291,6 +1295,7 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
     char host[160], port[16];
     const char *colon;
     int64_t start;
+    int64_t limit_ms;
     d2k_tally base, one, lng, last;
     int cut1[1];
     int reass;
@@ -1299,6 +1304,28 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
     d2k_opts_defaults(opt);
     bind_run_cache(addr, tr, opt);
     start = d2k_now_ms();
+    /* ЦЕЛЬ НЕ МОЖЕТ МЕРИТЬСЯ ВЕЧНО. На глухом адресе каждый вопрос стоит
+     * полного ожидания ответа: поле 04.12.2026, googlevideo
+     * rr1---sn-u14g55-cc — 3,5 минуты на одну цель, из них восемь вопросов о
+     * свойствах по ~13 с, все с нулём. Работающая цель кончается за 20–30 с,
+     * поэтому срок 60 с не отсекает найденного. Срок объявляется в вердикте и
+     * трассе («срок замера истёк»), а не выдаётся за измеренное «нет»; замер
+     * после этого откладывается обычным порядком. joint_budget_ms проверки
+     * подменяет срок целиком — им пользуется стенд. */
+#define D2K_CLASSIFY_LIMIT_MS 60000
+    /* Отрицательное значение — «срок уже истёк»: этим стенд проверяет
+     * остановку на быстрых локальных путях, где миллисекунда не проходит. */
+    limit_ms = opt->joint_budget_ms > 0 ? start + opt->joint_budget_ms
+             : opt->joint_budget_ms < 0 ? start - 1
+                                        : start + D2K_CLASSIFY_LIMIT_MS;
+/* Срок проверяется между вопросами, а не внутри зонда: прервать уже
+ * отправленный зонд значит выдать его молчание за ответ. */
+#define D2K_CLASSIFY_EXPIRED() (limit_ms > 0 && d2k_now_ms() >= limit_ms)
+#define D2K_CLASSIFY_STOP(why) do {                                  \
+        res->verdict = D2K_DV_INCONCLUSIVE;                          \
+        snprintf(res->reason, sizeof res->reason, "%s", (why));      \
+        goto done;                                                   \
+    } while (0)
     /* d2k_trace_add initializes each entry as it becomes visible. */
     memset(res, 0, offsetof(d2k_result, trace));
     res->ntrace = 0;
@@ -1459,6 +1486,9 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
         goto done;
     }
     if (one.pass == 0) {
+        if (D2K_CLASSIFY_EXPIRED())
+            D2K_CLASSIFY_STOP("срок замера истёк до опыта с малым окном — "
+                              "что здесь режется, не установлено; повтор позже");
         /* Automatic response measurement has its own ACK/silence baseline.
          * Ask after the cheap split control and before outbound fallbacks. */
         if (opt->preflight_auto && measure_response_gate(addr, host, tr, opt, res))
@@ -1539,8 +1569,11 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
             }
         }
         memset(&hit, 0, sizeof(hit));
+        if (D2K_CLASSIFY_EXPIRED())
+            D2K_CLASSIFY_STOP("срок замера истёк до перебора — ни свойства, ни гипотезы "
+                              "не досказаны; повтор позже");
         if (!opt->no_raw && d2k_raw_supported()) {
-            if (sweep_poisons(host, port, tr, opt, res, &hit)) {
+            if (sweep_poisons(host, port, tr, opt, res, &hit, limit_ms)) {
                 res->verdict = D2K_DV_POISONABLE;
                 res->boundary = 0;
                 res->hit = hit;

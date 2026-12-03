@@ -220,6 +220,7 @@ static const char CTL[] = "BENIGN-CONTROL-PAYLOAD";
 static const char *g_ctl_pat = "+"; /* ответ на контрольную нагрузку по вызовам */
 static int g_ctl_calls;
 static int g_srv_fd, g_silent, g_timeout_seed, g_healthy;
+static int g_budget_ms; /* срок одного замера; 0 — по умолчанию (60 с) */
 static void *quiet_connection(void *arg) {
     struct timespec pause={0,450000000};
     nanosleep(&pause,NULL);
@@ -296,6 +297,7 @@ static void run(const scenario *s, d2k_result *res)
     d2k_opts opt;
     d2k_trigger t;
     memset(&opt, 0, sizeof opt);
+    opt.joint_budget_ms = g_budget_ms;
     opt.allow_loopback = 1;
     opt.run_cache = g_run_cache;
     if (g_checkpoint_stop_enabled) {
@@ -1859,6 +1861,26 @@ static void test_gate_question_not_repeated(void) {
     puts("test_gate_question_not_repeated: checked");
 }
 
+/* Срок замера: глухой адрес не может стоить минуты. Срок объявляется
+ * вердиктом и трассой, а вопросы после него не задаются. */
+static void test_classify_time_limit(void) {
+    static const scenario sc = {"limit", NULL, "-", NULL, NULL, 0, NULL, 0, NULL, NULL, 0};
+    d2k_result r;
+    memset(&r, 0, sizeof r);
+    fresh_process();
+    g_budget_ms = -1; /* срок уже истёк: локальные пути проходят быстрее 1 мс */
+    run(&sc, &r);
+    CHECK(strstr(r.reason, "срок замера истёк") != NULL,
+          "срок замера не остановил опрос (вердикт %s: %s)",
+          d2k_verdict_name(r.verdict), r.reason);
+    CHECK(r.verdict == D2K_DV_INCONCLUSIVE, "истечение срока выдано за вердикт %s",
+          d2k_verdict_name(r.verdict));
+    CHECK(find_obs(&r, "свойство:перекрытие слева") == NULL,
+          "вопрос о свойствах задан после истечения срока");
+    g_budget_ms = 0;
+    fresh_process();
+}
+
 int main(void)
 
 {
@@ -1875,6 +1897,7 @@ int main(void)
     srv_start();
     test_split_uses_runtime();
     test_split_recovers_only_unsent_transport_failure();
+    test_classify_time_limit();
     bind_list_names();
     if (getenv("CAPTURE")) {
         int i;
