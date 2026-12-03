@@ -32,7 +32,7 @@ static int ct_proc_decimal(const char **cursor, const char *key, uint64_t *value
     return 1;
 }
 
-static int d2k_ct_proc_line_match(const char *line, const d2k_ct_tuple *t, d2k_ct_info *out) {
+static int ct_proc_match(const char *line, const d2k_ct_tuple *t, int server_only, d2k_ct_info *out) {
     char family[8], proto[8];
     unsigned proto_id;
     if (sscanf(line, "%7s %*s %7s %u", family, proto, &proto_id) != 3 ||
@@ -63,8 +63,9 @@ static int d2k_ct_proc_line_match(const char *line, const d2k_ct_tuple *t, d2k_c
             !ct_proc_decimal(&p, "dport=", &dp) || dp > UINT16_MAX ||
             !ct_proc_decimal(&p, "packets=", &pkts[i]) || !ct_proc_decimal(&p, "bytes=", &bytes[i]))
             return 0;
-        if (orig < 0 && sp == sport && dp == dport && !memcmp(src_addr, t->src, addr_len) &&
-            !memcmp(dst_addr, t->dst, addr_len)) orig = i;
+        if (orig < 0 && dp == dport && !memcmp(dst_addr, t->dst, addr_len) &&
+            (server_only ? i == 0 : (sp == sport && !memcmp(src_addr, t->src, addr_len))))
+            orig = i;
     }
     if (orig < 0) return 0;
     out->orig_pkts = pkts[orig];
@@ -73,5 +74,15 @@ static int d2k_ct_proc_line_match(const char *line, const d2k_ct_tuple *t, d2k_c
     out->reply_bytes = bytes[1 - orig];
     out->counters_known = 1;
     return 1;
+}
+static int d2k_ct_proc_line_match(const char *line, const d2k_ct_tuple *t, d2k_ct_info *out) {
+    return ct_proc_match(line, t, 0, out);
+}
+
+/* 03.12.2026: Discord меняет порт клиента. Сервер — назначение исходной
+   стороны записи, пакеты ответа считаются на второй стороне даже при NAT. */
+static int ct_proc_server_reply(const char *line, const d2k_ct_tuple *server) {
+    d2k_ct_info info;
+    return ct_proc_match(line, server, 1, &info) && info.reply_pkts > 0;
 }
 #endif

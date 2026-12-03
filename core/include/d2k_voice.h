@@ -183,6 +183,7 @@ typedef struct {
     uint8_t  arm_bytes[D2K_VOICE_ARM_MAX];
     size_t   arm_len;
     int      arm_copies;
+    int      arm_unconfirmed; /* 03.12.2026: молчащий зонд оставил гипотезу для разговора */
     int      discovery_verified; /* own-ID series, not audio proof */
 } d2k_voice_res;
 
@@ -233,7 +234,11 @@ extern d2k_voice_alive_fn d2k_voice_alive_hook;
 #define D2K_VOICE_SILENT   0   /* ушло не меньше D2K_VOICE_SILENT_AFTER, ответа нет */
 #define D2K_VOICE_UNSEEN  -1   /* потока не видно вовсе */
 #define D2K_VOICE_YOUNG    2   /* ответа нет, но ушло меньше порога — рано судить */
-#define D2K_VOICE_SILENT_AFTER 4
+/* ТРИ, А НЕ ЧЕТЫРЕ (поле 03.12.2026): клиент Discord шлёт ровно три
+   discovery-пакета и сдаётся, а порог 4 держал поток вечно в «рано судить» —
+   голосовой план не ставился никогда. Счётчик берётся из conntrack по живому
+   потоку, поэтому порог обязан совпадать с тем, сколько клиент реально шлёт. */
+#define D2K_VOICE_SILENT_AFTER 3
 
 /* Разрешение имени контрольного сервера в адрес. Крючком по той же причине:
  * тест не имеет права ходить в DNS. Возвращает 0 и заполняет ip/port. */

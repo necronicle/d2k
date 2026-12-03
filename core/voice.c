@@ -377,10 +377,14 @@ d2k_voice_blob_fn d2k_voice_blob_hook = voice_blob_load;
 /* Same ordered hypotheses and copy counts as internal/voiceprobe/probe.go.
  * Missing donor assets are skipped, as the Go implementation does. */
 static void voice_ask_arms(const d2k_voice_opt *o, d2k_voice_res *r) {
+    /* ПОРЯДОК ГИПОТЕЗ (поле 03.12.2026): первым идёт QUIC Initial — на живом
+       голосовом потоке Discord он пробивал там, где STUN-фейк не дал ничего.
+       Прежний порядок ставил STUN первым, и единственная попытка уходила на
+       заведомо слабый фейк. */
     static const struct { const char *name, *file; } blobs[] = {
+        {"quic_dbankcloud", "quic_initial_dbankcloud_ru.bin"},
         {"active_discord_udp", "active_discord_udp.bin"},
-        {"stun", "stun.bin"},
-        {"quic_dbankcloud", "quic_initial_dbankcloud_ru.bin"}
+        {"stun", "stun.bin"}
     };
     static const int copies[] = {1, 6};
     uint8_t bytes[D2K_VOICE_ARM_MAX];
@@ -394,14 +398,17 @@ static void voice_ask_arms(const d2k_voice_opt *o, d2k_voice_res *r) {
                                              o->wait_ms, o->mark, D2K_VOICE_REPEATS, NULL);
             r->probes += D2K_VOICE_REPEATS - q.err;
             if (!q.marked) { r->marked = 0; }
-            if (q.pass != D2K_VOICE_REPEATS) { continue; }
+            /* 03.12.2026: точка может молчать на все зонды. Сохраняем первую
+               доступную приманку в одну копию до первого полного ответа. */
+            int unconfirmed = q.pass != D2K_VOICE_REPEATS;
+            if (unconfirmed && (r->arm_len || copies[c] != 1)) { continue; }
+            r->arm_unconfirmed = unconfirmed;
             memcpy(r->arm_bytes, bytes, len);
             r->arm_len = len;
-            /* Export exactly the measured action; an extra copy is a new question. */
             r->arm_copies = copies[c];
-            snprintf(r->fake_arm, sizeof r->fake_arm, "%s:repeats=%d",
-                     blobs[b].name, r->arm_copies);
-            return;
+            snprintf(r->fake_arm, sizeof r->fake_arm, "%s:repeats=%d%s",
+                     blobs[b].name, r->arm_copies, unconfirmed ? " (unconfirmed)" : "");
+            if (!unconfirmed) { return; }
         }
     }
 }
@@ -423,21 +430,6 @@ static void add_reason(d2k_voice_res *r, const char *fmt, ...) {
     (void)vsnprintf(r->reason + used, sizeof r->reason - used, fmt, ap);
     va_end(ap);
 }
-
-/* ПОЧЕМУ ЗДЕСЬ НЕТ ПОДБОРА ПРИЁМА.
- *
- * Он был: лестница фальшивок боевого профиля, испытываемая зондом STUN. Поле
- * 17.09.2026 показало, что этот зонд оракулом быть не может — голосовая точка
- * Дискорда молчит на STUN, на нули и на мусор одинаково при ЖИВОМ разговоре.
- * Значит молчание зонда С приманкой доказывает ровно столько же, сколько без
- * неё, то есть ничего, а вывод «ни одна фальшивка не пробивает» был выводом
- * из непригодного измерения.
- *
- * Подтверждать приём надо НА САМОМ РАЗГОВОРЕ: применить воздействие к его
- * потоку через датапат и посмотреть, пошли ли по нему ответы (пометка
- * [UNREPLIED] снимается). Это работа датапата, а не зонда, и её ещё нет.
- * Держать вместо неё лестницу, которая ничего не меряет, хуже, чем не держать
- * ничего: она выглядела бы измерением. */
 
 d2k_voice_res d2k_voice_run(const d2k_voice_opt *opt) {
     d2k_voice_opt o;
@@ -612,20 +604,10 @@ d2k_voice_res d2k_voice_run(const d2k_voice_opt *opt) {
             r.verdict = D2K_VOICE_BLOCKED;
             say_reason(&r, "поток к %s:%u идёт, а ответов нет НИ ОДНОГО, при живом "
                            "публичном STUN: режут именно этот поток", addr, r.port);
-            /* ПРИЁМЫ ЗДЕСЬ НЕ ИСПЫТЫВАЮТСЯ, И ЭТО НЕ ПРОБЕЛ, А ЧЕСТНОСТЬ.
-               Базовый оракул заменён наблюдением разговора именно потому, что
-               голосовая точка не отвечает посторонним (поле 17.09: молчит на
-               STUN, на нули и на мусор одинаково при живом разговоре).
-               Испытывать приманки тем же отвергнутым зондом и делать вывод
-               «не пробивает» значило бы повторить ту же ошибку на шаг позже:
-               молчание зонда с приманкой доказывает ровно столько же, сколько
-               без неё, то есть ничего.
-               Подтверждать приём надо НА САМОМ РАЗГОВОРЕ — применив
-               воздействие к его потоку и посмотрев, пошли ли ответы. Этого
-               сегодня нет, и вместо вывода стоит причина, по которой его
-               нет. */
             voice_ask_arms(&o, &r);
-            if (r.arm_len) {
+            if (r.arm_unconfirmed) {
+                add_reason(&r, "; гипотеза для проверки на потоке клиента: %s", r.fake_arm);
+            } else if (r.arm_len) {
                 add_reason(&r, "; исходный поиск нашёл %s (%d копий), %zu байт",
                            r.fake_arm, r.arm_copies, r.arm_len);
             } else {

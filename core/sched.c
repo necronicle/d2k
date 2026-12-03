@@ -1851,6 +1851,7 @@ struct d2k_sched {
        несёт, а менять формат события ради одного числа нельзя. */
     int             pending_flow_cut_kb;
     d2k_sched_flow_ct_fn ct_query;
+    d2k_voice_reply_fn voice_reply_query;
     d2k_sched_peers_fn ct_peers;
     int64_t         flowwatch_ms;
     /* Факты появления без свободного места: вытеснили давний пассивный поток
@@ -3028,6 +3029,10 @@ static void flowwatch_tick(d2k_sched *s, int64_t now_ms) {
         }
         if (late_silence_due(w, &ci, now_ms)) late_observe_ask(s, w);
     }
+}
+
+void d2k_sched_set_voice_reply_query(d2k_sched *s, d2k_voice_reply_fn fn) {
+    if (s) s->voice_reply_query = fn;
 }
 
 void d2k_sched_set_ct_query(d2k_sched *s, d2k_sched_flow_ct_fn fn) {
@@ -10550,19 +10555,21 @@ static void voice_finish_measure(d2k_sched *s, task *t, int64_t now_ms) {
         task_fail(s, t, now_ms);
         return;
     }
+    /* СВЕРЯЕМ ТОЛЬКО СТОРОНУ СЕРВЕРА (поле 03.12.2026): клиент Discord берёт
+       новый исходный порт на каждой попытке, и за двадцать секунд замера он
+       уже другой — прежняя сверка по всему кортежу отвергала верный arm.
+       План голоса ставится на любой клиентский порт (src_port_be 0), поэтому
+       клиентская сторона в проверке не участвует. */
     int flow_matches = t->voice_flow_bound &&
         ((memcmp(&r.ip, t->voice_flow.a_ip, sizeof r.ip) == 0 &&
-          r.port == t->voice_flow.a_port &&
-          memcmp(&r.client_ip, t->voice_flow.b_ip, sizeof r.client_ip) == 0 &&
-          r.client_port == t->voice_flow.b_port) ||
+          r.port == t->voice_flow.a_port) ||
          (memcmp(&r.ip, t->voice_flow.b_ip, sizeof r.ip) == 0 &&
-          r.port == t->voice_flow.b_port &&
-          memcmp(&r.client_ip, t->voice_flow.a_ip, sizeof r.client_ip) == 0 &&
-          r.client_port == t->voice_flow.a_port));
+          r.port == t->voice_flow.b_port));
     if (!flow_matches || !r.marked || r.arm_len == 0 ||
         r.arm_len > sizeof r.arm_bytes || r.arm_copies <= 0) {
-        say(s, "по %s (голос) блокировка измерена, но найденный arm неполон или "
-               "не помечен либо не относится к исходной пятёрке — Plan не ставлю", t->name);
+        say(s, "по %s (голос) блокировка измерена, но arm отвергнут: поток %d, "
+               "метка %d, длина %zu, копий %d, байт %zu — Plan не ставлю",
+            t->name, flow_matches, r.marked, r.arm_len, r.arm_copies, sizeof r.arm_bytes);
         task_fail(s, t, now_ms);
         return;
     }
@@ -10605,6 +10612,10 @@ static void voice_finish_measure(d2k_sched *s, task *t, int64_t now_ms) {
     memset(t->addr_probe_dst_ip, 0, sizeof t->addr_probe_dst_ip);
     memcpy(t->addr_probe_dst_ip, &r.ip, sizeof r.ip);
     t->addr_probe_dst_port_be = htons(r.port);
+    /* 03.12.2026: закрепляем план за сервером измеренного опыта. Оба порта
+       могут быть высокими, поэтому первоначальная догадка по портам ненадёжна. */
+    (void)inet_ntop(AF_INET, &r.ip, t->ip, sizeof t->ip);
+    t->port = r.port;
     if (voice_trial_send(s, t, now_ms, err, sizeof err) != 0) {
         say(s, "по %s (голос) измеренный Plan не поставился: %s", t->name, err);
         task_fail(s, t, now_ms);
@@ -10617,10 +10628,13 @@ static void voice_finish_measure(d2k_sched *s, task *t, int64_t now_ms) {
     t->probes += r.probes;
     s->probes_used += r.probes;
     t->state = T_VOICE_TRIAL;
-    say(s, "по %s (голос) найденный исходным перебором arm %s ×%d (%zu байт) "
+    say(s, "по %s (голос) %s %s ×%d (%zu байт) "
            "поставлен на следующий разговор клиента %s к %s:%u (любой клиентский "
            "порт, lease). Это временный опыт",
-        t->name, r.fake_arm[0] ? r.fake_arm : "voice", r.arm_copies, r.arm_len,
+        t->name, r.arm_unconfirmed
+            ? "arm взят без подтверждения зондом, проверяем на потоке клиента:"
+            : "найденный исходным перебором arm",
+        r.fake_arm[0] ? r.fake_arm : "voice", r.arm_copies, r.arm_len,
         voice_ip_text(&r.client_ip), voice_ip_text2(&r.ip), (unsigned)r.port);
 }
 
@@ -11125,10 +11139,8 @@ static void voice_observe(d2k_sched *s, task *t) {
     t->voice_answered = 0;
 }
 
-/* Настоящий Discord IP Discovery response — единственное UDP-доказательство
- * для голосового кандидата. В отличие от общего EXCHANGE это уже проверка
- * wire-протокола, поэтому кандидат можно перевести из временного опыта в
- * постоянную привязку и коробку. */
+/* 03.12.2026: голос проверяется по серверу, поскольку Discord меняет порт
+   клиента. При наличии разбора протокола сохраняем более точный вид ответа. */
 static void voice_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     if (t->n_plans == 0) { task_fail(s, t, now_ms); return; }
     const char *text = t->plans[0];
@@ -11142,7 +11154,8 @@ static void voice_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     int is_stun = t->voice_proof_code == D2K_UDP_PROOF_STUN;
     /* Both protocol replies prove only their measured server endpoint.
        A Discovery response cannot authorize a global @discord-voice policy. */
-    if (!is_stun && t->voice_proof_code != D2K_UDP_PROOF_VOICE_DISCOVERY) {
+    int by_conntrack = voice_trial_owned(t) && !t->voice_proof_code;
+    if (!is_stun && !by_conntrack && t->voice_proof_code != D2K_UDP_PROOF_VOICE_DISCOVERY) {
         say(s, "по %s UDP-ответ не подтверждает протокол; привязку не создаю", t->name);
         task_done(s, t);
         return;
@@ -11165,7 +11178,7 @@ static void voice_confirm(d2k_sched *s, task *t, int64_t now_ms) {
         }
     }
     if (install_rc != 0) {
-        say(s, "по %s (%s) ответ протокола валиден, но постоянный Plan не поставился: %s",
+        say(s, "по %s (%s) сервер ответил, но постоянный Plan не поставился: %s",
             t->name, is_stun ? "STUN" : "голос",
             err[0] ? err : "ошибка записи");
         task_fail(s, t, now_ms);
@@ -11181,7 +11194,7 @@ static void voice_confirm(d2k_sched *s, task *t, int64_t now_ms) {
                          is_stun ? "stun" : "voice",
                          t->ip, "service", 17, t->family, D2K_LINK_SHAPE_VOICE,
                          t->port,
-                         is_stun ? D2K_VERBY_STUN : D2K_VERBY_VOICE_DISCOVERY,
+                         is_stun ? D2K_VERBY_STUN : by_conntrack ? D2K_VERBY_VOICE_CONNTRACK : D2K_VERBY_VOICE_DISCOVERY,
                          D2K_INPUT_PROFILE,
                          /* Голос/STUN TCP-вопросов не задаёт: знания о
                             коробке этот путь не приносит. */
@@ -11205,10 +11218,10 @@ static void voice_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     s->sync_pending = 1;
     unknown_resolve(s, t->name, t->transport, t->family, t->port);
     unknown_resolve(s, t->ip, t->transport, t->family, t->port);
-    say(s, "по %s (%s) ПОДТВЕРЖДЕНО протокольным ответом: %s",
-        t->name, is_stun ? "STUN" : "голос", plan_id);
-    search_report(s, t, now_ms, is_stun ? "stun-confirmed" : "discovery-confirmed", NULL,
-                  "протокольный ответ получен под пробным планом");
+    say(s, "по %s (%s) ПОДТВЕРЖДЕНО %s: %s",
+        t->name, is_stun ? "STUN" : "голос", by_conntrack ? "по conntrack" : "протокольным ответом", plan_id);
+    search_report(s, t, now_ms, is_stun ? "stun-confirmed" : by_conntrack ? "voice-conntrack-confirmed" : "discovery-confirmed", NULL,
+                  by_conntrack ? "conntrack учёл ответ сервера" : "протокольный ответ получен под пробным планом");
 }
 
 static void voice_fail(d2k_sched *s, task *t, int64_t now_ms) {
@@ -11961,9 +11974,9 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         t = NULL;
     }
     if (t && t->state == T_VOICE_WATCH && ev_matches_flow(ev, &t->voice_flow)) {
-        /* Поток разговора, к которому применился приём, остался без ответа —
-           решает тик (записи и снятию нужны часы). */
-        if (voice_execution_matches(t,ev)) t->voice_silent = 1;
+        /* 03.12.2026: Discord повторяет запрос с другого порта клиента,
+           поэтому молчание этой пятёрки не завершает голосовой опыт. */
+        if (!voice_trial_owned(t) && voice_execution_matches(t,ev)) t->voice_silent = 1;
         return 0;
     }
     /* Повтор FIN без ответа на потоке БЕЗ плана (задача 50: глухой обрыв
@@ -13891,8 +13904,8 @@ static void on_applied(d2k_sched *s, const d2k_ev *ev) {
             if (!addr_udp(t)) {
                 /* Голос: trial ID этого опыта И клиент LAN + точка сервера
                    опыта; клиентский порт любой — это следующий поток того же
-                   клиента (задача 15). Пятёрка этого потока становится
-                   потоком наблюдения: доказательство ждётся на нём. */
+                   клиента (задача 15). Ответ сервера может прийти на другой
+                   порт клиента (03.12.2026). */
                 if (!voice_trial_owned(t) ||
                     memcmp(ev->trial_id, t->addr_probe_trial_id, D2K_TRIAL_ID_LEN) != 0 ||
                     (ev->family ? ev->family : 4) != 4) {
@@ -13922,7 +13935,7 @@ static void on_applied(d2k_sched *s, const d2k_ev *ev) {
             memcpy(t->voice_execution_plan_id,ev->plan_id,D2K_PLAN_ID_LEN);
             memcpy(t->voice_execution_trial_id,ev->trial_id,D2K_TRIAL_ID_LEN);
             t->voice_silent = 0;
-            t->voice_watch_ms = 0;
+            t->voice_watch_ms = voice_trial_owned(t) ? s->now_ms : 0;
             t->state = T_VOICE_WATCH;
             return;
         }
@@ -15902,6 +15915,21 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
             continue;
         }
         if (t->started_ms == 0) { t->started_ms = now_ms; }
+        /* 03.12.2026: молчание одной пятёрки не решает голосовой опыт.
+           Discord меняет порт клиента при повторе к тому же серверу. */
+        if (t->state == T_VOICE_WATCH && voice_trial_owned(t)) {
+            if (s->voice_reply_query && s->voice_reply_query(t->addr_probe_dst_ip,
+                    t->family, t->addr_probe_dst_port_be, 17) == 1) {
+                voice_confirm(s, t, now_ms);
+                moved++;
+            } else if (now_ms - t->voice_watch_ms >= SCHED_VOICE_WATCH_MS) {
+                voice_fail(s, t, now_ms);
+                moved++;
+            } else if (t->voice_answered) {
+                voice_observe(s, t);
+            }
+            continue;
+        }
         /* Ход классификации (этап 23): отметка по модельным часам, когда счёт
            зондов или вопрос измерителя менялись в последний раз. */
         int progressing = 0;
@@ -16182,11 +16210,8 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                 moved++;
                 continue;
             }
-            /* Ни ответа, ни приговора датапата: поток кончился, не решив
-               ничего (закрыли звонок раньше срока молчания). Ждём следующего
-               разговора, а не выдумываем исход. */
             if (t->voice_watch_ms == 0) { t->voice_watch_ms = now_ms; }
-            if (now_ms - t->voice_watch_ms > SCHED_VOICE_WATCH_MS) {
+            if (now_ms - t->voice_watch_ms >= SCHED_VOICE_WATCH_MS) {
                 say(s, "по %s (%s) поток с приёмом не решил ничего — жду следующего",
                     t->name, t->by_addr ? "QUIC по адресу" : "голос");
                 t->state = T_VOICE_TRIAL;

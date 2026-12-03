@@ -3042,6 +3042,99 @@ static void test_ct_proc_counters(void) {
     CHECK(!d2k_ct_proc_line_match(udp, &t, &info), "чужой транспорт");
 }
 
+static d2k_voice_res stub_unconfirmed_voice(const d2k_voice_opt *opt) {
+    d2k_voice_res r = stub_voice(opt);
+    r.arm_unconfirmed = 1;
+    r.arm_copies = 1;
+    return r;
+}
+
+/* 03.12.2026: на порту первой попытки тихо, ответ приходит при смене порта. */
+static int other_voice_port_replied;
+static int query_voice_fixture(const uint8_t ip[16], int family, uint16_t port_be, int proto) {
+    static const char silent[] = "ipv4 2 udp 17 30 src=192.168.1.67 dst=127.0.0.1 "
+        "sport=40212 dport=50004 packets=8 bytes=800 src=127.0.0.1 dst=192.168.1.67 "
+        "sport=50004 dport=40212 packets=0 bytes=0";
+    static const char answered[] = "ipv4 2 udp 17 30 src=192.168.1.67 dst=127.0.0.1 "
+        "sport=58637 dport=50004 packets=8 bytes=800 src=127.0.0.1 dst=192.168.1.67 "
+        "sport=50004 dport=58637 packets=12 bytes=11485";
+    d2k_ct_tuple server = {0};
+    server.family = family;
+    server.proto = proto;
+    memcpy(server.dst, ip, sizeof server.dst);
+    memcpy(server.dport_be, &port_be, sizeof port_be);
+    return ct_proc_server_reply(silent, &server) ||
+           (other_voice_port_replied && ct_proc_server_reply(answered, &server));
+}
+
+static void test_voice_watch(int fd, int answered) {
+    /* 03.12.2026: применение без последующих событий должно закончить опыт. */
+    d2k_catalog cU = {0};
+    uint16_t saved_port = g_server_port;
+    g_server_port = 50004;
+    d2k_sched_voice_fn saved_hook = d2k_sched_voice_hook;
+    d2k_sched_voice_hook = stub_unconfirmed_voice;
+    saidbuf[0] = 0;
+    d2k_sched *s = d2k_sched_new(&cU, fd, 0x2d);
+    CHECK(s != NULL, "не создан планировщик для неподтверждённого arm");
+    if (s) {
+        d2k_sched_set_say(s, collect_say, NULL);
+        other_voice_port_replied = 0;
+        d2k_sched_set_voice_reply_query(s, query_voice_fixture);
+        forget_sent();
+        d2k_ev h = ev_hello(17, 40211, D2K_LINK_VOICE_CLASS);
+        d2k_ev su = ev_suspect(17, 40211);
+        d2k_sched_event(s, &h);
+        d2k_sched_event(s, &su);
+        spin(s, 20);
+        uint8_t src[4], trial[D2K_TRIAL_ID_LEN] = {0};
+        uint16_t sport;
+        CHECK(last_addr_probe_endpoint(src, &sport, trial) &&
+              said("arm взят без подтверждения зондом"),
+              "гипотеза не поставлена на поток клиента");
+        h = ev_hello(17, 40212, D2K_LINK_VOICE_CLASS);
+        d2k_sched_event(s, &h);
+        d2k_ev ap = ev_applied(17, 40212);
+        memcpy(ap.trial_id, trial, sizeof trial);
+        voice_execution_fixture(&ap);
+        d2k_sched_event(s, &ap);
+        tick_frozen(s);
+        forget_sent();
+        d2k_ev silent = ev_suspect(17, 40212);
+        silent.code = D2K_SUSPECT_SILENT;
+        voice_reply_fixture(&silent, &ap);
+        d2k_sched_event(s, &silent);
+        skip_ahead(s, 3000);
+        CHECK(!sent_command_count(D2K_CMD_DEL_ADDR_PROBE, NULL, 0),
+              "молчание первой пятёрки досрочно сняло голосовой опыт");
+        skip_ahead(s, 11999);
+        CHECK(!sent_command_count(D2K_CMD_DEL_ADDR_PROBE, NULL, 0),
+              "опыт снят до конца 15-секундного окна");
+        other_voice_port_replied = answered;
+        skip_ahead(s, 1);
+        if (answered) {
+            CHECK(sent_command_count(D2K_CMD_SET_ENDPOINT_BOUND, NULL, 0) == 1 &&
+                  !sent_command_count(D2K_CMD_DEL_ADDR_PROBE, NULL, 0),
+                  "ответ по другому порту клиента не сохранил план");
+            ack_service_install(s);
+            const d2k_cat_binding *bd = binding_of(&cU, "127.0.0.1", 17);
+            CHECK(bd && bd->server_port == g_server_port &&
+                  bd->verified_by == D2K_VERBY_VOICE_CONNTRACK && said("ПОДТВЕРЖДЕНО"),
+                  "подтверждённый голосовой план не закреплён за сервером");
+        } else {
+            CHECK(sent_command_count(D2K_CMD_DEL_ADDR_PROBE, NULL, 0) == 1 &&
+                  said("не пробил"), "молчание до конца наблюдения не сняло опыт");
+            skip_ahead(s, 61000);
+            CHECK(!sent_command_count(D2K_CMD_SET_ADDR_PROBE, NULL, 0) && !cU.n_boxes,
+                  "неудачный опыт продлён или записан в каталог");
+        }
+        d2k_sched_free(s);
+    }
+    d2k_sched_voice_hook = saved_hook;
+    g_server_port = saved_port;
+    d2k_catalog_free(&cU);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--rst-diagnostics-only")) return test_rst_diagnostics();
     if (test_rst_diagnostics()) return 1;
@@ -3081,7 +3174,7 @@ int main(int argc, char **argv) {
     test_ct_proc_counters();
     test_stall_snapshot(1);
     test_stall_snapshot(0);
-    if (argc == 2 && !strcmp(argv[1], "--runtime-default-only")) return fails ? 1 : 0;
+    int runtime_only = argc == 2 && !strcmp(argv[1], "--runtime-default-only");
     d2k_sched_mark_fn saved_mark = d2k_sched_mark_hook;
     int sync_report_only = argc == 2 && !strcmp(argv[1], "--sync-report-only");
     int service_only = argc == 2 && !strcmp(argv[1], "--service-only");
@@ -3105,13 +3198,13 @@ int main(int argc, char **argv) {
     int ech_only = argc == 2 && strcmp(argv[1], "--ech-only") == 0;
     int measure_only = argc == 2 && strcmp(argv[1], "--measure-only") == 0; /* этап 23: оркестрация замера */
     int record_only = argc == 2 && strcmp(argv[1], "--record-candidate-only") == 0;
-    if (argc > 1 && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !lifecycle_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
+    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !lifecycle_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
         fprintf(stderr, "usage: test_sched [--voice-only|--rst-only|--admission-only|--question-only|--retire-only|--recheck-only|--lifecycle-only|--own-first-only|--measured-only|--ech-only|--addr-only|--measure-only]\n");
         return 2;
     }
     /* Real default verifier, before replacing hooks: the Plan is scoped to
      * the reserved socket's port. Opening another socket defeats that scope. */
-    {
+    if (!runtime_only) {
         int lfd = socket(AF_INET, SOCK_STREAM, 0), fd = -1;
         struct sockaddr_in a;
         memset(&a, 0, sizeof a); a.sin_family = AF_INET;
@@ -3158,6 +3251,15 @@ int main(int argc, char **argv) {
     {
         int fl = fcntl(drain_fd, F_GETFL, 0);
     if (fl >= 0) { (void)fcntl(drain_fd, F_SETFL, fl | O_NONBLOCK); }
+    }
+    if (runtime_only || voice_only || argc == 1) {
+        test_voice_watch(sv[0], 1);
+        test_voice_watch(sv[0], 0);
+    }
+    if (runtime_only) {
+        close(sv[0]);
+        close(sv[1]);
+        return fails ? 1 : 0;
     }
     /* Полевое окно 30.11.2026: подтверждение обязано ставить привязку сразу. */
     test_confirm_installs_name_now(sv);
@@ -15045,8 +15147,7 @@ voice_only_run:
                   sent_command_count(D2K_CMD_DEL_NAME, NULL, 0) == 0 &&
                   sent_command_count(D2K_CMD_DEL_NAME_PROBE, NULL, 0) == 0,
                   "UDP-ответ оставил неподтверждённый голосовой кандидат навсегда");
-            CHECK(said("не проверено") && !said("не пробил"),
-                  "истёкший голосовой опыт не назван «не проверено» либо назван провалом");
+            CHECK(said("не пробил"), "голосовой опыт без ответа не завершён по окну");
             d2k_sched_free(s);
         }
         d2k_catalog_free(&cV);
@@ -15070,6 +15171,8 @@ voice_only_run:
             uint16_t ssport = 0;
             CHECK(last_addr_probe_endpoint(ssrc_ip, &ssport, strial),
                   "STUN-опыт не поставлен на точную пятёрку");
+            other_voice_port_replied = 1;
+            d2k_sched_set_voice_reply_query(s, query_voice_fixture);
             d2k_ev ap = ev_applied(17, 52005);
             voice_execution_fixture(&ap);
             memcpy(ap.trial_id, strial, sizeof strial);
@@ -15109,6 +15212,8 @@ voice_only_run:
             spin(s, 20); drain();
             uint8_t src[4], trial[D2K_TRIAL_ID_LEN]; uint16_t sport = 0;
             CHECK(last_addr_probe_endpoint(src, &sport, trial), "Discovery trial missing");
+            other_voice_port_replied = 1;
+            d2k_sched_set_voice_reply_query(s, query_voice_fixture);
             d2k_ev ap = ev_applied(17, 52005);
             voice_execution_fixture(&ap);
             memcpy(ap.trial_id, trial, sizeof trial);
@@ -15202,6 +15307,8 @@ voice_only_run:
                 uint16_t ssport = 0;
                 CHECK(last_addr_probe_endpoint(ssrc_ip, &ssport, strial),
                       "STUN-опыт рядом с QUIC-привязкой не поставлен");
+                other_voice_port_replied = 1;
+                d2k_sched_set_voice_reply_query(s, query_voice_fixture);
                 d2k_ev ap = ev_applied(17, 52005);
             voice_execution_fixture(&ap);
                 memcpy(ap.trial_id, strial, sizeof strial);
@@ -15312,6 +15419,8 @@ voice_only_run:
             CHECK(last_addr_probe_endpoint(dsrc, &dsport, dtrial) && dsport == 0,
                   "голосовой опыт Дискорда не поставлен на клиента и точку сервера");
             /* Следующий разговор: новый клиентский порт, первый IP Discovery. */
+            other_voice_port_replied = 1;
+            d2k_sched_set_voice_reply_query(s, query_voice_fixture);
             d2k_ev ap = ev_applied(17, 52016);
             voice_execution_fixture(&ap);
             memcpy(ap.trial_id, dtrial, sizeof dtrial);
@@ -15505,7 +15614,7 @@ voice_only_run:
             d2k_ev su2 = ev_suspect(17, 40210);
             voice_reply_fixture(&su2,&ap);
             d2k_sched_event(s, &su2);
-            spin(s, 20);
+            skip_ahead(s, 15000);
             dup2(saved_link, sv[0]);
             close(saved_link);
             CHECK(binding_of(&cW, D2K_LINK_VOICE_CLASS, 17) == NULL,

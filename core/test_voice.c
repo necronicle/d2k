@@ -133,6 +133,11 @@ static int stub_blob(const char *dir, const char *file, uint8_t *out,
                      size_t cap, size_t *len) {
     (void)dir;
     static const uint8_t fake[] = "donor-voice-fake-arm";
+    if (!strcmp(file, "quic_initial_dbankcloud_ru.bin") && cap >= 16) {
+        memset(out, 0xab, 16);
+        *len = 16;
+        return 0;
+    }
     if (strcmp(file, "stun.bin") != 0 || cap < sizeof fake - 1) { return -1; }
     memcpy(out, fake, sizeof fake - 1);
     *len = sizeof fake - 1;
@@ -356,7 +361,7 @@ int main(void) {
         d2k_voice_res r = d2k_voice_run(&o);
         CHECK(r.verdict == D2K_VOICE_UNMEASURED,
               "молодой поток без ответа получил вердикт вместо «мало данных»");
-        CHECK(strstr(r.reason, "из 4") != NULL, "не сказано, сколько ушло и сколько нужно");
+        CHECK(strstr(r.reason, "из 3") != NULL, "не сказано, сколько ушло и сколько нужно");
         d2k_voice_alive_hook = stub_alive;
         remove(path);
     }
@@ -648,13 +653,33 @@ int main(void) {
               "контроль жив, голос молчит — режут именно этот поток");
         CHECK(g_calls >= 3 && g_last_ip == o.ip && g_last_copies == 6,
               "после подтверждённого blocked не перебраны donor voice arms на целевом IP");
-        CHECK(r.arm_len == strlen("donor-voice-fake-arm") && r.arm_copies == 6 &&
-              strcmp(r.fake_arm, "stun:repeats=6") == 0 &&
-              memcmp(r.arm_bytes, "donor-voice-fake-arm", r.arm_len) == 0,
+        /* 03.12.2026: первым идёт QUIC-донор — 16 байт 0xab из stub_blob. */
+        uint8_t quic[16];
+        memset(quic, 0xab, sizeof quic);
+        CHECK(r.arm_len == sizeof quic && r.arm_copies == 6 && !r.arm_unconfirmed &&
+              strcmp(r.fake_arm, "quic_dbankcloud:repeats=6") == 0 &&
+              memcmp(r.arm_bytes, quic, r.arm_len) == 0,
               "перебранное плечо не возвращено вызывающему для точной сборки Plan");
     }
 
 
+
+    /* 03.12.2026: сервер молчит на оба донора, active_discord_udp отсутствует. */
+    {
+        reset();
+        g_answer_ip = g_ctl_ip;
+        g_alive = D2K_VOICE_SILENT;
+        d2k_voice_opt o = {0};
+        o.ip = ip4(104, 16, 58, 99);
+        o.port = 50003;
+        o.mark = 0x2d;
+        d2k_voice_res r = d2k_voice_run(&o);
+        CHECK(r.verdict == D2K_VOICE_BLOCKED && r.marked && g_pre_calls == 4 &&
+              r.arm_unconfirmed == 1 && r.arm_copies == 1 &&
+              r.arm_len == 16 && r.arm_bytes[0] == 0xab &&
+              !strcmp(r.fake_arm, "quic_dbankcloud:repeats=1 (unconfirmed)"),
+              "без ответов нужна одна копия первого доступного донора для опыта");
+    }
 
     /* --- ЗАДАЧА 17 -------------------------------------------------------- */
 
@@ -671,7 +696,7 @@ int main(void) {
         o.port = 50003;
         o.mark = 0x2d;
         d2k_voice_res r = d2k_voice_run(&o);
-        CHECK(r.verdict == D2K_VOICE_BLOCKED && strcmp(r.fake_arm, "stun:repeats=1") == 0 &&
+        CHECK(r.verdict == D2K_VOICE_BLOCKED && strcmp(r.fake_arm, "quic_dbankcloud:repeats=1") == 0 &&
               r.arm_copies == 1,
               "экспортировано ровно измеренное число копий");
     }

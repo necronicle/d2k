@@ -504,6 +504,11 @@ void d2k_sched_set_measure_mark(d2k_sched *s, uint32_t mark);
 typedef int (*d2k_sched_flow_ct_fn)(const d2k_ct_tuple *t, d2k_ct_info *out);
 void d2k_sched_set_ct_query(d2k_sched *s, d2k_sched_flow_ct_fn fn);
 
+/* 03.12.2026: при смене порта клиента ищем ответ сервера по всем потокам.
+   1 — есть принятые пакеты, 0 — ответа не обнаружено. */
+typedef int (*d2k_voice_reply_fn)(const uint8_t ip[16], int family, uint16_t port_be, int proto);
+void d2k_sched_set_voice_reply_query(d2k_sched *s, d2k_voice_reply_fn fn);
+
 /* Этап 38: соседние потоки к тому же адресу, порту и транспорту сервера,
  * кроме самого self (orig: клиент → сервер): сколько их, у скольких есть
  * счётчики (judged — учёт conntrack включён) и скольким из них сервер отвечал.

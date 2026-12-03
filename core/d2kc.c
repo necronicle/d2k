@@ -860,6 +860,28 @@ static int offline_self_check(void) {
    Только чтение: ctnetlink GET, запасной источник — /proc/net/nf_conntrack. */
 static int g_ct_fd = -1;
 static uint32_t g_ct_seq;
+static int ct_query_any_reply(const uint8_t ip[16], int family, uint16_t port_be, int proto) {
+    FILE *fp = fopen("/proc/net/nf_conntrack", "r");
+    if (!fp) return 0;
+    d2k_ct_tuple server = {0};
+    server.family = family;
+    server.proto = proto;
+    memcpy(server.dst, ip, sizeof server.dst);
+    memcpy(server.dport_be, &port_be, sizeof port_be);
+    char *line = NULL;
+    size_t cap = 0;
+    int found = 0;
+    while (getline(&line, &cap, fp) >= 0) {
+        if (ct_proc_server_reply(line, &server)) {
+            found = 1;
+            break;
+        }
+    }
+    free(line);
+    fclose(fp);
+    return found;
+}
+
 static int ct_query_live(const d2k_ct_tuple *t, d2k_ct_info *out) {
     int rc = -1;
     if (g_ct_fd >= 0) {
@@ -1153,6 +1175,7 @@ int main(int argc, char **argv) {
         fprintf(stderr,"d2kc: DNS configuration snapshot rejected; previous registry retained\n");
     }
     d2k_sched_set_ct_query(s, ct_query_live);
+    d2k_sched_set_voice_reply_query(s, ct_query_any_reply);
     g_ct_fd = d2k_ct_open();
     if (g_ct_fd >= 0 && d2k_ct_probe_fd(g_ct_fd, ++g_ct_seq, 200) == 1) {
         d2k_sched_set_ct_peers(s, ct_peers_live);
