@@ -2226,6 +2226,12 @@ static int preflight_family_enabled(uint8_t family) {
 static int preflight_text(const char *text) {
     return text && strstr(text,"\npreflight ")!=NULL;
 }
+/* A preflight plan that names a substitute host answers about another identity:
+ * the datapath applies only plans that carry the client's own hello, so such a
+ * record can never be installed and must not be retried on every sync. */
+static int preflight_substitutes_name(const char *text) {
+    return preflight_text(text) && strstr(text,"hello=white")!=NULL;
+}
 static void gate_retire(d2k_sched *s,task *t) {
     if(t->gate_installed) {
         uint8_t ip[16]={0};char err[160];
@@ -9118,7 +9124,12 @@ static int name_binding_install(d2k_sched *s, d2k_cat_box *b, d2k_cat_binding *b
        ПРОВОДНУЮ копию по измеренной примете «rst» у коробки. */
     const char *text = p->text;
     if (preflight_text(text) && !preflight_family_enabled(family)) { return 1; }
-    if (tr == 6 && box_injects_rst(b) && strlen(p->text) < sizeof guarded) {
+    if (preflight_substitutes_name(text)) { if (counts) { s->sync_skipped++; } return 1; }
+    /* The preflight probe is executed by the early state machine, not by the
+     * flow guard, and a plan carrying a guard is refused by the TLV converter:
+     * arming it here only stopped the plan from ever being installed. */
+    if (tr == 6 && box_injects_rst(b) && !preflight_text(text) &&
+        strlen(p->text) < sizeof guarded) {
         memcpy(guarded, p->text, strlen(p->text) + 1);
         if (plan_arm_rst_guard(guarded, sizeof guarded)) { text = guarded; }
     }
@@ -9291,8 +9302,17 @@ int d2k_sched_sync_step(d2k_sched *s) {
         static char guarded[sizeof ((d2k_sched *)0)->tasks[0]->plans[0]];
         const char *text = p->text;
         if(preflight_text(text) && !preflight_family_enabled(bd->family ? bd->family : 4))continue;
+        if(preflight_substitutes_name(text)) {
+            static int told_white_preflight;
+            if(!told_white_preflight) {told_white_preflight=1;
+                say(s,"каталог: план %s коробки %s пробует подставленное имя — не применяется; "
+                      "цель будет перемерена приветствием самого клиента",p->id,b->id);}
+            s->sync_skipped++;continue;
+        }
+        /* The preflight probe runs in the early state machine and never consults
+           the flow guard; a plan carrying one is refused by the TLV converter. */
         if ((bd->transport ? bd->transport : 6) == 6 && box_injects_rst(b) &&
-            strlen(p->text) < sizeof guarded) {
+            !preflight_text(text) && strlen(p->text) < sizeof guarded) {
             memcpy(guarded, p->text, strlen(p->text) + 1);
             if (plan_arm_rst_guard(guarded, sizeof guarded)) { text = guarded; }
         }

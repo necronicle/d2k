@@ -113,6 +113,71 @@ int main(void) {
             }
         }
     }
+    /* Catalog preflight plans and the RST guard. A plan that names a substitute
+       host is never applied (the datapath requires the client's own hello), and
+       an RST-injecting box must still receive its own-hello plan: arming the
+       guard used to make the plan unloadable, so the plan never reached the
+       wire at every sync pass. */
+    {
+        char own[6000], white[6000], hex[600];
+        const uint8_t hello[64] = { 0x16, 0x03, 0x03, 0x00, 0x3b };
+        size_t hp = 0;
+        hex[0] = 0;
+        for (size_t i = 0; i < sizeof hello && hp + 3 < sizeof hex; i++)
+            hp += (size_t)snprintf(hex + hp, sizeof hex - hp, "%02x", hello[i]);
+        snprintf(own, sizeof own,
+            "d2k-plan 1 19\nid 00000000000000000000000000000000\nproto tcp tls\n"
+            "preflight window=1 wscale=1 pieces=1 hello=own timeout=4000 data=1 "
+            "resyn_delay=60 resyn_sends=6 resyn_timeout=1360\npayload 1 %s\n", hex);
+        snprintf(white, sizeof white,
+            "d2k-plan 1 19\nid 00000000000000000000000000000000\nproto tcp tls\n"
+            "preflight window=1 wscale=1 pieces=1 hello=white name=substitute.test "
+            "timeout=4000 data=1 resyn_delay=60 resyn_sends=6 resyn_timeout=1360\n"
+            "payload 1 %s\n", hex);
+        int pv[2];
+        d2k_catalog c2 = {0};
+        c2.n_boxes = 2; c2.boxes = calloc(2, sizeof *c2.boxes);
+        if (!c2.boxes || socketpair(AF_UNIX, SOCK_STREAM, 0, pv)) return 2;
+        for (size_t i = 0; i < 2; i++) {
+            d2k_cat_box *b = &c2.boxes[i];
+            snprintf(b->id, sizeof b->id, "box-pf-%zu", i);
+            b->fp.method = D2K_FP_METHOD;
+            if (i == 0) { b->fp.n_sig = 1; strcpy(b->fp.sig[0].kind, "rst"); }
+            b->n_plans = 1; b->plans = calloc(1, sizeof *b->plans);
+            b->n_binds = 1; b->binds = calloc(1, sizeof *b->binds);
+            if (!b->plans || !b->binds) return 2;
+            snprintf(b->plans[0].id, sizeof b->plans[0].id, "plan-pf-%zu", i);
+            b->plans[0].enabled = 1;
+            b->plans[0].text = strdup(i == 0 ? own : white);
+            d2k_cat_binding *bd = &b->binds[0];
+            strcpy(bd->kind, "service");
+            snprintf(bd->target, sizeof bd->target, "192.0.2.%zu", 10u + i);
+            snprintf(bd->plan_id, sizeof bd->plan_id, "plan-pf-%zu", i);
+            bd->enabled = 1; bd->level = 3; bd->transport = 6; bd->family = 4;
+            bd->server_port = 443; bd->shape = D2K_SHAPE_MODERN; bd->confirmed = 300;
+        }
+        d2k_sched *ps = d2k_sched_new(&c2, pv[0], 0x2e);
+        if (!ps) return 2;
+        d2k_sched_set_say(ps, collect, NULL);
+        report[0] = 0;
+        d2k_sched_sync(ps);
+        for (int i = 0; d2k_sched_sync_pending(ps) && i < 10; i++) d2k_sched_sync_step(ps);
+        if (strstr(report, "не собирается") != NULL) {
+            fprintf(stderr, "catalog-sync: preflight plan refused at the converter: %s\n", report);
+            failed = 1;
+        }
+        if (strstr(report, "привязкам: 1") == NULL) {
+            fprintf(stderr, "catalog-sync: RST box lost its own-hello preflight plan, "
+                            "or a substitute-name plan was installed: %s\n", report);
+            failed = 1;
+        }
+        if (strstr(report, "подставленное имя") == NULL) {
+            fprintf(stderr, "catalog-sync: skipped substitute-name plan left no reason: %s\n", report);
+            failed = 1;
+        }
+        d2k_sched_free(ps); d2k_catalog_free(&c2);
+        close(pv[0]); close(pv[1]);
+    }
     d2k_sched_free(s); d2k_catalog_free(&c); close(sv[0]); close(sv[1]);
     if (failed) return 1;
     puts("catalog-sync: newest exact context, TLS versions and families preserved");
