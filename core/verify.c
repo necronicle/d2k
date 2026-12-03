@@ -1489,6 +1489,21 @@ static void request_page_budget(read_fn rd, write_fn wr, void *sess,
                      "HTTP %d, тело оборвалось (%llu/%llu байт): %.80s", code,
                      (unsigned long long)r->body_bytes,
                      (unsigned long long)r->body_expected, err);
+        } else if (r->name_ok == 1 && r->http_request_sent &&
+                   strstr(err, "строка статуса не HTTP") != NULL) {
+            /* ЦЕЛЬ ГОВОРИТ НЕ ПО HTTP. Сертификат уже сверен с именем, значит
+               отвечал владелец имени, а не заглушка: доказаны и рукопожатие, и
+               то, что за ним живой протокол. Прикладной уровень не измерен —
+               и за измеренный не выдаётся (handshake_proof, задача 37 F3).
+               Поле 04.12.2026: g.whatsapp.net отвечает WhatsApp-протоколом на
+               любой HTTP-запрос, и раньше каждый план по нему объявлялся
+               провалом с «нет полных заголовков» — подтвердить обход было
+               нечем, хотя рукопожатие проходило. */
+            r->level = D2K_VER_HANDSHAKE;
+            r->handshake_proof = 1;
+            snprintf(r->reason, sizeof r->reason,
+                     "сертификат сверен, ответ не HTTP — рукопожатие пройдено, "
+                     "приложение не измерено");
         } else {
             snprintf(r->reason, sizeof r->reason,
                      "нет полных заголовков окончательного HTTP-ответа: %.100s", err);

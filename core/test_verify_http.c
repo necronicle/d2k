@@ -589,6 +589,43 @@ static int read_body_checks(void) {
     return fails;
 }
 
+/* ЦЕЛЬ ГОВОРИТ НЕ ПО HTTP (поле 04.12.2026, g.whatsapp.net): сертификат
+   сверен с именем, а сервер отвечает не строкой статуса. Это доказательство
+   рукопожатия (handshake_proof), а не провал плана и не уровень приложения.
+   Без сверенного сертификата та же картина остаётся неизмеренной: отвечать
+   могла заглушка. */
+static int nonhttp_protocol_checks(void) {
+    int fails = 0;
+    fixture f = {0};
+    f.reply = "WHATSAPP-NOISE-REPLY\r\n\r\npayload";
+    f.fragment = 64;
+    d2k_ver_result r = {0};
+    r.name_ok = 1;
+    char err[200] = "";
+    request_page_budget(fixture_read, fixture_write, &f, "g.whatsapp.net", 0, NULL,
+                        200, 0, NULL, 0, &r, err, sizeof err, 0, 0);
+    if (r.level != D2K_VER_HANDSHAKE || !r.handshake_proof ||
+        strstr(r.reason, "не HTTP") == NULL) {
+        fprintf(stderr, "non-http proof: level=%d proof=%d [%s]\n",
+                r.level, r.handshake_proof, r.reason);
+        fails++;
+    }
+    fixture g = {0};
+    g.reply = "WHATSAPP-NOISE-REPLY\r\n\r\npayload";
+    g.fragment = 64;
+    d2k_ver_result s = {0};
+    s.name_ok = 0;
+    char err2[200] = "";
+    request_page_budget(fixture_read, fixture_write, &g, "g.whatsapp.net", 0, NULL,
+                        200, 0, NULL, 0, &s, err2, sizeof err2, 0, 0);
+    if (s.level == D2K_VER_HANDSHAKE || s.handshake_proof) {
+        fprintf(stderr, "non-http without verified name must stay unmeasured: level=%d proof=%d\n",
+                s.level, s.handshake_proof);
+        fails++;
+    }
+    return fails;
+}
+
 int main(void) {
     struct { const char *reply; d2k_ver_level level; } cases[] = {
         {"HTTP/1.1 302 Found\r\nLocation: https://www.google.com/\r\nContent-Length: 0\r\n\r\n", D2K_VER_APPLICATION},
@@ -918,6 +955,7 @@ int main(void) {
     fails += read_body_checks();
     fails += range_checks();
     fails += range_request_checks();
+    fails += nonhttp_protocol_checks();
     fails += partial_range_confirm_checks();
     if (fails) return 1;
     puts("Production HTTP reader: 76 fragments + 4 stylesheet + 4 ECH + long-header (TCP 4+limit, H3 3) + 6 failure-reason + 15 flow-budget (TCP 11, QUIC 4) checks passed without sockets");
