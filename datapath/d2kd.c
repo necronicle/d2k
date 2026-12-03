@@ -24,7 +24,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 
-#include "../runtime/d2k_runtime.h"
+#include "../runtime/d2k_lifecycle.h"
 #include "d2k_crypto.h"
 #include <errno.h>
 #include <arpa/inet.h>
@@ -2387,6 +2387,7 @@ int main(int argc, char **argv) {
     sa.sa_flags = SA_SIGINFO;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    d2k_life_start(D2K_DIAG_DIR,health_path,"d2kd");
     signal(SIGPIPE, SIG_IGN);
 
     printf("=== d2kd[%ld] запущен ===\n", (long)getpid());
@@ -3582,6 +3583,8 @@ int main(int argc, char **argv) {
         }
     }
 
+    d2k_life_event(D2K_DIAG_DIR,"d2kd",(long)getpid(),D2K_RELEASE_ID,
+                   stop_flag ? "stop.signal" : "stop.duration",(int)stop_flag);
     fprintf(stderr, "d2kd: engine-exit time=%ld pid=%ld signal=%d sender_pid=%d duration_s=%u\n",
             (long)time(NULL), (long)getpid(), (int)stop_flag, (int)stop_sender, duration_s);
     d2k_hold_flush(holding, now_ns(), 0, 1, release_original, &hc);

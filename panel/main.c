@@ -340,6 +340,7 @@ static int serve(const char *listen_addr, const char *live_path, const char *ass
     for (size_t i = 0; i < n_unknown; i++) { unknown_ptrs[i] = unknown[i]; }
     d2k_panel_config cfg = {
         .live_path = live_path,
+        .health_path = health_path,
         .asset_dir = asset_dir,
         .version = D2K_PANEL_VERSION,
         .commit = D2K_PANEL_COMMIT,
@@ -372,6 +373,7 @@ static int serve(const char *listen_addr, const char *live_path, const char *ass
 
     while (!stop_requested) {
         (void)d2k_runtime_heartbeat(health_path, NULL, 0, 1, 1);
+        d2k_panel_health_tick(&cfg);
         d2k_panel_control_tick();
         struct pollfd ready = { .fd = listener, .events = POLLIN };
         int pr = poll(&ready, 1, 1000);

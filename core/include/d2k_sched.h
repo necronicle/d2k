@@ -572,6 +572,9 @@ size_t d2k_sched_active(const d2k_sched *s);
  *
  * Пишется во временный файл рядом и переименовывается: панель читает этот файл
  * в произвольный момент, и увидеть половину записи она не должна. */
+enum d2k_live_stage { D2K_LIVE_CREATE, D2K_LIVE_WRITE, D2K_LIVE_RENAME };
+int d2k_sched_publish_live(d2k_sched *s, const char *path, const char *catalog_path,
+                           enum d2k_live_stage *stage);
 int d2k_sched_write_live(d2k_sched *s, const char *path, const char *catalog_path);
 
 void d2k_sched_free(d2k_sched *s);

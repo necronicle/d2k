@@ -37,5 +37,8 @@ int main(void) {
  n=read(sv[1],buf,sizeof buf-1);assert(n>0);buf[n]=0;assert(strstr(buf,"403"));assert(d2k_diag_enabled(dir));
  assert(api_diagnostics(sv[0],&c,good,"POST","disable")==0);
  n=read(sv[1],buf,sizeof buf-1);assert(n>0);assert(!d2k_diag_enabled(dir));
+ assert(api_diagnostics(sv[0],&c,"","GET","download")==0);
+ n=read(sv[1],buf,sizeof buf-1);assert(n>0);buf[n]=0;
+ assert(strstr(buf,"Content-Disposition: attachment") && strstr(buf,"heartbeat_age_ms"));
  close(sv[0]);close(sv[1]);rmdir(dir);puts("diagnostic panel controls PASS");
 }

@@ -43,15 +43,19 @@ static inline uint64_t d2k_runtime_mono_ms(void) {
     struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t)!=0)return 0;
     return (uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000;
 }
-static inline uint64_t d2k_runtime_start_ticks(const char *path) {
+static inline uint64_t d2k_runtime_process_ticks(const char *path, char *state) {
     char b[4096];FILE *f=fopen(path,"r");if(!f)return 0;
     char *ok=fgets(b,sizeof b,f);fclose(f);if(!ok)return 0;
     char *p=strrchr(b,')');if(!p)return 0;p++;
+    if(state) { while(*p==' ')p++; *state=*p; }
     for(unsigned field=3;field<=22;field++) { while(*p==' ')p++;char *end=p;while(*end&&*end!=' ')end++;
         if(field==22)return strtoull(p,NULL,10);
         if(!*end)return 0;
         p=end;
     }return 0;
+}
+static inline uint64_t d2k_runtime_start_ticks(const char *path) {
+    return d2k_runtime_process_ticks(path,NULL);
 }
 /* Local installation readiness only: this does not establish relay/session
  * or tunnel application progress. A bound but non-listening fd is unhealthy. */

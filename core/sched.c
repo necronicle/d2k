@@ -8276,10 +8276,17 @@ void d2k_sched_diagnostic_counts(d2k_sched *s,d2k_diag_counts *c) {
 }
 
 int d2k_sched_write_live(d2k_sched *s, const char *path, const char *catalog_path) {
-    if (!s || !path) { return -1; }
+    enum d2k_live_stage stage;
+    return d2k_sched_publish_live(s,path,catalog_path,&stage);
+}
+
+int d2k_sched_publish_live(d2k_sched *s, const char *path, const char *catalog_path,
+                           enum d2k_live_stage *stage) {
+    *stage = D2K_LIVE_CREATE;
+    if (!s || !path) { errno=EINVAL; return -1; }
     char tmp[512];
     int n = snprintf(tmp, sizeof tmp, "%s.new", path);
-    if (n < 0 || (size_t)n >= sizeof tmp) { return -1; }
+    if (n < 0 || (size_t)n >= sizeof tmp) { errno=ENAMETOOLONG; return -1; }
     FILE *f = fopen(tmp, "wb");
     if (!f) { return -1; }
 
@@ -8519,8 +8526,14 @@ int d2k_sched_write_live(d2k_sched *s, const char *path, const char *catalog_pat
                "  \"client_unfit\": %u\n}\n",
             targets, s->confirms, s->probes_used, (unsigned)s->unfit_client);
 
-    if (fclose(f) != 0) { (void)remove(tmp); return -1; }
-    if (rename(tmp, path) != 0) { (void)remove(tmp); return -1; }
+    *stage = D2K_LIVE_WRITE;
+    int error = ferror(f) ? (errno ? errno : EIO) : 0;
+    if (fclose(f) != 0 && !error) error=errno;
+    if (!error) {
+        *stage = D2K_LIVE_RENAME;
+        if (rename(tmp,path) != 0) error=errno;
+    }
+    if (error) { (void)remove(tmp); errno=error; return -1; }
     return 0;
 }
 

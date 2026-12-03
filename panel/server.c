@@ -6,11 +6,14 @@
  * retain the copyright notice and the full MIT license text.
  */
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
 #endif
 #include "server.h"
-#include "../runtime/d2k_diagnostics_files.h"
+#include "../runtime/d2k_lifecycle.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -865,16 +868,166 @@ static void diagnostic_service_events(panel_buf *b, FILE *f) {
         { "контроллер не поднялся (код ", "controller_restart_failed" },
         { "движок восстановлен:", "recovered" },
         { "перезапуск движка для восстановления правил", "firewall_restart" },
+        { "engine-signal=TERM action=engine-restart ", "restart_term" },
+        { "engine-signal=TERM action=restart ", "restart_term" },
+        { "engine-signal=TERM action=engine-stop ", "stop_term" },
+        { "engine-signal=TERM action=stop ", "stop_term" },
+        { "engine-signal=KILL ", "forced_kill" },
         { "получена команда engine-restart", "restart_requested" },
         { "правила восстановлены сторожем", "firewall_recovered" }
     };
     diagnostic_log_events(b, f, events, sizeof events / sizeof events[0]);
 }
 
-#define DIAG_DOWNLOAD_EXTRA 8192
+static const char *diag_dir(const d2k_panel_config *cfg) {
+    return cfg->diagnostics_dir ? cfg->diagnostics_dir : D2K_DIAG_DIR;
+}
+
+static const char *const engine_names[]={"d2kc","d2kd"};
+
+struct health_sample {
+    d2k_health h;
+    long long age;
+    const char *state;
+};
+
+static struct health_sample engine_health(const d2k_panel_config *cfg,int i,uint64_t now) {
+    struct health_sample sample={.age=-1,.state="heartbeat_missing"};
+    const char *base=cfg->health_path ? cfg->health_path : "/tmp/d2k/d2kpanel.health";
+    const char *slash=strrchr(base,'/');
+    size_t prefix=slash ? (size_t)(slash-base)+1 : 0;
+    char path[512];
+    if (prefix>=sizeof path || snprintf(path,sizeof path,"%.*s%s.health",
+        (int)prefix,base,engine_names[i])>=(int)sizeof path) return sample;
+    d2k_health h={0};
+    const char *pidfile=i ? cfg->engine_pid_path : cfg->controller_pid_path;
+    FILE *pidstream=pidfile ? fopen(pidfile,"r") : NULL;
+    long current=0;
+    if (pidstream) {
+        if (fscanf(pidstream,"%ld",&current)!=1 || current<=1 || current>INT_MAX ||
+            (kill((pid_t)current,0)<0 && errno!=EPERM)) current=0;
+        fclose(pidstream);
+    }
+    if (d2k_health_read(path,&h) || (current && current!=h.pid)) {
+        sample.h.pid=current;
+        return sample;
+    }
+    sample.h=h;
+    char boot[65]="local";
+    FILE *f=fopen("/proc/sys/kernel/random/boot_id","r");
+    if (f) {
+        if (!fgets(boot,sizeof boot,f)) boot[0]=0;
+        boot[strcspn(boot,"\r\n")]=0;
+        fclose(f);
+    }
+    if (strcmp(h.boot,boot) || h.ms>now) {
+        sample.state="previous_or_invalid_heartbeat";
+        return sample;
+    }
+    sample.age=(long long)(now-h.ms);
+    snprintf(path,sizeof path,"/proc/%ld/stat",h.pid);
+    char state=0;
+    uint64_t ticks=d2k_runtime_process_ticks(path,&state);
+    if ((kill((pid_t)h.pid,0)<0 && errno!=EPERM) || state=='Z' || state=='X' ||
+        (h.ticks && ticks!=h.ticks)) sample.state="process_gone";
+    else sample.state=sample.age>D2K_HEARTBEAT_STALE_MS ? "heartbeat_stale" : "running";
+    return sample;
+}
+
+void d2k_panel_health_tick(const d2k_panel_config *cfg) {
+    static uint64_t next;
+    static long reported_pid[2];
+    static const char *reported_state[2];
+    uint64_t now=d2k_runtime_mono_ms();
+    if (now<next) return;
+    next=now+1000;
+    for (int i=0;i<2;i++) {
+        struct health_sample s=engine_health(cfg,i,now);
+        if (s.h.pid && (strcmp(s.state,"running")!=0 &&
+            strcmp(s.state,"previous_or_invalid_heartbeat")!=0)) {
+            if ((reported_pid[i]!=s.h.pid || strcmp(reported_state[i],s.state)) &&
+                !d2k_life_event(diag_dir(cfg),engine_names[i],s.h.pid,
+                    s.h.version[0]?s.h.version:"unknown",s.state,0)) {
+                reported_pid[i]=s.h.pid;
+                reported_state[i]=s.state;
+            }
+        } else reported_pid[i]=0;
+    }
+}
+
+static void diagnostic_health(panel_buf *b,const d2k_panel_config *cfg) {
+    buf_puts(b,",\"process_health\":{");
+    for (int i=0;i<2;i++) {
+        struct health_sample s=engine_health(cfg,i,d2k_runtime_mono_ms());
+        buf_printf(b,"%s\"%s\":{\"state\":\"%s\",\"pid\":",i?",":"",engine_names[i],s.state);
+        if (s.h.pid) buf_printf(b,"%ld",s.h.pid); else buf_puts(b,"null");
+        buf_puts(b,",\"version\":");
+        if (s.h.version[0]) buf_json_string(b,s.h.version); else buf_puts(b,"null");
+        buf_puts(b,",\"heartbeat_age_ms\":");
+        if (s.age>=0) buf_printf(b,"%lld",s.age); else buf_puts(b,"null");
+        buf_puts(b,"}");
+    }
+    buf_puts(b,"},\"lifecycle\":[");
+    char path[512];
+    const char *dir=diag_dir(cfg);
+    if (!d2k_diag_dir(dir,0) && !d2k_diag_path(path,sizeof path,dir,"lifecycle.log")) {
+        int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+        struct stat st;
+        FILE *f=NULL;
+        if (fd>=0 && !fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_uid==geteuid() &&
+            !(st.st_mode&077) && st.st_size<=D2K_LIFE_LIMIT) f=fdopen(fd,"r");
+        if (f) {
+            char line[256];
+            int first=1;
+            while (fgets(line,sizeof line,f)) {
+                line[strcspn(line,"\n")]=0;
+                if (!first) buf_puts(b,",");
+                buf_json_string(b,line);
+                first=0;
+            }
+            fclose(f);
+        } else if (fd>=0) close(fd);
+    }
+    buf_puts(b,"]");
+}
+
+#define DIAG_DOWNLOAD_EXTRA (8192+2*D2K_LIFE_LIMIT)
+
+/* Older opt-in reports include browsing identifiers and free-form classifier
+ * messages. Strip those values from the attachment, including old snapshots
+ * left on disk across an update. The local history viewer reads report.json. */
+static int scrub_download_events(char *body,size_t len) {
+    const char *array;
+    size_t size;
+    json_reader root={.p=body,.end=body+len};
+    if (!json_member(root,"events",&array,&size)) return 0;
+    json_reader r={.p=array,.end=array+size};
+    if (*r.p++!='[') return -1;
+    json_ws(&r);
+    while (r.p<r.end && *r.p!=']') {
+        json_reader event=r;
+        if (*r.p!='{' || json_value(&r)) return -1;
+        event.end=r.p;
+        static const char *const private_fields[]={
+            "target","ip","reason","outcome_reason","plan_id","box_id"
+        };
+        for (size_t i=0;i<sizeof private_fields/sizeof private_fields[0];i++) {
+            const char *value;
+            size_t n;
+            if (!json_member(event,private_fields[i],&value,&n)) continue;
+            if (*value!='"' || n<2) return -1;
+            char *dest=body+(value-(const char *)body);
+            dest[1]='"';
+            memset(dest+2,' ',n-2);
+        }
+        json_ws(&r);
+        if (r.p<r.end && *r.p==',') { r.p++; json_ws(&r); }
+    }
+    return 0;
+}
 
 static int download_diagnostics(int fd,const d2k_panel_config *cfg,char *body,size_t len) {
-    if (!cfg || !json_valid_object(body,body+len))
+    if (!cfg || !json_valid_object(body,body+len) || scrub_download_events(body,len))
         return diagnostic_response(fd,500,"Internal Server Error","text/plain","",0);
     while (len && body[len-1]!='}') len--;
     size_t end=len-1;
@@ -887,11 +1040,8 @@ static int download_diagnostics(int fd,const d2k_panel_config *cfg,char *body,si
     FILE *q=fopen("/proc/net/netfilter/nfnetlink_queue","r");
     diagnostic_queue(&b,q,cfg->queue_num);
     if(q)fclose(q);
-    char policy[256],state[24];int enabled=0,configured=0,running=0;
-    buf_puts(&b,",\"configured_policy\":");
-    if(cfg->config_path && !policy_config_read(cfg->config_path,policy,sizeof policy))buf_json_string(&b,policy);
-    else buf_puts(&b,"null");
-    buf_puts(&b,",\"mode\":");buf_json_string(&b,cfg->mode);
+    diagnostic_health(&b,cfg);
+    char state[24];int enabled=0,configured=0,running=0;
     telegram_config_flags(cfg,&enabled,&configured);
     telegram_status_value(cfg,enabled,configured,&running,state);
     buf_printf(&b,",\"telegram_running\":%s,\"telegram_state\":",running?"true":"false");
@@ -907,12 +1057,23 @@ static int download_diagnostics(int fd,const d2k_panel_config *cfg,char *body,si
     struct stat live;
     buf_puts(&b,",\"live_snapshot\":");
     if(cfg->live_path && !stat(cfg->live_path,&live) && S_ISREG(live.st_mode))
-        buf_printf(&b,"{\"mtime\":%lld,\"bytes\":%lld}",(long long)live.st_mtime,(long long)live.st_size);
+        buf_printf(&b,"{\"age_s\":%lld,\"mtime\":%lld,\"bytes\":%lld}",
+                   (long long)difftime(time(NULL),live.st_mtime),(long long)live.st_mtime,(long long)live.st_size);
     else buf_puts(&b,"null");
     buf_puts(&b,"}}");
     if(b.failed)return diagnostic_response(fd,500,"Internal Server Error","text/plain","",0);
     return response_ex(fd,200,"OK","application/json; charset=utf-8",
         "Cache-Control: no-store\r\nContent-Disposition: attachment; filename=\"d2k-diagnostics.json\"\r\n",body,b.len);
+}
+
+static int empty_download(int fd,const d2k_panel_config *cfg,const char *json) {
+    size_t len=strlen(json);
+    char *body=malloc(len+DIAG_DOWNLOAD_EXTRA);
+    if (!body) return diagnostic_response(fd,503,"Service Unavailable","text/plain","",0);
+    memcpy(body,json,len+1);
+    int rc=download_diagnostics(fd,cfg,body,len);
+    free(body);
+    return rc;
 }
 
 static int api_diagnostics(int fd,const d2k_panel_config *cfg,const char *req,
@@ -929,22 +1090,24 @@ static int api_diagnostics(int fd,const d2k_panel_config *cfg,const char *req,
         return diagnostic_response(fd,200,"OK","application/json",body,strlen(body));
     }
     if(strcmp(method,"GET"))return diagnostic_response(fd,405,"Method Not Allowed","text/plain","",0);
-    if(!d2k_diag_enabled(dir))return diagnostic_response(fd,200,"OK","application/json","{\"enabled\":false}",17);
+    if(!d2k_diag_enabled(dir)) {
+        if(!strcmp(action,"download"))return empty_download(fd,cfg,"{\"enabled\":false}");
+        return diagnostic_response(fd,200,"OK","application/json","{\"enabled\":false}",17);
+    }
     if(!strcmp(action,"status"))return diagnostic_response(fd,200,"OK","application/json","{\"enabled\":true}",16);
     char path[512];struct stat st;
     if(d2k_diag_path(path,sizeof path,dir,"report.json"))return diagnostic_response(fd,500,"Internal Server Error","text/plain","",0);
     int in=open(path,O_RDONLY|O_NOFOLLOW);
     if(in<0){
         if(errno==ENOENT && !strcmp(action,"download")){
-            char empty[DIAG_DOWNLOAD_EXTRA+128]="{\"enabled\":true,\"pending\":true,\"events\":[],\"samples\":[]}";
-            return download_diagnostics(fd,cfg,empty,strlen(empty));
+            return empty_download(fd,cfg,"{\"enabled\":true,\"pending\":true,\"events\":[],\"samples\":[]}");
         }
         return diagnostic_response(fd,503,"Service Unavailable","application/json","{\"enabled\":true,\"pending\":true}",31);
     }
     if(fstat(in,&st)||!S_ISREG(st.st_mode)||st.st_size<0||(uint64_t)st.st_size>D2K_DIAG_REPORT_MAX) {
         close(in);return diagnostic_response(fd,500,"Internal Server Error","text/plain","",0);
     }
-    size_t len=(size_t)st.st_size,off=0;char *body=malloc(len+DIAG_DOWNLOAD_EXTRA);
+    size_t len=(size_t)st.st_size,off=0;char *body=malloc(len+(!strcmp(action,"download") ? DIAG_DOWNLOAD_EXTRA : 1));
     if(!body){close(in);return diagnostic_response(fd,503,"Service Unavailable","text/plain","",0);}
     while(off<len){ssize_t n=read(in,body+off,len-off);if(n<0&&errno==EINTR)continue;if(n<=0)break;off+=(size_t)n;}
     close(in);

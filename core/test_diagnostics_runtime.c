@@ -55,6 +55,8 @@ static char diagnostic_test_dir[]="/tmp/d2k-diag-runtime-XXXXXX";
 #undef pipe
 #undef main
 #include <assert.h>
+#include <sys/resource.h>
+#include "../panel/server.h"
 /* Этап 45: соседи по conntrack. Счётчики — за всё время жизни записи; байты
    TCP включают заголовки, у которых нет нижней оценки содержимого: IPv4 — до
    60 + 60 байт, IPv6 — без верхней границы (заголовки расширения). Ответ
@@ -233,6 +235,115 @@ static void test_ct_snapshots(void) {
     puts("conntrack snapshot PASS");
 }
 
+static const char private_target[]="private-target.example";
+static void baseline_download(const char *live,char *reply,size_t size) {
+    int sv[2];
+    assert(socketpair(AF_UNIX,SOCK_STREAM,0,sv)==0);
+    char health[512];
+    assert(!d2k_diag_path(health,sizeof health,D2K_DIAG_DIR,"d2kpanel.health"));
+    d2k_panel_config cfg={.diagnostics_dir=D2K_DIAG_DIR,.live_path=live,.health_path=health};
+    const char req[]="GET /api/diagnostics?download HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    assert(write(sv[0],req,sizeof req-1)==sizeof req-1);
+    assert(!d2k_panel_handle_fd(sv[1],&cfg));
+    close(sv[1]);
+    size_t used=0;
+    ssize_t n;
+    while ((n=read(sv[0],reply+used,size-used-1))>0) used+=(size_t)n;
+    assert(n==0 && used<size-1);
+    reply[used]=0;
+    close(sv[0]);
+    assert(strstr(reply,"Content-Disposition: attachment") && strstr(reply,"\"enabled\":false"));
+    assert(!strstr(reply,private_target) && !strstr(reply,"secret-token"));
+}
+
+static void test_live_error_download(d2k_sched *s,const char *live) {
+    char reply[8192],missing[512];
+    assert(!d2k_diag_path(missing,sizeof missing,D2K_DIAG_DIR,"missing/live.json"));
+    publish_live(s,missing,private_target,1000);
+    publish_live(s,missing,private_target,60999);
+
+    struct rlimit saved,limit;
+    assert(!getrlimit(RLIMIT_FSIZE,&saved));
+    limit=saved;
+    limit.rlim_cur=400; /* journal fits; the live JSON does not */
+    void (*previous)(int)=signal(SIGXFSZ,SIG_IGN);
+    assert(previous!=SIG_ERR && !setrlimit(RLIMIT_FSIZE,&limit));
+    publish_live(s,live,private_target,1001);
+    publish_live(s,live,private_target,1002);
+    assert(!setrlimit(RLIMIT_FSIZE,&saved) && signal(SIGXFSZ,previous)!=SIG_ERR);
+    char expected[64];
+    snprintf(expected,sizeof expected,"live.write errno=%d",EFBIG);
+    baseline_download(live,reply,sizeof reply);
+    char *first=strstr(reply,expected);
+    assert(first && !strstr(first+1,expected));
+    first=strstr(reply,"live.create errno=");
+    assert(first && !strstr(first+1,"live.create errno="));
+    assert(!mkdir(live,0700));
+    publish_live(s,live,private_target,2000);
+    assert(!rmdir(live));
+    publish_live(s,missing,private_target,61000);
+    publish_live(s,live,private_target,61001);
+    baseline_download(live,reply,sizeof reply);
+    first=strstr(reply,"live.create errno=");
+    assert(first && strstr(first+1,"live.create errno=") && strstr(reply,"live.rename errno="));
+    assert(strstr(reply,"\"age_s\":"));
+}
+
+static void test_restart_and_stale_download(const char *live) {
+    char hp[512],dp[512],reply[8192];
+    assert(!d2k_diag_path(hp,sizeof hp,D2K_DIAG_DIR,"d2kc.health"));
+    assert(!d2k_diag_path(dp,sizeof dp,D2K_DIAG_DIR,"d2kd.health"));
+    pid_t child=fork();
+    assert(child>=0);
+    if (!child) {
+        d2k_life_start(D2K_DIAG_DIR,hp,"d2kc");
+        assert(!d2k_runtime_heartbeat(hp,private_target,1,1,1));
+        struct sigaction term={0};
+        term.sa_sigaction=on_signal;
+        term.sa_flags=SA_SIGINFO;
+        sigemptyset(&term.sa_mask);
+        assert(!sigaction(SIGTERM,&term,NULL) && !raise(SIGTERM));
+        controller_stop_event(0,0);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    d2k_life_start(D2K_DIAG_DIR,hp,"d2kc");
+    assert(!d2k_runtime_heartbeat(hp,private_target,1,1,1));
+    d2k_health h;
+    assert(!d2k_health_read(hp,&h));
+    FILE *f=fopen(dp,"w");assert(f);
+    fprintf(f,"D2KH1 %ld %llu %llu %s dp-version 1 secret-token 1 1 1\n",
+            h.pid,h.ticks,h.ms-D2K_HEARTBEAT_STALE_MS-1,h.boot);
+    assert(!fclose(f));
+    d2k_panel_config cfg={.health_path=hp,.diagnostics_dir=D2K_DIAG_DIR};
+    d2k_panel_health_tick(&cfg);
+    baseline_download(live,reply,sizeof reply);
+    char oldpid[128],newpid[128];
+    snprintf(oldpid,sizeof oldpid,"d2kc pid=%ld version=%s stop.signal code=%d",
+             (long)child,D2K_RELEASE_ID,SIGTERM);
+    snprintf(newpid,sizeof newpid,"d2kc pid=%ld version=%s restart",(long)getpid(),D2K_RELEASE_ID);
+    char *stop=strstr(reply,oldpid),*start=strstr(reply,newpid);
+    assert(stop && start && stop<start);
+    assert(strstr(reply,"\"d2kc\":{\"state\":\"running\""));
+    assert(strstr(reply,"\"d2kd\":{\"state\":\"heartbeat_stale\""));
+    assert(strstr(reply,"dp-version heartbeat_stale") && strstr(reply,"\"heartbeat_age_ms\":"));
+    assert(!unlink(hp) && !unlink(dp));
+}
+
+static void test_lifecycle_size(const char *path) {
+    for (int i=0;i<1200;i++) {
+        struct stat st;
+        assert(!d2k_life_event(D2K_DIAG_DIR,"d2kc",i+1,"dev","stop.signal",15));
+        assert(!stat(path,&st) && st.st_size<=D2K_LIFE_LIMIT);
+    }
+    FILE *f=fopen(path,"r");assert(f);
+    char line[256];
+    assert(fgets(line,sizeof line,f) && !strstr(line,"pid=1 "));
+    while (fgets(line,sizeof line,f)) { assert(strchr(line,'\n')); }
+    assert(strstr(line,"pid=1200 ") && !fclose(f));
+}
+
 int main(void) {
     test_ct_snapshots();
     test_journal_text_snapshot_fds(0);
@@ -240,6 +351,13 @@ int main(void) {
     test_peers_counters();
     assert(mkdtemp(diagnostic_test_dir));
     d2k_catalog cat={0};d2k_sched *s=d2k_sched_new(&cat,-1,0);assert(s);
+    char live[512],journal[512];
+    assert(!d2k_diag_path(live,sizeof live,D2K_DIAG_DIR,"live.json"));
+    assert(!d2k_diag_path(journal,sizeof journal,D2K_DIAG_DIR,"lifecycle.log"));
+    test_live_error_download(s,live);
+    test_restart_and_stale_download(live);
+    test_lifecycle_size(journal);
+    assert(!unlink(live) && !unlink(journal));
     diagnostic_tick(s,1000);assert(!diagnostics);
     for(int i=0;i<10;i++) {
         int64_t now=2000+(int64_t)i*4000;

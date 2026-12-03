@@ -13,6 +13,7 @@
 
 typedef struct {
     const char *live_path;
+    const char *health_path; /* panel heartbeat; engine heartbeats are siblings */
     const char *diagnostics_dir; /* default private /tmp directory */
     const char *asset_dir;
     const char *version;
@@ -42,6 +43,7 @@ typedef struct {
 
 /* Reap the bounded background service command without blocking HTTP. */
 void d2k_panel_control_tick(void);
+void d2k_panel_health_tick(const d2k_panel_config *cfg);
 
 /* Serve one bounded HTTP/1.1 request on an already accepted socket. */
 int d2k_panel_handle_fd(int fd, const d2k_panel_config *cfg);

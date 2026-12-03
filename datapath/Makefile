@@ -61,7 +61,7 @@ HDR     = include/d2k_resend.h include/d2k_postnat_capture.h include/d2k_postnat
 
 HDR += include/d2k_preflight_path.h include/d2k_preflight.h include/d2k_preflight_lease.h include/d2k_rawmeasure.h include/d2k_rawmeasure_wire.h
 HDR += include/d2k_http_response.h include/d2k_http_request_stream.h
-HDR += ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h include/d2k_http_trace.h
+HDR += ../runtime/d2k_lifecycle.h ../runtime/d2k_diagnostics_files.h ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h include/d2k_http_trace.h
 HDR += ../runtime/d2k_rst_trace.h include/d2k_rst_log.h ctl_internal.h
 HDR += include/d2k_dns_family.h
 HDR += include/d2k_tls_record_boundary.h

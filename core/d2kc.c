@@ -32,7 +32,7 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include "../runtime/d2k_runtime.h"
+#include "../runtime/d2k_lifecycle.h"
 #include "d2k_crypto.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -970,6 +970,26 @@ static void diagnostic_tick(d2k_sched *s,int64_t now) {
     if(bad||!d2k_diag_enabled(D2K_DIAG_DIR)||rename(tmp,path))unlink(tmp);
 }
 
+static void controller_stop_event(int poll_error,int proto_bad) {
+    const char *cause=stop_asked ? "stop.signal" : poll_error ? "stop.poll" :
+                      proto_bad ? "stop.protocol_mismatch" : "stop.link_lost";
+    d2k_life_event(D2K_DIAG_DIR,"d2kc",(long)getpid(),D2K_RELEASE_ID,
+                   cause,stop_asked ? (int)stop_asked : poll_error);
+}
+
+static void publish_live(d2k_sched *s,const char *path,const char *catalog,int64_t now) {
+    static const char *const events[]={"live.create","live.write","live.rename"};
+    static int64_t next[sizeof events/sizeof events[0]];
+    enum d2k_live_stage stage;
+    if (d2k_sched_publish_live(s,path,catalog,&stage)==0) return;
+    int error=errno;
+    if (now>=next[stage]) {
+        next[stage]=now+60000;
+        if (d2k_life_event(D2K_DIAG_DIR,"d2kc",(long)getpid(),D2K_RELEASE_ID,events[stage],error))
+            fprintf(stderr,"d2kc: %s errno=%d\n",events[stage],error);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--version") == 0) { printf("d2kc release=%s wire=%u\n", D2K_RELEASE_ID, D2K_RUNTIME_WIRE); return 0; }
     int offline = d2k_runtime_offline(argc, argv, "d2kc", offline_self_check);
@@ -1040,6 +1060,7 @@ int main(int argc, char **argv) {
         setvbuf(stdout, NULL, _IOLBF, 0);
     }
 
+    d2k_life_start(D2K_DIAG_DIR,health_path,"d2kc");
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa = {0};
     sigemptyset(&sa.sa_mask);
@@ -1348,7 +1369,7 @@ int main(int argc, char **argv) {
 #endif
     int64_t last_dns_save=0;
     uint64_t saved_catalog_revision = 0; /* load migrations and startup changes still need saving */
-    int link_lost = 0;
+    int link_lost = 0, poll_error = 0;
 
     int64_t dns_reload_at=0;
     int64_t contract_reload_at=0;
@@ -1414,6 +1435,7 @@ int main(int argc, char **argv) {
         }
         int pr = poll(pfd, 5, wait);
         if (pr < 0 && errno != EINTR) {
+            poll_error=errno;
             fprintf(stderr, "d2kc: poll: %s\n", strerror(errno));
             break;
         }
@@ -1580,7 +1602,7 @@ int main(int argc, char **argv) {
         }
 
         if (livepath && t - last_live >= LIVE_EVERY_MS) {
-            (void)d2k_sched_write_live(s, livepath, catpath);
+            publish_live(s,livepath,catpath,t);
             last_live = t;
         }
 
@@ -1602,6 +1624,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    controller_stop_event(poll_error,proto_bad);
     ct_worker_stop();
     fprintf(stderr, "d2kc: engine-exit time=%ld pid=%ld signal=%d sender_pid=%d link_lost=%d protocol_mismatch=%d\n",
             (long)time(NULL), (long)getpid(), (int)stop_asked, (int)stop_sender, link_lost, proto_bad);

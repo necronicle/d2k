@@ -110,7 +110,7 @@ HDR += include/d2k_diagnostics.h ../runtime/d2k_diagnostics_files.h
 diagnostics.o: diagnostics.c include/d2k_diagnostics.h
 SRC += diagnostics.c domain.c groups.c udpplan.c udpruntime.c shadow_queue.c dns_upstreams.c
 HDR += include/d2k_dns_upstreams.h sched_dns.inc ct_proc.h
-d2kc test_application_provider test_diagnostics_runtime: ct_snapshot.h
+d2kc test_application_provider test_diagnostics_runtime: ct_snapshot.h ../runtime/d2k_lifecycle.h
 NEWCHAIN_SRC = ../model/fact.c ../model/box.c newchain.c ../model/store.c ../model/program.c ../model/context.c ../model/tls.c ../model/experiment.c ../model/codes.c
 NEWCHAIN_OBJ = $(NEWCHAIN_SRC:.c=.o)
 SRC += $(NEWCHAIN_SRC)
@@ -1656,8 +1656,8 @@ test-diagnostics-runtime: test_diagnostics_runtime
 # SYNTH_OBJ и SCHED_TEST_OBJ оба содержат ../synthesis/http_props.o и
 # http_compose.o: в этих двух целях объекты берутся один раз, иначе GNU ld
 # падает на multiple definition (CI 02.12.2026).
-test_diagnostics_runtime: test_diagnostics_runtime.c $(SYNTH_OBJ) $(RECORD_APP_OBJ) d2kc.c diagnostics.o $(filter-out $(HTTP_SYNTH_OBJ),$(SCHED_TEST_OBJ)) $(DETECT_OBJ) libd2k_udp.a $(HDR) $(D2KC_CT_SRC)
-	$(CC) $(CFLAGS) -o $@ $< $(SYNTH_OBJ) $(RECORD_APP_OBJ) diagnostics.o $(filter-out $(HTTP_SYNTH_OBJ),$(SCHED_TEST_OBJ)) $(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(TEST_LDFLAGS)
+test_diagnostics_runtime: test_diagnostics_runtime.c ../panel/server.c ../panel/server.h ../panel/policies.h $(SYNTH_OBJ) $(RECORD_APP_OBJ) d2kc.c diagnostics.o $(filter-out $(HTTP_SYNTH_OBJ),$(SCHED_TEST_OBJ)) $(DETECT_OBJ) libd2k_udp.a $(HDR) $(D2KC_CT_SRC)
+	$(CC) $(CFLAGS) -o $@ $< ../panel/server.c $(SYNTH_OBJ) $(RECORD_APP_OBJ) diagnostics.o $(filter-out $(HTTP_SYNTH_OBJ),$(SCHED_TEST_OBJ)) $(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(TEST_LDFLAGS)
 test_application_provider: test_application_provider.c $(SYNTH_OBJ) $(RECORD_APP_OBJ) d2kc.c diagnostics.o $(filter-out $(HTTP_SYNTH_OBJ),$(SCHED_TEST_OBJ)) $(DETECT_OBJ) libd2k_udp.a $(HDR) $(D2KC_CT_SRC)
 	$(CC) $(CFLAGS) -o $@ $< $(SYNTH_OBJ) $(RECORD_APP_OBJ) diagnostics.o $(filter-out $(HTTP_SYNTH_OBJ),$(SCHED_TEST_OBJ)) $(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(TEST_LDFLAGS)
 TESTS += test_application_provider
