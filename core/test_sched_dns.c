@@ -515,7 +515,7 @@ static void automatic_preflight_lease(void) {
     props.response_gate=props.gate_carry=props.gate_hello_own=D2K_PROP_YES;
     props.gate_window=7; props.gate_pieces=9; props.gate_rtt_ms=231;
     assert(!d2k_hello_from_profile(D2K_SHAPE_MODERN,"video.example",hello,sizeof hello,&hello_len));
-    assert(d2k_compose_preflight_from_props(&props,NULL,0,4,6,hello,hello_len,
+    assert(d2k_compose_preflight_from_props(&props,0,4,6,hello,hello_len,
         plan,sizeof plan,err,sizeof err)==1);
     assert(!bind_confirmed(&c,"gate","gate-plan",plan,"tls","198.51.100.17","service",
         6,4,D2K_SHAPE_MODERN,443,D2K_VERBY_PROBE,0,1000,NULL,&props,NULL));

@@ -1742,7 +1742,10 @@ size_t d2k_compose(const d2k_props *pr, d2k_shape target_shape, const char *deco
 }
 
 
-int d2k_compose_preflight_from_props(const d2k_box_props *pr, const char *probe_name,
+/* The plan carries the client's own ClientHello, never a substituted name.
+ * A decoy SNI would answer a question about a different identity than the one
+ * the client is cut on, so its success says nothing about this target. */
+int d2k_compose_preflight_from_props(const d2k_box_props *pr,
     uint8_t window_scale, uint8_t family, uint8_t transport, const uint8_t *hello, size_t hello_len,
     char *out, size_t cap, char *err, size_t errcap) {
     if(err && errcap)err[0]=0;
@@ -1755,24 +1758,13 @@ int d2k_compose_preflight_from_props(const d2k_box_props *pr, const char *probe_
     else if(!pr->gate_window || !pr->gate_pieces || pr->gate_pieces>255 || !pr->gate_rtt_ms ||
         (pr->gate_hello_own!=D2K_PROP_NO && pr->gate_hello_own!=D2K_PROP_YES))
         why="preflight measurements incomplete or not representable";
-    else if(pr->gate_hello_own==D2K_PROP_NO && (!probe_name || !*probe_name))
-        why="preflight needs the measured probe name";
-    else if(window_scale != D2K_GATE_MEASURED_WSCALE &&
-            (window_scale != D2K_PF_REFERENCE_WSCALE ||
-             pr->gate_hello_own != D2K_PROP_NO || pr->gate_pieces != 1))
+    else if(pr->gate_hello_own!=D2K_PROP_YES)
+        why="preflight requires a measured answer to the client's own hello";
+    else if(window_scale != D2K_GATE_MEASURED_WSCALE && window_scale != D2K_PF_REFERENCE_WSCALE)
         why="preflight window scale does not match the measured probe";
     if(!why && (!hello || !hello_len || hello_len>D2K_CAPTURE_BYTES))
         why="preflight hello must fit datapath capture (1..4096 bytes)";
     if(why) {if(err && errcap)snprintf(err,errcap,"%s",why);return 0;}
-    int own=pr->gate_hello_own==D2K_PROP_YES;
-    if(!own) {
-        uint8_t white_hello[4096];size_t len=0;
-        if(!d2k_pf_name_valid((const uint8_t *)probe_name,strlen(probe_name)) ||
-           d2k_white_decoy_hello(probe_name,white_hello,sizeof white_hello,&len)) {
-            if(err && errcap)snprintf(err,errcap,"invalid network white name");
-            return 0;
-        }
-    }
     uint64_t wait=(uint64_t)pr->gate_rtt_ms*8;
     if(wait<1000)wait=1000;
     if(wait>5000)wait=5000;
@@ -1785,10 +1777,9 @@ int d2k_compose_preflight_from_props(const d2k_box_props *pr, const char *probe_
         return 0;
     }
     int n=snprintf(out,cap,"d2k-plan 1 19\nid 00000000000000000000000000000000\nproto tcp tls\n"
-        "preflight window=%u wscale=%u pieces=%u hello=%s%s%s timeout=%u data=1 resyn_delay=%u resyn_sends=%u resyn_timeout=%u\n"
+        "preflight window=%u wscale=%u pieces=%u hello=own timeout=%u data=1 resyn_delay=%u resyn_sends=%u resyn_timeout=%u\n"
         "# resyn timing origin=fallback; finite retry budget, not a measured path property\npayload 1 ",
-        pr->gate_window,window_scale,pr->gate_pieces,own?"own":"white",
-        own?"":" name=",own?"":probe_name,(unsigned)timeout,
+        pr->gate_window,window_scale,pr->gate_pieces,(unsigned)timeout,
         D2K_PF_FALLBACK_RESYN_DELAY_MS,D2K_PF_FALLBACK_RESYN_SENDS,(unsigned)handover);
     if(n<0 || (size_t)n>=cap) {
         out[0]=0;if(err && errcap)snprintf(err,errcap,"preflight plan buffer too small");return -1;

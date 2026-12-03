@@ -129,19 +129,8 @@ static int pf_read(d2k_raw_episode *ep,unsigned k,int timeout,const d2k_opts *op
     }
     return 0;
 }
-static int record_alternate(const d2k_trigger *tr,d2k_preflight_meas *out)
-{
-    size_t off=0,len=0;
-    if(!tr->len || tr->len>D2K_TRIGGER_MAX ||
-       d2k_hello_sni(tr->payload,tr->len,&off,&len) ||
-       !len || len>=sizeof out->white_name) return 0;
-    memcpy(out->white_name,tr->payload+off,len);
-    out->white_name[len]=0;
-    out->hello_own=0;
-    return 1;
-}
-static int probe_once(const char *addr,const d2k_trigger *tr,const d2k_trigger *alternate,
-    int start_alternate,const d2k_opts *opt,d2k_preflight_meas *out)
+static int probe_once(const char *addr,const d2k_trigger *tr,uint8_t scale,
+    const d2k_opts *opt,d2k_preflight_meas *out)
 {
     uint8_t ip[16],prefix[4096];char host[INET6_ADDRSTRLEN];
     d2k_raw_observation obs; d2k_raw_tuple tuple;
@@ -196,31 +185,19 @@ static int probe_once(const char *addr,const d2k_trigger *tr,const d2k_trigger *
      * response property. A later small-window reply can establish it. */
     out->response_gate=out->baseline_acked>=tr->len;
 
-    d2k_trigger randomized;
-    const d2k_trigger *hello=tr;
     out->hello_own=1;
-    if(start_alternate) {
-        if(!record_alternate(alternate,out))return -1;
-        randomized=*alternate;
-        if(!d2k_pf_randomize_hello(randomized.payload,randomized.len))return -1;
-        hello=&randomized;
-    }
     unsigned k=1,low=0,high=0;
-    uint8_t scale=start_alternate?D2K_PF_REFERENCE_WSCALE:D2K_GATE_MEASURED_WSCALE;
     for(;;) {
         out->probes++;
         ep=pf_open(ip,family,(uint16_t)port,0,1,scale,timestamps,opt,&obs);
         if(!ep)return -1;
-        if(!obs.rtt_ms || !d2k_raw_episode_tuple(ep,&tuple) || pf_send(ep,hello,opt)) {
+        if(!obs.rtt_ms || !d2k_raw_episode_tuple(ep,&tuple) || pf_send(ep,tr,opt)) {
             pf_close(ep);return -1;
         }
         out->rtt_ms=obs.rtt_ms;
         rc=pf_read(ep,k,pf_wait(out->rtt_ms),opt,prefix,&have,&pieces,&ended,&obs,NULL);
         if(pf_close(ep) || rc)return -1;
         if(!pieces) {
-            if(hello==tr && record_alternate(alternate,out)) {
-                hello=alternate;k=1;low=high=0;continue;
-            }
             snprintf(out->reason,sizeof out->reason,"сервер не прислал данных в малом окне");
             return 0;
         }
@@ -255,7 +232,7 @@ static int probe_once(const char *addr,const d2k_trigger *tr,const d2k_trigger *
             high=pieces;
         } else {
             low=pieces;
-            if(ended || start_alternate) {
+            if(ended) {
                 snprintf(out->reason,sizeof out->reason,"%s: перенос через RST не наступил",
                     ended==2 ? "ServerHello получен целиком" : "первый полёт сервера завершён");
                 return 0;
@@ -275,14 +252,14 @@ static int probe_once(const char *addr,const d2k_trigger *tr,const d2k_trigger *
 
 /* Repeat whole isolated questions, rather than treating one successful raw
  * exchange as a stable path property. Each run owns fresh control tuples. */
-static int repeat_probe(const char *addr,const d2k_trigger *tr,const d2k_trigger *alternate,
-    int start_alternate,const d2k_opts *opt,d2k_preflight_meas *out)
+static int repeat_probe(const char *addr,const d2k_trigger *tr,uint8_t scale,
+    const d2k_opts *opt,d2k_preflight_meas *out)
 {
     d2k_preflight_meas previous={0},current={0};
     unsigned attempts=0,locals=0,probes=0,controls=0;
     int prev=-2;
     for(;;) {
-        int rc=probe_once(addr,tr,alternate,start_alternate,opt,&current);
+        int rc=probe_once(addr,tr,scale,opt,&current);
         probes+=current.probes;controls+=current.baseline_probes;
         *out=current;out->probes=(uint16_t)probes;out->baseline_probes=(uint8_t)controls;
         if(rc==2 || (!current.baseline_probes && rc==0))return rc;
@@ -308,36 +285,13 @@ static int repeat_probe(const char *addr,const d2k_trigger *tr,const d2k_trigger
 int d2k_probe_preflight(const char *addr,const d2k_trigger *tr,
     const d2k_opts *opt,d2k_preflight_meas *out)
 {
-    if(!opt->preflight_auto) return repeat_probe(addr,tr,&opt->white,0,opt,out);
-    d2k_trigger alternate={0};
-    const char *name=opt->response_probe_name;
-    if(!name || !*name || !d2k_pf_name_valid((const uint8_t *)name,strlen(name)) ||
-       d2k_white_decoy_hello(name,alternate.payload,sizeof alternate.payload,&alternate.len))
-        return repeat_probe(addr,tr,&alternate,0,opt,out);
-    int rc=repeat_probe(addr,tr,&alternate,1,opt,out);
-    if(rc || !out->response_gate || d2k_detect_stopped(&opt->cancel)) return rc;
-    if(opt->preflight_combined && out->pieces_pass && out->window==1 &&
-       out->window_scale==D2K_PF_REFERENCE_WSCALE && !out->hello_own &&
-       out->white_name[0] && out->rtt_ms) {
-        out->candidate=(d2k_preflight_candidate){.present=1,.window=out->window,
-            .window_scale=out->window_scale,.pieces=1,.rtt_ms=out->rtt_ms,
-            .response_bytes=out->small_response_bytes};
-        snprintf(out->candidate.name,sizeof out->candidate.name,"%.*s",
-            (int)sizeof out->candidate.name-1,out->white_name);
-        return 3; /* candidate only: no positive carry property */
+    if(opt->preflight_auto) {
+        int rc=repeat_probe(addr,tr,D2K_PF_REFERENCE_WSCALE,opt,out);
+        if(rc || !out->baseline_probes || out->pieces_pass || d2k_detect_stopped(&opt->cancel))return rc;
+        unsigned probes=out->probes, controls=out->baseline_probes;
+        rc=repeat_probe(addr,tr,D2K_GATE_MEASURED_WSCALE,opt,out);
+        out->probes+=probes;out->baseline_probes+=controls;
+        return rc;
     }
-
-    /* The single-piece probe did not carry. Measure the general candidate
-     * separately, on fresh connections, before assigning any program. */
-    d2k_preflight_meas first=*out;
-    rc=repeat_probe(addr,tr,&alternate,0,opt,out);
-    out->probes+=first.probes;
-    out->baseline_probes+=first.baseline_probes;
-    if(rc==0 && first.reason[0]) {
-        char reason[sizeof out->reason];
-        snprintf(reason,sizeof reason,"окно со scale=1: %.58s; scale=0: %.58s",
-                 first.reason,out->reason);
-        memcpy(out->reason,reason,strlen(reason)+1);
-    }
-    return rc;
+    return repeat_probe(addr,tr,D2K_GATE_MEASURED_WSCALE,opt,out);
 }

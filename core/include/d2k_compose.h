@@ -371,11 +371,10 @@ size_t d2k_compose(const d2k_props *pr, d2k_shape target_shape, const char *deco
 
 /* 1: program built; 0: insufficient/inapplicable evidence (reason in err);
  * -1: invalid output/buffer. Caller must use SET_ENDPOINT_BOUND, IPv4 TCP.
- * probe_name and window_scale identify the alternate ClientHello and
- * advertised window used by the measurement.
- * hello is the measured target trigger for own, or d2k_white_decoy_hello(probe_name)
- * for white, supplied by the caller. Bytes are copied to the text payload unchanged. */
-int d2k_compose_preflight_from_props(const d2k_box_props *, const char *probe_name,
+ * window_scale is the advertised scale used by the measurement.
+ * hello is the client's own measured trigger for this target; a plan composed
+ * from a substituted name is refused because it answers about another identity. */
+int d2k_compose_preflight_from_props(const d2k_box_props *,
     uint8_t window_scale, uint8_t family, uint8_t transport, const uint8_t *hello, size_t hello_len,
     char *, size_t, char *, size_t);
 /* Explicit fallback proposal; does not assert a positive direct-carry property. */

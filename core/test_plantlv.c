@@ -333,35 +333,32 @@ static d2k_box_props gate_props(void) {
     p.gate_window=7;p.gate_pieces=9;p.gate_hello_own=D2K_PROP_YES;p.gate_rtt_ms=300;return p;
 }
 static void test_preflight_hello_roundtrip(void) {
-    for(int own=0;own<2;own++) {
-        uint8_t hello[D2K_CAPTURE_BYTES];size_t hello_len=0;
-        d2k_box_props props=gate_props();props.gate_hello_own=own?D2K_PROP_YES:D2K_PROP_NO;
-        d2k_net_whitelist net={0};strcpy(net.name,"white.example");
-        if(own) { memcpy(hello,pf_sample,sizeof pf_sample);hello_len=sizeof pf_sample; }
-        else CHECK(!d2k_white_decoy_hello(net.name,hello,sizeof hello,&hello_len),"white hello builder");
-        char text[2*D2K_CAPTURE_BYTES+512],err[200];uint8_t tlv[D2K_CAPTURE_BYTES+512];size_t n=0;
-        CHECK(d2k_compose_preflight_from_props(&props,net.name,0,4,6,hello,hello_len,text,sizeof text,err,sizeof err)==1,
-            "test_preflight_hello_roundtrip: compose");
-        CHECK(strstr(text,"payload 1 ") && strstr(text,"data=1"),"preflight must use existing hex payload");
-        int rc=d2k_plan_text_to_tlv(text,tlv,sizeof tlv,&n,err,sizeof err);
-        CHECK(!rc,"test_preflight_hello_roundtrip: text rejected");
-        if(rc)continue;
-        d2k_plan *p=NULL;
-        CHECK(!d2k_plan_load(tlv,n,&p,err,sizeof err),"test_preflight_hello_roundtrip: datapath rejected");
-        if(p)CHECK(p->pf_hello_len==hello_len && !memcmp(p->pf_hello,hello,hello_len),"preflight hello bytes changed");
-        /* Parsed bytes must survive the input TLV being overwritten. */
-        memset(tlv,0,n);
-        if(p)CHECK(!memcmp(p->pf_hello,hello,hello_len),"preflight hello borrows TLV input");
-        d2k_plan_free(p);
-    }
+    uint8_t hello[D2K_CAPTURE_BYTES];size_t hello_len=sizeof pf_sample;
+    d2k_box_props props=gate_props();
+    memcpy(hello,pf_sample,hello_len);
+    char text[2*D2K_CAPTURE_BYTES+512],err[200];uint8_t tlv[D2K_CAPTURE_BYTES+512];size_t n=0;
+    CHECK(d2k_compose_preflight_from_props(&props,0,4,6,hello,hello_len,text,sizeof text,err,sizeof err)==1,
+        "test_preflight_hello_roundtrip: compose");
+    CHECK(strstr(text,"payload 1 ") && strstr(text,"data=1"),"preflight must use existing hex payload");
+    CHECK(strstr(text,"hello=own") && !strstr(text,"name="),"preflight plan must not name another host");
+    int rc=d2k_plan_text_to_tlv(text,tlv,sizeof tlv,&n,err,sizeof err);
+    CHECK(!rc,"test_preflight_hello_roundtrip: text rejected");
+    if(rc)return;
+    d2k_plan *p=NULL;
+    CHECK(!d2k_plan_load(tlv,n,&p,err,sizeof err),"test_preflight_hello_roundtrip: datapath rejected");
+    if(p)CHECK(p->pf_hello_len==hello_len && !memcmp(p->pf_hello,hello,hello_len),"preflight hello bytes changed");
+    /* Parsed bytes must survive the input TLV being overwritten. */
+    memset(tlv,0,n);
+    if(p)CHECK(!memcmp(p->pf_hello,hello,hello_len),"preflight hello borrows TLV input");
+    d2k_plan_free(p);
 }
 static void test_hello_too_long_no_plan(void) {
     uint8_t hello[D2K_CAPTURE_BYTES+1];memset(hello,0xa5,sizeof hello);
     char text[2*D2K_CAPTURE_BYTES+512],err[200];d2k_box_props p=gate_props();
     strcpy(text,"stale");
-    CHECK(d2k_compose_preflight_from_props(&p,NULL,0,4,6,hello,sizeof hello,text,sizeof text,err,sizeof err)==0 &&
+    CHECK(d2k_compose_preflight_from_props(&p,0,4,6,hello,sizeof hello,text,sizeof text,err,sizeof err)==0 &&
         !text[0] && err[0],"test_hello_too_long_no_plan");
-    CHECK(d2k_compose_preflight_from_props(&p,NULL,0,4,6,hello,D2K_CAPTURE_BYTES,text,sizeof text,err,sizeof err)==1,
+    CHECK(d2k_compose_preflight_from_props(&p,0,4,6,hello,D2K_CAPTURE_BYTES,text,sizeof text,err,sizeof err)==1,
         "maximum supported preflight hello rejected");
     uint8_t tlv[D2K_CAPTURE_BYTES+512];size_t n=0;
     CHECK(!d2k_plan_text_to_tlv(text,tlv,sizeof tlv,&n,err,sizeof err),"maximum hello text rejected");
@@ -384,7 +381,7 @@ static void test_compose_preflight_from_props(void) {
     for(unsigned i=0;i<4;i++) {
         d2k_box_props p=gate_props();p.gate_rtt_ms=rtt[i];
         char text[1024],err[200],want[200];
-        int rc=d2k_compose_preflight_from_props(&p,NULL,0,4,6,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err);
+        int rc=d2k_compose_preflight_from_props(&p,0,4,6,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err);
         if(!timeout[i]) {
             CHECK(rc==0 && !text[0] && strstr(err,"budget"),"unrepresentable execution budget accepted");
             continue;
@@ -404,32 +401,35 @@ static void test_compose_no_carry_no_plan(void) {
         int carry=carries[i];
         d2k_box_props p=gate_props();p.gate_carry=(int8_t)carry;
         char text[1024]="stale",err[200]="";
-        CHECK(d2k_compose_preflight_from_props(&p,NULL,0,4,6,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err)==0 &&
+        CHECK(d2k_compose_preflight_from_props(&p,0,4,6,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err)==0 &&
             !text[0] && err[0],"test_compose_no_carry_no_plan: unsafe plan or missing reason");
     }
 }
-static void test_compose_white_without_name_no_plan(void) {
+/* A measured "the client's own hello was not answered" is never replaced with
+ * a decoy name: such a plan would be evidence about another identity. */
+static void test_compose_white_name_refused(void) {
     d2k_box_props p=gate_props();p.gate_hello_own=D2K_PROP_NO;
     char text[1024]="stale",err[200]="";
-    CHECK(d2k_compose_preflight_from_props(&p,NULL,0,4,6,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err)==0 &&
-        !text[0] && err[0],"test_compose_white_without_name_no_plan");
-    d2k_net_whitelist network={0};strcpy(network.name,"white.example");
-    CHECK(d2k_compose_preflight_from_props(&p,network.name,0,4,6,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err)==1 &&
-        strstr(text,"hello=white name=white.example"),"network white name not used");
+    CHECK(d2k_compose_preflight_from_props(&p,0,4,6,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err)==0 &&
+        !text[0] && strstr(err,"own hello"),"white-name preflight composed");
     p.gate_window=1;p.gate_pieces=1;
-    CHECK(d2k_compose_preflight_from_props(&p,"recent-direct.example",1,4,6,pf_sample,sizeof pf_sample,
-        text,sizeof text,err,sizeof err)==1 &&
-        strstr(text,"window=1 wscale=1 pieces=1 hello=white name=recent-direct.example timeout=4000"),
-        "observed name must retain measured scale and handover mode");
-    CHECK(d2k_compose_preflight_from_props(&p,"recent-direct.example",0,4,6,pf_sample,sizeof pf_sample,
-        text,sizeof text,err,sizeof err)==1 && strstr(text,"window=1 wscale=0 pieces=1"),
-        "name alone must not select the small-window mode");
+    CHECK(d2k_compose_preflight_from_props(&p,1,4,6,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err)==0 &&
+        !text[0],"white-name preflight composed at reference scale");
+    p.gate_hello_own=D2K_PROP_YES;
+    CHECK(d2k_compose_preflight_from_props(&p,1,4,6,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err)==1 &&
+        strstr(text,"window=1 wscale=1 pieces=1 hello=own") && !strstr(text,"name="),
+        "own hello must retain the measured reference scale");
+    CHECK(d2k_compose_preflight_from_props(&p,0,4,6,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err)==1 &&
+        strstr(text,"window=1 wscale=0 pieces=1"),"measured scale 0 must stay representable");
+    p.gate_hello_own=D2K_PROP_UNKNOWN;
+    CHECK(d2k_compose_preflight_from_props(&p,0,4,6,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err)==0 &&
+        !text[0],"unmeasured hello provenance accepted");
 }
 static void test_preflight_ipv6_tcp(void) {
     d2k_box_props p=gate_props();char text[1024]="stale",err[200]="";
-    CHECK(d2k_compose_preflight_from_props(&p,NULL,0,6,6,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err)==1 &&
+    CHECK(d2k_compose_preflight_from_props(&p,0,6,6,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err)==1 &&
         strstr(text,"preflight ") && !err[0],"test_preflight_ipv6_tcp");
-    CHECK(d2k_compose_preflight_from_props(&p,NULL,0,6,17,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err)==0,
+    CHECK(d2k_compose_preflight_from_props(&p,0,6,17,pf_sample,sizeof pf_sample,text,sizeof text,err,sizeof err)==0,
         "preflight composed for UDP");
 }
 
@@ -648,7 +648,7 @@ int main(void) {
     test_partial_candidate_is_not_a_carry_property();
     test_compose_preflight_from_props();
     test_compose_no_carry_no_plan();
-    test_compose_white_without_name_no_plan();
+    test_compose_white_name_refused();
     test_preflight_ipv6_tcp();
     ackshift_end_to_end();
     autottl_end_to_end();

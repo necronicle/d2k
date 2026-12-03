@@ -69,13 +69,8 @@ static void test_provider_ip_preflight(void){
     p[19]=2;CHECK(!d2k_session_preflight_packet(s,p,n,10,&o));
     p[19]=1;w16(p+22,80);CHECK(!d2k_session_preflight_packet(s,p,n,10,&o));
     w16(p+22,443);
-    CHECK(d2k_session_preflight_packet(s,p,n,10,&o));
-    CHECK(o.count==1);
-    n=packet(p,1,0x12,900,101,0);
-    CHECK(d2k_session_preflight_packet(s,p,n,20,&o));
-    CHECK(o.count==2);
-    CHECK(o.len[1]>40 && o.len[1]-40<=536);
-    CHECK(d2k_hello_complete(o.packet[1]+40,o.len[1]-40));
+    /* A DNS address alone does not supply the client's TLS name. */
+    CHECK(!d2k_session_preflight_packet(s,p,n,10,&o) && !o.count);
     d2k_session_free(s);remove(path);
 }
 static void test_syn_matches_endpoint_plan(void){

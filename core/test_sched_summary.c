@@ -1502,6 +1502,19 @@ int main(void) {
     synthesis_resume_launch(s);
     synthesis_owned_results(s);
     synthesis_missing_owner_cannot_confirm(s);
+    d2k_sched_set_say(s, collect, NULL);
+    {
+        task *t=fixture(s);
+        t->next_plan=t->n_plans=1;
+        strcpy(t->plans[0],"d2k-plan 1 5\nproto tcp tls\n");
+        t->vol.rx_cut=1;t->vol.rx_at_kb=4526;
+        t->ver.level=D2K_VER_APPLICATION;t->ver.status=404;
+        t->ver.body_complete=1;t->ver_ok=1;t->ver.budget=D2K_BUDGET_PASSED;
+        verify_confirm(s,t,1000);
+        CHECK(strstr(rows,"outcome=inconclusive") && !strstr(rows,"outcome=probe-confirmed"));
+        CHECK(!cat.n_boxes && t->state==T_FREE);
+        task_reset(s,t);
+    }
     synthesis_retirement_feedback(s);
     d2k_sched_set_say(s, collect, NULL);
     exact_program_candidate(s);

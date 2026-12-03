@@ -195,7 +195,7 @@ static ssize_t box_sendto(int fd,const void *buf,size_t n,int flags,
         }
         CHECK(scale<=14);
         if(measurement_active && reference_alternate && rd16(p+34)==1)
-            CHECK(offered_ws && scale==1);
+            CHECK(small_syns<=2 ? (offered_ws && scale==1) : scale==0);
     } else {
         window=(unsigned)rd16(p+34)<<scale;
         if(n>h) {
@@ -541,11 +541,11 @@ static void test_k_stops_at_full_flight(void)
     CHECK(measure_gate(&m,1)==0);
     CHECK(largest_k==47 && small_syns==14 && !m.carry_over_rst);
 }
-static void test_white_name_used_when_own_fails(void)
+static void test_no_white_name_when_own_fails(void)
 {
     fixture(1,0);d2k_preflight_meas m;
-    CHECK(measure_gate(&m,1)==1);
-    CHECK(m.hello_own==0 && !strcmp(m.white_name,white_name) && white_sent==8);
+    CHECK(measure_gate(&m,1)==0);
+    CHECK(m.hello_own && !m.white_name[0] && !white_sent);
 }
 static void test_preflight_preserves_negotiated_timestamps(void)
 {
@@ -609,7 +609,7 @@ static void test_classifier_returns_gate(void)
 }
 
 
-static void test_classifier_measures_alternative_hello(void)
+static void test_classifier_rejects_alternative_hello(void)
 {
     fixture(1,0);
     classifier_fixture=1;
@@ -632,12 +632,11 @@ static void test_classifier_measures_alternative_hello(void)
     opt.known.gate_carry=D2K_PROP_NO;
     opt.known.gate_hello_own=D2K_PROP_YES;
     d2k_classify_run("198.51.100.7:443",&trigger,&opt,&result);
-    CHECK(result.verdict==D2K_DV_RESPONSE_GATE);
-    CHECK(!result.preflight.hello_own && result.preflight.pieces_needed==3);
-    CHECK(!strcmp(result.preflight.white_name,white_name));
+    CHECK(result.verdict!=D2K_DV_RESPONSE_GATE);
+    CHECK(result.preflight.hello_own && !result.preflight.white_name[0]);
 }
 
-static void test_automatic_gate_checks_second_probe_name(void)
+static void test_automatic_gate_ignores_second_probe_name(void)
 {
     static const char observed[]="recent-direct.example";
     fixture(1,0);
@@ -652,12 +651,10 @@ static void test_automatic_gate_checks_second_probe_name(void)
     CHECK(d2k_trigger_tls(own_name,1,&trigger,err,sizeof err)==0);
     CHECK(d2k_trigger_tls(white_name,1,&opt.white,err,sizeof err)==0);
     measurement_active=1;
-    CHECK(d2k_probe_preflight("198.51.100.7:443",&trigger,&opt,&result)==1);
+    CHECK(d2k_probe_preflight("198.51.100.7:443",&trigger,&opt,&result)==0);
     measurement_active=0;
-    CHECK(!result.hello_own && result.pieces_needed==1);
-    CHECK(result.window_scale==1);
-    CHECK(!strcmp(result.white_name,accepted_alternate));
-    CHECK(small_syns==2);
+    CHECK(result.hello_own && !result.white_name[0] && !white_sent && !result.carry_over_rst);
+    CHECK(own_sent==all_syns && small_syns==4);
     CHECK(result.probes+result.baseline_probes==all_syns);
     accepted_alternate=white_name;
     reference_alternate=NULL;
@@ -680,18 +677,15 @@ static void test_automatic_gate_without_observed_name(void)
     CHECK(result.response_gate && !result.carry_over_rst);
     CHECK(!result.white_name[0] && !white_sent && own_sent==all_syns);
 }
-static void test_failed_direct_carry_retains_combined_candidate(void)
+static void test_failed_direct_carry_no_foreign_candidate(void)
 {
     fixture(0,0);classifier_fixture=1;cfg.need_pieces=1;cfg.max_window=2;
     d2k_opts opt={.preflight_auto=1,.preflight_combined=1,.timeout_ms=20,
         .response_probe_name=white_name};
     d2k_trigger tr;d2k_preflight_meas m;char err[100];
     CHECK(!d2k_trigger_tls(own_name,1,&tr,err,sizeof err));
-    CHECK(d2k_probe_preflight("198.51.100.7:443",&tr,&opt,&m)==3);
-    CHECK(m.candidate.present && m.candidate.window==1 && m.candidate.window_scale==1 &&
-          m.candidate.pieces==1 && m.candidate.rtt_ms==2 && m.candidate.response_bytes==2);
-    CHECK(!strcmp(m.candidate.name,white_name) && !m.carry_over_rst && !m.pieces_needed);
-    CHECK(small_syns==2); /* bounded repeated reference, no general K search */
+    CHECK(d2k_probe_preflight("198.51.100.7:443",&tr,&opt,&m)==0);
+    CHECK(!m.candidate.present && !m.white_name[0] && !white_sent);
     fixture(0,0);classifier_fixture=1;cfg.need_pieces=1;cfg.max_window=0;
     CHECK(d2k_probe_preflight("198.51.100.7:443",&tr,&opt,&m)==0);
     CHECK(!m.candidate.present && !m.carry_over_rst);
@@ -783,10 +777,10 @@ int main(void)
     RUN(test_truncated_flight_is_incomplete);
     RUN(test_more_than_reference_pieces);
     RUN(test_classifier_returns_gate);
-    RUN(test_classifier_measures_alternative_hello);
-    RUN(test_automatic_gate_checks_second_probe_name);
+    RUN(test_classifier_rejects_alternative_hello);
+    RUN(test_automatic_gate_ignores_second_probe_name);
     RUN(test_automatic_gate_without_observed_name);
-    RUN(test_failed_direct_carry_retains_combined_candidate);
+    RUN(test_failed_direct_carry_no_foreign_candidate);
     RUN(test_classifier_fresh_direct_reply_stops);
     RUN(test_gate_found_and_measured);
     RUN(test_gate_requires_repeat_evidence);
@@ -800,7 +794,7 @@ int main(void)
     RUN(test_pieces_blocked);
     RUN(test_own_hello_preferred);
     RUN(test_k_stops_at_full_flight);
-    RUN(test_white_name_used_when_own_fails);
+    RUN(test_no_white_name_when_own_fails);
     RUN(test_rtt_drives_timeouts);
     RUN(test_gate_without_vouch_sends_nothing);
     RUN(test_gate_healthy_sends_no_small_probe);

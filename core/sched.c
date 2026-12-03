@@ -1398,7 +1398,6 @@ typedef struct {
 typedef struct {
     d2k_sched *s; task *t; int use_fd;
     uint8_t trig[SCHED_TRIG_MAX], ctrl[2048];
-    char response_probe_name[256];
     size_t trig_len, ctrl_len;
     uint8_t client_opts[40]; size_t client_opts_len; int client_opts_known;
     int trig_snapped; /* вход снят с провода: приманка строится клоном */
@@ -5003,7 +5002,6 @@ static void *worker_run(void *vp) {
         d2k_sched_tcp_extra extra;
         memset(&extra, 0, sizeof extra);
         extra.white = white;
-        extra.response_probe_name = a->response_probe_name;
         extra.seed = seed;
         extra.known = t->known_valid ? &t->known_props : NULL;
         extra.refuted = t->n_arm_refuted ? t->arm_refuted : NULL;
@@ -5201,21 +5199,6 @@ static int start_worker(d2k_sched *s, task *t, task_job job) {
     s->memory.worker_args_allocated++;
     pthread_mutex_unlock(&s->mu);
     a->s = s; a->t = t;
-    a->response_probe_name[0] = '\0';
-    if (job == JOB_CLASSIFY && t->transport == 6 && preflight_family_enabled(t->family)) {
-        const clean_hs_seen *latest = NULL;
-        for (size_t i = 0; i < SCHED_CLEAN_HS_SLOTS; i++) {
-            const clean_hs_seen *c = &s->clean_hs[i];
-            if (c->used && c->transport == 6 && c->family == t->family &&
-                c->seen_ms <= s->now_ms && s->now_ms - c->seen_ms <= SCHED_CLEAN_HS_MS &&
-                strcmp(c->name, t->name) && (!latest || c->seen_ms > latest->seen_ms))
-                latest = c;
-        }
-        if (latest) {
-            snprintf(a->response_probe_name, sizeof a->response_probe_name, "%s", latest->name);
-            say(s, "по %s: имя для предварительной пробы из прямого обмена %s", t->name, latest->name);
-        }
-    }
     a->trig_len = t->trig_len; a->ctrl_len = t->ctrl_len;
     a->split_unfit = quic_split_unfit(s, t);
     a->budget = job == JOB_VERIFY || (job == JOB_CLASSIFY && t->transport == 17)
@@ -13312,6 +13295,16 @@ static void search_report(d2k_sched *s, task *t, int64_t now_ms,
 static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     if(newchain_task(s,t)) {t->stop=1;task_done(s,t);return;}
 
+    /* A complete error page can prove HTTP reachability, not recovery of
+     * the resource whose transfer was cut. Packet counts cannot upgrade it. */
+    if(t->transport==6 && !encrypted_dns_task(t) && t->vol.rx_cut &&
+       t->ver.status>=400 && t->ver.status<600) {
+        say(s,"по %s: HTTP %d — приложение ответило, восстановление прерванной загрузки не проверено",
+            t->name,t->ver.status);
+        search_report(s,t,now_ms,"inconclusive","none","проверка получила страницу ошибки вместо ресурса");
+        trial_retire(s,t);task_done(s,t);return;
+    }
+
     /* DNS promotion requires the candidate's exact APPLIED receipt and the
        complete durable DNS contract, never an HTTP or handshake success. */
     if(encrypted_dns_task(t) && (!t->ver_ok || !dns_application_proved(&t->ver) ||
@@ -14669,18 +14662,13 @@ static void gate_restore_queue(task *t) {
  * ownership/verification, while their evidence and origin remain distinct. */
 static int gate_start_program(d2k_sched *s,task *t,const d2k_box_props *p,int reuse,const char *outgoing) {
     if(!preflight_family_enabled(t->family) || t->transport!=6 || t->ech_offer) return 0;
-    uint8_t white[4096];const uint8_t *hello=t->trig;size_t len=t->trig_len;
+    const uint8_t *hello=t->trig;size_t len=t->trig_len;
     char err[200]={0};
-    const char *probe_name=NULL;
-    if(!outgoing && p->gate_hello_own==D2K_PROP_NO) {
-        if(reuse)return 0;
-        if(!t->res.gate_probe_name[0]) {
-            say(s,"по %s preflight: не сохранено имя измеренного пробного приветствия",t->name);
-            return 0;
-        }
-        probe_name=t->res.gate_probe_name;
-        if(d2k_white_decoy_hello(probe_name,white,sizeof white,&len))return 0;
-        hello=white;
+    /* Only the client's own ClientHello is evidence about this target: a
+     * substituted name answers for another identity and is never composed. */
+    if(!outgoing && p && p->gate_hello_own!=D2K_PROP_YES) {
+        say(s,"по %s preflight: малое окно не подтвердило ответ на приветствие клиента — другое имя не подставляется",t->name);
+        return 0;
     }
     if(outgoing) {
         char pf[sizeof t->plans[0]],*joined=NULL;
@@ -14696,7 +14684,7 @@ static int gate_start_program(d2k_sched *s,task *t,const d2k_box_props *p,int re
         t->gate_combined=1;
         snprintf(t->plans[0],sizeof t->plans[0],"%s%s",origin,joined);free(joined);
     } else {
-        int rc=d2k_compose_preflight_from_props(p,probe_name,reuse?0:t->res.gate_probe_wscale,
+        int rc=d2k_compose_preflight_from_props(p,reuse?0:t->res.gate_probe_wscale,
             t->family,t->transport,hello,len,t->plans[0],sizeof t->plans[0],err,sizeof err);
         if(rc!=1) {say(s,"по %s preflight: %s",t->name,err);return 0;}
         t->res.box_props=*p;t->res.verdict=D2K_V_RESPONSE_GATE;t->gate_combined=0;
