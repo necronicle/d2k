@@ -82,6 +82,8 @@ struct d2k_session {
     void *record_gate_ctx;
     int preflight_enabled, preflight_ipv6;
     d2k_provider_ips provider_ips;
+    uint8_t provider_probe_hello[D2K_CAPTURE_BYTES];
+    size_t provider_probe_len;
     size_t preflight_send_cap;
     d2k_pf_table preflight;
     d2k_pf_lease_table preflight_leases;
@@ -455,6 +457,9 @@ int d2k_session_set_preflight(d2k_session *s, int enabled) {
             d2k_pf_table_free(&s->preflight);return -1;
         }
     }
+    if(d2k_hello_from_profile(D2K_SHAPE_LEGACY,"www.google.com",
+        s->provider_probe_hello,sizeof s->provider_probe_hello,
+        &s->provider_probe_len))return -1;
     s->preflight_enabled = 1;
     return 0;
 }
@@ -661,14 +666,20 @@ int d2k_session_preflight_packet_path(d2k_session *s, const uint8_t *bytes, size
             ip.src.bytes, v.dst.bytes, dport, path, now);
         if (lease) use = lease->plan;
     }
-    /* Neither an IP-only match nor an old foreign-name plan supplies a target hello. */
-    if (!use || !use->pf_hello_own || !use->binding_temporary || !use->pf_hello || !use->pf_hello_len) return 0;
+    int provider_ip=!use && dport==htons(443) &&
+        d2k_provider_ips_has(&s->provider_ips,v.dst.bytes,v.dst.family,(uint64_t)time(NULL));
+    if (!provider_ip && (!use || !use->binding_temporary || !use->pf_hello || !use->pf_hello_len)) return 0;
     for (unsigned i = 0; i < s->preflight_context_extent; i++)
         if (!s->preflight_contexts[i].used) { context = &s->preflight_contexts[i]; break; }
     if (!context && s->preflight_context_extent < s->preflight.cap)
         context = &s->preflight_contexts[s->preflight_context_extent++];
     if (!context) return 0;
-    d2k_pf_params params = { .window=use->pf_window, .wscale=use->pf_wscale,
+    d2k_pf_params params = provider_ip ? (d2k_pf_params){
+        .window=1,.wscale=1,.pieces=1,.reference_hello=1,
+        .timeout_ms=4000,.resyn_delay_ms=60,.resyn_sends=6,
+        .resyn_timeout_ms=500,.hello=s->provider_probe_hello,
+        .hello_len=s->provider_probe_len,.send_cap=s->preflight_send_cap
+    } : (d2k_pf_params){ .window=use->pf_window, .wscale=use->pf_wscale,
         .pieces=use->pf_pieces, .hello_own=use->pf_hello_own, .timeout_ms=use->pf_timeout_ms,
         .reference_hello=!use->pf_hello_own && use->pf_wscale==D2K_PF_REFERENCE_WSCALE &&
                          use->pf_pieces==1,
