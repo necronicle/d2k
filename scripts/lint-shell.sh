@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # Lint every shell script D2K ships or runs, with shellcheck. One list for CI and
 # scripts/check.sh: two hand-kept lists drifted apart once already — CI did not
 # lint files/S99d2k at all, the script that installs the router's firewall.

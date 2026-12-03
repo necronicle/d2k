@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_quic.c — разбор QUIC Initial проверяется НАСТОЯЩИМИ пакетами, а не
  * самодельными: криптография Initial реальна (RFC 9001), и подделанный
  * заголовок с произвольными длинами полей доказывал бы только то, что

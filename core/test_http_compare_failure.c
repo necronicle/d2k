@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Exercise the public controller path with a failed Plan compilation,
    including the compiler's allocation-error contract. Only httpsearch's
    compiler call is redirected; all other Plan compilation remains real. */

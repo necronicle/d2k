@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 """Сводка полевых прогонов по версиям: для каждого из 19 сайтов — когда найден
 первый подтверждённый план (с от t0, отдельно TCP/QUIC), провалы и переборы;
 по прогону — итоги, переборы, единицы зондов, самая длинная пауза журнала

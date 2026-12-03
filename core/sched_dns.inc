@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Automatic configuration joins the existing scheduler, not a second search.
  * Registry mutations occur only on the controller's event-loop thread. */
 #include "d2k_dns_upstreams.h"

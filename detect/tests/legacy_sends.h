@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Frozen pre-unification schedule. Test oracle only, never linked into runtime.
  * Family C intentionally changed by the 10.10 field specification; its
  * authoritative oracle is the RX program plus the raw/runtime packet test. */

@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2kvoice.c — командная утилита: померить голосовой поток на живой линии.
  *
  * ОТДЕЛЬНОЙ УТИЛИТОЙ, А НЕ РЕЖИМОМ d2kask, и причина не в удобстве. У d2kask

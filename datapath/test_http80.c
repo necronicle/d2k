@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_http80.c — вставка провайдера в открытый HTTP (задача 51).
  *
  * Пакеты собираются здесь байт в байт так, как их отдаёт очередь: исходящие

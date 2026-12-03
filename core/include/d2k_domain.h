@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 #ifndef D2K_DOMAIN_H
 #define D2K_DOMAIN_H
 /* ASCII DNS wire names; IDNs arrive as A-labels, not raw Unicode. */

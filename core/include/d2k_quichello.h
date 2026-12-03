@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_quichello.h — ПРИВЕТСТВИЕ QUIC С ДРУГИМ ИМЕНЕМ, СОБРАННОЕ ИЗ СНЯТОГО.
  *
  * ЗАЧЕМ. Дерево вопросов по QUIC (d2k_quic_classify, d2k_quicprobe.h) первым

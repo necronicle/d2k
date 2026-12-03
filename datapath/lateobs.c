@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Наблюдатель позднего потока (этап 49), см. include/d2k_lateobs.h. */
 #include <string.h>
 #include "d2k_lateobs.h"

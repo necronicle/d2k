@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_nat.c — «каким адресом нас видит сервер», по настоящим строкам
  * conntrack, снятым с роутера Марка 13.09.2026.
  *

@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_detect.h — ПЕРЕНОС инструмента «Поиск по домену» из z2k на C.
  *
  * Эталон: z2k/z2k-detect, коммит e9a3913, пакет internal/classify.

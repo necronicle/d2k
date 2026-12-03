@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* live-protocol.mjs — ЖИВОЙ КРИТЕРИЙ: чем НАСТОЯЩИЙ браузер забрал страницу.
  *
  * Зачем он есть. До 12.10.2026 колонка live в таблицах всех полевых прогонов

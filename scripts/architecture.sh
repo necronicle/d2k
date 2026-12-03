@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # Entware describes the userspace ABI; uname can describe a different kernel ABI.
 # Without Entware, OpenWrt's own apk/opkg names it (aarch64_generic,
 # mipsel_24kc, arm_cortex-a7_neon-vfpv4): the CPU after "_" picks no build.

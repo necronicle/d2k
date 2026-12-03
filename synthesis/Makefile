@@ -1,3 +1,9 @@
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 CC ?= cc
 CFLAGS ?= -std=c99 -O2 -Wall -Wextra -Werror
 TESTS = test_search test_inference test_distinguish test_evidence test_learning test_observation test_tls_observe test_tls_decode test_terminal test_learner test_lower test_joint test_stream test_context test_tracking test_state_question test_continuous test_alternatives test_verification

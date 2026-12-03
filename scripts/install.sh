@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # Установка d2k на Keenetic.
 #
 # BusyBox ash. Каждый значимый отказ обрабатывается: установщик, который

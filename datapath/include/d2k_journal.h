@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_journal.h — диагностический журнал наблюдений.
  *
  * Кольцо фиксированного размера в памяти. Ни одной записи на диск: §2.3

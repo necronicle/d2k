@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Incremental request framing shared by application and live observation.
  * No header/value buffer: large Cookie fields cost no additional flow memory.
  * Call only at an independently recognized request start. */

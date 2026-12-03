@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* QUIC wire adapters, and nothing else. d2k_quic_original_measure and
  * d2k_quic_strategy_measure are the runtime adapters for the arm control flow
  * in quicarms.c; no arm ladder lives in this file.

@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # Bound only D2K-owned logs. Copy the retained tail back into the open inode.
 # Defaults (2 MiB, keep 1 MiB per log) suit Entware on a router's internal
 # flash; a developer raises LOGMAX/LOGKEEP in config.

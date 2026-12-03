@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Bounded, best-effort observation queue. No network or model dependencies.
  * All cooperating writers and the consumer lock the same inode with F_SETLK;
  * contention drops a record instead of delaying the live controller. */

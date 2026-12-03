@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* ctl.c — управляющий сокет. Переносимый POSIX: AF_UNIX есть и на маке,
  * поэтому модуль проверяется настоящим сокетом, а не подделкой. */
 #define _POSIX_C_SOURCE 200809L

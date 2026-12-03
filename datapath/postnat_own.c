@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* postnat_own.c — bounded asynchronous first-packet ownership. See the header.
  * Syscall-free: capture, conntrack queries and plan emission stay in the
  * caller, so every phase and failure path is exercised without a kernel. */

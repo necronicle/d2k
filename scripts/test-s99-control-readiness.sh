@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # Queue binding precedes the control socket in d2kd. The service must wait for both.
 # shellcheck disable=SC1091,SC2034,SC2329 # generated source function and fixture inputs
 set -eu

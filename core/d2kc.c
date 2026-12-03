@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2kc.c — контроллер d2k на C: цикл событий поверх планировщика.
  *
  * Заменяет Go-процесс `d2k serve` (cmd/d2k, internal/controller). Делает ровно

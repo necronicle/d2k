@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Исполнитель плеча опыта в сети роутера (D2K_SPEC.md §6.7, §8.1, §4.3).
  *
  * Реализует d2km_net (model/include/d2km_net.h) для собственного потока

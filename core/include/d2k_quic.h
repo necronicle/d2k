@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_quic.h — разбор QUIC Initial: узнать пакет и достать имя сайта.
  *
  * Браузеры всё чаще ходят по HTTP/3 поверх QUIC/UDP, а не по TLS поверх TCP.

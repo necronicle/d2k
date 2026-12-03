@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* bridge.c — переходник: планировщик d2k зовёт ПЕРЕНЕСЁННЫЙ измеритель.
  *
  * ЧТО ЗДЕСЬ МЕНЯЕТСЯ ПО СУЩЕСТВУ. Прежнее дерево d2k (core/verdict.c) отвечало

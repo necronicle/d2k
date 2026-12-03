@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Шифры TLS 1.3 0x1302/0x1303: эталонные векторы стандартов. Реализация
  * дополнительно сверена с OpenSSL 3.6 на длинах 0..18000 и подменённых
  * тегах, а расписание ключей — полными рукопожатиями с живыми серверами. */

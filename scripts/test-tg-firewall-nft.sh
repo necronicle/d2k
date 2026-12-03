@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # files/d2k-tg-firewall.sh on OpenWrt without iptables (25.12): the Telegram
 # redirect and the IPv6 fast-fail live in their own table inet d2k_tg.
 # Stateful nft double: one file per table; iptables double logs its calls.

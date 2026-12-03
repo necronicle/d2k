@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_tls12_live.c — ЖИВОЕ рукопожатие TLS 1.2 без имени против настоящего
  * сервера (этап 15, 28.10.2026). Сервер — `openssl s_server` на петле со
  * свежим самоподписанным ключом (OpenSSL 3 из Homebrew, иначе системный

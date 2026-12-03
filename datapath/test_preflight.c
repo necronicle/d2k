@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Byte-level, socket-free regressions. Expectations below are hand-derived,
  * not emitted by preflight/wire helpers. Each named case catches its branch
  * being replaced with PASS, missing emission, or incorrect TCP fields. */

@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* link.c — связь с датапатом по управляющему сокету (см. d2k_link.h).
  *
  * Клиентская сторона AF_UNIX-сокета, который слушает датапат (d2k_ctl.h,

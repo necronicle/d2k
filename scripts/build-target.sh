@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # Sourced by release builders. Nine complete router targets from z2k's matrix.
 # shellcheck disable=SC2034
 ARCH=${ARCH:-arm64}

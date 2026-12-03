@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Exercise the public DoH socket path with transport stubs, no sockets. */
 #define _POSIX_C_SOURCE 200809L
 #define d2k_props_contact_on_family authority_contact

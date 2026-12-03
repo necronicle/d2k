@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Ведущий задачи TLS: путь цели §4.1 от прямого контроля до знания.
  *
  * Прямой контроль (§4.3) → своё знание (§10.3) → вопросы по весу (§6.3) → устойчивые исходы

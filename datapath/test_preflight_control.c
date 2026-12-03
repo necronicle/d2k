@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Local socketpair only: no bind/listen and no host network changes.
  * Include the transport to attach an already-connected test peer without
  * adding a production API solely for testing. Commands and ACKs are real. */

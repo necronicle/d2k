@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_session.h — склейка: пакет на входе, действия на выходе.
  *
  * Здесь и только здесь сходятся все модули датапата: учёт потоков, разбор

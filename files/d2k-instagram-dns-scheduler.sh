@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # Local-time daily Instagram/WhatsApp DNS refresh in the 01:00-04:59 router-time
 # window: 01:00 plus a stable per-install offset of 0-239 minutes.
 # Without any recorded success (fresh install, or the installer cleared an old

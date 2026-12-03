@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_volprops.h — опрос свойств коробки по ОБРЫВУ ОБЪЁМА.
  *
  * Те же пять вопросов, что у d2k_props_ask, и тот же порядок; отличается

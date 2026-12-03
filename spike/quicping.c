@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* quicping.c — довести рукопожатие QUIC до прикладных ключей и сказать, чем
  * кончилось. Только для опытов: в сборку d2k не входит.
  *

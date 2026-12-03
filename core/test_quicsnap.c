@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_quicsnap.c — пачка Initial-датаграмм клиента (задача 66).
  *
  * Поле 15.10.2026: Chrome с постквантовым key_share шлёт ClientHello двумя

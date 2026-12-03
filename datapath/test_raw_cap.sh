@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # test_raw_cap.sh — прогон test_raw_cap в своём сетевом пространстве имён.
 # Только Linux и root: unshare -n даёт пустое пространство, dummy-интерфейсы
 # живут в нём и исчезают с процессом — хост не трогается. Собирает и зовёт

@@ -1,3 +1,11 @@
+(*
+  SPDX-FileCopyrightText: 2026 Necronicle
+  SPDX-License-Identifier: MIT
+  Source: https://github.com/necronicle/d2k
+  When copying or porting substantial portions of this code,
+  retain the copyright notice and the full MIT license text.
+*)
+
 on run argv
 	set outdir to item 1 of argv
 	set wid to (item 2 of argv) as integer

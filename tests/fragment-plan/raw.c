@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Actual production raw sender, with conntrack enabled by the runner.
  * Isolated veth/server namespace; no router or outside target. */
 #define _DEFAULT_SOURCE 1

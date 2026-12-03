@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* http_compose.h — сборка плана обхода открытого HTTP из измеренных свойств.
  *
  * В отличие от фиксированной лестницы (core/httpsearch.c CANDS), здесь план

@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* compose.c — свойства пересобирающей коробки и вывод плана для TCP.
  * Контракт и обоснования — в шапке d2k_compose.h; здесь реализация и то, что
  * относится именно к ней.

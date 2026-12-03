@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # lab-censor.sh — АВТОНОМНЫЙ ПОИСК ОБХОДА на игрушечном цензоре, без роутера.
 #
 # Зачем. Полевой прогон стоит окна, в котором у автора дома нет обхода. Всё,

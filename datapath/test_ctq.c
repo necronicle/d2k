@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_ctq.c — запрос счётчиков conntrack по кортежу (d2k_ctq.h).
  *
  * 1. Запрос CT_GET собран по формату ядра (байты сверены с тем, что принял

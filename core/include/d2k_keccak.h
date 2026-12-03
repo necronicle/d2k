@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* SHA-3 и SHAKE по FIPS 202 — для ML-KEM (FIPS 203).
  *
  * Губка Keccak-f[1600]: поглощение блоками rate байт, разделитель домена

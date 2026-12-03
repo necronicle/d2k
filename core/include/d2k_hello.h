@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_hello.h — вид снятого приветствия и сборка приветствия холодного старта.
  *
  * Снимок приходит от датапата: тот уже ловит форму ClientHello настоящего

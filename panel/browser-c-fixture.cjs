@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 "use strict";
 // Actual C HTTP executable with local files and a service recorder, never /opt or a router.
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),net=require('node:net');

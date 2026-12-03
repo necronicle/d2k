@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* raw.c — сырой сокет для отправки собственных пакетов. Только Linux. */
 
 /* struct ifreq и флаги IFF_* — часть BSD-наследия, и под -std=c99 glibc их

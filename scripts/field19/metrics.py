@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # metrics.py <run-dir> [<run-dir> ...] : одинаковые метрики журнала d2kc для
 # сравнения сборок одним и тем же полевым прогоном (round-clear.sh).
 # Окно — от t0 прогона до конца журнала, который снял round-clear.sh.

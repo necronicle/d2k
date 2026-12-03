@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* ML-KEM-768 по FIPS 203 — для гибридной группы TLS X25519MLKEM768.
  *
  * Зачем: Chrome и другие современные клиенты предлагают в key_share

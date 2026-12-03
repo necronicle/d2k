@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # shellcheck disable=SC3043
 # `local` нет в строгом POSIX, но он есть во ВСЕХ оболочках, где этот
 # скрипт работает: BusyBox ash (Keenetic Entware, OpenWrt) и dash.

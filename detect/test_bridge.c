@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Contract tests for the production scheduler adapter, without network.
  * The classifier itself is exercised by test_tree; here its input/output
  * is intercepted so a correct classifier cannot hide a broken adapter. */

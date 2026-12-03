@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 """Журнальные величины круга: чем взята каждая цель, а не только открылась ли.
 
 Бинарный исход страницы на одной и той же сборке плавает (выпуск 374a6df:

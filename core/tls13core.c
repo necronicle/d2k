@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* tls13core.c — ядро TLS 1.3 без транспорта. Контракт — в d2k_tls13core.h.
  *
  * Здесь нет ни одного системного вызова, кроме чтения случайности: всё

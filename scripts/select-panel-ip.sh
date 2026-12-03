@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # Read `ip -4 -o addr show scope global` and print one safe LAN bind address.
 # Prefer Keenetic's primary LAN bridge; otherwise use the first RFC1918 address.
 awk '

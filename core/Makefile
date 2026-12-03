@@ -1,3 +1,9 @@
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # Ядро d2k. Здесь живёт оракул: то, что отличает «прошло» от «убито», по
 # РОВНО тем байтам, что шлёт настоящий клиент — см. шапку include/d2k_meas.h
 # про то, чего стоила эта дисциплина 06.09.2026.

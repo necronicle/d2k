@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Exact 680-byte fake_default_tls control data from z2k's nfqws2
  * ddb656bbc6b96282423e79e9466072555b1a81b3 (nfq2/params.c).
  * Manual capture: SNI www.microsoft.com -> hcaptcha.com gives 675 bytes;

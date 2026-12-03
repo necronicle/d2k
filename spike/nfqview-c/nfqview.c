@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 // nfqview.c — та же работа, что делает Go-версия, но на C и сыром netlink.
 // Инструмент замера этапа 0 d2k, НЕ продуктовый код.
 //

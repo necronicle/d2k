@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* HTTP publication through the real controller process and d2kd control server.
  * Packet input/output is local; NFQUEUE and raw send remain a field boundary. */
 #define main http_runtime_existing_main

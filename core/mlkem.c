@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* ML-KEM-768, FIPS 203. Прямолинейная арифметика по модулю q без
  * Монтгомери: роутеру нужен один обмен на рукопожатие, скорость не узкое
  * место, а прозрачность против стандарта важнее. */

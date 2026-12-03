@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_http_hello.c — открытый HTTP как «приветствие» (задача 51, шаг 4).
  *
  * Запрос GET/HEAD с Host — вход плана обхода HTTP: имя = Host, форма

@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Bounded streaming HTTP/1 response framing, no I/O and no packet production.
  * Unsupported/ambiguous framing is unknown, never a complete response.
  * A caller must supply contiguous, deduplicated TCP bytes and genuine FIN. */

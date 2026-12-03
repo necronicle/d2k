@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* h3get.c — задача 50: доходит ли у НАШЕГО клиента QUIC/H3 второй и третий
  * поток. Только для опытов: в сборку d2k не входит.
  *

@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Three questions about a TCP response gate, using owned raw episodes.
  * A positive result is ServerHello on the fresh normal-window connection,
  * never a claim of HTTP/application success. */

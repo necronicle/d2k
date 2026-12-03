@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 #define _DARWIN_C_SOURCE
 static char diagnostic_test_dir[]="/tmp/d2k-diag-runtime-XXXXXX";
 #define D2K_DIAG_DIR diagnostic_test_dir

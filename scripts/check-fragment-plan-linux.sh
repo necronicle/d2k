@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # Isolated Linux veth/server namespace with real SNAT, never the router.
 # Build the local test image separately (packages only, no project secrets):
 # docker build -t d2k-fragment-test -f tests/fragment-plan/Dockerfile tests/fragment-plan

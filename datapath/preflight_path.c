@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* The daemon's ownership boundary, portable so ordering can be exercised
  * without opening NFQUEUE or raw sockets. No packet waits in a kernel queue. */
 #include "d2k_preflight_path.h"

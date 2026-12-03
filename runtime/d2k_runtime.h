@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 #ifndef D2K_RUNTIME_H
 #define D2K_RUNTIME_H
 /* Shared build identity and volatile main-loop liveness. Offline CLI below

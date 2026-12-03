@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* hello.c — вид приветствия, координаты имени, сборка холодного старта.
  *
  * ЭТАЛОН — datapath/tls.c, прочитан целиком перед этим файлом. Та же

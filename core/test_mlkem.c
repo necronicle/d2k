@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* SHA-3/SHAKE (FIPS 202) и ML-KEM-768 (FIPS 203).
  * Значения ML-KEM сняты с реализации, сверенной с OpenSSL 3.6 (ключи из
  * того же зерна байт в байт, шифрование и расшифровка в обе стороны,

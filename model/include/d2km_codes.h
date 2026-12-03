@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Коды сигналов, состояния задачи и коды итога (D2K_SPEC.md §4.2, §4.6, §4.7).
  *
  * Перечни закрытые: новый код появляется только вместе с правкой ТЗ.

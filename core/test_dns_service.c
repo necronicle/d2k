@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Native confirmation sink and real catalog sync, without network. */
 #define _POSIX_C_SOURCE 200809L
 #define d2k_link_set_endpoint dns_install

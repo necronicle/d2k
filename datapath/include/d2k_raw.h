@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_raw.h — отправка собственных пакетов.
  *
  * Сырой сокет с IP_HDRINCL: заголовок наш, маршрут выбирает ядро. Только

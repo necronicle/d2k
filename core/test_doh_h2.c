@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Virtual monotonic clock: no network and no wall-clock sleeps. */
 /* Те же макросы, что у verify.c: time.h подключается раньше него, и без
    них glibc под -std=c99 не объявляет clockid_t и struct timespec. */

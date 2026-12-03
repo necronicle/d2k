@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* nat.c — контракт и все обоснования в d2k_nat.h.
  *
  * Разбор текстовый и намеренно грубый: строка conntrack — это набор полей

@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # Упаковка выпуска для d2k-update.sh: на каждую арку архив d2k-<арка>.tar.gz с
 # тем, что берёт установщик (scripts/install.sh, D2K_LOCAL), и latest.json с
 # хешами архивов. Подпись latest.json делает release.yml ключом из секрета.

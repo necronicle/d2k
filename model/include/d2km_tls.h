@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Грамматика TLS ClientHello и генератор сообщений (D2K_SPEC.md §7.3, §11.2).
  *
  * Сообщение — дерево полей по RFC 8446 / RFC 5246: запись, рукопожатие,

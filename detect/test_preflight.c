@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Test-only response-gate peer. Real raw.c episodes and Plan executor;
  * socket/routing/rule boundaries are memory doubles, never network traffic.
  * No bind/listen, host firewall commands or product preflight implementation.

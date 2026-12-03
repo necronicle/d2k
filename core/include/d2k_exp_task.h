@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Shared single-target TLS assembly for d2kexp and d2kshadow. The only
  * datapath operations here install/remove experimental name probes. */
 #ifndef D2K_EXP_TASK_H

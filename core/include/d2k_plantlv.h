@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_plantlv.h — человеческий текст плана в байты провода.
  *
  * d2k_compose выдаёт план ТЕКСТОМ (он же лежит в catalog.json и его же

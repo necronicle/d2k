@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_stun.c — STUN Binding против ОФИЦИАЛЬНЫХ векторов RFC 5769.
  *
  * Векторы взяты у RFC, а не собраны здесь же тем кодом, который они проверяют:

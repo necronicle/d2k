@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* verify_quic_replay.c — повтор снятой пачки QUIC клиента под планом.
  *
  * Отдельным файлом, а не в verify.c: функция тянет перезапечатку пачки

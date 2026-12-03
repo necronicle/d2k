@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # lab-transit.sh — КЛИЕНТ ЗА РОУТЕРОМ, А НЕ РЯДОМ С ДАТАПАТОМ.
 #
 # ЗАЧЕМ ЭТОТ СТЕНД СУЩЕСТВУЕТ. 13.09.2026 на живом роутере выяснилось, что

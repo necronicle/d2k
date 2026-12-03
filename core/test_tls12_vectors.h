@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* OpenSSL 3.6.5 TLS1-PRF fixtures. Inputs: shared=00..1f, cr=20..3f,
  * sr=60..7f, handshake transcript=00..7e (127 bytes).
  * kdf -binary -keylen N -kdfopt digest:SHA384 (or SHA256)

@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* p256.c — ECDH на secp256r1 для зонда подтверждения (d2k_p256.h).
  *
  * УСТРОЙСТВО. Поле — восемь 32-битных слов, младшее первым; умножение —

@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Шифры TLS 1.3 по выбору сервера (RFC 8446 §B.4).
  *
  * Форма клиента (ТЗ §4.3, §11.1) предлагает свой порядок шифров, и сервер

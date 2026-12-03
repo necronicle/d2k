@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Linux-only real raw IPv6 loopback test; run in an isolated network namespace. */
 #define _DEFAULT_SOURCE 1
 #include <arpa/inet.h>

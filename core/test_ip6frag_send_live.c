@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Isolated Linux veth integration. Fixture creates d2k6out/d2k6peer and a
  * marked route to 2001:db8:2::2 through fe80::fe. No external network used. */
 #define _DEFAULT_SOURCE 1

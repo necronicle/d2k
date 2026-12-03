@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_quic_vector.h — один КАПТУРНЫЙ Initial на все тесты ядра, которым он
  * нужен как исходный материал (а не как предмет проверки).
  *

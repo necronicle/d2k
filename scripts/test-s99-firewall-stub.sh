@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # shellcheck disable=SC2016,SC2094 # dynamic shell fixtures or runtime config
 # Unit-level check of files/S99d2k firewall bookkeeping with a stateful
 # iptables/ip6tables double: IPv4-only start when ip6tables mangle is

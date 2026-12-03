@@ -1,3 +1,9 @@
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 """Exercise the record encoder against an independent TLS server on real loopback sockets."""
 import ctypes
 from concurrent.futures import ThreadPoolExecutor

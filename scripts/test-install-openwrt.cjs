@@ -1,4 +1,12 @@
 #!/usr/bin/env node
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 // Installer/uninstaller on OpenWrt without Entware (07.10.2026): stock 25.12
 // has nft, apk, wget (uclient-fetch), BusyBox ip and start-stop-daemon, but no
 // curl, openssl, iptables or ipset. PATH holds only those commands plus the

@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_stun_trial_open must report WHY it returned NULL on every failure path:
  * the caller (sched.c, stun_candidate_start) prints err with %s without
  * initialising it. Allocation failure is the one path a normal test cannot

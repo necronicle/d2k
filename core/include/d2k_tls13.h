@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_tls13.h — минимальный клиент TLS 1.3 (RFC 8446).
  *
  * ЗАЧЕМ ОН НУЖЕН И ЧЕГО НЕ ДЕЛАЕТ.

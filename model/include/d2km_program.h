@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Программа обхода (D2K_SPEC.md §2.4, §7.2, §7.4, §8.2).
  *
  * Программа — что исполнитель делает с потоком: какие байты посылает, с

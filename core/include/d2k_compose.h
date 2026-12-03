@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_compose.h — свойства пересобирающей коробки и вывод плана для TCP.
  *
  * Вердикт D2K_V_OPAQUE (d2k_verdict.h) говорит: разрез бесполезен, коробка

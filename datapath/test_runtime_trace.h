@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Shared runtime-equality gate. Feed captured packets from both real entry
  * points in the same explicit context. Never normalize bytes before comparing:
  * IDs, checksums, ordering and pacing are part of the measured program.

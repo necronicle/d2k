@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Поздняя доставка: владение, готовность, снятие (этапы 17, 49, 51, 53),
    см. include/d2k_latewatch.h. Модуль не ждёт ядро и iptables — только
    сверяет «нужно» и «есть» и отдаёт заявки исполнителю. */

@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* httpsearch.c — поиск обхода открытого HTTP (задача 51, шаг 4), см.
  * d2k_httpsearch.h. */
 #define _POSIX_C_SOURCE 200809L

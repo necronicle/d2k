@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_udp_release.h — bounded delayed verdict ownership for held UDP input. */
 #ifndef D2K_UDP_RELEASE_H
 #define D2K_UDP_RELEASE_H

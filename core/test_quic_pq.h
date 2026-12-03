@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_quic_pq.h — клиентский Initial размера Chrome с постквантовым
  * key_share: ClientHello не помещается в одну датаграмму, и server_name
  * (перестановка расширений Chrome) лежит во ВТОРОЙ. Задача 40, круг 1:

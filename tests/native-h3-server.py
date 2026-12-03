@@ -1,3 +1,9 @@
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 """Independent aioquic HTTP/3 endpoint; test-only, never installed on a router."""
 import asyncio
 import sys

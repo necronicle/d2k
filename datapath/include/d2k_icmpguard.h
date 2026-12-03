@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_icmpguard.h — ICMP «время жизни истекло» на СОБСТВЕННЫЕ фальшивки.
  *
  * ЗАЧЕМ. Фальшивка с пониженным TTL/hop limit умирает по дороге — в этом её

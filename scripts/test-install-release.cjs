@@ -1,4 +1,12 @@
 #!/usr/bin/env node
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 // scripts/install.sh: ручная установка ставит ПОДПИСАННЫЙ выпуск.
 //
 // До 14.10.2026 она брала бинарники из builds/ ветки main, а их обновлял

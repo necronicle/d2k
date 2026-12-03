@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* The TLS boundary is simulated; HTTP parsing and the owned-stream adapter
  * are production code. This test makes no claim about real TLS on the wire. */
 #define d2k_tls_connect_probe fixture_connect

@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2k_verify.h — подтверждение работоспособности без ложного успеха.
  *
  * ПОЧЕМУ ПРЕЖНЕГО ПОРОГА НЕ ХВАТАЛО. Успехом считался внешний тип записи TLS

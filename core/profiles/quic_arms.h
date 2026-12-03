@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Original instrument inputs from z2k e9a3913, files/fake.
  * Exact bytes; not a user strategy pool. See THIRD_PARTY_NOTICES.md. */
 static const uint8_t quic_donor_blob_0[] = {

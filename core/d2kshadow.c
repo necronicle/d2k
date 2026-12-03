@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Resource-bounded observer of live controller suspicions. It never installs a
  * production binding: only the experimental control socket is available. */
 #define _POSIX_C_SOURCE 200809L

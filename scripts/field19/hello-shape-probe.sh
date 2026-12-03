@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # hello-shape-probe.sh — выполняется НА РОУТЕРЕ. Один подтверждённый TCP-план,
 # по N запросов тремя приветствиями (Chrome 150 с ECH-GREASE, Chrome 150 без
 # ECH, Safari 26) к одной цели; tcpdump первых сегментов на ppp0, pcap

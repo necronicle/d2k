@@ -1,4 +1,10 @@
 #!/bin/sh /etc/rc.common
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # D2K-owned OpenWrt boot bridge v1
 # Host storage only: this entry must be readable before /opt is mounted.
 # shellcheck disable=SC2034

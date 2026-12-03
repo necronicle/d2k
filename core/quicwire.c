@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* quicwire.c — байтовый уровень QUIC. Контракт и границы — в d2k_quicwire.h.
  *
  * Ни одна функция здесь не выделяет память и не ходит в сеть: всё считается

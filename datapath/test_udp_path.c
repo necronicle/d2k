@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_udp_path.c — NFQUEUE-ID ownership of the d2kd UDP hold wiring
  * (task 46, review round 1: I1, I2, M1, M2, M4).
  *

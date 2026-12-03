@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2kc и версия провода: смешанная пара останавливается на приветствии.
  *
  * Проверка ТОЧНОГО совпадения: v7 (до задачи 19 SET_NAME_PROBE не нёс trial

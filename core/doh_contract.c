@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* §9.5 on the TLS stream of the actual experiment. Uses the shared HTTP/2
  * parser; no sockets, fixed names or independent TLS handshake here. */
 #define _POSIX_C_SOURCE 200809L

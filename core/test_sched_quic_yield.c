@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Production scheduler + real QUIC question loop; no network sockets. */
 /* nanosleep ниже объявлена только при этом макросе: под -std=c99 без него
    чужой компилятор отказывает (gcc-warn), а местный clang молчит — тот же

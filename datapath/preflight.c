@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Pure TCP preflight. Owns bounded copies, never sends or touches CT.
  * IP/TCP headers are copied (including IPv4 options) before editing, hence
  * checksums here cover those exact bytes, rather than a rebuilt template.

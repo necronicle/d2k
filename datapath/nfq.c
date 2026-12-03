@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* nfq.c — системные вызовы вокруг очереди. Только Linux.
  *
  * Отличие от замерщика этапа 0: настройка очереди идёт с NLM_F_ACK и ответ

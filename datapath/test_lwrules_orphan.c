@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Этап 53 (находка ревью root-review-orphan53): внешний потомок iptables не
    переживает d2kd. Процесс P запускает из потока «медленный iptables» (sh:
    sleep 2; touch файл) и получает SIGKILL через 0.5 с — потомок обязан умереть

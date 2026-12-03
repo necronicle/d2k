@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Исполнение плеча опыта (D2K_SPEC.md §6.7, §8).
  *
  * Ведущий задачи не знает, чем исполняется плечо: сетью роутера (датапат,

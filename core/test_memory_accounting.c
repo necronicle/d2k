@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Real scheduler lifecycle; no network. OS failures are injected after a
  * real join, so the legacy ignored-error path cannot strand a test worker. */
 #define _DARWIN_C_SOURCE

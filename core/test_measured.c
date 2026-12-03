@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Measured arm -> runtime strategy text -> canonical TLV -> real datapath actions.
  * Expected sends follow the raw measurement, including unsplit overlap.
  * D2K_TEST_LEGACY_BUILDER=1 reproduces the replaced builder's mismatches. */

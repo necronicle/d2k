@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Exercise the actual raw-layer helpers without raw sockets, iptables or
  * network traffic. Only recvfrom is replaced, with two in-memory packets.
  * This runs the helper code on the host; cross/runtime Linux checks remain

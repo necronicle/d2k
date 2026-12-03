@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 // cdpshot.mjs <port> <out.png> : снимок страницы Chrome прогона через протокол
 // отладки (CDP). Снимается содержимое НАШЕЙ вкладки, а не область экрана:
 // чужое окно в снимок попасть не может, и право «Универсальный доступ» для

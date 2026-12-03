@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 """Сводка полевого прогона по журналу d2kc: цель → путь → стоимость → время.
 
 Инструмент координатора, не продуктовый runtime. Читает журнал d2kc (как его

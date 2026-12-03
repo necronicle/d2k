@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 #define _POSIX_C_SOURCE 200809L
 /* SO_MARK — НЕ POSIX, и под строгим _POSIX_C_SOURCE glibc его ПРЯЧЕТ. Без
  * этой строки ветка #ifdef SO_MARK ниже не компилировалась НА LINUX ТОЖЕ, и

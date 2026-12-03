@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 """Отчёт router-round.sh (curl-impersonate на роутере): по каждой цели и входу
 (chrome — Chrome 150 с ECH, safari — Safari 26, h3 — HTTP/3, http) обучающие
 ответы и контрольный. ok = curl rc 0 и HTTP-код сервера; иначе провал с кодом

@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* HTTP has one bypass engine. Exercise its trial and permanent bindings,
  * using the texts actually installed by httpsearch, not reconstructed plans. */
 #define main httpsearch_existing_tests

@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* d2kexp — новая цепочка D2K для одной цели (ТЗ §4.1): прямой контроль с
  * доказательствами живости сервера, вопросы, факты, поиск хопов, синтез,
  * испытание. Собственные потоки с меткой опыта (по умолчанию метка

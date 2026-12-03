@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # Invoked only inside the disposable network-none container by the runner.
 set -eu
 iptables -t mangle -A POSTROUTING -p udp -s 10.78.0.2 -d 10.77.0.2 \

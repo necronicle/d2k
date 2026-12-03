@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 static size_t dns_encode_question(const char *name,uint16_t type,uint16_t id,uint8_t *out,size_t cap) {
     if (!name || !*name || !out || cap<17 || strlen(name)>253) return 0;
     memset(out,0,12); out[2]=1; out[5]=1;

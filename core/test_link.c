@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_link.c — связь с датапатом (d2k_link.h), на настоящем ctlprobe.
  *
  * ctlprobe — тот же разбор команд (d2k_ctlsrv_command) и та же сессия

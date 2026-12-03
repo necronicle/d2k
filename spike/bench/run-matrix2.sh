@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # Второй заход матрицы этапа 0: то, что не покрывается сравнением C и Go.
 #   A. две очереди и два процесса — упирается ли датапат в одно ядро;
 #   B. восемь параллельных клиентских потоков — поведение под ветвлением;

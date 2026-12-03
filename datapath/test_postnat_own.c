@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_postnat_own.c — asynchronous first-packet ownership (task 63).
  * No kernel: captures and conntrack mappings are injected, so the own ->
  * captured (retained) -> resolve phases, timeout, plan replacement/deletion,

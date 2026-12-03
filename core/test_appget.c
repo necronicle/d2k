@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Разбор :status в HPACK для прикладной проверки HTTP/2 (без сети).
  * Блок rutracker.org снят с живого ответа: литерал без индексации с именем
  * из статической таблицы под индексом 14 и значением в коде Хаффмана. */

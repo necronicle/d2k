@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* crypto.c — SHA-256, HMAC, HKDF, AES-128, AES-128-GCM.
  *
  * Ничего из этого не изобретено: SHA-256 — FIPS 180-4, HMAC — RFC 2104 /

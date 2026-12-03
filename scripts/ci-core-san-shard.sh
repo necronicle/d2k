@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # Run one CI shard of `make -C core san` (ASan + UBSan).
 #
 # One serial run took 22.4 minutes in CI on 12.10.2026, and 21.5 of them were

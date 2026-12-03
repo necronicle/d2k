@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* icmpguard.c — см. d2k_icmpguard.h. Разбор чужих байтов: каждое чтение
  * ограничено длиной, которая есть, а не той, что заявлена в заголовке. */
 #include <string.h>

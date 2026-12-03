@@ -1,4 +1,12 @@
 #!/usr/bin/env node
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 // Full installer/uninstaller in a private filesystem with router boundaries
 // replaced by local commands. No /opt, firewall, or router state is touched.
 const assert = require('node:assert/strict');

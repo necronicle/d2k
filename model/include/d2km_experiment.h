@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Опыт, плечо, наблюдение, исход прогона и правило повтора
  * (D2K_SPEC.md §2.3, §5.2, §6.1, §6.2, §6.4).
  *

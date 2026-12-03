@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* pathprobe.c — какой приём берёт «плохой» маршрут к fost.club.
  *
  * Поле 14.10.2026: провайдер разводит соединения к 172.67.220.65 по разным

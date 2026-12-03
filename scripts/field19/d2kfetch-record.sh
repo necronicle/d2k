@@ -1,4 +1,10 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
+
 # d2kfetch-record.sh OUT NAME IP PATH TAG — preserve probe stdout/stderr/status.
 # JSON is decoded by router-round-report.py on the host, not by router sed/awk.
 # D2KFETCH may select an explicitly versioned diagnostic binary.

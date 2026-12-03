@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_nat_stub.h — «таблицы соединений нет» для тестов датапата.
  *
  * Таблица conntrack хоста не должна решать вердикт теста: на Linux, где

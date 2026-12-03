@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* match.c — узнавание коробки по примете (задача 2). Контракт и правило
  * сравнения — в шапке d2k_catalog.h над D2K_TTL_SLACK/D2K_VOLUME_SLACK/
  * d2k_fp_same/d2k_catalog_match; здесь — только реализация.

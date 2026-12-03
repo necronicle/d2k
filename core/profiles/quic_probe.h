@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* Generated (Go harness, removed 2026-10-06) from pinned z2k quicprobe.ClientHello.
  * Donor e9a391347671cbb07663d2bee5b3d92f016c789e, hello.go/initial.go.
  * Go 1.25.12, AES-capable profile; only random/key_share/SCID zeroed.

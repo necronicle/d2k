@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* wire_udp.c — сборка UDP-датаграммы на провод.
  *
  * Тот же подход, что в wire.c, и не просто ради единообразия: байт за байтом,

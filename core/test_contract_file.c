@@ -1,3 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+
 /* test_contract_file.c — перечитывание контрактов прибора по содержимому.
  *
  * Ревью 02.12.2026 (P2): сравнение mtime+размер пропускало атомарную замену
