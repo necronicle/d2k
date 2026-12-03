@@ -1700,7 +1700,7 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
     }
 
 done:
-    if (!opt->preflight_auto && opt->control_vouched &&
+    if (!opt->preflight_auto && opt->control_vouched && !D2K_CLASSIFY_EXPIRED() &&
         (res->verdict == D2K_DV_OPAQUE || res->verdict == D2K_DV_INCONCLUSIVE) &&
         measure_response_gate(addr, host, tr, opt, res))
         goto gate_finished;
@@ -1718,6 +1718,8 @@ gate_finished:
     }
     res->duration_ms = (long)(d2k_now_ms() - start);
 }
+#undef D2K_CLASSIFY_EXPIRED
+#undef D2K_CLASSIFY_STOP
 
 /* Linux глушит SIGPIPE флагом на вызов; на macOS его нет — там опция сокета.
  * В main дополнительно стоит SIG_IGN, но библиотечный код не должен зависеть

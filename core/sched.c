@@ -16896,9 +16896,16 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                            "замера — это не отказ и не неубедительный замер; повторю при "
                            "следующем подозрении, своими планами первыми", t->name);
                 } else {
+                    /* Причина замера доходит до журнала, когда она называет
+                     * событие, а не догадку: истёкший срок — именно событие,
+                     * и подменять его общей фразой значит скрыть, что цель
+                     * просто не успели досказать. */
+                    int cut_by_deadline = !strncmp(r.reason, "срок замера истёк",
+                                                   strlen("срок замера истёк"));
                     search_report(s, t, now_ms, "inconclusive", "none",
-                                  encrypted_dns_task(t) && r.reason[0] ? r.reason :
-                                  t->vol.rx_unmeasured
+                                  (encrypted_dns_task(t) || cut_by_deadline) && r.reason[0]
+                                      ? r.reason
+                                  : t->vol.rx_unmeasured
                                       ? "прикладная проверка не получила полного HTTP-ответа"
                                       : "замер не подтвердил блокировку: подбор не открыт");
                     cooldown_record(s, t, 2);
