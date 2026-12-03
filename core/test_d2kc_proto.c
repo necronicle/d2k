@@ -58,7 +58,7 @@ static int run_with_greeting(unsigned version, long wait_ms, const uint8_t *extr
         return -2;
     }
     int errp[2];
-    if (pipe(errp) != 0) { close(lfd); unlink(sock_path); rmdir(dir); return -2; }
+    if (pipe(errp) < 0) { close(lfd); unlink(sock_path); rmdir(dir); return -2; }
     pid_t pid = fork();
     if (pid == 0) {
         dup2(errp[1], 2);

@@ -7,10 +7,23 @@
  */
 
 #define _DARWIN_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#include <unistd.h>
+#include <dirent.h>
+
+static int journal_pipe_result;
+static int journal_test_pipe(int output[2]) {
+    return pipe(output) < 0 ? -1 : journal_pipe_result;
+}
 static char diagnostic_test_dir[]="/tmp/d2k-diag-runtime-XXXXXX";
 #define D2K_DIAG_DIR diagnostic_test_dir
 #define main d2kc_test_main
+#define pipe journal_test_pipe
+/* Supply a local log line in the child instead of requiring router tools. */
+#define execl(...) execl("/bin/echo", "echo", "journal entry", (char *)NULL)
 #include "d2kc.c"
+#undef execl
+#undef pipe
 #undef main
 #include <assert.h>
 /* Этап 45: соседи по conntrack. Счётчики — за всё время жизни записи; байты
@@ -54,7 +67,40 @@ static void test_peers_counters(void) {
     assert(cu.flows == 2 && cu.judged == 2 && cu.answered == 1);
     puts("ct peers: answer only when proven over the record lifetime PASS");
 }
+static int open_fd_count(void) {
+    DIR *fds = opendir("/proc/self/fd");
+    if (!fds) fds = opendir("/dev/fd");
+    assert(fds);
+    int count = 0;
+    struct dirent *entry;
+    errno = 0;
+    while ((entry = readdir(fds)) != NULL) {
+        if (entry->d_name[0] >= '0' && entry->d_name[0] <= '9') count++;
+    }
+    assert(errno == 0);
+    assert(closedir(fds) == 0);
+    return count;
+}
+
+static void test_journal_text_snapshot_fds(int pipe_result) {
+    int before = open_fd_count();
+    int successes = 0;
+    journal_pipe_result = pipe_result;
+    for (int i = 0; i < 100; i++) {
+        dns_journal_cursor cursor = {0};
+        dns_journal_hits hits = {0};
+        if (journal_text_snapshot(1, 1, &cursor, &hits) == 0 && cursor.ready)
+            successes++;
+    }
+    int after = open_fd_count();
+    fprintf(stderr, "journal snapshot pipe=%d: %d/100 succeeded, FD %d -> %d\n",
+            pipe_result, successes, before, after);
+    assert(after == before && successes == 100);
+}
+
 int main(void) {
+    test_journal_text_snapshot_fds(0);
+    test_journal_text_snapshot_fds(1);
     test_peers_counters();
     assert(mkdtemp(diagnostic_test_dir));
     d2k_catalog cat={0};d2k_sched *s=d2k_sched_new(&cat,-1,0);assert(s);

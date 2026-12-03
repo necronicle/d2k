@@ -280,7 +280,7 @@ int main(void) {
     uint8_t hello[4096];size_t hello_length=0;
     assert(!d2k_hello_from_profile(D2K_SHAPE_MODERN,"dns.example",hello,sizeof hello,&hello_length));
     d2k_hello trigger={.bytes=hello,.len=hello_length};
-    assert(!pipe(s->wake));s->measure_mark=0x2f;t->ech_offer=0;
+    assert(pipe(s->wake) >= 0);s->measure_mark=0x2f;t->ech_offer=0;
     d2k_sched_application_synthesis_hook=route_application;
     assert(worker_doh_synthesis(s,t,trigger)==1 && application_calls==1 && t->res_ready && t->res.owns_search);
     t->vol.rx_cut=1;t->doh_trial=1;

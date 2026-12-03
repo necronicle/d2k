@@ -173,7 +173,7 @@ int main(void)
     assert(d2k_shadow_queue_next(path, &out, &rd) == 0 && rd.malformed == 3);
     assert(stat(path, &st) == 0 && st.st_size == 0);
     /* A different process holding the reader lock never stalls d2kc. */
-    int ready[2], done[2]; assert(pipe(ready) == 0 && pipe(done) == 0);
+    int ready[2], done[2]; assert(pipe(ready) >= 0 && pipe(done) >= 0);
     pid_t pid = fork(); assert(pid >= 0);
     if (!pid) {
         close(ready[0]); close(done[1]);

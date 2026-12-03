@@ -455,7 +455,7 @@ static int journal_api_poll(dns_journal_cursor *next,dns_journal_hits *hits) {
  * logging service accepts its connection and then stops responding. */
 static int journal_text_snapshot(int openwrt,int tail,dns_journal_cursor *next,dns_journal_hits *hits) {
     int output[2];
-    if(pipe(output))return -1;
+    if(pipe(output) < 0)return -1;
     pid_t child=fork();
     if(child==0) {
         close(output[0]);

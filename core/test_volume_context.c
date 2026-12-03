@@ -450,7 +450,7 @@ static d2k_vol_result run_plain(int how, int step, uint64_t *got, int *served) {
     socklen_t al = sizeof a;
     CHECK(ls >= 0 && bind(ls, (struct sockaddr *)&a, al) == 0 &&
           getsockname(ls, (struct sockaddr *)&a, &al) == 0 && listen(ls, 1) == 0);
-    int pfd[2]; CHECK(!pipe(pfd));
+    int pfd[2]; CHECK(pipe(pfd) >= 0);
     pid_t pid = fork();
     if (pid == 0) { close(pfd[0]); plain_server(ls, how, step, pfd[1]); }
     close(pfd[1]);

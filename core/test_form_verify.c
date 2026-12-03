@@ -20,7 +20,7 @@ int d2k_props_contact_on_family(int use_fd,const char *ip,uint16_t port,d2k_hell
     uint8_t family,uint8_t *local_addr,uint16_t *local_port,int *out_fd) {
     assert(use_fd==-1 && !strcmp(ip,"192.0.2.1") && port==443 && family==4);
     assert(!hello.len && !hello.bytes);
-    int pair[2];assert(!pipe(pair));close(pair[1]);*out_fd=pair[0];
+    int pair[2];assert(pipe(pair) >= 0);close(pair[1]);*out_fd=pair[0];
     memset(local_addr,0,16);local_addr[0]=192;local_addr[1]=0;local_addr[2]=2;local_addr[3]=10;
     *local_port=41234;return 0;
 }
