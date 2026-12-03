@@ -162,6 +162,48 @@ static void raw_endpoint_ports(void) {
     }
 }
 
+static d2k_plan *voice_plan(void) {
+    uint8_t wire[sizeof tcp_tlv];
+    memcpy(wire, tcp_tlv, sizeof wire);
+    wire[16] = 17;
+    wire[17] = 3;
+    d2k_plan *plan = NULL;
+    char err[128];
+    CHECK(!d2k_plan_load(wire, sizeof wire, &plan, err, sizeof err), "план VOICE");
+    return plan;
+}
+
+static void test_voice_class_probe(void) {
+    d2k_plantab *t = d2k_plantab_new(4);
+    d2k_addr_probe_flow key = {.family=4, .transport=17};
+    d2k_addr_probe_flow flow = {.family=4, .transport=17, .src_ip4={192,0,2,1},
+        .dst_ip4={203,0,113,1}, .src_port_be=htons(48000), .dst_port_be=htons(19330)};
+    uint8_t trial[16] = {1};
+    d2k_plan *plan = voice_plan();
+    CHECK(d2k_plantab_set_addr_probe(t,&key,trial,10,100,plan)==0, "установка класс-плана");
+    CHECK(d2k_plantab_find_voice_probe(t,&flow,11,NULL,1)==plan, "первый голосовой сервер");
+    d2k_addr_probe_flow server = flow;
+    server.src_port_be = 0;
+    d2k_plan *exact = voice_plan();
+    CHECK(!d2k_plantab_set_addr_probe(t,&server,trial,11,200,exact), "проба конкретного сервера");
+    CHECK(d2k_plantab_find_voice_probe(t,&flow,12,NULL,1)==exact, "свой кортеж потерял пробу");
+    flow.dst_port_be++;
+    CHECK(d2k_plantab_find_voice_probe(t,&flow,12,NULL,1)==plan, "серверная проба захватила другой порт");
+    flow.dst_port_be=server.dst_port_be;
+    flow.dst_ip4[3]++;
+    CHECK(d2k_plantab_find_voice_probe(t,&flow,12,NULL,1)==plan, "серверная проба захватила другой адрес");
+    flow.src_ip4[3]++;
+    flow.dst_port_be=htons(52000);
+    CHECK(d2k_plantab_find_voice_probe(t,&flow,12,NULL,1)==plan, "второй голосовой сервер");
+    CHECK(!d2k_plantab_find_addr_probe(t,&flow,13,NULL), "QUIC получил класс-план");
+    CHECK(!d2k_plantab_find_voice_probe(t,&flow,13,NULL,0), "обычный STUN получил класс-план");
+    flow.dst_port_be=htons(53);
+    CHECK(!d2k_plantab_find_addr_probe(t,&flow,13,NULL), "DNS получил класс-план");
+    CHECK(!d2k_plantab_find_voice_probe(t,&flow,100,NULL,1), "истёкший класс-план");
+    CHECK(d2k_plantab_set_addr_probe(t,&key,trial,101,200,mkdeny())==-2, "шаблон QUIC принят");
+    d2k_plantab_free(t);
+}
+
 static void endpoint_ports(void) {
     const uint8_t ip[16] = {192, 0, 2, 7};
     const uint8_t ip6[16] = {0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7};
@@ -467,6 +509,7 @@ int main(void) {
     measured_probe_scope();
     endpoint_before_area();
     endpoint_ports();
+    test_voice_class_probe();
     raw_endpoint_ports();
     raw_transports_coexist();
     /* Entropy unavailable: keep packet plans usable, but do not invent proof. */

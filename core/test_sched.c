@@ -3121,6 +3121,32 @@ static void test_voice_watch(int fd, int answered) {
             CHECK(bd && bd->server_port == g_server_port &&
                   bd->verified_by == D2K_VERBY_VOICE_CONNTRACK && said("ПОДТВЕРЖДЕНО"),
                   "подтверждённый голосовой план не закреплён за сервером");
+            drain();
+            uint8_t key[38] = {[0]=4, [37]=17};
+            CHECK(sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key)==1,
+                  "после подтверждения отсутствует шаблон на любой сервер");
+            d2k_ev ack = {.kind=D2K_EV_ACK, .code=D2K_CMD_SET_ADDR_PROBE, .num=0x100};
+            if (last_addr_probe_endpoint(src,&sport,ack.trial_id)) d2k_sched_event(s,&ack);
+            int calls = voice_calls;
+            h = ev_hello(17,40213,D2K_LINK_VOICE_CLASS);
+            h.low_ip[3]=2; h.low_port=19331;
+            d2k_sched_event(s,&h);
+            su=ev_suspect(17,40213);
+            su.low_ip[3]=2; su.low_port=19331; su.planned=D2K_LINK_PLANNED_NO;
+            d2k_sched_event(s,&su);
+            spin(s,5);
+            CHECK(said("класс-план голоса поставлен: любой сервер, arm") &&
+                  said("покрыт класс-планом") && voice_calls==calls &&
+                  !said("к которому план НЕ ПРИМЕНЯЛСЯ"), "смена сервера не покрыта класс-планом");
+            forget_sent();
+            skip_ahead(s,D2K_ADDR_PROBE_LEASE_MAX_MS/2);
+            CHECK(sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key)==1,
+                  "наблюдение не продлило lease класса");
+            d2k_sched_free(s);
+            s=NULL;
+            drain();
+            CHECK(sent_command_prefix_count(D2K_CMD_DEL_ADDR_PROBE,key,sizeof key)==1,
+                  "класс-план не снят при завершении наблюдения");
         } else {
             CHECK(sent_command_count(D2K_CMD_DEL_ADDR_PROBE, NULL, 0) == 1 &&
                   said("не пробил"), "молчание до конца наблюдения не сняло опыт");

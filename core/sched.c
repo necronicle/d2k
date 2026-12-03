@@ -838,6 +838,9 @@ typedef struct {
        назвать сервером клиента. Ноль — адресат по-старому, t->ip/t->port. */
     uint8_t     addr_probe_dst_ip[16];
     uint16_t    addr_probe_dst_port_be;
+    int         voice_class_lease;
+    int         voice_class_ack_pending;
+    int64_t     voice_class_until_ms;
     int64_t     voice_lease_ms;   /* когда опыт голоса последний раз (пере)ставлен */
     d2k_flowkey voice_flow;
     int         voice_flow_bound;
@@ -2102,7 +2105,7 @@ static int addr_probe_remove(d2k_sched *s, task *t, char *err, size_t errcap) {
     if (!t->addr_probe_identity_valid) { return 0; }
     uint8_t dst[16] = {0};
     uint16_t dst_port_be = t->addr_probe_dst_port_be;
-    if (dst_port_be) {
+    if (dst_port_be || t->voice_class_lease) {
         memcpy(dst, t->addr_probe_dst_ip, sizeof dst);
     } else {
         if (inet_pton(t->family == 6 ? AF_INET6 : AF_INET, t->ip, dst) != 1) { return -1; }
@@ -5708,7 +5711,7 @@ static void stun_retire(d2k_sched *s, task *t) {
 static void task_reset(d2k_sched *s, task *t) {
     gate_retire(s,t);
     stun_retire(s, t);
-    if ((t->state == T_STUN_CLIENT || t->state == T_VOICE_INSTALL) && t->addr_probe_identity_valid) {
+    if ((t->state == T_STUN_CLIENT || t->state == T_VOICE_INSTALL || t->voice_class_lease) && t->addr_probe_identity_valid) {
         char err[160];
         (void)addr_probe_remove(s,t,err,sizeof err);
     }
@@ -10176,7 +10179,7 @@ static int voice_trial_send(d2k_sched *s, task *t, int64_t now_ms,
     if (d2k_plan_text_to_hex(wire, hex, sizeof hex, err, errcap) != 0 ||
         d2k_link_set_addr_probe_family(s->link_fd, t->addr_probe_src_ip, 0,
                                        t->addr_probe_dst_ip, t->addr_probe_dst_port_be,
-                                       17, 4, t->addr_probe_trial_id,
+                                       17, t->family, t->addr_probe_trial_id,
                                        D2K_ADDR_PROBE_LEASE_MAX_MS, hex,
                                        err, errcap) != 0) {
         return -1;
@@ -11152,8 +11155,7 @@ static void voice_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     snprintf(wire, sizeof wire, "%s", text);
     err[0] = '\0';
     int is_stun = t->voice_proof_code == D2K_UDP_PROOF_STUN;
-    /* Both protocol replies prove only their measured server endpoint.
-       A Discovery response cannot authorize a global @discord-voice policy. */
+    /* 03.12.2026: доказательство сохраняется за измеренным сервером. */
     int by_conntrack = voice_trial_owned(t) && !t->voice_proof_code;
     if (!is_stun && !by_conntrack && t->voice_proof_code != D2K_UDP_PROOF_VOICE_DISCOVERY) {
         say(s, "по %s UDP-ответ не подтверждает протокол; привязку не создаю", t->name);
@@ -11207,6 +11209,23 @@ static void voice_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     }
     if (t->addr_probe_identity_valid) {
         (void)addr_probe_remove(s, t, err, sizeof err);
+    }
+    /* 03.12.2026: при смене региона адрес и порт меняются. После
+       подтверждения оставляем серверную запись и отдельно владеем lease
+       класса с собственным поколением для ACK и точного удаления. */
+    if (is_voice_class(t->name, t->transport) && !t->addr_probe_identity_valid) {
+        memset(t->addr_probe_src_ip, 0, sizeof t->addr_probe_src_ip);
+        memset(t->addr_probe_dst_ip, 0, sizeof t->addr_probe_dst_ip);
+        t->addr_probe_dst_port_be = 0;
+        t->addr_probe_src_port_be = 0;
+        memcpy(t->addr_probe_trial_id, t->voice_install_token, D2K_TRIAL_ID_LEN);
+        if (voice_trial_send(s,t,now_ms,err,sizeof err) == 0) {
+            t->voice_class_lease = 1;
+            t->voice_class_ack_pending = 1;
+            t->addr_probe_identity_valid = 1;
+        } else {
+            say(s,"по %s не удалось поставить класс-план голоса: %s",t->name,err);
+        }
     }
     snprintf(t->box_id, sizeof t->box_id, "%s", box_id);
     t->trial_installed = 0;
@@ -12132,6 +12151,10 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
            подряд, и наблюдение снималось зря. Ноль в поле — «не сказано»
            (старая служба), и по нему поведение остаётся прежним. */
         if (ev->planned == D2K_LINK_PLANNED_NO && !doh_find(s,name)) {
+            if (is_voice_class(name, ev->transport) && t->voice_class_until_ms > s->now_ms) {
+                say(s,"по %s поток покрыт класс-планом, наблюдение продолжаю",name);
+                return 0;
+            }
             controller_rst_log(s, ev, 0, "watch-plan-not-applied", t->state);
             /* No application is not necessarily an old flow: a different
                TLS version deliberately does not match the confirmed plan.
@@ -14919,6 +14942,21 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
         task *t=s->tasks[i];
         if(plain_trial_event(t,ev)){wake_loop(s);return 0;}
         if(gate_event(s,t,ev)){wake_loop(s);return 0;}
+        if (t->voice_class_ack_pending && ev->kind == D2K_EV_ACK &&
+            ev->code == D2K_CMD_SET_ADDR_PROBE &&
+            !memcmp(ev->trial_id,t->addr_probe_trial_id,D2K_TRIAL_ID_LEN)) {
+            t->voice_class_ack_pending = 0;
+            if (((ev->num >> 8) & 0xffu) == 1u) {
+                if (!t->voice_class_until_ms)
+                    say(s,"класс-план голоса поставлен: любой сервер, arm %s",
+                        t->voice_res.fake_arm[0] ? t->voice_res.fake_arm : "voice");
+                t->voice_class_until_ms = t->voice_lease_ms + D2K_ADDR_PROBE_LEASE_MAX_MS;
+            } else {
+                t->voice_class_until_ms = 0;
+                say(s,"по %s датапат отклонил класс-план голоса",t->name);
+            }
+            return 0;
+        }
         if(t->state==T_VOICE_INSTALL && ev->kind==D2K_EV_ACK &&
            ev->code==D2K_CMD_SET_ENDPOINT_BOUND &&
            !memcmp(ev->trial_id,t->voice_install_token,D2K_TRIAL_ID_LEN)) {
@@ -15912,6 +15950,18 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
         if(t->state==T_DNS_PLAIN_TRIAL){plain_trial_tick(s,t);continue;}
         if (t->state == T_RESTING) {
             if (now_ms >= t->rest_until_ms) { task_done(s, t); moved++; }
+            continue;
+        }
+        if (t->state == T_WATCHING && t->voice_class_lease) {
+            if (!t->voice_class_ack_pending && now_ms - t->voice_lease_ms >= SCHED_VOICE_LEASE_RENEW_MS) {
+                char err[160];
+                if (voice_trial_send(s,t,now_ms,err,sizeof err) != 0) {
+                    say(s,"по %s не удалось продлить класс-план голоса: %s",t->name,err);
+                    t->voice_lease_ms = now_ms;
+                } else {
+                    t->voice_class_ack_pending = 1;
+                }
+            }
             continue;
         }
         if (t->started_ms == 0) { t->started_ms = now_ms; }

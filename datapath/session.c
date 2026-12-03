@@ -2354,7 +2354,7 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
     if (!voice || fl->controller_probe) {
         use = d2k_plantab_find_addr_probe(s->plans, &probe_flow, now_ns, trial_id);
     } else {
-        use = d2k_plantab_find_voice_probe(s->plans, &probe_flow, now_ns, trial_id);
+        use = d2k_plantab_find_voice_probe(s->plans, &probe_flow, now_ns, trial_id, discord_class);
     }
     if (!use) { memset(trial_id, 0, sizeof trial_id); }
     size_t misses_before = d2k_plantab_shape_misses(s->plans);

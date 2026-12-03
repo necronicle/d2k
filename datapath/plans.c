@@ -1096,6 +1096,15 @@ static int probe_flow_valid(const d2k_addr_probe_flow *f) {
     return src != 0 && dst != 0;
 }
 
+/* 03.12.2026: регион меняет сервер. Только у класса голоса оба поля
+   назначения могут быть нулевыми; ключ удаления остаётся точным. */
+static int voice_class_key(const d2k_addr_probe_flow *f) {
+    static const uint8_t zero[16];
+    return f && f->transport == 17 && !f->src_port_be && !f->dst_port_be &&
+           (f->family == 0 || f->family == 4 || f->family == 6) &&
+           !memcmp(f->family == 6 ? f->dst_ip6 : f->dst_ip4, zero, f->family == 6 ? 16 : 4);
+}
+
 static int probe_flow_equal(const d2k_addr_probe_flow *a,
                             const d2k_addr_probe_flow *b) {
     if ((a->family == 6) != (b->family == 6)) return 0;
@@ -1138,7 +1147,9 @@ static int set_addr_probe_impl(d2k_plantab *t,
                                const uint8_t trial_id[D2K_TRIAL_ID_LEN],
                                uint64_t now_ns, uint64_t expires_ns,
                                d2k_plan *p,int measured) {
-    if ((p && p->preflight) || (!measured && flow && flow->transport!=17) || !t || !probe_flow_valid(flow) || !trial_id_valid(trial_id) || !p ||
+    if ((p && p->preflight) || (!measured && flow && flow->transport!=17) || !t || !p ||
+        (!probe_flow_valid(flow) && !(voice_class_key(flow) && !measured &&
+          d2k_plan_transport(p) == 17 && d2k_plan_proto(p) == 3)) || !trial_id_valid(trial_id) ||
         expires_ns <= now_ns) {
         d2k_plan_free(p);
         return -2;
@@ -1302,7 +1313,7 @@ const d2k_plan *d2k_plantab_find_measured_probe(d2k_plantab *t,const d2k_ct_tupl
 int d2k_plantab_del_addr_probe(d2k_plantab *t,
                                const d2k_addr_probe_flow *flow,
                                const uint8_t trial_id[D2K_TRIAL_ID_LEN]) {
-    if (!t || !probe_flow_valid(flow) || !trial_id_valid(trial_id)) { return 0; }
+    if (!t || (!probe_flow_valid(flow) && !voice_class_key(flow)) || !trial_id_valid(trial_id)) { return 0; }
     for (size_t i = 0; i < t->cap; i++) {
         probe_entry *e = &t->probes[i];
         if (e->used && probe_flow_equal(&e->flow, flow) &&
@@ -1317,7 +1328,8 @@ int d2k_plantab_del_addr_probe(d2k_plantab *t,
 
 static const d2k_plan *find_probe(d2k_plantab *t, const d2k_addr_probe_flow *flow,
                                   uint64_t now_ns, uint8_t trial_id_out[D2K_TRIAL_ID_LEN],
-                                  int voice) {
+                                  int voice, int discord_class) {
+    const probe_entry *class_plan = NULL;
     if (!t || !probe_flow_valid(flow) || flow->src_port_be == 0) { return NULL; }
     for (size_t i = 0; i < t->cap; i++) {
         probe_entry *e = &t->probes[i];
@@ -1327,6 +1339,20 @@ static const d2k_plan *find_probe(d2k_plantab *t, const d2k_addr_probe_flow *flo
             continue;
         }
         if(e->raw_guard || e->dns_length)continue; /* Only guarded lookup may execute it. */
+        if (!e->flow.dst_port_be) {
+            /* 03.12.2026: у обычного STUN тоже форма VOICE. Шаблон виден
+               только классу Discord, точный опыт сохраняет приоритет. */
+            if (!discord_class || flow->transport != 17 ||
+                (flow->family == 6) != (e->flow.family == 6)) continue;
+            size_t n = flow->family == 6 ? 16 : 4;
+            const uint8_t *owner = flow->family == 6 ? e->flow.src_ip6 : e->flow.src_ip4;
+            const uint8_t *client = flow->family == 6 ? flow->src_ip6 : flow->src_ip4;
+            if (!memcmp(owner, client, n) ||
+                (!class_plan && !memcmp(owner, (const uint8_t[16]){0}, n))) {
+                class_plan = e;
+            }
+            continue;
+        }
         int match;
         if (e->flow.src_port_be == 0) {
             /* Wildcard client port: voice only, every other field exact. */
@@ -1343,19 +1369,23 @@ static const d2k_plan *find_probe(d2k_plantab *t, const d2k_addr_probe_flow *flo
             return e->plan;
         }
     }
+    if (class_plan) {
+        if (trial_id_out) memcpy(trial_id_out, class_plan->trial_id, D2K_TRIAL_ID_LEN);
+        return class_plan->plan;
+    }
     return NULL;
 }
 
 const d2k_plan *d2k_plantab_find_addr_probe(
     d2k_plantab *t, const d2k_addr_probe_flow *flow, uint64_t now_ns,
     uint8_t trial_id_out[D2K_TRIAL_ID_LEN]) {
-    return find_probe(t, flow, now_ns, trial_id_out, 0);
+    return find_probe(t, flow, now_ns, trial_id_out, 0, 0);
 }
 
 const d2k_plan *d2k_plantab_find_voice_probe(
     d2k_plantab *t, const d2k_addr_probe_flow *flow, uint64_t now_ns,
-    uint8_t trial_id_out[D2K_TRIAL_ID_LEN]) {
-    return find_probe(t, flow, now_ns, trial_id_out, 1);
+    uint8_t trial_id_out[D2K_TRIAL_ID_LEN], int discord_class) {
+    return find_probe(t, flow, now_ns, trial_id_out, 1, discord_class);
 }
 
 size_t d2k_plantab_probe_count(const d2k_plantab *t) {

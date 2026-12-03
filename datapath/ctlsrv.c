@@ -455,7 +455,7 @@ void d2k_ctlsrv_command(void *vctx, uint16_t type, const uint8_t *b, size_t len)
         for (size_t i = 0; i < D2K_TRIAL_ID_LEN; i++) { any_id |= trial_id[i]; }
         /* src_port 0 — голосовой опыт «любой клиентский порт» (задача 15);
            подстановка видна только поиску голоса (d2k_plantab_find_voice_probe). */
-        if ((!dns && flow.transport!=17) || (dns && !flow.src_port_be) || !flow.dst_port_be ||
+        if ((!dns && flow.transport!=17) || (dns && (!flow.src_port_be || !flow.dst_port_be)) ||
             !lease_ms || lease_ms > D2K_ADDR_PROBE_LEASE_MAX_MS || !any_id ||
             cx->now_ns > UINT64_MAX - (uint64_t)lease_ms * 1000000u) {
             ack_trial(cx, type, 0, D2K_ACK_BAD_ARGS, trial_id);
@@ -735,7 +735,8 @@ void d2k_ctlsrv_command(void *vctx, uint16_t type, const uint8_t *b, size_t len)
         }
         uint8_t any_id = 0;
         for (size_t i = 0; i < D2K_TRIAL_ID_LEN; i++) { any_id |= trial_id[i]; }
-        if ((flow.transport != 17 && flow.transport != 6) || (flow.transport==6 && !flow.src_port_be) || !flow.dst_port_be || !any_id) {
+        if ((flow.transport != 17 && flow.transport != 6) || (flow.transport==6 && !flow.src_port_be) || (!flow.dst_port_be &&
+            (flow.transport != 17 || flow.src_port_be || memcmp(b+17,(const uint8_t[16]){0},16))) || !any_id) {
             ack_trial(cx, type, 0, D2K_ACK_BAD_ARGS, trial_id);
             return;
         }

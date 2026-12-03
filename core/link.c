@@ -1178,7 +1178,8 @@ static int addr_probe_flow_bytes(uint8_t *p, const uint8_t *src_ip4, uint16_t sr
                                  const uint8_t *dst_ip4, uint16_t dst_port_be,
                                  uint8_t transport, uint8_t family) {
     /* src_port_be 0 — голосовой опыт на любой клиентский порт (задача 15). */
-    if (!src_ip4 || !dst_ip4 || !dst_port_be || (transport != 6 && transport != 17) || (transport==6 && !src_port_be) ||
+    if (!src_ip4 || !dst_ip4 || (!dst_port_be && (transport != 17 || src_port_be ||
+        memcmp(dst_ip4, (const uint8_t[16]){0}, family == 6 ? 16 : 4))) || (transport != 6 && transport != 17) || (transport==6 && !src_port_be) ||
         (family != 4 && family != 6)) { return -1; }
     memset(p, 0, 38);
     p[0] = family;
