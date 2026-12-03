@@ -11292,6 +11292,7 @@ static void voice_confirm(d2k_sched *s, task *t, int64_t now_ms) {
        каталог — после перезапуска голос снова требовал замера. Класс
        описывает приём коробки, а не способ, которым его подтвердили. */
     if (is_voice_class(t->name,t->transport) &&
+        (by_conntrack || t->voice_discovery_verified) &&
         bind_confirmed(s->cat,box_id,plan_id,text,"voice",D2K_LINK_VOICE_CLASS,
                        "name",17,t->family,D2K_LINK_SHAPE_VOICE,0,
                        D2K_VERBY_VOICE_CONNTRACK,D2K_INPUT_PROFILE,

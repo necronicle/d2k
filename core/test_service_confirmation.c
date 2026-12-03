@@ -18,16 +18,41 @@ static int read_all(int fd,uint8_t *p,size_t n){
     while(n){struct pollfd q={fd,POLLIN,0};if(poll(&q,1,100)<=0)return -1;
         ssize_t k=read(fd,p,n);if(k<=0)return -1;p+=k;n-=(size_t)k;}return 0;
 }
-static void installed(int fd,int family,uint16_t port,const uint8_t token[16]){
-    uint8_t h[6],body[8192];
-    if(read_all(fd,h,6)){CHECK(0,"confirmation sends scoped installation");return;}
+/* 03.12.2026: после подтверждения приходит вторая команда — установка
+   класс-плана голоса. Она проверяется отдельно (каталог), а здесь её нужно
+   просто забрать, иначе она сдвигает разбор следующей команды. */
+static void drain_one(int fd){
+    struct pollfd q={fd,POLLIN,0};
+    if(poll(&q,1,0)<=0)return;
+    uint8_t h[6];
+    if(read_all(fd,h,6))return;
     size_t n=((size_t)h[0]<<24)|((size_t)h[1]<<16)|((size_t)h[2]<<8)|h[3];
-    if(n<2||n>sizeof body+2||read_all(fd,body,n-2)){CHECK(0,"complete installation frame");return;}
-    CHECK((((unsigned)h[4]<<8)|h[5])==D2K_CMD_SET_ENDPOINT_BOUND,"protocol success requests scoped acknowledged installation");
+    if(n<2||n>8194)return;
+    uint8_t body[8192];
+    (void)read_all(fd,body,n-2);
+}
+static int read_frame(int fd,uint8_t *body,size_t cap,unsigned *cmd,size_t *len){
+    uint8_t h[6];
+    if(read_all(fd,h,6))return -1;
+    size_t n=((size_t)h[0]<<24)|((size_t)h[1]<<16)|((size_t)h[2]<<8)|h[3];
+    if(n<2||n>cap+2)return -1;
+    if(read_all(fd,body,n-2))return -1;
+    *cmd=((unsigned)h[4]<<8)|h[5];*len=n;return 0;
+}
+static void installed(int fd,int family,uint16_t port,const uint8_t token[16]){
+    /* 03.12.2026: подтверждение голоса шлёт ДВЕ команды — серверную и
+       класс-плана. Проверяем серверную, остальные кадры пропускаем. */
     uint8_t ip[16]={0};inet_pton(family==6?AF_INET6:AF_INET,family==6?"::1":"127.0.0.1",ip);
-    CHECK(n>22 && body[0]==family && !memcmp(body+1,ip,16) && body[17]==D2K_LINK_SHAPE_VOICE &&
-        body[18]==(port>>8) && body[19]==(port&255),"installation carries measured family, address, shape and port");
-    CHECK(n>=38 && !memcmp(body+n-2-16,token,16),"installation carries its own request token");
+    for(int attempt=0;attempt<3;attempt++){
+        uint8_t body[8192];unsigned cmd=0;size_t n=0;
+        if(read_frame(fd,body,sizeof body,&cmd,&n)){CHECK(0,"confirmation sends scoped installation");return;}
+        if(cmd!=D2K_CMD_SET_ENDPOINT_BOUND)continue;
+        if(!(n>22 && body[0]==family && !memcmp(body+1,ip,16) && body[17]==D2K_LINK_SHAPE_VOICE &&
+             body[18]==(port>>8) && body[19]==(port&255)))continue;
+        CHECK(n>=38 && !memcmp(body+n-2-16,token,16),"installation carries its own request token");
+        return;
+    }
+    CHECK(0,"installation carries measured family, address, shape and port");
 }
 static task *prepare(d2k_sched *s,int family,uint16_t port,int discovery){
     task *t=test_task_at(s, 0);task_reset(s,t);t->state=T_VOICE_WATCH;
@@ -56,16 +81,28 @@ static void run(int family,int discovery){
         voice_confirm(s,t,1000+i);
         CHECK(c.revision==before,"foreign install ACK cannot authorize persistence");
         ack.trial_id[0]^=1;d2k_sched_event(s,&ack);voice_confirm(s,t,1000+i);
+        if(discovery) drain_one(sv[1]);
     }
-    size_t count=0;int first=0,second=0;
+    size_t count=0;int first=0,second=0,class_binds=0;
     for(size_t i=0;i<c.n_boxes;i++)for(size_t j=0;j<c.boxes[i].n_binds;j++){
         d2k_cat_binding *b=&c.boxes[i].binds[j];count++;
+        /* 03.12.2026: голосовое подтверждение кладёт ещё и запись класса —
+           её приём применяется к любому серверу. STUN её не создаёт. */
+        if(!strcmp(b->kind,"name") && !strcmp(b->target,D2K_LINK_VOICE_CLASS)){
+            class_binds++;
+            CHECK(b->family==family && b->transport==17 && b->shape==D2K_LINK_SHAPE_VOICE,
+                  "class binding keeps family, transport and shape");
+            continue;
+        }
         CHECK(!strcmp(b->kind,"service") && b->family==family && b->transport==17 &&
               b->shape==D2K_LINK_SHAPE_VOICE,"confirmation persists a protocol-specific service key");
         if(b->server_port==3478){first++;CHECK(b->successes==2,"repeat updates only the same service");}
         if(b->server_port==3479){second++;CHECK(b->successes==1,"neighbor service retains its own history");}
     }
-    CHECK(count==2 && first==1 && second==1,"two server ports cannot overwrite each other's confirmation");
+    CHECK(count==(size_t)(2+class_binds) && first==1 && second==1,
+          "two server ports cannot overwrite each other's confirmation");
+    CHECK(class_binds==(discovery==1?1:0),
+          "class binding appears only for a voice confirmation");
     char path[]="/tmp/d2k-service-confirm-XXXXXX",err[160];int file=mkstemp(path);
     CHECK(file>=0,"catalog temporary file");if(file>=0)close(file);
     d2k_catalog restored={0};
