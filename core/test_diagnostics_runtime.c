@@ -10,6 +10,34 @@
 #define _POSIX_C_SOURCE 200809L
 #include <unistd.h>
 #include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+
+static char ct_fixture[] = "/tmp/d2k-ct-table-XXXXXX";
+static pthread_mutex_t ct_reads_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned ct_reads;
+static pthread_t ct_test_main;
+static pthread_key_t ct_exit_key;
+static int ct_worker_exited;
+static void mark_worker_exit(void *unused) {
+    (void)unused;
+    ct_worker_exited = 1; /* observed only after join */
+}
+#define CT_REFRESH_MS 60000
+static FILE *fixture_fopen(const char *path, const char *mode) {
+    if (!strcmp(path, "/proc/net/nf_conntrack")) {
+        pthread_mutex_lock(&ct_reads_lock);
+        if (pthread_equal(pthread_self(), ct_test_main)) abort();
+        pthread_setspecific(ct_exit_key, &ct_exit_key);
+        ct_reads++;
+        pthread_mutex_unlock(&ct_reads_lock);
+        path = ct_fixture;
+    }
+    return fopen(path, mode);
+}
+#define fopen fixture_fopen
 
 static int journal_pipe_result;
 static int journal_test_pipe(int output[2]) {
@@ -22,6 +50,7 @@ static char diagnostic_test_dir[]="/tmp/d2k-diag-runtime-XXXXXX";
 /* Supply a local log line in the child instead of requiring router tools. */
 #define execl(...) execl("/bin/echo", "echo", "journal entry", (char *)NULL)
 #include "d2kc.c"
+#undef fopen
 #undef execl
 #undef pipe
 #undef main
@@ -98,7 +127,114 @@ static void test_journal_text_snapshot_fds(int pipe_result) {
     assert(after == before && successes == 100);
 }
 
+static void write_ct_row(FILE *fp, unsigned port, unsigned bytes) {
+    fprintf(fp, "ipv4 2 tcp 6 30 ESTABLISHED src=10.0.0.1 dst=10.0.0.2 "
+            "sport=%u dport=443 packets=0 bytes=0 src=10.0.0.2 dst=10.0.0.1 "
+            "sport=443 dport=%u packets=%u bytes=%u\n", port, port, bytes != 0, bytes);
+}
+
+static void wait_for_ct_scan(void) {
+    alarm(5);
+    ct_worker_start();
+    for (;;) {
+        pthread_mutex_lock(&ct_lock);
+        int ready = ct_current != NULL;
+        pthread_mutex_unlock(&ct_lock);
+        if (ready) break;
+        struct timespec pause = {0, 1000000};
+        nanosleep(&pause, NULL);
+    }
+    alarm(0);
+}
+
+static void test_ct_worker_stop(void) {
+    alarm(5); /* test refresh interval is one minute */
+    ct_worker_stop();
+    alarm(0);
+    assert(ct_worker_exited && !ct_running && !ct_current);
+    ct_worker_exited = 0;
+}
+
+static void test_ct_shared_reads(void) {
+    for (unsigned i = 0; i < 64; i++) {
+        d2k_ct_tuple t = peer_tuple(4, 6, 40000 + i, 443);
+        d2k_ct_info out;
+        assert(ct_query_live(&t, &out) == 0 && out.counters_known);
+        assert(out.reply_bytes == i && out.orig_pkts == 0);
+    }
+    pthread_mutex_lock(&ct_reads_lock);
+    assert(ct_reads == 1);
+    pthread_mutex_unlock(&ct_reads_lock);
+}
+
+static void test_ct_duplicate_volume(void) {
+    d2k_ct_info out;
+    d2k_ct_tuple t = peer_tuple(4, 6, 40001, 443);
+    assert(ct_query_live(&t, &out) == 0 && out.reply_bytes == 1);
+    assert(ct_query_any_reply(t.dst, 4, htons(443), 6));
+}
+
+static void assert_ct_unknown(void) {
+    d2k_ct_tuple t = peer_tuple(4, 6, 40001, 443);
+    d2k_ct_info out = {.counters_known = 1};
+    assert(ct_query_live(&t, &out) == -1 && !out.counters_known);
+    assert(!ct_query_any_reply(t.dst, 4, htons(443), 6));
+}
+
+static void test_ct_stale(void) {
+    pthread_mutex_lock(&ct_lock);
+    ct_current->started_ms = now_ms() - CT_MAX_AGE_MS - 1;
+    pthread_mutex_unlock(&ct_lock);
+    assert_ct_unknown();
+}
+
+static void test_ct_overflow(int byte_limit) {
+    FILE *fp = fopen(ct_fixture, "w");
+    assert(fp);
+    write_ct_row(fp, 40001, 1);
+    char padding[1025];
+    memset(padding, ' ', sizeof padding);
+    padding[sizeof padding-2] = '\n';
+    padding[sizeof padding-1] = 0;
+    for (unsigned i = 0; i < (byte_limit ? CT_MAX_BYTES / 1024 : CT_MAX_ROWS); i++)
+        fputs(byte_limit ? padding : "other\n", fp);
+    assert(!fclose(fp));
+    wait_for_ct_scan();
+    pthread_mutex_lock(&ct_lock);
+    assert(!ct_current->complete && ct_current->count == 1);
+    pthread_mutex_unlock(&ct_lock);
+    assert_ct_unknown();
+    test_ct_worker_stop();
+}
+
+static void test_ct_snapshots(void) {
+    ct_test_main = pthread_self();
+    assert(!pthread_key_create(&ct_exit_key, mark_worker_exit));
+    int fd = mkstemp(ct_fixture);
+    assert(fd >= 0);
+    FILE *fp = fdopen(fd, "w");
+    assert(fp);
+    write_ct_row(fp, 40001, 0);
+    for (unsigned i = 0; i < 64; i++) write_ct_row(fp, 40000 + i, i);
+    write_ct_row(fp, 40001, 0);
+    assert(!fclose(fp));
+    wait_for_ct_scan();
+    test_ct_shared_reads();
+    test_ct_duplicate_volume();
+    test_ct_stale();
+    test_ct_worker_stop();
+    test_ct_overflow(0);
+    test_ct_overflow(1);
+    assert(!unlink(ct_fixture));
+    wait_for_ct_scan();
+    assert_ct_unknown();
+    test_ct_worker_stop();
+    assert(!pthread_key_delete(ct_exit_key));
+    puts("conntrack snapshot PASS");
+}
+
 int main(void) {
+    test_ct_snapshots();
     test_journal_text_snapshot_fds(0);
     test_journal_text_snapshot_fds(1);
     test_peers_counters();

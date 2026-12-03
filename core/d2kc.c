@@ -858,27 +858,28 @@ static int offline_self_check(void) {
 /* Bounded optional observer. Its state never participates in search decisions. */
 /* НАБЛЮДЕНИЕ ПОТОКОВ ПО CONNTRACK (этап 37): счётчики записи по кортежу.
    Только чтение: ctnetlink GET, запасной источник — /proc/net/nf_conntrack. */
+#include "ct_snapshot.h"
+
 static int g_ct_fd = -1;
 static uint32_t g_ct_seq;
 static int ct_query_any_reply(const uint8_t ip[16], int family, uint16_t port_be, int proto) {
-    FILE *fp = fopen("/proc/net/nf_conntrack", "r");
-    if (!fp) return 0;
     d2k_ct_tuple server = {0};
     server.family = family;
     server.proto = proto;
     memcpy(server.dst, ip, sizeof server.dst);
     memcpy(server.dport_be, &port_be, sizeof port_be);
-    char *line = NULL;
-    size_t cap = 0;
     int found = 0;
-    while (getline(&line, &cap, fp) >= 0) {
-        if (ct_proc_server_reply(line, &server)) {
-            found = 1;
-            break;
+    pthread_mutex_lock(&ct_lock);
+    if (ct_snapshot_fresh()) {
+        for (size_t i = 0; i < ct_current->count; i++) {
+            const ct_proc_row *row = &ct_current->entries[i].row;
+            if (row->pkts[1] && ct_server_equal(&row->side[0], &server)) {
+                found = 1;
+                break;
+            }
         }
     }
-    free(line);
-    fclose(fp);
+    pthread_mutex_unlock(&ct_lock);
     return found;
 }
 
@@ -890,30 +891,7 @@ static int ct_query_live(const d2k_ct_tuple *t, d2k_ct_info *out) {
         if (rc == 0 && out->counters_known) return 0;
     }
     if (rc != 0 && rc != 2) memset(out, 0, sizeof *out);
-    FILE *fp = fopen("/proc/net/nf_conntrack", "r");
-    if (fp) {
-        char *line = NULL;
-        size_t cap = 0;
-        d2k_ct_info best;
-        memset(&best, 0, sizeof best);
-        int found = 0;
-        /* ОДИН КОРТЕЖ МОЖЕТ ВСТРЕТИТЬСЯ ДВАЖДЫ — в разных зонах (ревью п.6).
-           Берём запись с большим объёмом: у живой он растёт, у остывшей
-           остаётся малым; первое совпадение дало бы чужой счёт. */
-        while (getline(&line, &cap, fp) >= 0) {
-            d2k_ct_info one;
-            memset(&one, 0, sizeof one);
-            if (!d2k_ct_proc_line_match(line, t, &one)) continue;
-            if (!found || one.orig_bytes + one.reply_bytes >
-                          best.orig_bytes + best.reply_bytes) {
-                best = one;
-                found = 1;
-            }
-        }
-        free(line);
-        fclose(fp);
-        if (found) { *out = best; return 0; }
-    }
+    if (ct_snapshot_lookup(t, out)) return 0;
     /* 2 — запись есть, счётчиков нет (учёт conntrack выключен): это «данных
        нет» для наблюдения (counters_known = 0), а не «недоступно». */
     if (rc == 2) { out->counters_known = 0; return 0; }
@@ -1390,6 +1368,7 @@ int main(int argc, char **argv) {
 #ifdef D2K_TRUSTED_DOH
     struct d2k_dns_capture *dns_capture=dns_configuration ? d2k_dns_capture_open() : NULL;
 #endif
+    ct_worker_start();
     while (!stop_asked) {
         int64_t dns_now=now_ms();
 #ifdef D2K_TRUSTED_DOH
@@ -1623,6 +1602,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    ct_worker_stop();
     fprintf(stderr, "d2kc: engine-exit time=%ld pid=%ld signal=%d sender_pid=%d link_lost=%d protocol_mismatch=%d\n",
             (long)time(NULL), (long)getpid(), (int)stop_asked, (int)stop_sender, link_lost, proto_bad);
     if (proto_bad) {
