@@ -9,9 +9,23 @@
 #include <signal.h>
 #include <limits.h>
 #include <sys/file.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <time.h>
+#include <errno.h>
+#include <string.h>
+#include <stdio.h>
 
 #define D2K_LIFE_LIMIT 32768
 #define D2K_HEARTBEAT_STALE_MS 10000
+
+/* Строгий C99 на macOS не объявляет O_NOFOLLOW, хотя на целевом Linux он
+   есть. Ноль здесь означает обычное открытие; защита от подмены через
+   символическую ссылку остаётся там, где флаг поддерживается. */
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
 
 /* Only the fixed call-site event labels and daemon build identity enter this
  * private file. The health record's peer and the live payload never enter it. */
@@ -26,7 +40,9 @@ static inline int d2k_life_event(const char *dir, const char *name, long pid,
     int lock=open(dir,O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
     if (lock<0) return -1;
     int rc=-1;
+#ifdef LOCK_EX
     if (flock(lock,LOCK_EX)<0) goto done;
+#endif
     FILE *old=fopen(path,"rb");
     if (!old && errno!=ENOENT) goto done;
     int fd=open(tmp,O_CREAT|O_TRUNC|O_NOFOLLOW|O_WRONLY,0600);
