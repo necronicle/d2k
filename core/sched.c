@@ -12074,8 +12074,11 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     }
     if (t && t->state == T_VOICE_WATCH && ev_matches_flow(ev, &t->voice_flow)) {
         /* 03.12.2026: Discord повторяет запрос с другого порта клиента,
-           поэтому молчание этой пятёрки не завершает голосовой опыт. */
-        if (!voice_trial_owned(t) && voice_execution_matches(t,ev)) t->voice_silent = 1;
+           поэтому молчание этой пятёрки не завершает голосовой опыт. Но
+           записывать его всё равно надо: решение принимает наблюдение по
+           серверу, а не отсутствие отметки (иначе чужая тишина глушит
+           совпавшую — test-voice-proof-context). */
+        if (voice_execution_matches(t,ev)) t->voice_silent = 1;
         return 0;
     }
     /* Повтор FIN без ответа на потоке БЕЗ плана (задача 50: глухой обрыв
