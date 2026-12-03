@@ -11287,7 +11287,11 @@ static void voice_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     }
     /* 03.12.2026: при перезапуске адрес измеренного сервера уже может
        измениться. Класс ссылается на тот же текст с байтами и копиями arm. */
-    if (by_conntrack && is_voice_class(t->name,t->transport) &&
+    /* КЛАСС СОХРАНЯЕТСЯ ПРИ ЛЮБОМ ПОДТВЕРЖДЕНИИ (поле 03.12.2026): при
+       discovery-ответе by_conntrack равен нулю, и запись класса не ложилась в
+       каталог — после перезапуска голос снова требовал замера. Класс
+       описывает приём коробки, а не способ, которым его подтвердили. */
+    if (is_voice_class(t->name,t->transport) &&
         bind_confirmed(s->cat,box_id,plan_id,text,"voice",D2K_LINK_VOICE_CLASS,
                        "name",17,t->family,D2K_LINK_SHAPE_VOICE,0,
                        D2K_VERBY_VOICE_CONNTRACK,D2K_INPUT_PROFILE,
