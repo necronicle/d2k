@@ -151,7 +151,9 @@ struct d2k_flow {
     /* Exact five-byte TCP coordinate map; armed only after NFQUEUE confirms
      * the first rewritten ClientHello and kept until connection retirement. */
     d2k_tls_record_tcp record_shift;
-    uint8_t record_shift_active, reply_indexed;
+    uint8_t record_shift_active, record_passed, reply_indexed;
+    uint8_t record_fin_seen, record_fin_acked;
+    uint32_t record_fin_end[2]; /* Both directions observed in client coordinates. */
     d2k_key  key;
     int      in_use;
     /* Controller-owned active probes may use exact trial plans, but they are

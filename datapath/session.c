@@ -78,6 +78,8 @@ typedef struct {
 
 struct d2k_session {
     int record_shift_enabled;
+    d2k_record_gate_fn record_gate;
+    void *record_gate_ctx;
     int preflight_enabled, preflight_ipv6;
     d2k_provider_ips provider_ips;
     uint8_t provider_probe_hello[D2K_CAPTURE_BYTES];
@@ -2485,18 +2487,20 @@ static int routed_flow(d2k_session *s, const uint8_t *pkt, size_t len,
     return 1;
 }
 
-static int bind_record_reply(d2k_session *s, d2k_flow *flow, const d2k_packet_view *ip,
-                             const uint8_t *tcp, d2k_ct_tuple *reply) {
-    size_t n = ip->family == 4 ? 4 : 16;
-    d2k_ct_tuple client = {.family=ip->family, .proto=6};
-    memcpy(client.src,ip->src.bytes,n); memcpy(client.dst,ip->dst.bytes,n);
-    memcpy(client.sport_be,tcp,2); memcpy(client.dport_be,tcp+2,2);
+static void flow_tuple(const d2k_flow *f, d2k_ct_tuple *t);
+
+static int bind_record_reply(d2k_session *s, d2k_flow *flow, d2k_ct_tuple *reply) {
+    d2k_ct_tuple client;
+    flow_tuple(flow, &client);
+    size_t n = client.family == 4 ? 4 : 16;
     if (d2k_nat_reply_hook(D2K_NAT_PROC, &client, reply)) return 0;
     d2k_key external;
-    d2k_addr server = {.family=ip->family}, outside = server;
+    d2k_addr server = {.family=client.family}, outside = server;
     memcpy(server.bytes,reply->src,n); memcpy(outside.bytes,reply->dst,n);
     int server_low = d2k_key_make_addr(&external, 6, &server, &outside,
                                        reply->sport_be, reply->dport_be);
+    if (server_low >= 0 && flow->reply_indexed)
+        return d2k_track_find_reply(s->flows, &external, server_low) == flow;
     return server_low >= 0 && d2k_track_bind_reply(s->flows, flow, &external, server_low);
 }
 
@@ -2786,6 +2790,21 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
     /* Поздняя доставка (этап 17): пакет клиента на потоке под меткой записи
        дошёл до очереди — свидетельство, что правило метки работает (без него
        d2kd честно говорит «пакетов не было»). */
+    /* Delivery is observed in original coordinates in both directions.
+     * A half-close alone cannot retire the map, even after a long idle. */
+    if (fl->record_shift_active) {
+        unsigned side = fwd ? 0 : 1;
+        unsigned peer = side ^ 1;
+        if (fin) {
+            if (fl->record_fin_end[side] != seq + tcp_payload + 1u)
+                fl->record_fin_acked &= (uint8_t)~(1u << side);
+            fl->record_fin_seen |= (uint8_t)(1u << side);
+            fl->record_fin_end[side] = seq + tcp_payload + 1u;
+        }
+        if (ack && (fl->record_fin_seen & (1u << peer)) &&
+            ack_seq == fl->record_fin_end[peer])
+            fl->record_fin_acked |= (uint8_t)(1u << peer);
+    }
     if (fwd && fl->late_watch) { s->late_delivered++; }
     if (total > ihl + doff) fl->tcp_payload_seen = 1;
 
@@ -3138,6 +3157,22 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
     size_t payload_off = ihl + doff;
     size_t payload_len = total - payload_off;
     if (payload_len == 0) {
+        /* Start installing while the handshake is still in progress. NAT
+         * lookup must already identify one established conntrack entry. */
+        if (s->record_shift_enabled && s->record_gate && !observe_only && fl->saw_syn && ack &&
+            (syn || fwd) && !fl->tcp_payload_seen && !fl->reply_indexed) {
+            d2k_ct_tuple client;
+            flow_tuple(fl, &client);
+            uint16_t sport, dport;
+            memcpy(&sport, client.sport_be, 2);
+            memcpy(&dport, client.dport_be, 2);
+            if ((d2k_plan_record_boundary(s->plan, NULL) ||
+                 d2k_plantab_record_candidate(s->plans, client.dst,
+                     fl->controller_probe ? sport : 0, dport, client.family)) &&
+                bind_record_reply(s, fl, &out->record_reply) &&
+                !s->record_gate(s->record_gate_ctx, &out->record_reply, fl->incarnation, 1))
+                d2k_track_unbind_reply(fl);
+        }
         out->skipped = "нет полезной нагрузки";
         return 0;
     }
@@ -3792,6 +3827,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         d2k_tls_record_tcp map;
         size_t rewritten=0;
         if (!s->record_shift_enabled) why = "TLS record boundary is disabled";
+        else if (fl->record_passed) why = "TLS record already passed in original coordinates";
         else if (!fwd) why = "TLS record boundary needs the client direction";
         else if (fl->adopted) why = "TLS record boundary cannot use an adopted flow";
         else if (!fl->saw_syn) why = "TLS record boundary has no observed client SYN";
@@ -3816,11 +3852,22 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             refuse_coded(s,now_ns,&key,out->skipped,D2K_REFUSE_NOT_APPLIED,use);
             return 0;
         }
-        if (!bind_record_reply(s, fl, &ip, t, &out->record_reply)) {
+        if (!bind_record_reply(s, fl, &out->record_reply)) {
+            if (!fl->record_shift_active) d2k_track_unbind_reply(fl);
+            fl->record_passed = 1;
             out->skipped = "TLS record boundary requires an exclusive conntrack reply tuple";
             refuse_coded(s, now_ns, &key, out->skipped, D2K_REFUSE_NOT_APPLIED, use);
             return 0;
         }
+        if (s->record_gate && !s->record_gate(s->record_gate_ctx, &out->record_reply,
+                                               fl->incarnation, 0)) {
+            fl->record_passed = 1;
+            d2k_track_unbind_reply(fl);
+            out->skipped = "TLS record reply rule is not ready";
+            refuse_coded(s, now_ns, &key, out->skipped, D2K_REFUSE_NOT_APPLIED, use);
+            return 0;
+        }
+        out->record_generation=fl->incarnation;
         out->record_shift_new=1;
         out->record_shift_len=rewritten;
         out->record_shift_map=map;
@@ -4026,6 +4073,13 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
     return 0;
 }
 
+void d2k_session_set_record_gate(d2k_session *s, d2k_record_gate_fn gate, void *ctx) {
+    if (!s) return;
+    s->record_gate = gate;
+    s->record_gate_ctx = ctx;
+    s->record_shift_enabled = gate != NULL;
+}
+
 void d2k_session_set_record_shift(d2k_session *s,int enabled) {
     if(s)s->record_shift_enabled=enabled!=0;
 }
@@ -4168,7 +4222,8 @@ int d2k_session_packet_mtu(d2k_session *s, const uint8_t *pkt, size_t len,
 int d2k_session_record_shift_commit(d2k_session *s,const d2k_result *r) {
     if(!s || !r || !r->record_shift_new || !r->applied)return 0;
     d2k_flow *fl=d2k_track_find(s->flows,&r->key);
-    if(!fl || !fl->reply_indexed || fl->record_shift_active || fl->execution_id!=r->execution_id ||
+    if(!fl || fl->incarnation != r->record_generation || !fl->reply_indexed ||
+       fl->record_shift_active || fl->execution_id != r->execution_id ||
        memcmp(fl->execution_plan_id,r->plan_id,D2K_PLAN_ID_LEN))return 0;
     fl->record_shift=r->record_shift_map;
     fl->record_shift_active=1;
@@ -4202,7 +4257,7 @@ int d2k_session_record_shift_packet(d2k_session *s,const uint8_t *pkt,size_t len
     return 1;
 }
 
-int d2k_session_record_reply_active(d2k_session *s,const d2k_ct_tuple *reply) {
+static d2k_flow *record_owner(d2k_session *s,const d2k_ct_tuple *reply) {
     if(!s || !reply || reply->proto!=6 ||
        (reply->family!=4 && reply->family!=6)) return 0;
     d2k_addr src={.family=reply->family}, dst=src;
@@ -4211,8 +4266,39 @@ int d2k_session_record_reply_active(d2k_session *s,const d2k_ct_tuple *reply) {
     memcpy(dst.bytes,reply->dst,n);
     d2k_key key;
     int low=d2k_key_make_addr(&key,6,&src,&dst,reply->sport_be,reply->dport_be);
-    d2k_flow *flow=d2k_track_find_reply(s->flows,&key,low);
-    return flow && flow->record_shift_active;
+    return d2k_track_find_reply(s->flows,&key,low);
+}
+
+uint64_t d2k_session_record_owner(void *session, const d2k_ct_tuple *reply) {
+    d2k_flow *fl = record_owner(session, reply);
+    if (!fl) return 0;
+    if (fl->record_shift_active || (!fl->tcp_payload_seen && !fl->pending_fin))
+        return fl->incarnation;
+    /* A speculative handshake reservation whose data took the ordinary
+     * path no longer owns the external tuple, even if the flow stays idle. */
+    d2k_track_unbind_reply(fl);
+    return 0;
+}
+
+int d2k_session_record_reply_active(d2k_session *s, const d2k_ct_tuple *reply) {
+    d2k_flow *fl = record_owner(s, reply);
+    return fl && fl->record_shift_active;
+}
+
+/* Only the raw exact ACK rule can deliver a plain packet here. Once
+ * committed, malformed packets of the shifted stream still fail closed. */
+int d2k_session_record_plain_reply(d2k_session *s, const uint8_t *pkt, size_t len) {
+    d2k_packet_view ip;
+    if (!pkt || !d2k_packet_parse(pkt, len, &ip) || ip.protocol != 6 ||
+        (ip.fragment & 0x3fff) || ip.total < ip.l4 + 20 || ip.total > len) return 0;
+    const uint8_t *tcp = pkt + ip.l4;
+    if ((tcp[13] & 0x12) != 0x10) return 0;
+    d2k_ct_tuple reply = {.family = ip.family, .proto = 6};
+    memcpy(reply.src, ip.src.bytes, ip.family == 4 ? 4 : 16);
+    memcpy(reply.dst, ip.dst.bytes, ip.family == 4 ? 4 : 16);
+    memcpy(reply.sport_be, tcp, 2);
+    memcpy(reply.dport_be, tcp + 2, 2);
+    return !d2k_session_record_reply_active(s, &reply);
 }
 
 void d2k_session_observe_record_reply(d2k_session *s, uint8_t *packet,
@@ -5346,7 +5432,10 @@ int d2k_session_exec_failed(d2k_session *s, uint64_t at_ns, const d2k_key *k,
            что происходит сейчас, и портить им новую попытку нельзя. */
         return 1;
     }
-    if (!fl->record_shift_active) d2k_track_unbind_reply(fl);
+    if (!fl->record_shift_active && fl->reply_indexed) {
+        fl->record_passed = 1;
+        d2k_track_unbind_reply(fl);
+    }
     /* Запись об отказе — ОДНА на попытку. «Ошибка посылки, затем ошибка
        вердикта» это один несостоявшийся опыт, а не два. */
     if (!fl->sends_failed) {

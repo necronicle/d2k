@@ -348,8 +348,8 @@ int d2k_plantab_stream_candidate_target(const d2k_plantab *t, const uint8_t *nam
     return d2k_plantab_stream_candidate_endpoint(t, name, len, addr, sport_be, 0, family);
 }
 
-int d2k_plantab_stream_candidate_endpoint(const d2k_plantab *t, const uint8_t *name,
-    size_t len, const uint8_t *addr, uint16_t sport_be, uint16_t dport_be, uint8_t family) {
+static int stream_candidate(const d2k_plantab *t, const uint8_t *name,
+    size_t len, const uint8_t *addr, uint16_t sport_be, uint16_t dport_be, uint8_t family, int record_only) {
     if (!t || (family != 4 && family != 6)) { return 0; }
     for (size_t i = 0; i < t->used; i++) {
         const entry *e = &t->v[i];
@@ -357,7 +357,7 @@ int d2k_plantab_stream_candidate_endpoint(const d2k_plantab *t, const uint8_t *n
         if (!e->only_sport && e->kind != KEY_NAME &&
             area_bypassed(t, name, len, e->shape, family)) continue;
         int record_boundary = d2k_plan_record_boundary(e->plan, NULL);
-        if ((!d2k_plan_stream_input(e->plan) && !record_boundary) ||
+        if ((record_only && !record_boundary) || (!d2k_plan_stream_input(e->plan) && !record_boundary) ||
             (e->only_sport && e->only_sport != sport_be)) { continue; }
         if ((e->kind == KEY_ADDR ||
              (e->kind == KEY_ENDPOINT && record_boundary && dport_be &&
@@ -370,12 +370,22 @@ int d2k_plantab_stream_candidate_endpoint(const d2k_plantab *t, const uint8_t *n
     for (size_t i = 0; i < t->suffix_used; i++) {
         const area_entry *e = &t->suffixes[i];
         if (e->family == family && e->transport == 6 &&
-            (d2k_plan_stream_input(e->plan) ||
+            ((!record_only && d2k_plan_stream_input(e->plan)) ||
              d2k_plan_record_boundary(e->plan,NULL)) &&
             (!name || !len || suffix_member(e, name, len)) &&
             !area_bypassed(t, name, len, e->shape, family)) return 1;
     }
     return 0;
+}
+
+int d2k_plantab_stream_candidate_endpoint(const d2k_plantab *t, const uint8_t *name,
+    size_t len, const uint8_t *addr, uint16_t sport_be, uint16_t dport_be, uint8_t family) {
+    return stream_candidate(t, name, len, addr, sport_be, dport_be, family, 0);
+}
+
+int d2k_plantab_record_candidate(const d2k_plantab *t, const uint8_t *addr,
+    uint16_t sport_be, uint16_t dport_be, uint8_t family) {
+    return stream_candidate(t, NULL, 0, addr, sport_be, dport_be, family, 1);
 }
 
 /* used, не cap — см. инвариант уплотнения в шапке файла. */

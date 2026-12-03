@@ -386,8 +386,17 @@ test_journal: test_journal.c journal.o track.o $(HDR)
 # wire_udp.o и core_quic.o/core_crypto.o добавлены задачей 4: session.c теперь
 # зовёт d2k_wire_build_udp и разбор QUIC на UDP-ветке пакетного пути, и без
 # них линковка падает неопределёнными ссылками.
-test_session: test_session.c session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(HDR) $(CORE_DIR)/plantlv.c
-	$(CC) $(CFLAGS) -o $@ test_session.c $(CORE_DIR)/plantlv.c session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(LDFLAGS)
+SESSION_TEST_OBJ = session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ)
+test_record_reply: test_record_reply.c record_reply_rules.o lwexec.o lwrules.o $(SESSION_TEST_OBJ) $(CORE_DIR)/plantlv.c $(HDR)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c %.o,$^) -lpthread $(LDFLAGS)
+
+.PHONY: test-record-reply
+test-record-reply: test_record_reply
+	./test_record_reply
+check: test-record-reply
+
+test_session: test_session.c $(SESSION_TEST_OBJ) $(HDR) $(CORE_DIR)/plantlv.c
+	$(CC) $(CFLAGS) -o $@ test_session.c $(CORE_DIR)/plantlv.c $(SESSION_TEST_OBJ) $(LDFLAGS)
 
 # test_quic_session.c (задача 4) — то же самое дерево модулей, что и
 # test_session, тем же списком объектников: обе проверяют d2k_session_packet
@@ -706,7 +715,7 @@ test-ctlprobe: test_ctlprobe
 check: all test-hold test-udp-hold test-udp-release test-udp-path test-routemark test-capture test-parse test-apply test-tls test-wire test-wire-udp test-track test-session test-nat test-nl test-sched test-journal test-plans test-ctl test-stun-session test-quic-session test-ctlprobe
 
 clean:
-	rm -f *.o $(TESTS) test_ctlprobe test_raw6 test_raw_cap test_postnat_daemon planlab ctlprobe d2kd
+	rm -f *.o test_record_reply $(TESTS) test_ctlprobe test_raw6 test_raw_cap test_postnat_daemon planlab ctlprobe d2kd
 
 # Exact-flow measurement components (no packet mutation).
 .PHONY: test-rawmeasure test-rawmeasure-wire test-flow-identity

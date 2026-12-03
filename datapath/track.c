@@ -373,6 +373,7 @@ size_t d2k_track_expire(d2k_table *t, uint64_t now_ns, uint64_t idle_ns,
            монотонными, но обязанность и гарантия — разные вещи. */
         while (t->state[s] == SLOT_USED &&
                !t->slots[s].late_watch &&
+               (!t->slots[s].record_shift_active || t->slots[s].record_fin_acked == 3) &&
                now_ns >= t->slots[s].last_ns &&
                now_ns - t->slots[s].last_ns >= idle_ns) {
             if (on_expire) {

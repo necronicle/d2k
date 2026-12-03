@@ -1967,6 +1967,12 @@ static void read_record_queue(d2k_nfq *queue, d2k_session *session, d2k_raw *raw
         }
         st.seen++;
         st.bytes += pkt.payload_len;
+        if (pkt.hook == D2K_HOOK_PREROUTING && pkt.have_payload && !pkt.truncated &&
+            d2k_session_record_plain_reply(session, pkt.payload, pkt.payload_len)) {
+            if (!d2k_nfq_verdict(queue, pkt.id, D2K_NF_ACCEPT, error, sizeof error))
+                st.accepted++;
+            continue;
+        }
         uint8_t shifted[MAX_PKT+5];
         size_t length = 0;
         int reply = 0;
@@ -2009,26 +2015,6 @@ static void read_record_queue(d2k_nfq *queue, d2k_session *session, d2k_raw *raw
             }
         }
     }
-}
-
-static void sweep_record_reply_rules(d2k_session *session, d2k_ct_tuple *installed,
-                                     size_t *count, uint16_t queue) {
-    for (size_t i=0; i<*count;) {
-        if (d2k_session_record_reply_active(session,&installed[i]) ||
-            d2k_record_reply_rules_remove(&installed[i],queue)!=0) {
-            ++i;
-        } else {
-            installed[i]=installed[--*count];
-        }
-    }
-}
-
-static int tcp_new_syn(const uint8_t *packet,size_t length) {
-    d2k_packet_view ip;
-    if (!packet || !d2k_packet_parse(packet,length,&ip) ||
-        ip.protocol!=6 || ip.l4+20>length) return 0;
-    uint8_t flags=packet[ip.l4+13];
-    return (flags & 0x12u)==0x02u;
 }
 
 static int adopt_parse_ports(const char *list, adopt_ctx *c) {
@@ -2289,9 +2275,7 @@ int main(int argc, char **argv) {
 
     d2k_nfq *record_queue = NULL;
     d2k_raw *record_raw = NULL;
-    int record_rules_ready = 0;
-    d2k_ct_tuple *record_installed = NULL;
-    size_t record_installed_count = 0;
+    d2k_record_rules *record_rules = NULL;
     if (mode == MODE_APPLY && record_shift_bit) {
         d2k_nfq_cfg strict = cfg;
         strict.queue ^= 0x8000u;
@@ -2300,25 +2284,12 @@ int main(int argc, char **argv) {
         record_queue = d2k_nfq_open(&strict, err, sizeof err);
         if (!record_queue)
             fprintf(stderr,"d2kd: TLS record boundary unavailable, queue %u: %s\n",strict.queue,err);
-        else if (d2k_record_reply_rules_open()==0) {
-            record_installed = calloc(flows,sizeof *record_installed);
-            if (record_installed) {
-                /* Mark the first raw TCP pieces before POSTROUTING so the
-                   existing record rules arm conntrack for later packets. */
-                record_raw=d2k_raw_open(mark|record_shift_bit,ifname,err,sizeof err);
-                if (record_raw) record_rules_ready=1;
-                else {
-                    fprintf(stderr,"d2kd: TLS record raw sender unavailable: %s\n",err);
-                    d2k_record_reply_rules_close();
-                    free(record_installed);
-                    record_installed=NULL;
-                }
-            }
-            else d2k_record_reply_rules_close();
-        }
         else {
-            d2k_record_reply_rules_close();
-            fprintf(stderr,"d2kd: TLS record boundary unavailable: cannot prepare raw reply rules\n");
+            record_raw = d2k_raw_open(mark | record_shift_bit, ifname, err, sizeof err);
+            if (record_raw)
+                record_rules = d2k_record_rules_start(strict.queue, flows, 128);
+            if (!record_rules)
+                fprintf(stderr,"d2kd: cannot start TLS record reply path\n");
         }
     }
 
@@ -2339,8 +2310,7 @@ int main(int argc, char **argv) {
         ctl = d2k_ctl_open(ctl_path, err, sizeof err);
         if (!ctl) {
             fprintf(stderr, "управляющий сокет: %s\n", err);
-            if (record_rules_ready) d2k_record_reply_rules_close();
-            free(record_installed);
+            d2k_record_rules_stop(record_rules);
             d2k_raw_close(record_raw);
             d2k_nfq_close(record_queue);
             d2k_nfq_close(q);
@@ -2351,8 +2321,8 @@ int main(int argc, char **argv) {
     }
 
     d2k_session *sess = d2k_session_new(flows, journal);
-    if(sess && record_queue && record_rules_ready)
-        d2k_session_set_record_shift(sess,1);
+    if(sess && record_queue && record_rules)
+        d2k_session_set_record_gate(sess, d2k_record_rules_gate, record_rules);
     if (sess && preflight && mode == MODE_APPLY &&
         d2k_session_set_preflight(sess, 1) != 0)
         fprintf(stderr, "d2kd: preflight выключен: не удалось создать таблицу\n");
@@ -2397,8 +2367,7 @@ int main(int argc, char **argv) {
         d2k_ctl_close(ctl);
         d2k_sched_free(sched);
         d2k_session_free(sess);
-        if (record_rules_ready) d2k_record_reply_rules_close();
-        free(record_installed);
+        d2k_record_rules_stop(record_rules);
         d2k_raw_close(record_raw);
         d2k_nfq_close(record_queue);
         d2k_nfq_close(q);
@@ -3163,13 +3132,6 @@ int main(int argc, char **argv) {
                         res.skipped = "split QUIC hold исчез до replay";
                     }
 
-                    /* The normal queue observes a fresh SYN before any reply
-                     * from the reused tuple. Drop its previous raw hook now. */
-                    if (record_installed_count &&
-                        tcp_new_syn(np.payload,np.payload_len))
-                        sweep_record_reply_rules(sess,record_installed,
-                            &record_installed_count,(uint16_t)(queue ^ 0x8000u));
-
                     if (res.routed_first) {
                         uint64_t rf = d2k_session_routed_flows(sess);
                         if (rf <= 16 && res.routed_mark == D2K_ROUTE_OTHER_DEV) {
@@ -3200,18 +3162,16 @@ int main(int argc, char **argv) {
                         size_t pieces_sent=0;
                         if(((!batch.count && !batch_owned) ||
                             (batch.count && batch_owned)) &&
-                           limit && record_rules_ready && record_installed_count<flows &&
-                           d2k_record_reply_rules_add(&res.record_reply,
-                                                       (uint16_t)(queue ^ 0x8000u))==0) {
+                           limit) {
                             int emitted=0;
                             if(split) {
                                 emitted=send_record_pieces(record_raw,obuf,res.record_shift_len,
                                     limit,&pieces_sent,err,sizeof err)==0;
-                                if(batch_owned) {
-                                    verdict_sent=emitted;
+                                if (batch_owned) {
+                                    verdict_sent = emitted || pieces_sent;
                                 } else if(emitted || pieces_sent) {
                                     d2k_nfq_release_packet(q,np.id,0,0);
-                                    emitted=d2k_nfq_verdict(q,np.id,D2K_NF_DROP,
+                                    verdict_sent=d2k_nfq_verdict(q,np.id,D2K_NF_DROP,
                                         err,sizeof err)==0;
                                 }
                             } else {
@@ -3219,21 +3179,26 @@ int main(int argc, char **argv) {
                                     np.have_mark?np.mark:0,record_shift_bit);
                                 emitted=d2k_nfq_verdict_payload(q,np.id,D2K_NF_ACCEPT,
                                     obuf,res.record_shift_len,err,sizeof err)==0;
+                                verdict_sent = emitted;
                             }
-                            if(emitted) {
-                                verdict_sent=1;
+                            if(emitted || pieces_sent) {
                                 committed=d2k_session_record_shift_commit(sess,&res);
                                 if(committed) {
-                                    record_installed[record_installed_count++] = res.record_reply;
-                                    d2k_session_sent(sess,t,&res.key,res.execution_id);
-                                    st.accepted++;
+                                    if (emitted && verdict_sent) {
+                                        d2k_session_sent(sess,t,&res.key,res.execution_id);
+                                        st.accepted++;
+                                    } else {
+                                        /* Retransmissions of even a partially emitted
+                                         * record must use the same coordinate map. */
+                                        (void)d2k_session_exec_failed(sess,t,&res.key,res.plan_id,
+                                            D2K_REFUSE_SEND,res.execution_id,1,batch_owned);
+                                        if (!verdict_sent)
+                                            (void)d2k_nfq_verdict(q,np.id,D2K_NF_DROP,err,sizeof err);
+                                    }
                                 }
                             }
                         }
                         if(!committed) {
-                            if (record_rules_ready)
-                                (void)d2k_record_reply_rules_remove(&res.record_reply,
-                                                                     (uint16_t)(queue ^ 0x8000u));
                             (void)d2k_session_exec_failed(sess,t,&res.key,res.plan_id,
                                 D2K_REFUSE_SEND,res.execution_id,0,0);
                             if(verdict_sent) {
@@ -3592,8 +3557,8 @@ int main(int argc, char **argv) {
             d2k_session_sweep(sess, t);
             if (http80) { (void)d2k_http80_sweep(http80, t, http80_cut, ctl); }
             d2k_session_expire(sess, t, idle_ns);
-            sweep_record_reply_rules(sess,record_installed,&record_installed_count,
-                                     (uint16_t)(queue ^ 0x8000u));
+            d2k_record_rules_poll(record_rules);
+            d2k_record_rules_sweep(record_rules, d2k_session_record_owner, sess);
             if (lwx) {
                 d2k_lw_done lwd;
                 while (d2k_lwexec_poll(lwx, &lwd)) { d2k_lw_complete(&lwt, &lwd, t); }
@@ -3746,8 +3711,7 @@ int main(int argc, char **argv) {
     udp_follow = NULL;
     d2k_http80_free(http80);
     d2k_session_free(sess);
-    if (record_rules_ready) d2k_record_reply_rules_close();
-    free(record_installed);
+    d2k_record_rules_stop(record_rules);
     d2k_raw_close(record_raw);
     d2k_nfq_close(record_queue);
     d2k_nfq_close(q);

@@ -63,6 +63,7 @@ typedef struct {
     /* TLS record rewrite: packet bytes are in the caller's output buffer.
      * The first packet is only prepared until its NFQUEUE verdict succeeds. */
     uint8_t record_shift_new;
+    uint64_t record_generation; /* connection that owns the prepared replacement */
     size_t record_shift_len;
     d2k_tls_record_tcp record_shift_map;
     d2k_ct_tuple record_reply;
@@ -152,6 +153,8 @@ typedef struct {
 
 
 typedef struct d2k_session d2k_session;
+typedef int (*d2k_record_gate_fn)(void *ctx, const d2k_ct_tuple *reply, uint64_t gen, int prepare);
+void d2k_session_set_record_gate(d2k_session *s, d2k_record_gate_fn gate, void *ctx);
 void d2k_session_set_record_shift(d2k_session *s,int enabled);
 
 /* Startup configuration only. Disabled by default; no FSM calls while off.
@@ -356,6 +359,8 @@ int d2k_session_record_shift_commit(d2k_session *s, const d2k_result *r);
 /* 1: active flow rewritten, 0: no active map, -1: active flow rejected. */
 int d2k_session_record_shift_packet(d2k_session *s,const uint8_t *pkt,size_t len,
     uint8_t *out,size_t cap,size_t *written,int *reply_out,const char **why);
+uint64_t d2k_session_record_owner(void *session, const d2k_ct_tuple *reply);
+int d2k_session_record_plain_reply(d2k_session *session, const uint8_t *pkt, size_t len);
 int d2k_session_record_reply_active(d2k_session *s,const d2k_ct_tuple *reply);
 /* The verdict has consumed these bytes. Reuse its scratch buffer to observe
  * the server reply in the original client tuple and sequence coordinates. */
