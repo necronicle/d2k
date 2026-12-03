@@ -3864,10 +3864,15 @@ static int worker_volume_cut(d2k_sched *s, task *t) {
            conntrack того же потока — измерение на настоящем пути, и оно
            даёт точку остановки. Чистый ответ зонда сильнее приметы: если он
            дошёл целиком, примета устарела и решения не даёт. */
-        if (t->flow_cut_kb <= 0 || t->vol.verdict == D2K_VOL_PASSED) {
+        /* ПРОШЕДШИЙ ПРЯМОЙ GET СИЛЬНЕЕ ПРИМЕТЫ (ревью 03.12.2026, п.1):
+           rx_direct_complete значит, что наш собственный запрос дошёл
+           целиком, — тогда примета о вчерашней остановке устарела. */
+        if (t->flow_cut_kb <= 0 || t->vol.verdict == D2K_VOL_PASSED ||
+            t->vol.rx_direct_complete) {
             if (t->rx_volume_only)
-                say(s, "по %s примета не решила: вердикт зонда %d, приём %d, примета потока %d КБ",
-                    t->name, (int)t->vol.verdict, t->vol.rx_cut, t->flow_cut_kb);
+                say(s, "по %s примета не решила: вердикт зонда %d, приём %d, прямой GET %d, примета потока %d КБ",
+                    t->name, (int)t->vol.verdict, t->vol.rx_cut,
+                    t->vol.rx_direct_complete, t->flow_cut_kb);
             return 0;
         }
         if (!d2k_flow_cut_decides(t->vol.verdict, t->vol.rx_cut, t->flow_cut_kb)) { return 0; }
@@ -3878,7 +3883,15 @@ static int worker_volume_cut(d2k_sched *s, task *t) {
            ветка rx_volume_only снимается, иначе она закрывает задачу до
            первого кандидата. */
         t->vol.verdict = D2K_VOL_CUT;
+        /* ТОЧКА ОСТАНОВКИ — ВХОДЯЩАЯ, И ОНА ЖЕ ИДЁТ В ОТПЕЧАТОК (ревью п.2):
+           отпечаток коробки берёт исходящий at_kb, поэтому входящие КБ
+           записываются и туда, иначе измеренная точка теряется. */
+        t->vol.rx_cut = 1;
         t->vol.rx_at_kb = t->flow_cut_kb;
+        t->vol.at_kb = t->flow_cut_kb;
+        /* ОТДЕЛЬНАЯ ПРИЧИНА, А НЕ ПРИЧИНА КЛАССИФИКАТОРА (ревью п.3): без
+           rx_cut ветка CLEAR ниже подменила бы итог и вернула пустой список
+           кандидатов, хотя обрыв измерен. */
         snprintf(t->vol.reason, sizeof t->vol.reason,
                  "обрыв по потоку клиента: сервер встал на %d КБ, клиент продолжает",
                  t->flow_cut_kb);
@@ -12040,6 +12053,13 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
             if (ev->planned != D2K_LINK_PLANNED_NO ||
                 (t->transport == 6 && !ev_matches_flow(ev, &t->trigger_flow)))
                 t->trigger_planned = D2K_LINK_PLANNED_YES;
+            /* ПРИМЕТА ДОЕЗЖАЕТ И ДО ЖДУЩЕЙ ЗАДАЧИ (ревью п.5): раньше
+               позднее подозрение возвращалось отсюда, не перенеся точку
+               остановки, а late_silence обнуляла поле — примета терялась. */
+            if (s->pending_flow_cut_kb > 0) {
+                t->flow_cut_kb = s->pending_flow_cut_kb;
+                s->pending_flow_cut_kb = 0;
+            }
         }
         if (late_app_rst) {
             if (t->state != T_WATCHING) {
@@ -12242,6 +12262,13 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
             if (s->ct_query(&tup, &ci) == 0 && ci.counters_known) {
                 if (ci.reply_bytes > reply) reply = ci.reply_bytes;
                 if (ci.orig_bytes > orig) orig = ci.orig_bytes;
+                /* СНИМОК ПРОВЕРЯЕТ И ТИШИНУ, А НЕ ТОЛЬКО БАЙТЫ (ревью п.4):
+                   выросли пакеты сервера — он снова говорил, прежние шаги
+                   тишины к этому моменту не относятся. */
+                if (fw && ci.reply_pkts > fw->reply_pkts) sil = 0;
+                uint64_t minhdr = ev->transport == 6 ? (ev->family == 6 ? 60u : 40u)
+                                                     : (ev->family == 6 ? 48u : 28u);
+                if (ci.reply_bytes > ci.reply_pkts * minhdr) had = 1;
             }
         }
         /* ТИШИНУ УЖЕ ДОКАЗАЛ ДАТАПАТ: событие «встал на бюджете» требует трёх
@@ -12277,7 +12304,8 @@ int d2k_flow_cut_kb(uint64_t reply_bytes, uint64_t orig_bytes, unsigned sil_step
     if (!repeats || !had_reply || sil_steps < 2 || !orig_bytes ||
         reply_bytes < (uint64_t)D2K_VOL_MIN_KB * 1024)
         return 0;
-    return (int)(reply_bytes / 1024);
+    uint64_t kb = reply_bytes / 1024;
+    return kb > (uint64_t)INT_MAX ? INT_MAX : (int)kb;
 }
 
 /* РЕШАЕТ ЛИ ПРИМЕТА ПОТОКА КЛИЕНТА, КОГДА ЗОНД МОЛЧИТ. Отдельной чистой
