@@ -199,6 +199,10 @@ static void test_voice_class_probe(void) {
     CHECK(!d2k_plantab_find_voice_probe(t,&flow,13,NULL,0), "обычный STUN получил класс-план");
     flow.dst_port_be=htons(53);
     CHECK(!d2k_plantab_find_addr_probe(t,&flow,13,NULL), "DNS получил класс-план");
+    /* 03.12.2026: восстановленный шаблон с нулевым адресом относится только к UDP. */
+    flow.transport=6;
+    CHECK(!d2k_plantab_find_addr_probe(t,&flow,13,NULL), "TCP получил класс-план");
+    flow.transport=17;
     CHECK(!d2k_plantab_find_voice_probe(t,&flow,100,NULL,1), "истёкший класс-план");
     CHECK(d2k_plantab_set_addr_probe(t,&key,trial,101,200,mkdeny())==-2, "шаблон QUIC принят");
     d2k_plantab_free(t);

@@ -3067,6 +3067,66 @@ static int query_voice_fixture(const uint8_t ip[16], int family, uint16_t port_b
            (other_voice_port_replied && ct_proc_server_reply(answered, &server));
 }
 
+/* 03.12.2026: перезапуск должен вернуть тот же arm до первого звонка. */
+static void test_voice_restart(int fd, const d2k_catalog *catalog) {
+    char path[] = "/tmp/d2k-voice-restart-XXXXXX", err[160];
+    int tmp = mkstemp(path);
+    CHECK(tmp >= 0, "временный каталог голоса");
+    if (tmp < 0) return;
+    close(tmp);
+    d2k_catalog loaded = {0};
+    CHECK(!d2k_catalog_save(catalog,path,err,sizeof err) &&
+          !d2k_catalog_load(path,&loaded,err,sizeof err), "чтение сохранённого каталога голоса");
+    unlink(path);
+    const d2k_cat_binding *bd = binding_of(&loaded,D2K_LINK_VOICE_CLASS,17);
+    CHECK(bd && !strcmp(bd->kind,"name") && bd->shape == D2K_LINK_SHAPE_VOICE &&
+          !bd->server_port && bd->verified_by == D2K_VERBY_VOICE_CONNTRACK,
+          "в каталоге отсутствует подтверждённая привязка голосового класса");
+    uint8_t arm[] = {0xa1,0xb2,0xc3,0xd4};
+    char expected[4096];
+    int matched = 0;
+    if (bd && !d2k_voice_arm_plan(arm,sizeof arm,1,expected,sizeof expected)) {
+        for (size_t i=0;i<loaded.n_boxes;i++) {
+            const d2k_cat_box *box=&loaded.boxes[i];
+            for (size_t j=0;j<box->n_plans;j++)
+                if (!strcmp(box->plans[j].id,bd->plan_id) && !strcmp(box->plans[j].text,expected)) matched=1;
+        }
+    }
+    CHECK(matched,"каталог изменил байты, длину или число копий arm");
+    for (int accepted=0;accepted<=1;accepted++) {
+        int calls = voice_calls;
+        d2k_sched *s = d2k_sched_new(&loaded,fd,0x2d);
+        CHECK(s != NULL, "создание нового планировщика голоса");
+        if (s) {
+            d2k_sched_set_say(s,collect_say,NULL);
+            drain();
+            forget_sent();
+            d2k_sched_sync(s);
+            drain();
+            uint8_t key[38] = {[0]=4,[37]=17}, src[4];
+            uint16_t sport;
+            d2k_ev ack = {.kind=D2K_EV_ACK,.code=D2K_CMD_SET_ADDR_PROBE,.num=accepted ? 0x100 : D2K_ACK_NO_ROOM};
+            CHECK(sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key)==1 &&
+                  sent_has_bytes(arm,sizeof arm) && voice_calls==calls,
+                  "старт не вернул голосовой arm на нулевой адрес без замера");
+            if (last_addr_probe_endpoint(src,&sport,ack.trial_id)) {
+                d2k_sched_event(s,&ack);
+                if (!accepted)
+                    CHECK(said("датапат отклонил класс-план голоса: в таблице планов нет места"),
+                          "причина отказа восстановления не записана");
+                d2k_ev h=ev_hello(17,40214,D2K_LINK_VOICE_CLASS), su=ev_suspect(17,40214);
+                su.planned=D2K_LINK_PLANNED_NO;
+                d2k_sched_event(s,&h);
+                d2k_sched_event(s,&su);
+                spin(s,20);
+                CHECK(voice_calls == calls + !accepted,"первое подозрение неверно обработано после ACK");
+            }
+            d2k_sched_free(s);
+        }
+    }
+    d2k_catalog_free(&loaded);
+}
+
 static void test_voice_watch(int fd, int answered) {
     /* 03.12.2026: применение без последующих событий должно закончить опыт. */
     d2k_catalog cU = {0};
@@ -3079,6 +3139,13 @@ static void test_voice_watch(int fd, int answered) {
     CHECK(s != NULL, "не создан планировщик для неподтверждённого arm");
     if (s) {
         d2k_sched_set_say(s, collect_say, NULL);
+        drain();
+        forget_sent();
+        int initial_calls = voice_calls;
+        d2k_sched_sync(s);
+        sync_out(s);
+        CHECK(!sent_command_count(D2K_CMD_SET_ADDR_PROBE,NULL,0) && voice_calls==initial_calls,
+              "пустой каталог запустил голосовой план или замер");
         other_voice_port_replied = 0;
         d2k_sched_set_voice_reply_query(s, query_voice_fixture);
         forget_sent();
@@ -3147,6 +3214,7 @@ static void test_voice_watch(int fd, int answered) {
             drain();
             CHECK(sent_command_prefix_count(D2K_CMD_DEL_ADDR_PROBE,key,sizeof key)==1,
                   "класс-план не снят при завершении наблюдения");
+            test_voice_restart(fd,&cU);
         } else {
             CHECK(sent_command_count(D2K_CMD_DEL_ADDR_PROBE, NULL, 0) == 1 &&
                   said("не пробил"), "молчание до конца наблюдения не сняло опыт");

@@ -1934,6 +1934,7 @@ struct d2k_sched {
     /* Проход по каталогу, разложенный на порции (см. d2k_sched_sync_step):
        где остановились и просили ли начать заново. */
     size_t       sync_box, sync_bind;
+    int          initial_sync_done;
     int          sync_active, sync_pending, sync_sent, sync_skipped;
     int          sync_weak;   /* привязки, чьё доказательство слабее обмена */
     int          sync_unshaped; /* адресные привязки без однозначной формы протокола */
@@ -8710,6 +8711,8 @@ static int preflight_lease_event(d2k_sched *s,const d2k_ev *ev) {
    датапату некуда сказать про живой трафик. */
 #define SYNC_CHUNK 8
 
+static void restore_voice_catalog(d2k_sched *s);
+
 int d2k_sched_sync(d2k_sched *s) {
     if (!s || !s->cat) { return -1; }
     if(s->synthesis_only) {s->sync_active=s->sync_pending=0;return 0;}
@@ -8724,6 +8727,10 @@ int d2k_sched_sync(d2k_sched *s) {
     s->sync_recheck = 0;
     s->sync_unfit = 0;
     s->area_sync_failed = 0;
+    if (!s->initial_sync_done) {
+        s->initial_sync_done = 1;
+        restore_voice_catalog(s);
+    }
     return 0;
 }
 
@@ -9208,6 +9215,8 @@ int d2k_sched_sync_step(d2k_sched *s) {
            ни этим проходом, ни после перезапуска. Каталог при этом цел. */
         if (bd->recheck_since) { s->sync_recheck++; continue; }
         if (newer_target_binding(s->cat, bd)) { continue; }
+        /* 03.12.2026: установкой шаблона Discord владеет голосовой наблюдатель. */
+        if (!strcmp(bd->target, D2K_LINK_VOICE_CLASS)) continue;
         /* I2 (раунд 3): пока QUIC имени не пропускается, его QUIC-привязка на
            провод не ставится — она перекрыла бы запрет. */
         if ((bd->transport ? bd->transport : 6) == 17 && !strcmp(bd->kind, "name") &&
@@ -10186,6 +10195,75 @@ static int voice_trial_send(d2k_sched *s, task *t, int64_t now_ms,
     }
     t->voice_lease_ms = now_ms;
     return 0;
+}
+
+/* 03.12.2026: при смене региона тот же arm нужен любому серверу Discord.
+   Нулевые адреса и порты имеют этот смысл только у голосового шаблона. */
+static int install_voice_class(d2k_sched *s, task *t, int64_t now_ms) {
+    char err[160];
+    memset(t->addr_probe_src_ip, 0, sizeof t->addr_probe_src_ip);
+    memset(t->addr_probe_dst_ip, 0, sizeof t->addr_probe_dst_ip);
+    t->addr_probe_src_port_be = t->addr_probe_dst_port_be = 0;
+    if (fresh_trial_id(t->addr_probe_trial_id)) {
+        say(s,"по %s не удалось создать поколение класс-плана голоса",t->name);
+        return -1;
+    }
+    if (voice_trial_send(s,t,now_ms,err,sizeof err)) {
+        say(s,"по %s не удалось поставить класс-план голоса: %s",t->name,err);
+        return -1;
+    }
+    t->voice_class_lease = t->voice_class_ack_pending = t->addr_probe_identity_valid = 1;
+    return 0;
+}
+
+static int restore_voice_class(d2k_sched *s, const d2k_cat_box *box,
+                               const d2k_cat_binding *bd) {
+    const d2k_cat_plan *plan = plan_by_id(box, bd->plan_id);
+    task *t;
+    if (!plan || !plan->text || strcmp(plan->proto,"voice") ||
+        strlen(plan->text) >= sizeof t->plans[0]) {
+        say(s,"каталог: для %s нет пригодного голосового плана",bd->target);
+        return -1;
+    }
+    t = task_free_slot(s);
+    if (!t) {
+        say(s,"каталог: нет места для наблюдения за %s",bd->target);
+        return -1;
+    }
+    task_reset(s,t);
+    strcpy(t->name,bd->target);
+    strcpy(t->box_id,box->id);
+    strcpy(t->plans[0],plan->text);
+    char id[40];
+    plan_ident(plan->text,id,sizeof id,t->ver_plan_id);
+    t->n_plans = t->next_plan = 1;
+    t->transport = bd->transport;
+    t->family = bd->family;
+    if (install_voice_class(s,t,s->now_ms)) {
+        task_reset(s,t);
+        return -1;
+    }
+    t->state = T_WATCHING;
+    return 0;
+}
+
+/* 03.12.2026: отправляем класс до разбора первых клиентских событий,
+   иначе подозрение может опередить порционный проход большого каталога. */
+static void restore_voice_catalog(d2k_sched *s) {
+    for (size_t i = 0; i < s->cat->n_boxes; i++) {
+        const d2k_cat_box *box = &s->cat->boxes[i];
+        for (size_t j = 0; j < box->n_binds; j++) {
+            const d2k_cat_binding *bd = &box->binds[j];
+            if (!is_voice_class(bd->target,bd->transport) || strcmp(bd->kind,"name") ||
+                bd->shape != D2K_LINK_SHAPE_VOICE || bd->verified_by != D2K_VERBY_VOICE_CONNTRACK ||
+                !bd->enabled || !bd->confirmed || bd->recheck_since || bd->level < 3 || bd->server_port ||
+                (bd->family != 4 && bd->family != 6) || newer_target_binding(s->cat,bd) ||
+                d2k_newchain_protects(&s->newchain,bd->target,17,bd->family,bd->shape) ||
+                task_of(s,bd->target,17,bd->family)) continue;
+            if (!restore_voice_class(s,box,bd)) s->sync_sent++;
+            else s->sync_skipped++;
+        }
+    }
 }
 
 static const char *voice_ip_fmt(const uint32_t *ip, char *buf) {
@@ -11207,6 +11285,14 @@ static void voice_confirm(d2k_sched *s, task *t, int64_t now_ms) {
         task_done(s,t);
         return;
     }
+    /* 03.12.2026: при перезапуске адрес измеренного сервера уже может
+       измениться. Класс ссылается на тот же текст с байтами и копиями arm. */
+    if (by_conntrack && is_voice_class(t->name,t->transport) &&
+        bind_confirmed(s->cat,box_id,plan_id,text,"voice",D2K_LINK_VOICE_CLASS,
+                       "name",17,t->family,D2K_LINK_SHAPE_VOICE,0,
+                       D2K_VERBY_VOICE_CONNTRACK,D2K_INPUT_PROFILE,
+                       wall_s(s,now_ms),NULL,NULL,NULL))
+        say(s,"по %s не удалось сохранить подтверждённый класс-план голоса",t->name);
     if (t->addr_probe_identity_valid) {
         (void)addr_probe_remove(s, t, err, sizeof err);
     }
@@ -11214,18 +11300,7 @@ static void voice_confirm(d2k_sched *s, task *t, int64_t now_ms) {
        подтверждения оставляем серверную запись и отдельно владеем lease
        класса с собственным поколением для ACK и точного удаления. */
     if (is_voice_class(t->name, t->transport) && !t->addr_probe_identity_valid) {
-        memset(t->addr_probe_src_ip, 0, sizeof t->addr_probe_src_ip);
-        memset(t->addr_probe_dst_ip, 0, sizeof t->addr_probe_dst_ip);
-        t->addr_probe_dst_port_be = 0;
-        t->addr_probe_src_port_be = 0;
-        memcpy(t->addr_probe_trial_id, t->voice_install_token, D2K_TRIAL_ID_LEN);
-        if (voice_trial_send(s,t,now_ms,err,sizeof err) == 0) {
-            t->voice_class_lease = 1;
-            t->voice_class_ack_pending = 1;
-            t->addr_probe_identity_valid = 1;
-        } else {
-            say(s,"по %s не удалось поставить класс-план голоса: %s",t->name,err);
-        }
+        (void)install_voice_class(s,t,now_ms);
     }
     snprintf(t->box_id, sizeof t->box_id, "%s", box_id);
     t->trial_installed = 0;
@@ -14952,8 +15027,9 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
                         t->voice_res.fake_arm[0] ? t->voice_res.fake_arm : "voice");
                 t->voice_class_until_ms = t->voice_lease_ms + D2K_ADDR_PROBE_LEASE_MAX_MS;
             } else {
-                t->voice_class_until_ms = 0;
-                say(s,"по %s датапат отклонил класс-план голоса",t->name);
+                say(s,"по %s датапат отклонил класс-план голоса: %s (код %u)",t->name,
+                    ack_reason_text(ev->num & 255u),(unsigned)(ev->num & 255u));
+                task_done(s,t);
             }
             return 0;
         }
@@ -15848,6 +15924,11 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
         s->wall_base_s = (int64_t)time(NULL);
         for (size_t i = 0; i < s->task_count; i++) {
             task *t = s->tasks[i];
+            /* 03.12.2026: восстановление предшествует первому отсчёту часов. */
+            if (t->voice_class_lease) {
+                t->voice_lease_ms = now_ms;
+                if (t->voice_class_until_ms) t->voice_class_until_ms = now_ms + D2K_ADDR_PROBE_LEASE_MAX_MS;
+            }
             if (t->report_id && !t->report_closed && t->report_admitted_ms < 0)
                 t->report_admitted_ms = now_ms;
         }
