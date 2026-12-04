@@ -8641,6 +8641,10 @@ int d2k_sched_publish_live(d2k_sched *s, const char *path, const char *catalog_p
         if (rename(tmp,path) != 0) error=errno;
     }
     if (error) { (void)remove(tmp); errno=error; return -1; }
+    /* Список новой цепочки — отдельно от периодического снимка (ревью Астры,
+       блокер 1). Ошибка этого файла не отменяет снимок: панель покажет
+       счётчик и честно скажет, что списка нет. */
+    (void)d2k_newchain_write_details(&s->newchain, path);
     return 0;
 }
 
@@ -9017,6 +9021,12 @@ static int desired_has_key(const d2k_sched *s, const installed_area *a) {
     return 0;
 }
 
+/* ПОЛЕ 04.12.2026 (ревью Астры, блокер 1): имена доказательств и исключений
+   НЕ идут в периодический снимок. Каждое семейство раньше тянуло оба списка,
+   то есть снимок рос с числом наблюдений, а не только привязок. Здесь
+   остаются счётчики; списки панель читает по запросу из catalog.json
+   (panel/catalog_view.h, /api/catalog/group). Двойного обхода наблюдений
+   ради вывода имён больше нет — только подсчёт для счётчика. */
 static void write_live_groups(FILE *f, const d2k_sched *s) {
     const d2k_group_state *state = s->cat->groups;
     fputs("  \"groups\": [", f);
@@ -9025,9 +9035,18 @@ static void write_live_groups(FILE *f, const d2k_sched *s) {
         d2k_domain_group value;
         if (!d2k_group_at(state,i,&value)) continue;
         const d2k_domain_group *g = &value;
+        unsigned exceptions_count = 0;
+        for (size_t j = 0; state && j < state->n_observations; j++) {
+            const d2k_group_observation *o = &d2k_group_rows(state)[j];
+            if (!(o->evidence & (D2K_GROUP_DIRECT_CLEAR | D2K_GROUP_PLAN_FAILED)) ||
+                !d2k_group_key_same(&g->key, &o->key) ||
+                !d2k_domain_member(o->name, g->suffix)) continue;
+            exceptions_count++;
+        }
         fputs(emitted++ ? ",\n    {\"suffix\": " : "\n    {\"suffix\": ", f); json_str(f, g->suffix);
-        fprintf(f, ", \"transport\": %u, \"family\": %u, \"shape\": %u, \"evidence_count\": %u",
-            g->key.transport, g->key.family, g->key.shape, g->evidence_count);
+        fprintf(f, ", \"transport\": %u, \"family\": %u, \"shape\": %u, \"evidence_count\": %u"
+                   ", \"exceptions_count\": %u",
+            g->key.transport, g->key.family, g->key.shape, g->evidence_count, exceptions_count);
         fputs(", \"plan_id\": ", f); json_str(f, g->plan_id);
         fputs(", \"probe_path\": ", f); json_str(f, g->key.probe_path);
         fputs(", \"ech_origin\": ", f); json_str(f, g->key.ech_origin);
@@ -9037,29 +9056,7 @@ static void write_live_groups(FILE *f, const d2k_sched *s) {
                 if (s->areas[j].confirmed && area_key_same(&a, &s->areas[j]) &&
                     !strcmp(a.plan_id, s->areas[j].plan_id)) active = 1;
         }
-        fprintf(f, ", \"active\": %s, \"evidence\": [", active ? "true" : "false");
-        int first = 1;
-        for (size_t j = 0; j < state->n_observations; j++) {
-            const d2k_group_observation *o = &d2k_group_rows(state)[j];
-            if (!(o->evidence & D2K_GROUP_BLOCKED_CONFIRMED) ||
-                !d2k_group_key_same(&g->key, &o->key) || strcmp(g->plan_id, o->plan_id) ||
-                !d2k_domain_member(o->name, g->suffix)) continue;
-            if (!first) fputs(", ", f);
-            first = 0;
-            json_str(f, o->name);
-        }
-        fputs("], \"exceptions\": [", f); first = 1;
-        for (size_t j = 0; j < state->n_observations; j++) {
-            const d2k_group_observation *o = &d2k_group_rows(state)[j];
-            if (!(o->evidence & (D2K_GROUP_DIRECT_CLEAR | D2K_GROUP_PLAN_FAILED)) ||
-                !d2k_group_key_same(&g->key, &o->key) || !d2k_domain_member(o->name, g->suffix)) continue;
-            if (!first) fputs(", ", f);
-            first = 0;
-            fputs("{\"name\": ", f); json_str(f, o->name);
-            fputs(", \"reason\": ", f); json_str(f, o->evidence & D2K_GROUP_DIRECT_CLEAR ?
-                "Напрямую работает" : "Общий план не подошёл"); fputc('}', f);
-        }
-        fputs("]}", f);
+        fprintf(f, ", \"active\": %s}", active ? "true" : "false");
     }
     fputs(count ? "\n  ],\n" : "],\n", f);
 }

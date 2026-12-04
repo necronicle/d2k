@@ -66,6 +66,7 @@
 #include "d2k_plantlv.h"
 #include "d2k_quichello.h"
 #include "d2k_sched.h"
+#include "d2k_newchain.h"
 #include "ct_proc.h"
 #include "d2k_quic.h"
 #include "d2k_quicsnap.h"
@@ -3094,11 +3095,126 @@ static void test_live_snapshot_bounded(void) {
             CHECK(strstr(body, "\"bindings\": [") == NULL, "live snapshot must not embed bindings");
             CHECK(strstr(body, "target-000-000.") == NULL, "live snapshot must not embed target names");
             CHECK(strstr(body, "d2k-plan") == NULL, "live snapshot must not embed plan text");
+            CHECK(strstr(body, "\"evidence\": [") == NULL, "live snapshot must not embed family evidence");
+            CHECK(strstr(body, "\"exceptions\": [") == NULL, "live snapshot must not embed family exceptions");
+            CHECK(strstr(body, "newchain_bindings") == NULL, "live snapshot must not embed the new chain list");
+            CHECK(strstr(body, "\"newchain_count\": 0") != NULL, "live snapshot carries the new chain count");
             unlink(path);
         }
         d2k_sched_free(s);
     }
     d2k_catalog_free(&cat);
+}
+
+/* ПОЛЕ 04.12.2026 (ревью Астры, блокер 1): снимок рос не только от привязок,
+   но и от имён доказательств/исключений семейств. Здесь 8 семейств по 32
+   наблюдения с длинными именами: в снимке должны остаться только счётчики,
+   иначе 256 имён по ~240 байт снова дают десятки килобайт и растут дальше. */
+static void test_live_snapshot_bounded_families(void) {
+    d2k_group_state *g = calloc(1, sizeof *g);
+    CHECK(g != NULL, "live-families: group state");
+    if (!g) return;
+    g->n_groups = 8;
+    g->n_observations = 256;
+    for (size_t i = 0; i < g->n_groups; i++) {
+        d2k_domain_group *gr = &g->groups[i];
+        snprintf(gr->suffix, sizeof gr->suffix, "family-%zu.example.com", i);
+        snprintf(gr->plan_id, sizeof gr->plan_id, "plan-family-%zu", i);
+        CHECK(d2k_group_key_make(&gr->key, 6, 4, D2K_SHAPE_MODERN, "/", "") == 0,
+              "live-families: key");
+        gr->evidence_count = 32;
+    }
+    for (size_t j = 0; j < g->n_observations; j++) {
+        d2k_group_observation *o = &g->observations[j];
+        size_t gi = j % g->n_groups;
+        snprintf(o->name, sizeof o->name,
+                 "obs-%03zu.pad-pad-pad-pad-pad-pad.family-%zu.example.com", j, gi);
+        snprintf(o->plan_id, sizeof o->plan_id, "plan-family-%zu", gi);
+        o->key = g->groups[gi].key;
+        /* Половина — доказательства, половина — исключения: старый снимок
+           выводил и те и другие имена полностью. */
+        o->evidence = (j & 1) ? D2K_GROUP_DIRECT_CLEAR : D2K_GROUP_BLOCKED_CONFIRMED;
+        o->at = 1700000000 + (int64_t)j;
+    }
+    d2k_catalog cat = {0};
+    cat.groups = g;
+    d2k_sched *s = d2k_sched_new(&cat, -1, 0x2e);
+    CHECK(s != NULL, "live-families: scheduler");
+    if (s) {
+        char path[] = "/tmp/d2k-live-families-XXXXXX";
+        int fd = mkstemp(path);
+        CHECK(fd >= 0, "live-families: temp file");
+        if (fd >= 0) {
+            close(fd);
+            CHECK(d2k_sched_write_live(s, path, "catalog.json") == 0,
+                  "live-families: snapshot written");
+            struct stat st;
+            CHECK(stat(path, &st) == 0, "live-families: stat");
+            CHECK(st.st_size < 64 * 1024, "snapshot with 256 family observations must stay under 64 KiB");
+            FILE *f = fopen(path, "r");
+            static char body[65536];
+            size_t got = 0;
+            if (f) { got = fread(body, 1, sizeof body - 1, f); fclose(f); }
+            body[got] = '\0';
+            CHECK(strstr(body, "observation-") == NULL, "live snapshot must not embed observation names");
+            CHECK(strstr(body, "\"evidence_count\": 32") != NULL, "family evidence counter present");
+            CHECK(strstr(body, "\"exceptions_count\": 32") != NULL, "family exception counter present");
+            unlink(path);
+        }
+        d2k_sched_free(s);
+    }
+    d2k_catalog_free(&cat); /* освобождает и groups */
+}
+
+/* Список новой цепочки вынесен из снимка в отдельный файл; здесь проверяется,
+   что и счётчик в снимке, и файл подробностей остаются ограниченными даже
+   при 64 записях с именами предельной длины. */
+static void test_live_newchain_details_bounded(void) {
+    static d2k_newchain nc;
+    memset(&nc, 0, sizeof nc);
+    nc.count = D2KM_STORE_KNOWLEDGE_MAX;
+    for (size_t i = 0; i < nc.count; i++) {
+        d2k_newchain_value *v = &nc.entries[i].active;
+        memset(v->name, 'n', sizeof v->name - 1);
+        v->name[sizeof v->name - 1] = '\0';
+        snprintf(v->name, 16, "nc-%03zu", i);
+        snprintf(v->source, sizeof v->source, "client");
+        v->knowledge = (uint32_t)i;
+        v->box = 1;
+        v->family = 4;
+        v->shape = D2K_SHAPE_MODERN;
+        v->last_success = 1700000000000ull + i;
+    }
+    char live[] = "/tmp/d2k-live-nc-XXXXXX";
+    int fd = mkstemp(live);
+    CHECK(fd >= 0, "live-nc: temp");
+    if (fd < 0) return;
+    close(fd);
+    FILE *f = fopen(live, "w");
+    CHECK(f != NULL, "live-nc: open");
+    if (f) {
+        fputs("{", f);
+        d2k_newchain_json(&nc, f);
+        fputs("}", f);
+        fclose(f);
+        struct stat st;
+        CHECK(stat(live, &st) == 0 && st.st_size < 128,
+              "new chain count in the snapshot stays tiny");
+    }
+    CHECK(d2k_newchain_write_details(&nc, live) == 0, "live-nc: details written");
+    char details[800];
+    snprintf(details, sizeof details, "%s.newchain", live);
+    struct stat ds;
+    CHECK(stat(details, &ds) == 0, "live-nc: details file exists");
+    CHECK(ds.st_size < 64 * 1024, "new chain details with 64 entries stay under 64 KiB");
+    FILE *df = fopen(details, "r");
+    static char dbuf[65536];
+    size_t dgot = 0;
+    if (df) { dgot = fread(dbuf, 1, sizeof dbuf - 1, df); fclose(df); }
+    dbuf[dgot] = '\0';
+    CHECK(strstr(dbuf, "\"count\":64") != NULL, "details carry every new chain entry");
+    unlink(details);
+    unlink(live);
 }
 
 static void test_ct_proc_counters(void) {
@@ -3361,6 +3477,8 @@ int main(int argc, char **argv) {
     test_stall_snapshot(1);
     test_stall_snapshot(0);
     test_live_snapshot_bounded();
+    test_live_snapshot_bounded_families();
+    test_live_newchain_details_bounded();
     int runtime_only = argc == 2 && !strcmp(argv[1], "--runtime-default-only");
     d2k_sched_mark_fn saved_mark = d2k_sched_mark_hook;
     int sync_report_only = argc == 2 && !strcmp(argv[1], "--sync-report-only");
