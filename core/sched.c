@@ -10197,6 +10197,18 @@ static void ech_witness_add(d2k_sched *s, task *t, const char *name) {
 static int start_search(d2k_sched *s, task *t) {
     if(newchain_task(s,t))return 0;
 
+    /* 04.12.2026, поле (Keenetic KN-1012). Второй вход в замер — мимо
+       launch_or_queue (своя проверка нового плана, снимок, отказ исполнителя).
+       Без цели и адреса поиск не с чем вести: собственный вход мерил бы пустое
+       имя, все вопросы уходили бы в никуда, а запись «inconclusive» занимала
+       бы слот и бюджет зондов. Задача снимается здесь, до первого зонда. */
+    if (!t->name[0] && !t->ip[0]) {
+        say(s, "поиск не начат: у задачи нет ни цели, ни адреса (признак %u, транспорт %u) — проверять нечего",
+            (unsigned)t->trigger_code, (unsigned)t->transport);
+        task_reset(s, t);
+        return 0;
+    }
+
     if (fill_hellos(s, t) != 0) {
         if (t->transport == 17 && t->shape_armed) {
             /* Не применяем готовый план по одному подозрению. Если нельзя
@@ -11610,6 +11622,31 @@ static int make_response_queue_room(d2k_sched *s, task *incoming) {
 
 static int launch_or_queue(d2k_sched *s, task *t) {
     if(newchain_task(s,t))return 0;
+
+    /* 04.12.2026, поле (Keenetic KN-1012): в очереди замеров стояли события
+       вида {"kind":"name","target":"","ip":""} — у задачи нет НИ цели, НИ
+       адреса. Проверять такую нечем: зонды уходят в никуда, подтверждения не
+       будет никогда, а занятый слот (SCHED_MAX_QUEUED_MEASUREMENTS) не пускает
+       нормальные замеры — очередь владельца стояла в пределе 16 семнадцать
+       минут подряд. Поэтому такая задача не получает ни очереди, ни пробы:
+       честная строка в журнале и сразу освобождённый слот. Проверка стоит ДО
+       открытия отчёта и очереди, чтобы в диагностике остались queue_ms=0 и
+       probe_units=0 — по ним видно, что место не занималось. */
+    if (!t->name[0] && !t->ip[0]) {
+        if (!t->report_id || t->report_closed) {
+            t->report_id = ++s->report_sequence;
+            t->report_admitted_ms = s->clock_seen ? s->now_ms : -1;
+        }
+        t->report_closed = 0;
+        t->report_queue_ms = 0;
+        say(s, "замер не поставлен: у подозрения нет ни цели, ни адреса "
+               "(признак %u, транспорт %u) — проверять нечего",
+            (unsigned)t->trigger_code, (unsigned)t->transport);
+        search_report(s, t, s->now_ms, "no-target", "none",
+                      "у задачи нет ни цели, ни адреса: проверять нечего");
+        task_reset(s, t);
+        return 0;
+    }
 
     if (!t->report_id || t->report_closed) {
         t->report_id = ++s->report_sequence;
@@ -16299,6 +16336,18 @@ static int doh_health_complete(d2k_sched *s,task *t) {
     char name[256],ip[INET6_ADDRSTRLEN],doh_resource[sizeof t->doh_path];uint16_t port=t->port;uint8_t family=t->family;int dot=t->dns_dot;
     snprintf(doh_resource,sizeof doh_resource,"%s",t->doh_path);
     snprintf(name,sizeof name,"%s",t->name);snprintf(ip,sizeof ip,"%s",t->ip);
+    /* 04.12.2026, поле (Keenetic KN-1012): перезамер ставится только за тем,
+       у кого есть И имя, И адрес. Иначе задача Alive, но проверить её нечем:
+       она уходит в поиск, делает пустые пробы и висит в очереди — та самая
+       запись target="" ip="". Такая служба остаётся под наблюдением, пока
+       адрес не разрешится; чужой замер за неё не заводится. */
+    if(!name[0] || !ip[0]) {
+        if(d) { d->next_ms=s->now_ms+5000; d->recovery=1; }
+        say(s,"по %s проверка %s не прошла (%s), но у службы нет %s — перезамер не ставлю",
+            name[0]?name:"DNS-апстрим",protocol,why,name[0]?"адреса":"имени");
+        t->res_ready=0;t->state=T_WATCHING;
+        return 1;
+    }
     say(s,"по %s проверка %s по фактическому пути роутера не прошла (%s) — сразу повторяю замер",name,protocol,why);
     task_reset(s,t);snprintf(t->name,sizeof t->name,"%s",name);snprintf(t->ip,sizeof t->ip,"%s",ip);
     t->transport=6;t->port=port;t->family=family;t->dns_dot=dot;
@@ -16310,7 +16359,12 @@ static int doh_health_complete(d2k_sched *s,task *t) {
 }
 
 static int doh_health_target(d2k_sched *s,doh_target *d) {
-        if(s->sync_active || s->sync_pending || !d->ip[0])return 0;
+        /* 04.12.2026, поле (Keenetic KN-1012): задача проверки DNS-службы
+           заводится по имени ЭТОГО сервиса. Без имени она не задача измерения,
+           а пустая запись: её последующий перезамер уходил в поиск ни с чем и
+           занимал слот очереди. Такой апстрим проверять нечем — ждём, пока у
+           него появится имя. */
+        if(s->sync_active || s->sync_pending || !d->ip[0] || !d->host[0])return 0;
         uint8_t family=strchr(d->ip,':') ? 6 : 4;
         uint8_t transport=d->plain ? d->plain : 6;
         if(d2k_newchain_protects(&s->newchain,d->host,transport,family,0))return 1;
@@ -16499,6 +16553,9 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
         }
 
         if (t->state == T_QUEUED) {
+            /* 04.12.2026, поле: ожидающая задача без цели и адреса не должна
+               держать слот до истечения срока — уходит в тот же тик. */
+            if (!t->name[0] && !t->ip[0]) { task_done(s, t); moved++; continue; }
             if (t->queued_ms == 0) { t->queued_ms = now_ms; }
             if (!encrypted_dns_task(t) && queued_family_ready(s,t)) {
                 say(s,"по %s прежнюю очередь снимаю: новое семейство уже установлено; "
