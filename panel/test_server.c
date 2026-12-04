@@ -34,6 +34,21 @@ static int response_body_is_json(const char *response);
 #include <utime.h>
 #include <unistd.h>
 
+/* ПОЛЕ 05.12.2026: ASan добавляет красные зоны и большие кадры, поэтому
+   64 КиБ стека тестового потока на Linux/x86_64 переполняются. Под ASan
+   не уменьшаем стек вообще — пусть остаётся системный; в обычной сборке
+   по-прежнему проверяем тесный стек обработчика. */
+#if defined(__SANITIZE_ADDRESS__)
+#define PANEL_TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define PANEL_TEST_ASAN 1
+#endif
+#endif
+#ifndef PANEL_TEST_ASAN
+#define PANEL_TEST_ASAN 0
+#endif
+
 typedef struct {
     int fd;
     const d2k_panel_config *cfg;
@@ -90,7 +105,9 @@ static size_t request(const d2k_panel_config *cfg, const char *req,
     pthread_t thread;
     pthread_attr_t attr;
     assert(pthread_attr_init(&attr) == 0);
+#if !PANEL_TEST_ASAN
     assert(pthread_attr_setstacksize(&attr, 64 * 1024) == 0);
+#endif
     assert(pthread_create(&thread, &attr, serve_thread, &call) == 0);
     assert(pthread_attr_destroy(&attr) == 0);
     send_request(sv[0], req);
