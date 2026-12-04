@@ -675,18 +675,193 @@ watch_contract_matches() {
     [ "${TCP_WATCH:-0}" = "$wa" ]
 }
 
+# 04.12.2026, поле (Keenetic KN-1012) и ревью того же дня: NDM сносит
+# отдельные правила из наших цепочек, не трогая сами цепочки. Сторож на такой
+# снос перезапускал оба демона целиком — со стороны это выглядело падением
+# датапата раз в 30–60 минут. Пропавшее правило ставится точечно.
+#
+# ГДЕ ВСТАЁТ ПРОПАВШЕЕ ПРАВИЛО — перед первым выжившим правилом СЛЕДУЮЩЕГО
+# блока. Якорь — признак НАШЕГО правила (порты, метка, цель, цепь), а не
+# расширение вообще: чужое правило с `--connbytes` или `--tcp-flags` не должно
+# утянуть восстановленное правило выше пользовательского RETURN. Если блок
+# вычищен целиком, якорем служит граница перед исключениями loopback/DNS —
+# ровно там, где стоит управляющий блок preflight при установке.
+#
+# ПОРЯДОК И КРАТНОСТЬ ПРОВЕРЯЮТСЯ ПО ИТОГОВОМУ СНИМКУ (fw_repair_order_ok):
+# fw_installed видит наличие правил, но не их порядок, а сброс метки, вставший
+# после ACCEPT, состава правил не меняет и наблюдение ломает.
+#
+# $1 tool, $2 op (-A/-C/-D/repair), $3 chain, $4 якорь (нужен только repair).
+fw_rule() {
+    local fw_tool fw_op fw_chain fw_anchor fw_list fw_pos fw_rc
+    fw_tool=$1; fw_op=$2; fw_chain=$3; fw_anchor=${4:-}
+    shift 4
+    if [ "$fw_op" != repair ]; then
+        "$fw_tool" -t mangle "$fw_op" "$fw_chain" "$@"
+        return
+    fi
+    # Отсутствие правила (-C код 1) отличается от ошибки (код 2 — негодный
+    # параметр, 4 — занятый замок xtables): ошибку вставкой не лечим, её решает
+    # перезапуск. Снесённая цепь на 1.4.21 тоже даёт 1 (проверено 04.12.2026 на
+    # стенде scripts/test-firewall-docker.sh) — тогда упадёт -S ниже, и это
+    # такой же честный отказ, а не вставка наугад.
+    "$fw_tool" -t mangle -C "$fw_chain" "$@" 2>/dev/null
+    fw_rc=$?
+    case $fw_rc in
+        0) return 0 ;;
+        1) ;;
+        *) return 1 ;;
+    esac
+    fw_list=$("$fw_tool" -t mangle -S "$fw_chain") || return 1
+    fw_pos=$(printf '%s\n' "$fw_list" | awk -v pat="$fw_anchor" '
+        $1 == "-A" { n++; if (pat != "" && $0 ~ pat) { print n; exit } }')
+    # Правило могло вернуться между -C и -S: второй -C закрывает это окно и не
+    # даёт поставить вторую копию.
+    "$fw_tool" -t mangle -C "$fw_chain" "$@" 2>/dev/null && return 0
+    if [ -n "$fw_pos" ]; then
+        "$fw_tool" -t mangle -I "$fw_chain" "$fw_pos" "$@" || return 1
+    else
+        "$fw_tool" -t mangle -A "$fw_chain" "$@" || return 1
+    fi
+}
+
+# 04.12.2026 (ревью): содержимое цепочки, которая целиком наша, меняется ОДНОЙ
+# транзакцией. Между -F и -A в действующую цепочку продолжают входить пакеты, а
+# отказ любого -A продлевает это окно; один COMMIT оставляет либо прежнее
+# содержимое, либо новое. $1 tool, $2 chain, дальше — правила без «-A».
+fw_chain_replace() {
+    local fw_tool fw_chain fw_line
+    fw_tool=$1; fw_chain=$2
+    shift 2
+    command -v "$fw_tool-restore" >/dev/null 2>&1 || return 1
+    {
+        printf '%s\n' '*mangle' "-F $fw_chain"
+        for fw_line in "$@"; do printf '%s\n' "-A $fw_chain $fw_line"; done
+        printf '%s\n' COMMIT
+    } | "$fw_tool-restore" --noflush
+}
+
+# Позиция и кратность по тексту снимка (-S). Обе формы записи метки: iptables
+# печатает 0x0/0x40000000, усечённая запись — 0/0x40000000.
+fw_chain_pos() { # <текст> <шаблон> [шаблон...]
+    local text fw_p fw_n fw_min=
+    text=$1; shift
+    for fw_p in "$@"; do
+        fw_n=$(printf '%s\n' "$text" | grep -n -F -- "$fw_p" | head -n 1 | cut -d: -f1)
+        case "$fw_n" in ''|*[!0-9]*) continue ;; esac
+        if [ -z "$fw_min" ] || [ "$fw_n" -lt "$fw_min" ]; then fw_min=$fw_n; fi
+    done
+    printf '%s' "$fw_min"
+}
+fw_chain_hits() { # <текст> <шаблон> [шаблон...]
+    local text fw_p fw_total=0 fw_n
+    text=$1; shift
+    for fw_p in "$@"; do
+        fw_n=$(printf '%s\n' "$text" | grep -c -F -- "$fw_p")
+        fw_total=$((fw_total + fw_n))
+    done
+    printf '%s' "$fw_total"
+}
+# Строки, содержащие ВСЕ подстроки: кратность собственного правила считается по
+# полному набору признаков, иначе правило поздней доставки по UDP попало бы в
+# счёт правила наблюдения по TCP.
+fw_chain_count() { # <текст> <подстрока>...
+    local fw_text fw_p fw_out
+    fw_text=$1; shift
+    fw_out=$fw_text
+    for fw_p in "$@"; do
+        fw_out=$(printf '%s\n' "$fw_out" | grep -F -- "$fw_p")
+    done
+    printf '%s' "$(printf '%s\n' "$fw_out" | grep -c .)"
+}
+
+# 04.12.2026 (ревью): успех точечной постановки объявляется только после
+# проверки порядка и кратности по ИТОГОВОМУ снимку. fw_installed видит наличие
+# правил, но не их порядок: сброс метки, вставший после ACCEPT в D2K_WCLR, или
+# установка PF_CONN_BIT ниже RETURN для PF_MARK состава правил не меняют, а
+# смысл ломают. Лучше честный перезапуск, чем «восстановлено» с дырой.
+fw_repair_order_ok() { # <tool>
+    local t fw_out fw_in fw_wclr fw_pfclr fw_line a b c d fw_pfm
+    t=$1
+    fw_out=$("$t" -t mangle -S "$CHAIN_OUT") || return 1
+    fw_in=$("$t" -t mangle -S "$CHAIN_IN") || return 1
+    fw_pfm=$(printf '0x%x' "$PF_MARK")
+    if [ "${TCP_WATCH:-0}" = 1 ]; then
+        fw_wclr=$("$t" -t mangle -S "$CHAIN_WCLR") || return 1
+        # сброс бита наблюдения — ДО MARK и ACCEPT, иначе пакет выходит раньше
+        a=$(fw_chain_pos "$fw_wclr" "--set-xmark 0/0x40000000" "--set-xmark 0x0/0x40000000")
+        b=$(fw_chain_pos "$fw_wclr" "--set-xmark 0/0x20000000" "--set-xmark 0x0/0x20000000")
+        c=$(fw_chain_pos "$fw_wclr" "-j ACCEPT")
+        [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] || return 1
+        [ "$(fw_chain_hits "$fw_wclr" "-j CONNMARK --set-xmark 0/0x40000000" "-j CONNMARK --set-xmark 0x0/0x40000000")" = 1 ] || return 1
+        [ "$(fw_chain_hits "$fw_wclr" "-j MARK --set-xmark 0/0x20000000" "-j MARK --set-xmark 0x0/0x20000000")" = 1 ] || return 1
+        # переход в неё — до любой очереди: отмеченный на снятие пакет не должен
+        # попасть в NFQUEUE
+        for fw_line in "$fw_out" "$fw_in"; do
+            a=$(fw_chain_pos "$fw_line" "-m mark --mark 0x20000000/0x20000000 -j $CHAIN_WCLR")
+            b=$(fw_chain_pos "$fw_line" "-j NFQUEUE")
+            [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] || return 1
+            [ "$(fw_chain_hits "$fw_line" "-m mark --mark 0x20000000/0x20000000 -j $CHAIN_WCLR")" = 1 ] || return 1
+        done
+    fi
+    if preflight_family "$t"; then
+        fw_pfclr=$("$t" -t mangle -S "$CHAIN_PFCLR") || return 1
+        [ "$(fw_chain_hits "$fw_pfclr" "-A $CHAIN_PFCLR")" = 4 ] || return 1
+        a=$(fw_chain_pos "$fw_pfclr" "-j CONNMARK --set-xmark")
+        b=$(fw_chain_pos "$fw_pfclr" "-j DROP")
+        c=$(fw_chain_pos "$fw_pfclr" "-j MARK --set-xmark")
+        d=$(fw_chain_pos "$fw_pfclr" "-j ACCEPT")
+        [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ -n "$d" ] &&
+            [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] && [ "$c" -lt "$d" ] || return 1
+        # установка PF_CONN_BIT — ДО RETURN для PF_MARK: иначе пакет выходит из
+        # цепочки раньше установки бита и в очередь preflight не попадает
+        a=$(fw_chain_pos "$fw_out" "-m mark --mark $fw_pfm -j CONNMARK --set-xmark")
+        b=$(fw_chain_pos "$fw_out" "-m mark --mark $fw_pfm -j RETURN")
+        [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] || return 1
+        for fw_line in "$fw_out" "$fw_in"; do
+            a=$(fw_chain_pos "$fw_line" "-j $CHAIN_PFCLR")
+            b=$(fw_chain_pos "$fw_line" "-m connmark --mark 0x08000000/0x08000000 -j NFQUEUE" \
+                "-m connmark --mark 0x8000000/0x8000000 -j NFQUEUE")
+            [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] || return 1
+            [ "$(fw_chain_hits "$fw_line" "-j $CHAIN_PFCLR")" = 2 ] || return 1
+            [ "$(( $(fw_chain_count "$fw_line" "0x08000000/0x08000000" "-j NFQUEUE" "-p tcp") +
+                  $(fw_chain_count "$fw_line" "0x8000000/0x8000000" "-j NFQUEUE" "-p tcp") ))" = 1 ] ||
+                return 1
+        done
+    fi
+    if [ "${TCP_WATCH:-0}" = 1 ]; then
+        a=$(fw_chain_pos "$fw_out" "--tcp-flags SYN,ACK SYN -j CONNMARK")
+        b=$(fw_chain_pos "$fw_out" "-m multiport --dports $PORTS -m connmark --mark 0x40000000/0x40000000 -j NFQUEUE")
+        [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] || return 1
+        if preflight_family "$t"; then
+            c=$(fw_chain_pos "$fw_out" "-m connmark --mark 0x08000000/0x08000000 -j NFQUEUE" \
+                "-m connmark --mark 0x8000000/0x8000000 -j NFQUEUE")
+            [ -n "$c" ] && [ "$c" -lt "$a" ] || return 1
+        fi
+        # окно connbytes — после всех очередей наблюдения: за окном их не видно
+        d=$(fw_chain_pos "$fw_out" "-m multiport --dports $PORTS -m connbytes")
+        [ -n "$d" ] && [ "$b" -lt "$d" ] || return 1
+        [ "$(fw_chain_hits "$fw_out" "--tcp-flags SYN,ACK SYN -j CONNMARK")" = 1 ] || return 1
+        [ "$(fw_chain_count "$fw_out" "-p tcp" "--ctdir ORIGINAL" "-m multiport --dports" \
+            "--mark 0x40000000/0x40000000" "-j NFQUEUE")" = 1 ] || return 1
+        [ "$(fw_chain_count "$fw_in" "-p tcp" "--ctdir REPLY" "-m multiport --sports" \
+            "--mark 0x40000000/0x40000000" "-j NFQUEUE")" = 1 ] || return 1
+    fi
+}
+
 # Used for both installation and completeness checking; never broaden DNS,
 # loopback, policy or own-raw-packet exclusions that precede these rules.
 watch_rules() {
+    local wt op
     wt=$1; op=$2
     [ "${TCP_WATCH:-0}" = 1 ] || return 0
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL \
+    fw_rule "$wt" "$op" "$CHAIN_OUT" "${FWA_WATCH_SYN:-}" -p tcp -m conntrack --ctdir ORIGINAL \
         -m multiport --dports "$PORTS" --tcp-flags SYN,ACK SYN \
         -j CONNMARK --set-xmark 0x40000000/0x40000000 || return 1
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL \
+    fw_rule "$wt" "$op" "$CHAIN_OUT" "${FWA_WATCH_OUTQ:-}" -p tcp -m conntrack --ctdir ORIGINAL \
         -m multiport --dports "$PORTS" -m connmark --mark 0x40000000/0x40000000 \
         -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
-    "$wt" -t mangle "$op" "$CHAIN_IN" -p tcp -m conntrack --ctdir REPLY \
+    fw_rule "$wt" "$op" "$CHAIN_IN" "${FWA_WATCH_INQ:-}" -p tcp -m conntrack --ctdir REPLY \
         -m multiport --sports "$PORTS" -m connmark --mark 0x40000000/0x40000000 \
         -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
 }
@@ -740,7 +915,11 @@ voice_late_rules() {
 late_watch_rules() {
     wt=$1; op=$2
     [ "${LATE_WATCH:-0}" = 1 ] || return 0
-    [ "$op" != -C ] || [ ! -f "$RUN/late-watch-off.$wt" ] || return 0
+    # 04.12.2026 (ревью): признак «семейство выключено» действует не только для
+    # проверки. Иначе точечное восстановление поставило бы снова блок, который
+    # при подъёме штатно снялся (LATE_WATCH=auto, ядро отвергло правило), и
+    # повторный отказ увёл бы в перезапуск движка. Снимать (-D) — можно всегда.
+    [ "$op" = -A ] || [ "$op" = -D ] || [ ! -f "$RUN/late-watch-off.$wt" ] || return 0
     if late_watch_rules_do "$wt" "$op"; then return 0; fi
     # Явное LATE_WATCH=1 — договор: отказ громкий, как прежде. auto — выключение
     # без срыва запуска: частично поставленное снимается, метка говорит
@@ -753,35 +932,55 @@ late_watch_rules() {
 }
 
 late_watch_rules_do() {
+    local wt op
     wt=$1; op=$2
     if [ "${TCP_WATCH:-0}" != 1 ]; then
-        "$wt" -t mangle "$op" "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL \
+        fw_rule "$wt" "$op" "$CHAIN_OUT" "${FWA_LATE_OUT:-}" -p tcp -m conntrack --ctdir ORIGINAL \
             -m multiport --dports "$PORTS" -m connmark --mark 0x40000000/0x40000000 \
             -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
-        "$wt" -t mangle "$op" "$CHAIN_IN" -p tcp -m conntrack --ctdir REPLY \
+        fw_rule "$wt" "$op" "$CHAIN_IN" "${FWA_LATE_IN:-}" -p tcp -m conntrack --ctdir REPLY \
             -m multiport --sports "$PORTS" -m connmark --mark 0x40000000/0x40000000 \
             -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
     fi
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -p udp -m conntrack --ctdir ORIGINAL \
+    fw_rule "$wt" "$op" "$CHAIN_OUT" "${FWA_LATE_OUT:-}" -p udp -m conntrack --ctdir ORIGINAL \
         -m connmark --mark 0x40000000/0x40000000 \
         -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
-    "$wt" -t mangle "$op" "$CHAIN_IN" -p udp -m conntrack --ctdir REPLY \
+    fw_rule "$wt" "$op" "$CHAIN_IN" "${FWA_LATE_IN:-}" -p udp -m conntrack --ctdir REPLY \
         -m connmark --mark 0x40000000/0x40000000 \
         -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
     # Ядро без маски метки (4.9): d2kd кладёт правила точного кортежа в свои
     # цепочки; переход — здесь же, после исключений и RETURN меток службы.
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -j "$CHAIN_LATE_OUT" || return 1
-    "$wt" -t mangle "$op" "$CHAIN_IN" -j "$CHAIN_LATE_IN" || return 1
+    fw_rule "$wt" "$op" "$CHAIN_OUT" "${FWA_LATE_OUT:-}" -j "$CHAIN_LATE_OUT" || return 1
+    fw_rule "$wt" "$op" "$CHAIN_IN" "${FWA_LATE_IN:-}" -j "$CHAIN_LATE_IN" || return 1
 }
 
 watch_release_rules() {
+    local wt op wc
     wt=$1; op=$2
     [ "${TCP_WATCH:-0}" = 1 ] || return 0
-    "$wt" -t mangle "$op" "$CHAIN_WCLR" -j CONNMARK --set-xmark 0/0x40000000 || return 1
-    "$wt" -t mangle "$op" "$CHAIN_WCLR" -j MARK --set-xmark 0/0x20000000 || return 1
-    "$wt" -t mangle "$op" "$CHAIN_WCLR" -j ACCEPT || return 1
+    if [ "$op" = repair ]; then
+        # 04.12.2026 (ревью): в D2K_WCLR порядок и есть смысл — сброс бита
+        # обязан стоять до MARK и ACCEPT. Дописанный в хвост сброс состава
+        # правил не меняет (fw_installed его видит), а соединение сохраняет бит
+        # наблюдения, потому что пакет выходит из цепочки раньше сброса.
+        # Поэтому цепочка целиком переписывается одной транзакцией.
+        fw_chain_replace "$wt" "$CHAIN_WCLR" \
+            "-j CONNMARK --set-xmark 0/0x40000000" \
+            "-j MARK --set-xmark 0/0x20000000" \
+            "-j ACCEPT" || return 1
+    else
+        "$wt" -t mangle "$op" "$CHAIN_WCLR" -j CONNMARK --set-xmark 0/0x40000000 || return 1
+        "$wt" -t mangle "$op" "$CHAIN_WCLR" -j MARK --set-xmark 0/0x20000000 || return 1
+        "$wt" -t mangle "$op" "$CHAIN_WCLR" -j ACCEPT || return 1
+    fi
     for wc in "$CHAIN_OUT" "$CHAIN_IN"; do
-        "$wt" -t mangle "$op" "$wc" -m mark --mark 0x20000000/0x20000000 -j "$CHAIN_WCLR" || return 1
+        # Переход — первое НАШЕ правило цепочки: отмеченный на снятие пакет
+        # обязан выйти до любой очереди. Но исключения владельца стоят ещё выше
+        # (user_rules_restore вставляет их в начало) и остаются первыми, поэтому
+        # якорь — следующее наше правило, затем DNAT-возврат, с которого
+        # начинается установка.
+        fw_rule "$wt" "$op" "$wc" "${FWA_WCLR_JUMP:-}" \
+            -m mark --mark 0x20000000/0x20000000 -j "$CHAIN_WCLR" || return 1
     done
 }
 
@@ -839,25 +1038,52 @@ preflight_family() {
 # Raw release SYN/control token first enters the queue, then NF_REPEAT clears
 # only our connmark bit. Tokens are consumed; a released SYN keeps its NAT mark.
 preflight_control_rules() {
-    local wt op pc tag repeat_release repeat_token
+    local wt op pc repeat_release repeat_token
     wt=$1; op=$2
     preflight_family "$wt" || return 0
     repeat_release=$(printf '0x%x' "$((PF_RELEASE_BIT | PF_RELEASE_MARK))")
     repeat_token=$(printf '0x%x' "$((PF_RELEASE_BIT | PF_TOKEN_MARK))")
-    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j CONNMARK --set-xmark "0/$PF_CONN_BIT" || return 1
-    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -m mark --mark "$repeat_token" -j DROP || return 1
-    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j MARK --set-xmark "$PF_MARK/0xffffffff" || return 1
-    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j ACCEPT || return 1
+    if [ "$op" = repair ]; then
+        # 04.12.2026 (ревью): даже потеря одного правила чинится ОДНОЙ
+        # транзакцией. Между -F и -A в действующую цепочку продолжают входить
+        # пакеты: повторный управляющий токен прошёл бы без DROP, а
+        # освобождаемый SYN — без восстановления метки для NAT. Один COMMIT
+        # оставляет либо прежнее содержимое, либо новое.
+        fw_chain_replace "$wt" "$CHAIN_PFCLR" \
+            "-j CONNMARK --set-xmark 0/$PF_CONN_BIT" \
+            "-m mark --mark $repeat_token -j DROP" \
+            "-j MARK --set-xmark $PF_MARK/0xffffffff" \
+            "-j ACCEPT" || return 1
+    else
+        "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j CONNMARK --set-xmark "0/$PF_CONN_BIT" || return 1
+        "$wt" -t mangle "$op" "$CHAIN_PFCLR" -m mark --mark "$repeat_token" -j DROP || return 1
+        "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j MARK --set-xmark "$PF_MARK/0xffffffff" || return 1
+        "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j ACCEPT || return 1
+    fi
+    # 04.12.2026 (ревью): каждое управляющее правило привязано к СВОЕМУ месту в
+    # порядке установки: переход освобождения → переход токена → очередь
+    # освобождения → очередь токена → установка PF_CONN_BIT → RETURN для PF_MARK
+    # → граница перед исключениями loopback/DNS. Якорем служит СЛЕДУЮЩЕЕ правило
+    # этого порядка (его метка), а не «очередь вообще»: иначе установка
+    # PF_CONN_BIT встала бы ниже уцелевшего RETURN для PF_MARK, пакет вышел бы из
+    # цепочки до установки бита и очередь preflight его больше не увидела бы.
+    fw_pfm=$(printf '0x%x' "$PF_MARK")
+    fw_rel=$(printf '0x%x' "$PF_RELEASE_MARK")
+    fw_tok=$(printf '0x%x' "$PF_TOKEN_MARK")
+    fw_after=${FWA_PFC_AFTER:-}
     for pc in "$CHAIN_OUT" "$CHAIN_IN"; do
-        for tag in "$repeat_release" "$repeat_token"; do
-            "$wt" -t mangle "$op" "$pc" -m mark --mark "$tag" -j "$CHAIN_PFCLR" || return 1
-        done
+        fw_rule "$wt" "$op" "$pc" "-m mark --mark $repeat_token -j $CHAIN_PFCLR|$fw_after" \
+            -m mark --mark "$repeat_release" -j "$CHAIN_PFCLR" || return 1
+        fw_rule "$wt" "$op" "$pc" "$fw_after" \
+            -m mark --mark "$repeat_token" -j "$CHAIN_PFCLR" || return 1
     done
-    for pc in "$PF_RELEASE_MARK" "$PF_TOKEN_MARK"; do
-        "$wt" -t mangle "$op" "$CHAIN_OUT" -p tcp -m mark --mark "$pc" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
-    done
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -p tcp -m mark --mark "$PF_MARK" -j CONNMARK --set-xmark "$PF_CONN_BIT/$PF_CONN_BIT" || return 1
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -m mark --mark "$PF_MARK" -j RETURN || return 1
+    fw_rule "$wt" "$op" "$CHAIN_OUT" "-m mark --mark $fw_tok -j NFQUEUE|-m mark --mark $fw_pfm -j CONNMARK|-m mark --mark $fw_pfm -j RETURN|${FWA_PFC_RETURN:-}" \
+        -p tcp -m mark --mark "$fw_rel" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
+    fw_rule "$wt" "$op" "$CHAIN_OUT" "-m mark --mark $fw_pfm -j CONNMARK|-m mark --mark $fw_pfm -j RETURN|${FWA_PFC_RETURN:-}" \
+        -p tcp -m mark --mark "$fw_tok" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
+    fw_rule "$wt" "$op" "$CHAIN_OUT" "-m mark --mark $fw_pfm -j RETURN|${FWA_PFC_RETURN:-}" \
+        -p tcp -m mark --mark "$fw_pfm" -j CONNMARK --set-xmark "$PF_CONN_BIT/$PF_CONN_BIT" || return 1
+    fw_rule "$wt" "$op" "$CHAIN_OUT" "${FWA_PFC_RETURN:-}" -m mark --mark "$fw_pfm" -j RETURN || return 1
 }
 preflight_queue_rules() {
     local wt op
@@ -866,8 +1092,9 @@ preflight_queue_rules() {
     # A narrowly scoped live repair checks every other rule before restoring
     # these two. The flag exists only in that repair's subshell.
     [ "$op" != -C ] || [ "${D2K_SKIP_PREFLIGHT_QUEUE_CHECK:-0}" != 1 ] || return 0
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL -m connmark --mark "$PF_CONN_BIT/$PF_CONN_BIT" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
-    "$wt" -t mangle "$op" "$CHAIN_IN" -p tcp -m conntrack --ctdir REPLY -m connmark --mark "$PF_CONN_BIT/$PF_CONN_BIT" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
+    # Очередь preflight — перед наблюдением TCP и поздними блоками.
+    fw_rule "$wt" "$op" "$CHAIN_OUT" "${FWA_PFQ:-}" -p tcp -m conntrack --ctdir ORIGINAL -m connmark --mark "$PF_CONN_BIT/$PF_CONN_BIT" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
+    fw_rule "$wt" "$op" "$CHAIN_IN" "${FWA_PFQ:-}" -p tcp -m conntrack --ctdir REPLY -m connmark --mark "$PF_CONN_BIT/$PF_CONN_BIT" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
 }
 record_shift_rules() {
     local wt op direction chain ctdir
@@ -3244,26 +3471,14 @@ fw_recover_partial() (
     D2K_SKIP_PREFLIGHT_QUEUE_CHECK=0
     set -- iptables
     [ "$D2K_PREFLIGHT_V6" != 1 ] || set -- "$@" ip6tables
+    # 04.12.2026 (ревью): место правила очереди считается тем же точным якорем,
+    # что и в точечном восстановлении. Прежний поиск «первая очередь с
+    # conntrack» ставил её ПОСЛЕ правила установки метки наблюдения, и порядок
+    # блоков расходился с установочным; после NFQUEUE пакет идёт дальше, так что
+    # метка наблюдения ставилась уже после очереди.
+    FWA_PFQ="--tcp-flags SYN,ACK SYN|-m connmark --mark 0x0*40000000/0x0*40000000 -j NFQUEUE|-m multiport --dports $PORTS -m connbytes|-m multiport --sports $PORTS -m connbytes"
     for fw_tool in "$@"; do
-        for chain in "$CHAIN_OUT" "$CHAIN_IN"; do
-            direction=ORIGINAL; [ "$chain" != "$CHAIN_IN" ] || direction=REPLY
-            if ! "$fw_tool" -t mangle -C "$chain" -p tcp -m conntrack --ctdir "$direction" \
-                -m connmark --mark "$PF_CONN_BIT/$PF_CONN_BIT" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass 2>/dev/null; then
-                rules=$("$fw_tool" -t mangle -S "$chain") || exit 1
-                pos=$(printf '%s\n' "$rules" | awk -v chain="$chain" -v queue="$QUEUE_NUM" '
-                    $1 == "-A" && $2 == chain {
-                        n++
-                        if (index($0, "-m conntrack") && index($0, "-j NFQUEUE") &&
-                            !index($0, "0x10000000") &&
-                            index($0, "--queue-num " queue) && !index($0, " -m comment ")) {
-                            print n; exit
-                        }
-                    }')
-                [ -n "$pos" ] || exit 1
-                "$fw_tool" -t mangle -I "$chain" "$pos" -p tcp -m conntrack --ctdir "$direction" \
-                    -m connmark --mark "$PF_CONN_BIT/$PF_CONN_BIT" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || exit 1
-            fi
-        done
+        preflight_queue_rules "$fw_tool" repair || exit 1
     done
     # At this point every other required rule has been checked or repaired.
     # If NDM still owns/rebuilds nat, the next hook/watchdog can retry.
@@ -3274,6 +3489,157 @@ fw_recover_partial() (
         -m mark --mark "$MARK" -j MASQUERADE || exit 2
     exit 1
 )
+# 04.12.2026, поле (Keenetic KN-1012). ТОЧЕЧНОЕ ВОССТАНОВЛЕНИЕ ПРАВИЛ
+# НАБЛЮДЕНИЯ БЕЗ ПЕРЕЗАПУСКА ДВИЖКА.
+#
+# Что было: NDM сносит из наших цепочек отдельные правила — цепочки и зацепки
+# при этом живы. fw_recover_mangle берётся только за снесённую таблицу целиком,
+# fw_recover_partial — за очередь preflight и NAT. Всё остальное (правила
+# tcp-watch, управляющие правила preflight, поздняя доставка) лечилось
+# единственным оставшимся способом — остановкой и запуском ОБОИХ демонов.
+# В журнале владельца это 14:41:46 firewall_restart → TERM d2kc/d2kd →
+# 14:42:35 новый старт, и так каждые 30–60 минут: падения не было, движок
+# останавливали мы сами.
+#
+# Что теперь: пропавшее правило ставится на своё место при живых демонах —
+# тем же путём, каким уже возвращаются mangle и NAT. Ничего, кроме своего
+# блока, не трогается: правила d2kd точного кортежа и исключения владельца
+# остаются как были. Цепочки, которые целиком наши (D2K_WCLR, D2K_PFCLR),
+# переписываются одной транзакцией iptables-restore: между -F и -A в живую
+# цепочку входят пакеты, и порядок внутри неё — часть смысла (04.12.2026, ревью).
+#
+# Порядок блоков сохраняется: каждое правило встаёт ПЕРЕД первым выжившим
+# правилом более позднего блока, а весь управляющий блок preflight — перед
+# исключениями loopback/DNS, где он и стоит при установке (снятие метки
+# наблюдателя → управление preflight → очередь preflight → наблюдение TCP →
+# поздняя доставка → окно connbytes). После починки порядок и кратность
+# проверяются по итоговому снимку (fw_repair_order_ok), и только затем
+# объявляется успех.
+#
+# NAT чинится в этом же вызове: совместная потеря правила наблюдения и
+# MASQUERADE больше не уводит в перезапуск обоих демонов.
+#
+# В stdout — пусто, если получилось; иначе одна фраза, почему нет: её и
+# повторяет журнал перед вынужденным перезапуском. Разбирать причину заново
+# в reapply было бы вторым чтением того же состояния.
+fw_recover_inplace() (
+    [ "$FW_BACKEND" = iptables ] || { echo "backend=$FW_BACKEND, не iptables"; exit 1; }
+    # Через if, а не «A && B || C»: иначе C сработает и при успехе A (04.12.2026,
+    # замечание shellcheck SC2015 при прогоне scripts/lint-shell.sh).
+    if ! { running "$DP_PID" && running "$CT_PID"; }; then
+        echo "не оба демона работают"; exit 1
+    fi
+    watch_auto_resolve
+    watch_contract_matches || { echo "договор TCP_WATCH разошёлся с файлом состояния"; exit 1; }
+    active=0; [ ! -f "$RUN/preflight-active" ] || active=1
+    [ "${D2K_PREFLIGHT:-0}" = "$active" ] ||
+        { echo "договор preflight разошёлся с файлом состояния"; exit 1; }
+    [ -f "$RUN/tcp-watch-active" ] || [ "$active" = 1 ] || [ "${LATE_WATCH:-0}" = 1 ] ||
+        { echo "правила наблюдения не включены"; exit 1; }
+    fw_config=$(sha256sum < "$CONF") &&
+        [ "$fw_config" = "$(cat "$RUN/fw-config.sha256" 2>/dev/null)" ] ||
+        { echo "конфигурация изменилась, нужен перезапуск"; exit 1; }
+    D2K_PREFLIGHT_V6=0
+    if preflight_ipv6_available; then D2K_PREFLIGHT_V6=1; fi
+    # 04.12.2026 (ревью): обе ветви расхождения получают свою причину в журнале.
+    # Прежде сюда попадал только общий текст «точечное восстановление не
+    # применимо», и по нему нельзя было понять, что именно разошлось.
+    if [ -f "$RUN/preflight-v6-active" ]; then
+        [ "$D2K_PREFLIGHT_V6" = 1 ] ||
+            { echo "договор IPv6 preflight: файл состояния есть, адрес недоступен"; exit 1; }
+    else
+        [ "$D2K_PREFLIGHT_V6" = 0 ] ||
+            { echo "договор IPv6 preflight: адрес доступен, файла состояния нет"; exit 1; }
+    fi
+    fw_lock_acquire || { echo "замок правил занят"; exit 1; }
+    trap 'fw_lock_release' EXIT
+
+    # ЯКОРЯ (см. шапку блока). Шаблон — подстрока снимка -S, поэтому собран из
+    # ПОЛНЫХ признаков наших правил: портов, меток, целей и имён цепей. Чужое
+    # правило с --connbytes или --tcp-flags якорем не станет, метка ловится и
+    # как 0x08000000, и как 0x8000000 — ровно так её печатает -S у 1.4.21
+    # (проверено 04.12.2026 на стенде scripts/test-firewall-docker.sh).
+    fwa_dns=${DNS_PORTS:-53,853}
+    fwa_boundary="-s 127.0.0.0/8 -j RETURN|-d 127.0.0.0/8 -j RETURN|-s ::1/128 -j RETURN|-d ::1/128 -j RETURN|-m addrtype --dst-type BROADCAST|-d 255.255.255.255 -j RETURN|-d 224.0.0.0/4 -j RETURN|-d ff00::/8 -j RETURN|-m mark --mark $(printf '0x%x' "$MARK") -j RETURN|-m mark --mark $(printf '0x%x' "$MEASURE_MARK") -j RETURN|-m multiport --dports $fwa_dns|-m multiport --sports $fwa_dns"
+    fwa_pfm=$(printf '0x%x' "$PF_MARK")
+    # Блок «после управляющих правил preflight»: очередь по метке, установка
+    # бита, RETURN и только затем граница перед исключениями loopback/DNS.
+    FWA_PFC_AFTER="-m mark --mark 0x3[23] -j NFQUEUE|-m mark --mark $fwa_pfm |$fwa_boundary"
+    FWA_PFC_RETURN="$fwa_boundary"
+    FWA_PFQ="--tcp-flags SYN,ACK SYN|-m connmark --mark 0x0*40000000/0x0*40000000 -j NFQUEUE|-m multiport --dports $PORTS -m connbytes|-m multiport --sports $PORTS -m connbytes"
+    FWA_WATCH_SYN="-m multiport --dports $PORTS -m connmark --mark 0x0*40000000/0x0*40000000 -j NFQUEUE|-m multiport --dports $PORTS -m connbytes"
+    FWA_WATCH_OUTQ="-m connmark --mark 0x0*40000000/0x0*40000000 -j NFQUEUE|-m multiport --dports $PORTS -m connbytes"
+    FWA_WATCH_INQ="-m connmark --mark 0x0*40000000/0x0*40000000 -j NFQUEUE|-m multiport --sports $PORTS -m connbytes"
+    FWA_LATE_OUT="-m multiport --dports $PORTS -m connbytes"
+    FWA_LATE_IN="-m multiport --sports $PORTS -m connbytes"
+    # Переход в D2K_WCLR ставится перед следующим нашим правилом, а если наших
+    # правил ниже не осталось — перед DNAT-возвратом, с которого начинается
+    # установка (исключения владельца при этом остаются выше).
+    FWA_WCLR_JUMP="-m mark --mark 0x0*400003[23] -j $CHAIN_PFCLR|-m mark --mark 0x3[23] -j NFQUEUE|-m mark --mark $fwa_pfm |0x0*8000000/0x0*8000000 -j NFQUEUE|--tcp-flags SYN,ACK SYN|-m connmark --mark 0x0*40000000|-m multiport --dports $PORTS -m connbytes|-m multiport --sports $PORTS -m connbytes|-m conntrack --ctstate DNAT -j RETURN|$fwa_boundary"
+
+    set -- iptables
+    [ -f "$FW_V4ONLY" ] || set -- "$@" ip6tables
+    # Снесённая цепочка — забота fw_recover_mangle и перезапуска: здесь только
+    # пропавшие правила внутри живых цепочек.
+    for fw_tool in "$@"; do
+        for chain in "$CHAIN_OUT" "$CHAIN_IN"; do
+            "$fw_tool" -t mangle -n -L "$chain" >/dev/null 2>&1 ||
+                { echo "цепочка $chain снесена ($fw_tool)"; exit 1; }
+        done
+        if [ "${TCP_WATCH:-0}" = 1 ]; then
+            "$fw_tool" -t mangle -n -L "$CHAIN_WCLR" >/dev/null 2>&1 ||
+                { echo "цепочка $CHAIN_WCLR снесена ($fw_tool)"; exit 1; }
+        fi
+        if [ "$active" = 1 ] && preflight_family "$fw_tool"; then
+            "$fw_tool" -t mangle -n -L "$CHAIN_PFCLR" >/dev/null 2>&1 ||
+                { echo "цепочка $CHAIN_PFCLR снесена ($fw_tool)"; exit 1; }
+        fi
+        # 04.12.2026 (ревью): поздняя доставка чинится только там, где она
+        # действительно включена. Выключенную при подъёме (ядро отвергло
+        # правило, есть late-watch-off.$tool) не ставим снова, а снесённые
+        # цепочки этого блока — уже не наш ремонт.
+        if [ "${LATE_WATCH:-0}" = 1 ] && [ ! -f "$RUN/late-watch-off.$fw_tool" ]; then
+            for late_chain in "$CHAIN_LATE_OUT" "$CHAIN_LATE_IN"; do
+                "$fw_tool" -t mangle -n -L "$late_chain" >/dev/null 2>&1 ||
+                    { echo "цепочка $late_chain снесена ($fw_tool)"; exit 1; }
+            done
+        fi
+    done
+    for fw_tool in "$@"; do
+        late_watch_rules "$fw_tool" repair || { echo "поздняя доставка не встала ($fw_tool)"; exit 1; }
+        watch_rules "$fw_tool" repair || { echo "правила наблюдения TCP не встали ($fw_tool)"; exit 1; }
+        D2K_SKIP_PREFLIGHT_QUEUE_CHECK=0
+        preflight_queue_rules "$fw_tool" repair ||
+            { echo "очередь preflight не встала ($fw_tool)"; exit 1; }
+        preflight_control_rules "$fw_tool" repair ||
+            { echo "управляющие правила preflight не встали ($fw_tool)"; exit 1; }
+        watch_release_rules "$fw_tool" repair ||
+            { echo "правила снятия метки наблюдения не встали ($fw_tool)"; exit 1; }
+    done
+    for fw_tool in "$@"; do
+        fw_repair_order_ok "$fw_tool" ||
+            { echo "порядок правил после точечной постановки не подтверждён ($fw_tool)"; exit 1; }
+    done
+    # 04.12.2026 (ревью): совместная потеря правила наблюдения и NAT больше не
+    # уводит в перезапуск обоих демонов. mangle уже починен выше (раньше
+    # fw_recover_partial выходил на проверке mangle и до NAT не доходил), теперь
+    # NAT чинится тем же вызовом, что и у частичного восстановления.
+    fw_repair_ipv4_nat || { echo "правила NAT не восстановились"; exit 1; }
+    # Проверка та же, что у сторожа: чинили ли то, что он спрашивает. Если
+    # набор всё ещё неполон — пропало что-то за пределами этих блоков, и это
+    # честно уходит в перезапуск, а не в «восстановлено».
+    fw_installed && exit 0
+    # NDM мог переписать nat между починкой и проверкой: это «отложено», а не
+    # «не вышло». Код 3 reapply понимает как «движок не трогать» — как код 2 у
+    # fw_recover_partial.
+    if preflight_nat_rule iptables -C 2>/dev/null &&
+        iptables -t nat -C POSTROUTING -p udp -m mark --mark "$MARK" -j MASQUERADE 2>/dev/null; then
+        echo "после точечной постановки набор правил всё ещё неполон"
+        exit 1
+    fi
+    exit 3
+)
+
 # NDM периодически сносит чужие правила. Сторож есть: событийный хук
 # /opt/etc/ndm/netfilter.d/001-d2k.sh и периодическая страховка
 # d2k-fw-heal.sh — оба зовут ЭТУ команду, а не повторяют её содержимое.
@@ -3300,10 +3666,29 @@ reapply() {
             return 1
         fi
     fi
+    # 04.12.2026, поле (Keenetic KN-1012): правила наблюдения и preflight
+    # возвращаются на место при живых демонах. Прежний путь здесь останавливал
+    # и запускал ОБА процесса на каждый снос — человек видел «датапат падает
+    # раз в 30–60 минут» там, где движок просто перезапускали мы сами.
+    if inplace_why=$(fw_recover_inplace); then
+        svc_log "правила наблюдения и preflight восстановлены без перезапуска движка"
+        return 0
+    else
+        inplace_rc=$?
+    fi
+    # 04.12.2026 (ревью): код 3 — mangle починен, а NAT временно недоступен
+    # (NDM его переписывает). Это «отложено», как у fw_recover_partial: движок
+    # не трогаем, следующий заход сторожа повторит.
+    if [ "$inplace_rc" = 3 ]; then
+        svc_log "правила наблюдения восстановлены, IPv4 NAT отложен до следующей проверки, движок работает"
+        return 1
+    fi
     if [ "${TCP_WATCH:-0}" = 1 ] || [ -f "$RUN/tcp-watch-active" ] ||
        [ "${D2K_PREFLIGHT:-0}" = 1 ] || [ -f "$RUN/preflight-active" ]; then
         engine_evidence "restart:firewall"
-        svc_log "перезапуск движка для восстановления правил"
+        # Почему точечно не вышло — в журнал, а не «оно само»: без этого
+        # следующая полевая жалоба снова упрётся в догадку.
+        svc_log "перезапуск движка для восстановления правил: ${inplace_why:-точечное восстановление не применимо}"
         engine_stop && start_engine || return $?
         if [ "${1:-}" = auto ]; then svc_log "правила восстановлены сторожем"; fi
         return 0

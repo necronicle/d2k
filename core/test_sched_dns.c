@@ -427,7 +427,55 @@ static void configured_dns_health(const char *configuration,const char *addresse
 static int no_counters(const d2k_ct_tuple *t,d2k_ct_info *out) {
     (void)t; (void)out; return -1;
 }
-
+/* 04.12.2026 (ревью): задача проверки DNS-службы заводится по имени ЭТОГО
+ * сервиса. Без имени (или без адреса) проверять нечего: замер не создаётся, а
+ * перезамер после неудачной проверки не ставится — иначе пустая запись занимает
+ * слот очереди, тратит пробы и подтверждения не получит никогда. */
+static char health_say[512];
+static void keep_health_say(void *ctx,const char *line){
+    (void)ctx;snprintf(health_say,sizeof health_say,"%s",line);}
+static void health_without_target(const char *configuration,const char *addresses) {
+    write_file(configuration,"upstream https://bare.owner.test/query\n");
+    write_file(addresses,"bare.owner.test 192.0.2.77 443\n");
+    d2k_catalog catalog={0};
+    d2k_sched *s=d2k_sched_new(&catalog,-1,0x2d);
+    assert(s);
+    d2k_sched_set_say(s,keep_health_say,NULL);
+    s->clock_seen=1;s->now_ms=1000;s->meas_limit=0;
+    assert(d2k_sched_doh_discover(s,configuration,addresses)==1);
+    unsigned before=started;
+    char saved_ip[sizeof s->doh[0].ip],saved_host[sizeof s->doh[0].host];
+    snprintf(saved_ip,sizeof saved_ip,"%s",s->doh[0].ip);
+    snprintf(saved_host,sizeof saved_host,"%s",s->doh[0].host);
+    /* Имя есть, адреса нет — проверять нечего. */
+    s->doh[0].next_ms=0;s->doh[0].ip[0]='\0';
+    doh_health_tick(s);
+    assert(started==before && !dns_task_of(s,&s->doh[0]));
+    /* Адрес есть, имени нет — тоже. */
+    snprintf(s->doh[0].ip,sizeof s->doh[0].ip,"%s",saved_ip);
+    s->doh[0].host[0]='\0';
+    doh_health_tick(s);
+    assert(started==before);
+    for(size_t i=0;i<s->task_count;i++) assert(s->tasks[i]->state!=T_DOH_HEALTH);
+    /* Имя вернулось — служба проверяется как прежде. */
+    snprintf(s->doh[0].host,sizeof s->doh[0].host,"%s",saved_host);
+    doh_health_tick(s);
+    task *t=dns_task_of(s,&s->doh[0]);
+    assert(t && t->state==T_WATCHING && started==before+1);
+    /* Неудачная проверка, но у задачи пропали и имя, и адрес: перезамер не
+       ставится, задача остаётся под наблюдением, слот очереди не занят. */
+    t->state=T_DOH_HEALTH;t->res_ready=1;
+    t->ver=(d2k_ver_result){.fd=-1,.level=D2K_VER_HANDSHAKE,.peer_authenticated=1,
+        .budget=D2K_BUDGET_CUT,.budget_requests=4,.doh_replies=3};
+    t->name[0]='\0';t->ip[0]='\0';s->doh[0].host[0]='\0';s->doh[0].ip[0]='\0';
+    unsigned queued=queued_measurements(s),started_before=started;
+    assert(doh_health_complete(s,t));
+    assert(t->state==T_WATCHING && !t->res_ready);
+    assert(started==started_before && queued_measurements(s)==queued);
+    assert(!queued_pick(s));
+    assert(strstr(health_say,"перезамер не ставлю"));
+    d2k_sched_free(s);d2k_catalog_free(&catalog);
+}
 static void repeat_connection(void) {
     d2k_catalog c={0};
     d2k_sched *s=d2k_sched_new(&c,-1,0); assert(s);
@@ -843,6 +891,7 @@ int main(void) {
     d2k_sched_free(again);d2k_catalog_free(&restored);
     d2k_sched_free(s);d2k_catalog_free(&catalog);
     configured_dns_health(automatic,addresses);
+    health_without_target(automatic,addresses);
     dot_health_and_recovery(automatic,routes);
     plain_health(automatic,routes);
     plain_health_thread(automatic);

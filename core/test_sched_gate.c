@@ -270,6 +270,127 @@ static void test_direct_application_retires_exact_gate(void) {
     finish(&f);
 }
 
+/* 04.12.2026, поле (Keenetic KN-1012). Очередь замеров упиралась в предел 16 и
+ * стояла в нём семнадцать минут: слоты занимали события вида
+ * {"kind":"name","target":"","ip":""} — задача без цели и без адреса. Такая
+ * запись не может кончиться подтверждением в принципе: зонды уходят в никуда,
+ * а место не пускает нормальные замеры. Здесь проверяется граница приёма:
+ * пустая задача не получает ни слота, ни пробы, и это видно в диагностике
+ * (queue_ms=0, probe_units=0), а нормальная задача с известным адресом в ту же
+ * переполненную очередь встаёт как раньше. */
+static int diag_calls; static char diag_outcome[8][32], diag_kind[8][8];
+static int64_t diag_queue[8], diag_units[8];
+static void gate_diag(void *ctx,const d2k_diag_event *e) {
+    (void)ctx;
+    if (diag_calls < 8) {
+        snprintf(diag_outcome[diag_calls],sizeof diag_outcome[0],"%s",e->outcome);
+        snprintf(diag_kind[diag_calls],sizeof diag_kind[0],"%s",e->kind);
+        diag_queue[diag_calls]=e->queue_ms; diag_units[diag_calls]=e->probe_units;
+    }
+    diag_calls++;
+}
+static int gate_said(const char *needle) { return strstr(logbuf,needle)!=NULL; }
+static void test_task_without_target_never_takes_a_slot(void) {
+    fixture f=setup();
+    init(&f);
+    f.s->meas_limit=1;
+    f.s->clock_seen=1;
+    f.s->now_ms=1200;
+    f.s->event_sequence=SCHED_MAX_QUEUED_MEASUREMENTS+1;
+    test_task_at(f.s,1)->state=T_ASKING;
+    for (unsigned i=0;i<SCHED_MAX_QUEUED_MEASUREMENTS;i++) {
+        task *q=test_task_at(f.s,i+2);
+        q->state=T_QUEUED;q->transport=6;q->family=4;
+        q->trigger_code=D2K_SUSPECT_RST;q->queued_ms=1100;q->queued_event=i+1;
+        snprintf(q->name,sizeof q->name,"waiting-%u.example",i);
+        snprintf(q->ip,sizeof q->ip,"192.0.2.%u",(unsigned)(i+1));
+    }
+    task *bad=test_task_at(f.s,SCHED_MAX_QUEUED_MEASUREMENTS+2);
+    task_reset(f.s,bad);
+    bad->transport=6;bad->family=4;bad->trigger_code=D2K_SUSPECT_SILENT;
+    diag_calls=0;logbuf[0]=0;
+    d2k_sched_diagnostics(f.s,gate_diag,NULL);
+    CHECK(launch_or_queue(f.s,bad)==0,"задача без цели и адреса пошла в замер");
+    CHECK(bad->state==T_FREE,"задача без цели и адреса заняла слот");
+    CHECK(queued_measurements(f.s)==SCHED_MAX_QUEUED_MEASUREMENTS,
+          "отказ пустой задачи изменил очередь");
+    CHECK(diag_calls==1 && !strcmp(diag_outcome[0],"no-target") &&
+          !strcmp(diag_kind[0],"name") && diag_queue[0]==0 && diag_units[0]==0,
+          "отказ до очереди не отражён в диагностике (queue_ms/probe_units)");
+    CHECK(gate_said("нет ни цели, ни адреса"),"отказ не назван в журнале");
+    /* Место освободилось — нормальный замер с известным адресом встаёт в
+       очередь как прежде: имя без адреса не отсекается. */
+    test_task_at(f.s,2)->state=T_FREE;
+    f.t->state=T_FREE;
+    launch_or_queue(f.s,f.t);
+    CHECK(f.t->state==T_QUEUED,"нормальный замер по имени с адресом не встал в очередь");
+    CHECK(queued_measurements(f.s)==SCHED_MAX_QUEUED_MEASUREMENTS,
+          "приём нормального замера изменил предел очереди");
+    d2k_sched_diagnostics(f.s,NULL,NULL);
+    test_task_at(f.s,1)->state=T_FREE;
+    for (size_t i=0;i<f.s->task_count;i++)
+        if (f.s->tasks[i]->state!=T_FREE) task_reset(f.s,f.s->tasks[i]);
+    finish(&f);
+}
+
+/* Тот же запрет на втором входе в замер: свои планы/снимок зовут start_search
+ * мимо очереди. Без цели и адреса поиск обязан кончиться до первого зонда. */
+static void test_search_without_target_never_probes(void) {
+    fixture f=setup();
+    init(&f);
+    f.s->clock_seen=1;f.s->now_ms=1000;
+    task *t=f.t;
+    t->name[0]='\0';t->ip[0]='\0';t->state=T_PLANNING;
+    classify_calls=0;probe_calls=0;wirelen=0;logbuf[0]=0;
+    CHECK(start_search(f.s,t)==0,"поиск без цели и адреса начался");
+    CHECK(t->state==T_FREE,"задача без цели осталась в поиске");
+    /* 04.12.2026 (ревью): буфер сокета надо прочитать. Прежде проверялось
+       wirelen==0 у буфера, который тест сам обнулил и не заполнил, — отправленная
+       команда осталась бы незамеченной. */
+    drain_gate(f.sv[1]);
+    size_t n=0;
+    CHECK(!command(D2K_CMD_SET_NAME_PROBE,&n) && !command(D2K_CMD_SET_ADDR_PROBE,&n) &&
+          !command(D2K_CMD_SET_RAW_PROBE,&n),"пустой поиск отправил команду замера");
+    CHECK(probe_calls==0 && classify_calls==0,"пустой поиск дошёл до зонда");
+    CHECK(gate_said("поиск не начат"),"отказ поиску без цели не назван");
+    finish(&f);
+}
+
+/* 04.12.2026 (ревью): пустая задача могла попасть в T_QUEUED до сторожа приёма
+ * (ожидающая с прошлой версии, восстановленная из снимка). На входе в тик она
+ * обязана уйти в тот же тик, не занимая слот и не тратя пробы. */
+static void test_queued_task_without_target_leaves_in_one_tick(void) {
+    fixture f=setup();
+    init(&f);
+    f.s->meas_limit=1;
+    f.s->clock_seen=1;
+    f.s->now_ms=1200;
+    f.s->event_sequence=SCHED_MAX_QUEUED_MEASUREMENTS+2;
+    test_task_at(f.s,1)->state=T_ASKING;   /* слот измерения занят */
+    for (unsigned i=0;i<SCHED_MAX_QUEUED_MEASUREMENTS;i++) {
+        task *q=test_task_at(f.s,i+2);
+        q->state=T_QUEUED;q->transport=6;q->family=4;
+        q->trigger_code=D2K_SUSPECT_RST;q->queued_ms=1100;q->queued_event=i+1;
+        snprintf(q->name,sizeof q->name,"waiting-%u.example",i);
+        snprintf(q->ip,sizeof q->ip,"192.0.2.%u",(unsigned)(i+1));
+    }
+    task *bad=test_task_at(f.s,SCHED_MAX_QUEUED_MEASUREMENTS+2);
+    task_reset(f.s,bad);
+    bad->state=T_QUEUED;bad->transport=6;bad->family=4;
+    bad->trigger_code=D2K_SUSPECT_SILENT;bad->queued_ms=1000;bad->queued_event=1;
+    unsigned before=queued_measurements(f.s);
+    probe_calls=0;classify_calls=0;
+    step(&f,1200);
+    CHECK(bad->state==T_FREE,"пустая задача в очереди пережила тик");
+    CHECK(queued_measurements(f.s)==before-1,"пустая задача не освободила слот");
+    CHECK(probe_calls==0 && classify_calls==0,"пустая задача в очереди потратила пробы");
+    CHECK(queued_measurements(f.s)==SCHED_MAX_QUEUED_MEASUREMENTS,
+          "чужие ожидающие задачи пострадали от снятия пустой");
+    for (size_t i=0;i<f.s->task_count;i++)
+        if (f.s->tasks[i]->state!=T_FREE) task_reset(f.s,f.s->tasks[i]);
+    finish(&f);
+}
+
 static void test_response_candidate_admitted_to_full_queue(void) {
     fixture f=setup();
     init(&f);
@@ -378,4 +499,4 @@ static void test_gate_dns_lease_ack_transaction(void) {
         finish(&f);
     }
 }
-int main(void){setenv("D2K_PREFLIGHT","1",1);d2k_sched_bind_hook=no_bind;d2k_sched_mark_hook=mark_ok;d2k_sched_ver_hook=gate_ver;d2k_sched_preflight_ver_hook=gate_ver;d2k_sched_tcp_hook=gate_classify;test_gate_marks_owned_verifier();test_combined_gate_requires_both_executions();test_partial_gate_keeps_ordinary_trials_first();test_gate_dns_lease_ack_transaction();test_gate_catalog_commit_transaction();test_preflight_default_enabled();test_response_candidate_admitted_to_full_queue();test_direct_application_retires_exact_gate();test_gate_live_suspect_to_classifier();test_gate_application_and_execution();test_gate_cleanup_and_refusal();test_gate_reuse_failure_remeasures();test_gate_plan_bound_by_endpoint();test_gate_success_needs_app_reply();test_gate_no_carry_no_plan();test_gate_refuses_decoy_name();test_preflight_off_no_gate_plans();test_healthy_no_gate();test_own_box_solution_checked_first();test_gate_gave_up_removes_only_own_candidate();if(fails){fprintf(stderr,"gate failures: %d\n",fails);return 1;}puts("scheduler gate: all checks passed");return 0;}
+int main(void){setenv("D2K_PREFLIGHT","1",1);d2k_sched_bind_hook=no_bind;d2k_sched_mark_hook=mark_ok;d2k_sched_ver_hook=gate_ver;d2k_sched_preflight_ver_hook=gate_ver;d2k_sched_tcp_hook=gate_classify;test_task_without_target_never_takes_a_slot();test_search_without_target_never_probes();test_queued_task_without_target_leaves_in_one_tick();test_gate_marks_owned_verifier();test_combined_gate_requires_both_executions();test_partial_gate_keeps_ordinary_trials_first();test_gate_dns_lease_ack_transaction();test_gate_catalog_commit_transaction();test_preflight_default_enabled();test_response_candidate_admitted_to_full_queue();test_direct_application_retires_exact_gate();test_gate_live_suspect_to_classifier();test_gate_application_and_execution();test_gate_cleanup_and_refusal();test_gate_reuse_failure_remeasures();test_gate_plan_bound_by_endpoint();test_gate_success_needs_app_reply();test_gate_no_carry_no_plan();test_gate_refuses_decoy_name();test_preflight_off_no_gate_plans();test_healthy_no_gate();test_own_box_solution_checked_first();test_gate_gave_up_removes_only_own_candidate();if(fails){fprintf(stderr,"gate failures: %d\n",fails);return 1;}puts("scheduler gate: all checks passed");return 0;}
