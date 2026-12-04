@@ -233,31 +233,54 @@ jobs:
       # rest behind another push.
       - name: Run every scripts/test-*
         run: |
-          set -uo pipefail
+          # GitHub Actions исполняет шаг как `bash -e`: код 2 (пропуск) от
+          # стенда оборвал бы цикл до `rc=$?`, и пропуск стал бы провалом
+          # шага. Поэтому -e снимается явно, а код шага задаётся в конце.
+          set +e -uo pipefail
           shopt -s nullglob
           # Контракт кодов: 0 — прошло, 1 — провал, 2 — проверить нельзя
           # (пропуск: например, среда не даёт таблицу mangle). Пропуск не
           # валит задание, но называется явно, чтобы не прятаться за тишиной.
           failed=()
           skipped=()
+          nfailed=0
+          nskipped=0
           for t in scripts/test-*.sh scripts/test-*.cjs; do
             echo "::group::$t"
             case "$t" in *.cjs) node "$t" ;; *) sh "$t" ;; esac
             rc=$?
             case $rc in
               0) ;;
-              2) skipped+=("$t"); echo "::notice::$t: пропущено (код 2) — среда не позволяет проверку" ;;
-              *) failed+=("$t") ;;
+              2)
+                skipped+=("$t")
+                nskipped=$((nskipped + 1))
+                echo "пропущено (код 2): $t — среда не позволяет проверку"
+                echo "::notice title=Пропуск (код 2)::$t — среда не позволяет проверку"
+                ;;
+              *)
+                failed+=("$t")
+                nfailed=$((nfailed + 1))
+                echo "провал (код $rc): $t"
+                echo "::error::$t — код $rc"
+                ;;
             esac
             echo "::endgroup::"
           done
-          if [ "${#skipped[@]}" -gt 0 ]; then
-            printf '::notice::skipped (код 2): %s\n' "${skipped[@]}"
+          if [ "$nskipped" -gt 0 ]; then
+            echo "пропущено (код 2): $nskipped"
+            printf '  %s\n' "${skipped[@]}"
+            printf '::notice title=Пропуск (код 2)::%s\n' "${skipped[@]}"
           fi
-          if [ "${#failed[@]}" -gt 0 ]; then
-            printf '::error::failed: %s\n' "${failed[@]}"
+          if [ "$nfailed" -gt 0 ]; then
+            echo "провалено: $nfailed"
+            printf '  %s\n' "${failed[@]}"
+            printf '::error::%s\n' "${failed[@]}"
             exit 1
           fi
+          # Все исходы — 0 или 2: пропуск провалом не считается. Явный ноль,
+          # чтобы последняя команда в цикле не решала код шага.
+          echo "провалов нет; пропущено: $nskipped"
+          exit 0
 
   integration-install:
     name: Integration — install, upgrade, uninstall (ARM64 container)
