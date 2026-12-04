@@ -2215,52 +2215,6 @@ static void feed(d2k_sched *s, const d2k_ev *e) {
     d2k_sched_event(s, &parsed);
 }
 
-/* SET_NAME_BOUND с планом этой формы: адресная установка возврата правила. */
-static size_t sent_name_bound_shape(const char *name, uint8_t shape) {
-    size_t count = 0, nl = strlen(name);
-    for (size_t off = 0; off + 6 <= sent_len;) {
-        const uint8_t *p = sentbuf + off;
-        uint32_t n = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
-                     (uint32_t)p[2] << 8 | p[3];
-        if (n < 2 || n > sent_len - off - 4) break;
-        uint16_t cmd = (uint16_t)((uint16_t)p[4] << 8 | p[5]);
-        const uint8_t *body = p + 6;
-        if (cmd == D2K_CMD_SET_NAME_BOUND && n - 2 >= 2 + nl + D2K_TRIAL_ID_LEN &&
-            body[0] == nl && !memcmp(body + 1, name, nl) && body[1 + nl] == shape)
-            count++;
-        off += 4 + n;
-    }
-    return count;
-}
-
-/* Ответ датапата на последнюю адресную установку: ok/отказ с тем же
-   идентификатором (датапат отвечает ACK на SET_NAME_BOUND, ctlsrv.c). */
-static int ack_last_bound_install(d2k_sched *s, int ok) {
-    size_t off = 0, tok_at = 0;
-    int found = 0;
-    while (off + 6 <= sent_len) {
-        const uint8_t *p = sentbuf + off;
-        uint32_t n = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
-                     (uint32_t)p[2] << 8 | p[3];
-        if (n < 2 || n > sent_len - off - 4) break;
-        uint16_t cmd = (uint16_t)((uint16_t)p[4] << 8 | p[5]);
-        if (cmd == D2K_CMD_SET_NAME_BOUND && n >= 2 + D2K_TRIAL_ID_LEN) {
-            tok_at = off + 4 + n - D2K_TRIAL_ID_LEN;
-            found = 1;
-        }
-        off += 4 + n;
-    }
-    if (!found) return 0;
-    d2k_ev a;
-    memset(&a, 0, sizeof a);
-    a.kind = D2K_EV_ACK;
-    a.code = D2K_CMD_SET_NAME_BOUND;
-    a.num = ok ? 0x0100u : 0x0003u;   /* (ok<<8)|reason */
-    memcpy(a.trial_id, sentbuf + tok_at, D2K_TRIAL_ID_LEN);
-    d2k_sched_event(s, &a);
-    return 1;
-}
-
 /* Добавляет к коробке копию привязки с другой формой/транспортом — фикстура
    «то же имя, другие протоколы». */
 static void add_binding_like(d2k_cat_box *b, const d2k_cat_binding *proto,
@@ -19726,12 +19680,14 @@ own_first_test:
             base_blocked_answer = 1;
         }
 
-        /* --- ПУНКТ 1: САМООЧИСТКА ПРИВЯЗОК ПО СВИДЕТЕЛЮ-КЛИЕНТУ ------------
-           Своё приветствие проходит и там, где клиент режется, поэтому
-           привязку судит только поток настоящего клиента. События подаются в
-           проводном виде: в HELLO формы нет, форму даёт отдельный снимок ЭТОГО
-           же кортежа (D2K_EV_SHAPE). Возврат правила подтверждается ACK
-           адресной установки (SET_NAME_BOUND), а не фактом записи в сокет. */
+        /* --- ПУНКТ 1: САМООЧИСТКА ПО СВИДЕТЕЛЮ КЛИЕНТА ВЫКЛЮЧЕНА ------------
+           Решение владельца 05.12.2026: событие обмена датапата несёт только
+           сумму байт и маску типов, поэтому зашифрованное рукопожатие TLS 1.3
+           (в том числе с цепочкой сертификатов на 5 КБ) неотличимо от
+           прикладных данных. Снимать по такому признаку правило нельзя.
+           Здесь проверяется ВЫПУСК: опыт не включается, и ни одно событие не
+           приводит к снятию правила или к auto_off. Сценарии оставлены
+           положительными — они бы сработали, будь опыт включён. */
 #define CLEAN_SETUP(BOX, TARGET, PORT, SHAPE, KIND)                             \
         d2k_catalog c = {0};                                                    \
         char pid[40];                                                           \
@@ -19744,222 +19700,89 @@ own_first_test:
         d2k_sched_set_say(s, collect_say, NULL);                                \
         d2k_sched_set_bind_cleanup(s, 10 * 60 * 1000);                          \
         forget_sent();                                                          \
-        spin(s, 1);   /* часы планировщика — до первого события */              \
-        do {                                                                    \
-            d2k_ev h0 = ev_hello(6, PORT, TARGET);                              \
-            feed(s, &h0);                                            \
-            for (int i = 0; i < 80 &&                                           \
-                 sent_del_name_key(TARGET, 6, SHAPE, 4) == 0; i++) spin(s, 1);  \
-        } while (0);                                                            \
-        CHECK(sent_del_name_key(TARGET, 6, SHAPE, 4) >= 1,                      \
-              "bind-clean: правило не снято с провода");                        \
+        spin(s, 1);                                                             \
         const d2k_cat_binding *bd = binding_of(&c, TARGET, 6);                  \
-        CHECK(bd && bd->enabled && bd->recheck_since == 0,                      \
-              "bind-clean: временное снятие записано в каталог");               \
-        forget_sent()
+        CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,     \
+              "bind-clean: запись тронута ещё до опыта")
 
 #define CLEAN_FLOW(PORT, TARGET, SHAPE)                                         \
         do {                                                                    \
             d2k_ev hw = ev_hello(6, PORT, TARGET);                              \
-            feed(s, &hw);                                            \
+            feed(s, &hw);                                                       \
             d2k_ev sw;                                                          \
             if (tls_shape_event(&sw, TARGET, SHAPE) == 0) {                     \
+                sw.transport = 6;                                               \
+                sw.family = 4;                                                  \
                 sw.low_port = hw.low_port; sw.high_port = hw.high_port;         \
                 memcpy(sw.low_ip, hw.low_ip, 16);                               \
                 memcpy(sw.high_ip, hw.high_ip, 16);                             \
-                feed(s, &sw);                                        \
+                feed(s, &sw);                                                   \
             }                                                                   \
         } while (0)
 
+/* Проверка выпуска для одного сценария: правило на месте, снятия не было. */
+#define CLEAN_DISABLED_OK(TARGET)                                              \
+        do {                                                                    \
+            skip_ahead(s, 10 * 60 * 1000);                                      \
+            CHECK(sent_del_name_key(TARGET, 6, D2K_SHAPE_MODERN, 4) == 0,       \
+                  "bind-clean: опыт выключен, а правило снято с провода");     \
+            CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0, \
+                  "bind-clean: опыт выключен, а запись изменена");             \
+            CHECK(!said("снята с провода"),                                    \
+                  "bind-clean: опыт выключен, а снятие названо");              \
+            CHECK(said("выключена"),                                            \
+                  "bind-clean: отказ включать опыт не назван");                \
+            if (fails) fprintf(stderr, "%s\n", saidbuf);                        \
+            d2k_sched_free(s); d2k_catalog_free(&c);                            \
+        } while (0)
+
         {
-            /* Данные шли и позже рукопожатия: привязка не нужна. */
+            /* БЛОКЕР пятого круга: ServerHello, через 6 секунд сертификат,
+               датапат насчитал 5200 байт — при включённом опыте это давало
+               auto_off=1. В выпуске правило обязано остаться. */
             CLEAN_SETUP("box-clean-pass", "rutube.clean.example", 43601,
                         D2K_SHAPE_MODERN, "rst");
             CLEAN_FLOW(43602, "rutube.clean.example", D2K_SHAPE_MODERN);
-            /* Ровно то, что шлёт датапат: сначала «ответ пошёл» — ServerHello
-               (тип 22), потом однократное появление прикладных данных (23) с
-               накопленным объёмом. Бит 23 выставляется ОДИН раз. */
             d2k_ev x = ev_exchange(6, 43602, 0);
             x.planned = D2K_LINK_PLANNED_NO;
             feed(s, &x);
-            skip_ahead(s, 6000);                 /* поток живёт дальше рукопожатия */
+            skip_ahead(s, 6000);
             d2k_ev x2 = ev_exchange(6, 43602, 1);
-            x2.num = 5200;                       /* ответ страницы, не сертификат */
+            x2.num = 5200;
             x2.planned = D2K_LINK_PLANNED_NO;
             feed(s, &x2);
-            skip_ahead(s, 10 * 60 * 1000);
-            CHECK(bd && !bd->enabled && bd->auto_off && bd->recheck_since != 0,
-                  "bind-clean/pass: прошедший поток не снял ненужную привязку");
-            CHECK(said("прошёл без приметы"),
-                  "bind-clean/pass: снятие по клиентскому потоку не названо");
-            if (fails) fprintf(stderr, "%s\n", saidbuf);
-            d2k_sched_free(s); d2k_catalog_free(&c);
+            CLEAN_DISABLED_OK("rutube.clean.example");
         }
         {
-            /* ТОЛЬКО РУКОПОЖАТИЕ (один обмен, дальше тишина) — это НЕ данные:
-               привязка возвращается, «прошёл» не говорится. */
-            CLEAN_SETUP("box-clean-hs", "handshake.clean.example", 43801,
-                        D2K_SHAPE_MODERN, "rst");
-            CLEAN_FLOW(43802, "handshake.clean.example", D2K_SHAPE_MODERN);
-            d2k_ev xh = ev_exchange(6, 43802, 0);
-            xh.planned = D2K_LINK_PLANNED_NO;
-            feed(s, &xh);
-            skip_ahead(s, 6000);
-            d2k_ev xh2 = ev_exchange(6, 43802, 1);
-            xh2.num = 3800;                      /* цепочка сертификатов TLS 1.3 */
-            xh2.planned = D2K_LINK_PLANNED_NO;
-            feed(s, &xh2);
-            skip_ahead(s, 10 * 60 * 1000);
-            CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,
-                  "bind-clean/hs: одно рукопожатие принято за пройденную стадию");
-            CHECK(!said("прошёл без приметы"),
-                  "bind-clean/hs: рукопожатие названо прошедшим потоком");
-            if (fails) fprintf(stderr, "%s\n", saidbuf);
-            d2k_sched_free(s); d2k_catalog_free(&c);
-        }
-        {
-            /* ДВА КЛИЕНТА: форма одного и данные другого не вместе. */
+            /* Два клиента и ранняя примета: тоже ничего не снимают. */
             CLEAN_SETUP("box-clean-two", "two.clean.example", 43606,
                         D2K_SHAPE_MODERN, "rst");
             CLEAN_FLOW(43607, "two.clean.example", D2K_SHAPE_MODERN);
             d2k_ev hb = ev_hello(6, 43608, "two.clean.example");
             feed(s, &hb);
             d2k_ev xb = ev_exchange(6, 43608, 1);
+            xb.num = 5200;
             xb.planned = D2K_LINK_PLANNED_NO;
             feed(s, &xb);
-            skip_ahead(s, 6000);
-            d2k_ev xb2 = ev_exchange(6, 43608, 1);
-            xb2.planned = D2K_LINK_PLANNED_NO;
-            feed(s, &xb2);
-            skip_ahead(s, 10 * 60 * 1000);
-            CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,
-                  "bind-clean/two: форма одного клиента и данные другого сняли привязку");
-            CHECK(!said("прошёл без приметы"),
-                  "bind-clean/two: чужой поток принят за свидетеля");
-            if (fails) fprintf(stderr, "%s\n", saidbuf);
-            d2k_sched_free(s); d2k_catalog_free(&c);
+            skip_ahead(s, 2000);
+            d2k_ev su = ev_suspect(6, 43608);
+            su.planned = D2K_LINK_PLANNED_NO;
+            feed(s, &su);
+            CLEAN_DISABLED_OK("two.clean.example");
         }
         {
-            /* НЕДОСТАТОЧНОЕ СВИДЕТЕЛЬСТВО — «нет данных», не «нужна»; правило
-               возвращается и подтверждается ACK. */
-            struct { const char *box, *target, *what; uint16_t port; uint8_t shape;
-                     uint8_t hello; uint8_t planned; int appdata; int dropped;
-                     int shape_ev; } v[] = {
-                { "box-clean-planned", "planned.clean.example", "план применён", 43611,
-                  D2K_SHAPE_MODERN, D2K_SHAPE_MODERN, D2K_LINK_PLANNED_YES, 1, 0, 1 },
-                { "box-clean-unknown", "unknown.clean.example", "статус неизвестен", 43621,
-                  D2K_SHAPE_MODERN, D2K_SHAPE_MODERN, 0, 1, 0, 1 },
-                { "box-clean-sh", "helloonly.clean.example", "только ServerHello", 43631,
-                  D2K_SHAPE_MODERN, D2K_SHAPE_MODERN, D2K_LINK_PLANNED_NO, 0, 0, 1 },
-                { "box-clean-lost", "lost.clean.example", "потеря событий", 43641,
-                  D2K_SHAPE_MODERN, D2K_SHAPE_MODERN, D2K_LINK_PLANNED_NO, 1, 3, 1 },
-                { "box-clean-foreign", "foreign.clean.example", "чужая форма", 43651,
-                  D2K_SHAPE_LEGACY, D2K_SHAPE_MODERN, D2K_LINK_PLANNED_NO, 1, 0, 1 },
-                { "box-clean-noshape", "noshape.clean.example", "форма не узнана", 43656,
-                  D2K_SHAPE_MODERN, D2K_SHAPE_MODERN, D2K_LINK_PLANNED_NO, 1, 0, 0 },
-            };
-            for (size_t vi = 0; vi < sizeof v / sizeof v[0]; vi++) {
-                CLEAN_SETUP(v[vi].box, v[vi].target, v[vi].port, v[vi].shape, "rst");
-                if (v[vi].dropped) {
-                    d2k_ev st = {0};
-                    st.kind = D2K_EV_STATS;
-                    st.dropped = (uint32_t)v[vi].dropped;
-                    feed(s, &st);
-                }
-                d2k_ev w = ev_hello(6, (uint16_t)(v[vi].port + 1), v[vi].target);
-                feed(s, &w);
-                if (v[vi].shape_ev) {
-                    d2k_ev sw;
-                    if (tls_shape_event(&sw, v[vi].target, v[vi].hello) == 0) {
-                        sw.low_port = w.low_port; sw.high_port = w.high_port;
-                        memcpy(sw.low_ip, w.low_ip, 16);
-                        memcpy(sw.high_ip, w.high_ip, 16);
-                        feed(s, &sw);
-                    }
-                }
-                d2k_ev x = ev_exchange(6, (uint16_t)(v[vi].port + 1), v[vi].appdata);
-                x.planned = v[vi].planned;
-                feed(s, &x);
-                skip_ahead(s, 6000);
-                if (v[vi].appdata) {
-                    d2k_ev x2 = ev_exchange(6, (uint16_t)(v[vi].port + 1), 1);
-                    x2.planned = v[vi].planned;
-                    feed(s, &x2);
-                }
-                skip_ahead(s, 10 * 60 * 1000);
-                CHECK(!bd || (bd->enabled && !bd->auto_off && bd->recheck_since == 0),
-                      "bind-clean/neg: недостаточное свидетельство сняло привязку");
-                CHECK(sent_name_bound_shape(v[vi].target, v[vi].shape) >= 1,
-                      "bind-clean/neg: правило не отправлено на провод");
-                CHECK(ack_last_bound_install(s, 1),
-                      "bind-clean/neg: адресной установки не было");
-                drain();
-                CHECK(said("подтверждено датапатом"),
-                      "bind-clean/neg: возврат назван без подтверждения датапата");
-                CHECK(!said("повторил примету"),
-                      "bind-clean/neg: «нет данных» превращено в «нужна»");
-                if (fails) fprintf(stderr, "%s (%s)\n", saidbuf, v[vi].what);
-                d2k_sched_free(s); d2k_catalog_free(&c);
-            }
-        }
-        {
-            /* Короткий поток до конца окна — не свидетель. */
-            CLEAN_SETUP("box-clean-late", "late.clean.example", 43721,
+            /* Примета на своём потоке после окна. */
+            CLEAN_SETUP("box-clean-mark", "blocked.clean.example", 43671,
                         D2K_SHAPE_MODERN, "rst");
-            skip_ahead(s, 10 * 60 * 1000 - 6000);
-            CLEAN_FLOW(43722, "late.clean.example", D2K_SHAPE_MODERN);
-            d2k_ev xl = ev_exchange(6, 43722, 1);
-            xl.planned = D2K_LINK_PLANNED_NO;
-            feed(s, &xl);
-            skip_ahead(s, 7000);
-            CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,
-                  "bind-clean/late: короткое наблюдение принято за пройденную стадию");
-            CHECK(!said("прошёл без приметы"),
-                  "bind-clean/late: снятие по недонаблюдённому потоку");
-            if (fails) fprintf(stderr, "%s\n", saidbuf);
-            d2k_sched_free(s); d2k_catalog_free(&c);
+            CLEAN_FLOW(43672, "blocked.clean.example", D2K_SHAPE_MODERN);
+            skip_ahead(s, 61000);
+            d2k_ev su = ev_suspect(6, 43672);
+            su.planned = D2K_LINK_PLANNED_NO;
+            feed(s, &su);
+            CLEAN_DISABLED_OK("blocked.clean.example");
         }
         {
-            /* ТИШИНА — только примета «silent» и только если сервер не
-               отвечал: ServerHello не считается молчанием. */
-            CLEAN_SETUP("box-clean-silent", "silent.clean.example", 43661,
-                        D2K_SHAPE_MODERN, "silent");
-            CLEAN_FLOW(43662, "silent.clean.example", D2K_SHAPE_MODERN);
-            skip_ahead(s, 10 * 60 * 1000);
-            CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,
-                  "bind-clean/silent: тишина не вернула правило");
-            CHECK(sent_name_bound_shape("silent.clean.example", D2K_SHAPE_MODERN) >= 1,
-                  "bind-clean/silent: правило не отправлено на провод");
-            CHECK(ack_last_bound_install(s, 1), "bind-clean/silent: адресной установки не было");
-            drain();
-            /* Отсутствие события — не доказательство нужности: обратное
-               направление могло просто не наблюдаться (ревью 4, п.3). */
-            CHECK(!said("повторил примету") && !said("нужна:"),
-                  "bind-clean/silent: тишина объявлена доказательством нужности");
-            if (fails) fprintf(stderr, "%s\n", saidbuf);
-            d2k_sched_free(s); d2k_catalog_free(&c);
-        }
-        {
-            /* Сервер ответил рукопожатием — тишиной это не считается. */
-            CLEAN_SETUP("box-clean-silent2", "silent2.clean.example", 43666,
-                        D2K_SHAPE_MODERN, "silent");
-            CLEAN_FLOW(43667, "silent2.clean.example", D2K_SHAPE_MODERN);
-            d2k_ev xs = ev_exchange(6, 43667, 0);   /* ServerHello, без данных */
-            xs.planned = D2K_LINK_PLANNED_NO;
-            feed(s, &xs);
-            skip_ahead(s, 10 * 60 * 1000);
-            CHECK(bd && bd->enabled && !bd->auto_off,
-                  "bind-clean/silent2: ответ сервера засчитан тишиной");
-            CHECK(!said("повторил примету"),
-                  "bind-clean/silent2: ServerHello объявлен тишиной");
-            if (fails) fprintf(stderr, "%s\n", saidbuf);
-            d2k_sched_free(s); d2k_catalog_free(&c);
-        }
-        {
-            /* ECH-ПОТОК НЕ ВЫКЛЮЧАЕТ ОБЫЧНОЕ ПРАВИЛО: датапат различает
-               ECH и TLS 1.3 (D2K_LINK_SHAPE_ECH_TCP), и свидетель обязан
-               различать так же — иначе успешный ECH-поток с тем же внешним
-               именем снял бы MODERN-привязку (ревью 4, п.8). */
+            /* ECH-поток: SHAPE с настоящим ECH-приветствием и своим ключом. */
             CLEAN_SETUP("box-clean-ech", "ech.clean.example", 43811,
                         D2K_SHAPE_MODERN, "rst");
             uint8_t eb[2048];
@@ -19971,6 +19794,8 @@ own_first_test:
             d2k_ev se;
             memset(&se, 0, sizeof se);
             se.kind = D2K_EV_SHAPE;
+            se.transport = 6;                       /* иначе декодер бросит событие */
+            se.family = 4;
             se.low_port = he.low_port; se.high_port = he.high_port;
             memcpy(se.low_ip, he.low_ip, 16);
             memcpy(se.high_ip, he.high_ip, 16);
@@ -19985,107 +19810,10 @@ own_first_test:
             xe2.num = 5200;
             xe2.planned = D2K_LINK_PLANNED_NO;
             feed(s, &xe2);
-            skip_ahead(s, 10 * 60 * 1000);
-            CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,
-                  "bind-clean/ech: ECH-поток выключил правило обычного TLS 1.3");
-            CHECK(!said("прошёл без приметы"),
-                  "bind-clean/ech: ECH-поток принят за свидетеля MODERN-правила");
-            if (fails) fprintf(stderr, "%s\n", saidbuf);
-            d2k_sched_free(s); d2k_catalog_free(&c);
+            CLEAN_DISABLED_OK("ech.clean.example");
         }
         {
-            /* Примета на своём потоке: немедленный возврат и подтверждение. */
-            CLEAN_SETUP("box-clean-mark", "blocked.clean.example", 43671,
-                        D2K_SHAPE_MODERN, "rst");
-            CLEAN_FLOW(43672, "blocked.clean.example", D2K_SHAPE_MODERN);
-            skip_ahead(s, 61000);
-            d2k_ev su = ev_suspect(6, 43672);
-            su.planned = D2K_LINK_PLANNED_NO;
-            feed(s, &su);
-            drain();
-            CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,
-                  "bind-clean/mark: примета повторилась, а привязка осталась снятой");
-            CHECK(sent_name_bound_shape("blocked.clean.example", D2K_SHAPE_MODERN) >= 1,
-                  "bind-clean/mark: нужная привязка не отправлена на провод");
-            CHECK(ack_last_bound_install(s, 1), "bind-clean/mark: адресной установки не было");
-            drain();
-            CHECK(said("повторил примету") && said("подтверждено датапатом"),
-                  "bind-clean/mark: доказательство нужности не записано");
-            if (fails) fprintf(stderr, "%s\n", saidbuf);
-            d2k_sched_free(s); d2k_catalog_free(&c);
-        }
-        {
-            /* Свидетеля нет: правило возвращается, «нужна» нет, попытка
-               отложена; отказ датапата не даёт сказать «возвращено». */
-            CLEAN_SETUP("box-clean-none", "quiet.clean.example", 43681,
-                        D2K_SHAPE_MODERN, "rst");
-            skip_ahead(s, 10 * 60 * 1000);
-            CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,
-                  "bind-clean/none: без свидетеля привязка осталась снятой");
-            CHECK(sent_name_bound_shape("quiet.clean.example", D2K_SHAPE_MODERN) >= 1,
-                  "bind-clean/none: правило не отправлено на провод");
-            CHECK(!said("подтверждено датапатом"),
-                  "bind-clean/none: возврат назван до ответа датапата");
-            CHECK(ack_last_bound_install(s, 0),
-                  "bind-clean/none: адресной установки не было");
-            drain();
-            CHECK(!said("подтверждено датапатом"),
-                  "bind-clean/none: отказ датапата назван успехом");
-            skip_ahead(s, 16000);   /* повтор после отказа — по сроку повтора */
-            CHECK(ack_last_bound_install(s, 1),
-                  "bind-clean/none: повтор после отказа не отправлен");
-            drain();
-            CHECK(said("подтверждено датапатом"),
-                  "bind-clean/none: успешная установка не подтверждена");
-            CHECK(!said("повторил примету"),
-                  "bind-clean/none: отсутствие свидетеля объявлено «нужна»");
-            forget_sent();
-            skip_ahead(s, 1000);
-            CHECK(sent_del_name_key("quiet.clean.example", 6, D2K_SHAPE_MODERN, 4) == 0,
-                  "bind-clean/none: следующая попытка не отложена");
-            if (fails) fprintf(stderr, "%s\n", saidbuf);
-            d2k_sched_free(s); d2k_catalog_free(&c);
-        }
-        {
-            /* Внутри окна проход каталога правило не возвращает; после
-               перезапуска ячейки нет — возвращает. */
-            CLEAN_SETUP("box-clean-restart", "restart.clean.example", 43691,
-                        D2K_SHAPE_MODERN, "rst");
-            d2k_sched_sync(s);
-            sync_out(s);
-            CHECK(sent_set_name_shape("restart.clean.example", D2K_SHAPE_MODERN) == 0,
-                  "bind-clean/restart: проход внутри окна вернул снятое правило");
-            d2k_sched_free(s);
-            d2k_sched *s2 = d2k_sched_new(&c, sv[0], 0x2e);
-            d2k_sched_set_say(s2, collect_say, NULL);
-            forget_sent();
-            d2k_sched_sync(s2);
-            sync_out(s2);
-            CHECK(sent_set_name_shape("restart.clean.example", D2K_SHAPE_MODERN) >= 1,
-                  "bind-clean/restart: после перезапуска правило не вернулось");
-            CHECK(bd && bd->enabled && bd->recheck_since == 0,
-                  "bind-clean/restart: запись осталась без правила");
-            if (fails) fprintf(stderr, "%s\n", saidbuf);
-            d2k_sched_free(s2); d2k_catalog_free(&c);
-        }
-        {
-            /* Выключение самоочистки посреди опыта возвращает правило. */
-            CLEAN_SETUP("box-clean-off", "off.clean.example", 43701,
-                        D2K_SHAPE_MODERN, "rst");
-            d2k_sched_set_bind_cleanup(s, 0);
-            skip_ahead(s, 1000);
-            CHECK(sent_name_bound_shape("off.clean.example", D2K_SHAPE_MODERN) >= 1,
-                  "bind-clean/off: выключение очистки не вернуло правило");
-            CHECK(ack_last_bound_install(s, 1), "bind-clean/off: адресной установки не было");
-            drain();
-            CHECK(said("подтверждено датапатом"),
-                  "bind-clean/off: возврат не подтверждён");
-            if (fails) fprintf(stderr, "%s\n", saidbuf);
-            d2k_sched_free(s); d2k_catalog_free(&c);
-        }
-        {
-            /* Объёмная примета и своя отметка «оборван на бюджете» в любом
-               порядке: потоком это не проверяется, правило не трогаем. */
+            /* Объёмная примета и budget=CUT: правило не трогается. */
             for (int mode = 0; mode < 3; mode++) {
                 d2k_catalog c = {0};
                 char pid[40];
@@ -20116,15 +19844,13 @@ own_first_test:
                 feed(s, &h0);
                 spin(s, 5);
                 CHECK(sent_del_name_key(b->binds[0].target, 6, D2K_SHAPE_MODERN, 4) == 0,
-                      "bind-clean/volume: примета бюджета/объёма не защитила правило");
+                      "bind-clean/volume: правило снято при выключенном опыте");
                 if (fails) fprintf(stderr, "%s\n", saidbuf);
                 d2k_sched_free(s); d2k_catalog_free(&c);
             }
         }
         {
-            /* 65 ЗАПИСЕЙ, КАЖДАЯ ПРОХОДИТ ФИЛЬТРЫ ДО СЧЁТЧИКА: бюджет
-               кончается на 65-й, курсор доводит дело до неё в следующем
-               проходе, а не начинает каталог заново (ревью 4, п.7). */
+            /* 65 записей: опыт выключен, обход каталога не начинается вовсе. */
             d2k_catalog c = {0};
             char pid[40];
             for (int k = 0; k < 65; k++) {
@@ -20133,7 +19859,6 @@ own_first_test:
                 own_box(&c, "box-many", pid, 44, 3, nm, 6,
                         D2K_SHAPE_MODERN, 4, 1790000000, 0);
             }
-            CHECK(c.n_boxes == 65, "bind-clean/many: фикстура не собрана");
             d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
             d2k_sched_set_say(s, collect_say, NULL);
             d2k_sched_set_bind_cleanup(s, 10 * 60 * 1000);
@@ -20141,14 +19866,13 @@ own_first_test:
             spin(s, 1);
             d2k_ev hm = ev_hello(6, 43901, "many64.clean.example");
             feed(s, &hm);
-            spin(s, 5);
-            skip_ahead(s, 5 * 60 * 1000 + 1000);
-            skip_ahead(s, 5 * 60 * 1000 + 1000);
-            CHECK(sent_del_name_key("many64.clean.example", 6, D2K_SHAPE_MODERN, 4) >= 1,
-                  "bind-clean/many: бюджет прохода не даёт дойти до 65-й записи");
+            skip_ahead(s, 10 * 60 * 1000);
+            CHECK(sent_del_name_key("many64.clean.example", 6, D2K_SHAPE_MODERN, 4) == 0,
+                  "bind-clean/many: опыт выключен, а правило снято");
             if (fails) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s); d2k_catalog_free(&c);
         }
+#undef CLEAN_DISABLED_OK
 #undef CLEAN_FLOW
 #undef CLEAN_SETUP
 

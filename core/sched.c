@@ -241,6 +241,21 @@ static int measure_start_gap_ms(const d2k_sched *s);
 #define SCHED_BIND_RESTORE_RETRY_MS (15LL * 1000)
 #define SCHED_BIND_RESTORE_MAX_MS (5LL * 60 * 1000)
 #define SCHED_BIND_ACK_WAIT_MS (5LL * 1000)
+
+/* САМООЧИСТКА ПРИВЯЗОК ПО СВИДЕТЕЛЮ КЛИЕНТА В ЭТОМ ВЫПУСКЕ ВЫКЛЮЧЕНА.
+ *
+ * Решение владельца 05.12.2026 (пятый круг ревью). Событие обмена датапата
+ * несёт только СУММУ байт ответа после приветствия и маску внешних типов;
+ * зашифрованное рукопожатие TLS 1.3 даёт и тип 23, и любой объём (цепочка
+ * сертификатов), поэтому по этому событию нельзя отличить «рукопожатие и
+ * обрыв» от «клиентский поток реально прошёл». Снимать по такому признаку
+ * действующую привязку нельзя: цена ошибки — снятое правило у заблокированной
+ * цели. Включать только вместе с расширением события (счётчик записей ПОСЛЕ
+ * рукопожатия) — следующий инкремент по решению владельца.
+ *
+ * Флаг внутренний: пути включения из конфигурации или из d2kc нет, стенд им
+ * не пользуется — он проверяет выпуск, а не опыт. */
+#define D2K_BIND_CLEANUP_RELEASE 0
 #define SCHED_BIND_NEEDED_KEEP_MS (24LL * 60 * 60 * 1000)
 #define SCHED_BIND_NEEDED_SLOTS 16
 /* Отрицательное наблюдение — оперативная защита от повторного сканирования,
@@ -2551,6 +2566,14 @@ void d2k_sched_set_send_cap(d2k_sched *s, uint32_t cap) {
    провода, и включать её должен тот, кто отвечает за службу (d2kc), а не
    побочный эффект заведения планировщика. */
 void d2k_sched_set_bind_cleanup(d2k_sched *s, int64_t window_ms) {
+    if (!D2K_BIND_CLEANUP_RELEASE) {
+        /* Вызов остаётся, чтобы старые сборки/стенды не падали молча: они
+           получают внятный отказ, а не «включилось, но не работает». */
+        say(s, "самоочистка привязок по свидетелю клиента в этом выпуске "
+               "выключена: событие датапата не различает рукопожатие и "
+               "прикладные данные (решение владельца 05.12.2026)");
+        return;
+    }
     if (!s) { return; }
     if (window_ms <= 0) {
         if (s->bind_witness.used) {
@@ -9689,6 +9712,7 @@ static void bind_witness_drop(d2k_sched *s) {
    auto_off=1: второе отличает наше автоматическое снятие от ручного
    выключения и позволяет вернуть правило, когда план подтвердится снова. */
 static void bind_witness_pass(d2k_sched *s, int64_t now_ms) {
+    if (!D2K_BIND_CLEANUP_RELEASE) return;   /* см. объяснение у флага */
     d2k_cat_box *b = NULL;
     d2k_cat_binding *bd = bind_witness_find(s, &b);
     int64_t took = s->bind_witness.started_ms && now_ms > s->bind_witness.started_ms
@@ -9876,6 +9900,7 @@ static void bind_wait_target(d2k_sched *s, const char *target,
    переживает перезапуск, а снятие обязано кончиться вместе с окном. Поэтому
    каталог не меняется, и правило держит снятым только ячейка. */
 static int bind_witness_pick(d2k_sched *s, int64_t now_ms) {
+    if (!D2K_BIND_CLEANUP_RELEASE) return 0;   /* опыт выключен в выпуске */
     if (!s || !s->cat || s->link_fd < 0) return 0;
     d2k_cat_box *pick_box = NULL;
     d2k_cat_binding *pick = NULL;
@@ -9954,7 +9979,13 @@ static int bind_witness_pick(d2k_sched *s, int64_t now_ms) {
         return 0;
     }
     bind_witness_slot *w = &s->bind_witness;
+    /* Позиция обхода переживает открытие опыта: иначе после «нет данных»
+       следующий выбор начинался бы с начала каталога и снова брал те же
+       первые 64 записи (ревью 5, п.2). */
+    size_t keep_bi = w->scan_bi, keep_bj = w->scan_bj;
     memset(w, 0, sizeof *w);
+    w->scan_bi = keep_bi;
+    w->scan_bj = keep_bj;
     w->used = 1;
     snprintf(w->box_id, sizeof w->box_id, "%s", pick_box->id);
     snprintf(w->kind, sizeof w->kind, "%s", pick->kind);
