@@ -35,6 +35,25 @@ ok() { echo "PASS: $*"; }
 bad() { echo "FAIL: $*"; fails=$((fails + 1)); }
 note() { echo "  ($*)"; }
 
+# ---------------------------------------------------------------- среда
+# На части ядер CI-раннера (например, 7.0.0-1020-azure) контейнер не имеет
+# таблицы mangle: iptables отвечает «can't initialize iptables table `mangle'».
+# Это ограничение среды, а не провал кода. Тогда ни одна проба не имеет смысла:
+# сообщаем явно и выходим кодом 2 (пропуск), чтобы CI не считал это провалом.
+require_mangle() { # <tool>
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "SKIP: нет $1 — проверка не выполнена" >&2
+        exit 2
+    fi
+    if ! err=$("$1" -t mangle -L -n 2>&1); then
+        echo "SKIP: среда не даёт таблицу mangle — проверка не выполнена" >&2
+        echo "  ($1 -t mangle -L -n, ядро $(uname -r)): $err" >&2
+        exit 2
+    fi
+}
+require_mangle "$IPT"
+require_mangle "$IPT6"
+
 rm -rf "$WORK"
 mkdir -p "$WORK/run" "$WORK/state" "$WORK/proc"
 # Снаружи свои имена: внутри подоболочки S99d2k задаёт RUN/STATE_DIR сам

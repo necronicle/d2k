@@ -235,12 +235,25 @@ jobs:
         run: |
           set -uo pipefail
           shopt -s nullglob
+          # Контракт кодов: 0 — прошло, 1 — провал, 2 — проверить нельзя
+          # (пропуск: например, среда не даёт таблицу mangle). Пропуск не
+          # валит задание, но называется явно, чтобы не прятаться за тишиной.
           failed=()
+          skipped=()
           for t in scripts/test-*.sh scripts/test-*.cjs; do
             echo "::group::$t"
-            case "$t" in *.cjs) node "$t" ;; *) sh "$t" ;; esac || failed+=("$t")
+            case "$t" in *.cjs) node "$t" ;; *) sh "$t" ;; esac
+            rc=$?
+            case $rc in
+              0) ;;
+              2) skipped+=("$t"); echo "::notice::$t: пропущено (код 2) — среда не позволяет проверку" ;;
+              *) failed+=("$t") ;;
+            esac
             echo "::endgroup::"
           done
+          if [ "${#skipped[@]}" -gt 0 ]; then
+            printf '::notice::skipped (код 2): %s\n' "${skipped[@]}"
+          fi
           if [ "${#failed[@]}" -gt 0 ]; then
             printf '::error::failed: %s\n' "${failed[@]}"
             exit 1
