@@ -19,6 +19,8 @@ static int response_body_is_json(const char *response);
 #include <stdint.h>
 
 #include <assert.h>
+#include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,11 +46,29 @@ static void *serve_thread(void *arg) {
     return NULL;
 }
 
+/* Отказ среды (нет каталога, нет прав) — это не провал проверки панели,
+   поэтому тест обязан назвать причину и выйти с кодом ошибки, а не умереть
+   от assert/SIGABRT. */
+static void test_fail(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fputs("test_server: ", stderr);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+    exit(1);
+}
+
 static void write_all(int fd, const char *s) {
     size_t n = strlen(s), off = 0;
     while (off < n) {
+        errno = 0;
         ssize_t wr = write(fd, s + off, n - off);
-        assert(wr > 0);
+        if (wr <= 0) {
+            test_fail("запись во временный файл не удалась: %s (errno=%d)",
+                      strerror(errno), errno);
+        }
         off += (size_t)wr;
     }
 }
@@ -90,11 +110,106 @@ static size_t request(const d2k_panel_config *cfg, const char *req,
     return used;
 }
 
-static void write_temp_file(char path[], const char *contents) {
+/* Каталог временных файлов.
+   ПОЛЕ 05.12.2026: на раннере CI (Ubuntu, glibc) тест падал на mkstemp, и
+   assert(fd >= 0) убивал процесс вместо объяснения. Причин было две:
+     * write_temp_file() получил путь без хвоста XXXXXX (строку ".../<dir>/pid"):
+       BSD-овый mkstemp на macOS молча создаёт файл по такому имени, glibc
+       возвращает EINVAL. Теперь шаблон строит только temp_path(), поэтому
+       такое обращение невозможно;
+     * жёсткий /tmp: недоступный каталог не должен превращаться в SIGABRT.
+   По умолчанию пишем в каталог сборки ("."), из которого запущен тест: он
+   существует и доступен на запись по определению, и путь короткий (длинный
+   путь сборки на раннере не упирается в PATH_MAX). TMPDIR учитывается первым
+   как явный выбор окружения; /tmp остаётся запасным, если "." недоступен. */
+static int dir_unusable(const char *dir) {
+    struct stat st;
+    if (!dir || !*dir) { return ENOENT; }
+    if (stat(dir, &st) != 0) { return errno; }
+    if (!S_ISDIR(st.st_mode)) { return ENOTDIR; }
+    if (access(dir, W_OK) != 0) { return errno; }
+    return 0;
+}
+
+static const char *temp_dir(void) {
+    static char chosen[PATH_MAX];
+    static int ready;
+    if (ready) { return chosen; }
+    const char *env = getenv("TMPDIR");
+    if (env && *env) {
+        int err = dir_unusable(env);
+        if (err) {
+            test_fail("TMPDIR=%s непригоден для временных файлов: %s (errno=%d); "
+                      "уберите TMPDIR, чтобы писать в каталог сборки",
+                      env, strerror(err), err);
+        }
+        snprintf(chosen, sizeof chosen, "%s", env);
+    } else {
+        int err_cwd = dir_unusable(".");
+        int err_tmp = dir_unusable("/tmp");
+        if (err_cwd == 0) {
+            snprintf(chosen, sizeof chosen, "%s", ".");
+        } else if (err_tmp == 0) {
+            snprintf(chosen, sizeof chosen, "%s", "/tmp");
+        } else {
+            test_fail("нет каталога для временных файлов: \".\" — %s (errno=%d), "
+                      "/tmp — %s (errno=%d)",
+                      strerror(err_cwd), err_cwd, strerror(err_tmp), err_tmp);
+        }
+    }
+    ready = 1;
+    return chosen;
+}
+
+/* Шаблон mkstemp: шесть X в хвосте обязательны (POSIX; glibc иначе — EINVAL). */
+static void temp_path(char dst[], size_t cap, const char *tag) {
+    const char *dir = temp_dir();
+    int n = snprintf(dst, cap, "%s/d2k-%s.XXXXXX", dir, tag);
+    if (n < 0 || (size_t)n >= cap) {
+        test_fail("путь временного файла (каталог %s, метка %s) не влез в %zu байт",
+                  dir, tag, cap);
+    }
+}
+
+/* Склейка каталога и имени. Через параметр-указатель компилятор не может
+   доказать усечение, поэтому -Wformat-truncation не срабатывает на вызывающих
+   (gcc-16 считает snprintf в объект PATH_MAX ошибкой при -Werror), а усечение
+   пути остаётся отказом среды с причиной, а не тихим обрезанием. */
+static void path_join(char dst[], size_t cap, const char *dir, const char *name) {
+    int n = snprintf(dst, cap, "%s/%s", dir, name);
+    if (n < 0 || (size_t)n >= cap) {
+        test_fail("путь %s/%s не влез в %zu байт", dir, name, cap);
+    }
+}
+
+static int temp_create(char path[], size_t cap, const char *tag) {
+    temp_path(path, cap, tag);
+    errno = 0;
     int fd = mkstemp(path);
-    assert(fd >= 0);
+    if (fd < 0) {
+        test_fail("не удалось создать временный файл %s в каталоге %s: %s (errno=%d)",
+                  path, temp_dir(), strerror(errno), errno);
+    }
+    return fd;
+}
+
+static void make_temp_dir(char path[], size_t cap, const char *tag) {
+    temp_path(path, cap, tag);
+    errno = 0;
+    if (mkdtemp(path) == NULL) {
+        test_fail("не удалось создать временный каталог %s в каталоге %s: %s (errno=%d)",
+                  path, temp_dir(), strerror(errno), errno);
+    }
+}
+
+static void write_temp_file(char path[], size_t cap, const char *tag,
+                            const char *contents) {
+    int fd = temp_create(path, cap, tag);
     write_all(fd, contents);
-    close(fd);
+    if (close(fd) != 0) {
+        test_fail("не удалось закрыть временный файл %s: %s (errno=%d)",
+                  path, strerror(errno), errno);
+    }
 }
 
 static void rewrite_file(const char *path,const char *contents) {
@@ -102,8 +217,8 @@ static void rewrite_file(const char *path,const char *contents) {
 }
 
 static void test_api_exposes_live_knowledge(void) {
-    char live[] = "/tmp/d2k-panel-live.XXXXXX";
-    write_temp_file(live, "{\"linked\":true,\"link_note\":\"\",\"boxes\":[],\"searches\":[],\"targets\":0,\"confirms\":0,\"probes_used\":0,\"client_unfit\":0}");
+    char live[PATH_MAX];
+    write_temp_file(live, sizeof live, "live", "{\"linked\":true,\"link_note\":\"\",\"boxes\":[],\"searches\":[],\"targets\":0,\"confirms\":0,\"probes_used\":0,\"client_unfit\":0}");
 
     static const char *unknown[] = { "FUTURE_OPTION" };
     d2k_panel_config cfg = {
@@ -114,8 +229,8 @@ static void test_api_exposes_live_knowledge(void) {
         .built = "2026-09-27T00:00:00Z",
         .mode = "observe",
         .panel_listen = "127.0.0.1:8090",
-        .config_path = "/tmp/d2k/config",
-        .state_dir = "/tmp/d2k/state",
+        .config_path = "d2k/config",
+        .state_dir = "d2k/state",
         .state_dir_note = "есть",
         .unknown_keys = unknown,
         .unknown_key_count = 1,
@@ -138,8 +253,8 @@ static void test_api_exposes_live_knowledge(void) {
     assert(strstr(response, "\"groups\":[") != NULL);
     assert(strstr(response, "clean.googlevideo.com") != NULL);
     assert(strstr(response, "Content-Security-Policy:") != NULL);
-    cfg.engine_pid_path = "/tmp/d2k-panel-no-such-engine.pid";
-    cfg.controller_pid_path = "/tmp/d2k-panel-no-such-controller.pid";
+    cfg.engine_pid_path = "d2k-panel-no-such-engine.pid";
+    cfg.controller_pid_path = "d2k-panel-no-such-controller.pid";
     (void)request(&cfg, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
                   response, sizeof response);
     assert(strstr(response, "\"engine_running\":false") != NULL);
@@ -162,8 +277,8 @@ static void test_api_exposes_live_knowledge(void) {
 }
 
 static void test_invalid_live_json_is_not_reported_as_empty_knowledge(void) {
-    char live[] = "/tmp/d2k-panel-invalid.XXXXXX";
-    write_temp_file(live, "{broken json}");
+    char live[PATH_MAX];
+    write_temp_file(live, sizeof live, "invalid", "{broken json}");
     d2k_panel_config cfg = {
         .live_path = live,
         .asset_dir = "panel/assets",
@@ -172,8 +287,8 @@ static void test_invalid_live_json_is_not_reported_as_empty_knowledge(void) {
         .built = "2026-09-27T00:00:00Z",
         .mode = "observe",
         .panel_listen = "127.0.0.1:8090",
-        .config_path = "/tmp/d2k/config",
-        .state_dir = "/tmp/d2k/state",
+        .config_path = "d2k/config",
+        .state_dir = "d2k/state",
         .state_dir_note = "есть",
         .queue_num = 2000,
         .started_epoch = 1,
@@ -190,13 +305,13 @@ static void test_invalid_live_json_is_not_reported_as_empty_knowledge(void) {
 }
 
 static void test_telegram_status_is_dynamic_and_never_exposes_secret(void) {
-    char live[]="/tmp/d2k-panel-tg-live.XXXXXX",config[]="/tmp/d2k-panel-tg-config.XXXXXX";
-    char status[]="/tmp/d2k-panel-tg-status.XXXXXX",pid[]="/tmp/d2k-panel-tg-pid.XXXXXX";
-    write_temp_file(live,"{\"linked\":false,\"boxes\":[],\"searches\":[],\"targets\":0,\"confirms\":0,\"probes_used\":0,\"client_unfit\":0}");
-    write_temp_file(config,"TG_ENABLED=0\nTG_RELAY_URL=wss://relay.example/ws\nTG_RELAY_SECRET=secret-must-not-leak\n");
-    write_temp_file(status,"connected\n");write_temp_file(pid,"1\n");
+    char live[PATH_MAX],config[PATH_MAX],status[PATH_MAX],pid[PATH_MAX];
+    write_temp_file(live,sizeof live,"tg-live","{\"linked\":false,\"boxes\":[],\"searches\":[],\"targets\":0,\"confirms\":0,\"probes_used\":0,\"client_unfit\":0}");
+    write_temp_file(config,sizeof config,"tg-config","TG_ENABLED=0\nTG_RELAY_URL=wss://relay.example/ws\nTG_RELAY_SECRET=secret-must-not-leak\n");
+    write_temp_file(status,sizeof status,"tg-status","connected\n");
+    write_temp_file(pid,sizeof pid,"tg-pid","1\n");
     d2k_panel_config cfg={.live_path=live,.asset_dir="panel/assets",.config_path=config,
-        .telegram_status_path=status,.telegram_pid_path=pid,.mode="observe",.state_dir="/tmp/state",.started_epoch=1};
+        .telegram_status_path=status,.telegram_pid_path=pid,.mode="observe",.state_dir="state",.started_epoch=1};
     char response[32768];
     (void)request(&cfg,"GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n",response,sizeof response);
     assert(strstr(response,"\"telegram_configured\":true")!=NULL);
@@ -231,8 +346,8 @@ static void test_telegram_status_is_dynamic_and_never_exposes_secret(void) {
 /* Состояние автообновления пишет d2k-update.sh; панель отдаёт файл как есть.
    Нет утилиты — «не подключено», есть, но не проверялось — пустое состояние. */
 static void test_update_state_is_served_from_file(void) {
-    char state[] = "/tmp/d2k-panel-update-state.XXXXXX";
-    write_temp_file(state, "{\"busy\":\"\",\"current\":\"r2\"}\n");
+    char state[PATH_MAX];
+    write_temp_file(state, sizeof state, "update-state", "{\"busy\":\"\",\"current\":\"r2\"}\n");
     d2k_panel_config cfg = { .live_path = "/absent", .asset_dir = "panel/assets",
                              .update_state_path = state, .updater_path = "/bin/sh" };
     char response[4096];
@@ -268,13 +383,11 @@ static void wait_action_done(const d2k_panel_config *cfg) {
 }
 
 static void test_panel_accepts_a_control_action_request(void) {
-    char service[] = "/tmp/d2k-panel-service.XXXXXX";
-    char marker[] = "/tmp/d2k-panel-action.XXXXXX";
-    int marker_fd = mkstemp(marker);
-    assert(marker_fd >= 0);
+    char service[PATH_MAX];
+    char marker[PATH_MAX];
+    int marker_fd = temp_create(marker, sizeof marker, "action");
     close(marker_fd);
-    int service_fd = mkstemp(service);
-    assert(service_fd >= 0);
+    int service_fd = temp_create(service, sizeof service, "service");
     char script[PATH_MAX];
     int n = snprintf(script, sizeof script,
         "#!/bin/sh\nprintf '%%s' \"$1\" > '%s'\nexit 0\n", marker);
@@ -329,8 +442,8 @@ static void test_panel_accepts_a_control_action_request(void) {
         "Origin: http://localhost:8090\r\nContent-Length: 0\r\n\r\n",
         response, sizeof response);
     assert(strstr(response,"HTTP/1.1 409 Conflict")!=NULL);
-    char tg_config[]="/tmp/d2k-panel-tg-control-config.XXXXXX";
-    write_temp_file(tg_config,"TG_ENABLED=0\nTG_RELAY_URL=wss://relay.example/ws\nTG_ENROLL_PORT=9443\n");
+    char tg_config[PATH_MAX];
+    write_temp_file(tg_config,sizeof tg_config,"tg-control-config","TG_ENABLED=0\nTG_RELAY_URL=wss://relay.example/ws\nTG_ENROLL_PORT=9443\n");
     cfg.config_path=tg_config;
     (void)request(&cfg,
         "POST /api/control/telegram-enable HTTP/1.1\r\nHost: localhost:8090\r\n"
@@ -404,8 +517,8 @@ static void test_panel_accepts_a_control_action_request(void) {
 }
 
 static void test_slow_control_does_not_block_status(void) {
-    char service[] = "/tmp/d2k-panel-slow.XXXXXX";
-    write_temp_file(service, "#!/bin/sh\nsleep 2\n");
+    char service[PATH_MAX];
+    write_temp_file(service, sizeof service, "slow", "#!/bin/sh\nsleep 2\n");
     assert(chmod(service, 0700) == 0);
     d2k_panel_config cfg = { .service_path = service, .control_enabled = 1 };
     char result[8192];
@@ -458,12 +571,9 @@ static void test_oversized_request_header_gets_431(void) {
 
 static void test_asset_symlink_cannot_escape_asset_directory(void) {
     char dir[PATH_MAX];
-    int dn = snprintf(dir, sizeof dir, "/tmp/d2k-panel-assets.%ld", (long)getpid());
-    assert(dn > 0 && (size_t)dn < sizeof dir);
-    assert(mkdir(dir, 0700) == 0);
+    make_temp_dir(dir, sizeof dir, "assets");
     char linkpath[PATH_MAX];
-    int n = snprintf(linkpath, sizeof linkpath, "%s/panel.css", dir);
-    assert(n > 0 && (size_t)n < sizeof linkpath);
+    path_join(linkpath, sizeof linkpath, dir, "panel.css");
     assert(symlink("/etc/passwd", linkpath) == 0);
     d2k_panel_config cfg = { .live_path = "/absent", .asset_dir = dir };
     char response[4096];
@@ -599,8 +709,8 @@ static void test_disconnected_client_cannot_sigpipe_server(void) {
 }
 
 static void test_diagnostic_history_controls_and_download(void) {
-    char dir[128],path[256],reply[8192];
-    snprintf(dir,sizeof dir,"/tmp/d2k-panel-diag-api-%ld",(long)getpid());assert(mkdir(dir,0700)==0);
+    char dir[PATH_MAX],path[PATH_MAX],reply[8192];
+    make_temp_dir(dir,sizeof dir,"diag-api");
     d2k_panel_config cfg={.control_enabled=1,.diagnostics_dir=dir};
     request(&cfg,"GET /api/diagnostics HTTP/1.1\r\nHost: localhost\r\n\r\n",reply,sizeof reply);
     assert(strstr(reply,"\"enabled\":false"));assert(strstr(reply,"Cache-Control: no-store"));
@@ -608,7 +718,7 @@ static void test_diagnostic_history_controls_and_download(void) {
     request(&cfg,enable,reply,sizeof reply);assert(strstr(reply,"200 OK"));assert(strstr(reply,"\"enabled\":true"));
     request(&cfg,"GET /api/diagnostics?download HTTP/1.1\r\nHost: localhost\r\n\r\n",reply,sizeof reply);
     assert(strstr(reply,"200 OK"));assert(strstr(reply,"\"pending\":true"));assert(strstr(reply,"\"router_at_download\":"));
-    snprintf(path,sizeof path,"%s/report.json",dir);FILE *f=fopen(path,"w");assert(f);fputs("{\"schema\":1,\"enabled\":true,\"samples\":[],\"events\":[{\"target\":\"private.example\",\"ip\":\"192.0.2.17\",\"reason\":\"https://private.example/?token=secret-token\",\"outcome\":\"unknown\"}]}",f);fclose(f);
+    path_join(path,sizeof path,dir,"report.json");FILE *f=fopen(path,"w");assert(f);fputs("{\"schema\":1,\"enabled\":true,\"samples\":[],\"events\":[{\"target\":\"private.example\",\"ip\":\"192.0.2.17\",\"reason\":\"https://private.example/?token=secret-token\",\"outcome\":\"unknown\"}]}",f);fclose(f);
     request(&cfg,"GET /api/diagnostics?download HTTP/1.1\r\nHost: localhost\r\n\r\n",reply,sizeof reply);
     assert(strstr(reply,"200 OK"));assert(strstr(reply,"Content-Disposition: attachment"));assert(strstr(reply,"\"samples\":[]"));
     assert(!strstr(reply,"private.example") && !strstr(reply,"192.0.2.17") && !strstr(reply,"secret-token"));
@@ -616,7 +726,7 @@ static void test_diagnostic_history_controls_and_download(void) {
     assert(truncate(path,256*1024+1)==0);
     request(&cfg,"GET /api/diagnostics?download HTTP/1.1\r\nHost: localhost\r\n\r\n",reply,sizeof reply);assert(strstr(reply,"500 Internal Server Error"));
     request(&cfg,"POST /api/diagnostics?disable HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.invalid\r\nContent-Length: 0\r\n\r\n",reply,sizeof reply);assert(strstr(reply,"403 Forbidden"));
-    snprintf(path,sizeof path,"%s/report.new",dir);f=fopen(path,"w");assert(f);fputs("partial",f);fclose(f);
+    path_join(path,sizeof path,dir,"report.new");f=fopen(path,"w");assert(f);fputs("partial",f);fclose(f);
     request(&cfg,"POST /api/diagnostics?disable HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nContent-Length: 0\r\n\r\n",reply,sizeof reply);assert(strstr(reply,"\"enabled\":false"));assert(access(path,F_OK)!=0);
     assert(rmdir(dir)==0);
 }
@@ -624,16 +734,16 @@ static void test_diagnostic_history_controls_and_download(void) {
 /* Новый снимок (schema 2) в обычном размере: коробка приходит сводкой, без
    массива привязок; старая панель такой снимок тоже читает — упрощённо. */
 static void test_status_carries_summary_boxes(void) {
-    char dir[] = "/tmp/d2k-panel-summary-XXXXXX";
-    assert(mkdtemp(dir) != NULL);
-    char live[256], pid[256];
-    snprintf(live, sizeof live, "%s/live.json", dir);
-    snprintf(pid, sizeof pid, "%s/pid", dir);
+    char dir[PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "summary");
+    char live[PATH_MAX], pid[PATH_MAX];
+    path_join(live, sizeof live, dir, "live.json");
+    path_join(pid, sizeof pid, dir, "pid");
     FILE *f = fopen(pid, "w");
     assert(f); fprintf(f, "%ld\n", (long)getpid()); assert(fclose(f) == 0);
     f = fopen(live, "w");
     assert(f);
-    fputs("{\"schema\":2,\"linked\":true,\"catalog_at\":\"/tmp/cat.json\","
+    fputs("{\"schema\":2,\"linked\":true,\"catalog_at\":\"cat.json\","
           "\"boxes\":[{\"id\":\"box-s\",\"name\":\"примета\",\"binding_count\":7,"
           "\"plan_count\":2,\"created\":\"2026-12-01T00:00:00Z\","
           "\"updated\":\"2026-12-04T00:00:00Z\",\"signals\":[{\"kind\":\"rst\",\"human\":\"примета\",\"seen\":1}]}],"
@@ -655,12 +765,11 @@ static void test_status_carries_summary_boxes(void) {
    снимка» вместо коробок. Теперь такой файл обязан дать 200, сводку коробок
    и честную пометку snapshot_too_large — но не пустоту. */
 static void test_oversized_live_reports_summary_not_emptiness(void) {
-    char dir[] = "/tmp/d2k-panel-big-XXXXXX";
-    assert(mkdtemp(dir) != NULL);
-    char live[256], pid[256];
-    snprintf(live, sizeof live, "%s/live.json", dir);
-    snprintf(pid, sizeof pid, "%s/pid", dir);
-    write_temp_file(pid, "1\n"); /* перезапишем настоящим pid ниже */
+    char dir[PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "big");
+    char live[PATH_MAX], pid[PATH_MAX];
+    path_join(live, sizeof live, dir, "live.json");
+    path_join(pid, sizeof pid, dir, "pid");
     FILE *pf = fopen(pid, "w");
     assert(pf); fprintf(pf, "%ld\n", (long)getpid()); assert(fclose(pf) == 0);
     FILE *f = fopen(live, "wb");
@@ -669,7 +778,7 @@ static void test_oversized_live_reports_summary_not_emptiness(void) {
        мегабайты. Здесь они свёрнуты в binding_count, а размер файла
        раздувается хвостом, как на роутере: groups и evidence. */
     fputs("{\"schema\":2,\"linked\":true,\"link_note\":\"\",\"catalog_at\":\"", f);
-    fputs("/tmp/d2k-panel-big-catalog.json", f);
+    fputs("catalog.json", f);
     fputs("\",\"boxes\":[{\"id\":\"box-large\",\"name\":\"подделанный сброс\","
           "\"created\":\"2026-12-01T00:00:00Z\",\"updated\":\"2026-12-04T00:00:00Z\","
           "\"binding_count\":52000,\"plan_count\":3,\"v6\":true,\"recheck\":4,"
@@ -726,15 +835,15 @@ static void test_oversized_live_reports_summary_not_emptiness(void) {
    повреждён до ключа boxes. Ответ обязан быть 200, целым JSON и честно
    говорить, что список коробок не прочитан, — а не «нет свежего снимка». */
 static void test_oversized_live_broken_before_boxes(void) {
-    char dir[] = "/tmp/d2k-panel-broken-XXXXXX";
-    assert(mkdtemp(dir) != NULL);
-    char live[256], pid[256];
-    snprintf(live, sizeof live, "%s/live.json", dir);
-    snprintf(pid, sizeof pid, "%s/pid", dir);
+    char dir[PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "broken");
+    char live[PATH_MAX], pid[PATH_MAX];
+    path_join(live, sizeof live, dir, "live.json");
+    path_join(pid, sizeof pid, dir, "pid");
     FILE *pf = fopen(pid, "w"); assert(pf);
     fprintf(pf, "%ld\n", (long)getpid()); assert(fclose(pf) == 0);
     FILE *f = fopen(live, "wb"); assert(f);
-    fputs("{\"schema\":2,\"linked\":true,\"catalog_at\":\"/tmp/x\",\"pad\":\"", f);
+    fputs("{\"schema\":2,\"linked\":true,\"catalog_at\":\"x.json\",\"pad\":\"", f);
     for (int i = 0; i < 1100000; i++) fputc('x', f);
     fputs("\",\"boxes\":[{\"id\":\"box-a\"", f);
     assert(fclose(f) == 0);
@@ -764,15 +873,15 @@ static void test_oversized_live_broken_before_boxes(void) {
    прочитанные записи и отдельный признак «список неполон», а не пустой
    каталог при ненулевом числе целей. */
 static void test_oversized_live_summary_overflow(void) {
-    char dir[] = "/tmp/d2k-panel-overflow-XXXXXX";
-    assert(mkdtemp(dir) != NULL);
-    char live[256], pid[256];
-    snprintf(live, sizeof live, "%s/live.json", dir);
-    snprintf(pid, sizeof pid, "%s/pid", dir);
+    char dir[PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "overflow");
+    char live[PATH_MAX], pid[PATH_MAX];
+    path_join(live, sizeof live, dir, "live.json");
+    path_join(pid, sizeof pid, dir, "pid");
     FILE *pf = fopen(pid, "w"); assert(pf);
     fprintf(pf, "%ld\n", (long)getpid()); assert(fclose(pf) == 0);
     FILE *f = fopen(live, "wb"); assert(f);
-    fputs("{\"schema\":2,\"linked\":true,\"catalog_at\":\"/tmp/x\",\"pad\":\"", f);
+    fputs("{\"schema\":2,\"linked\":true,\"catalog_at\":\"x.json\",\"pad\":\"", f);
     for (int i = 0; i < 800000; i++) fputc('y', f);
     fputs("\",\"boxes\":[", f);
     for (int i = 0; i < 4000; i++) {
@@ -805,11 +914,11 @@ static void test_oversized_live_summary_overflow(void) {
    обязана отдать их целиком, а лишние планы — пометить plans_truncated и
    отдать отдельной страницей (ревью Астры, пп. 8-9). */
 static void test_catalog_long_fields_and_plans_page(void) {
-    char dir[] = "/tmp/d2k-panel-long-XXXXXX";
-    assert(mkdtemp(dir) != NULL);
-    char catalog[256], live[256];
-    snprintf(catalog, sizeof catalog, "%s/catalog.json", dir);
-    snprintf(live, sizeof live, "%s/live.json", dir);
+    char dir[PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "long");
+    char catalog[PATH_MAX], live[PATH_MAX];
+    path_join(catalog, sizeof catalog, dir, "catalog.json");
+    path_join(live, sizeof live, dir, "live.json");
     FILE *f = fopen(catalog, "w"); assert(f);
     fputs("{\"boxes\":[{\"id\":\"box-long\",\"created\":\"2026-12-01T00:00:00Z\","
           "\"updated\":\"2026-12-04T00:00:00Z\",\"plans\":[", f);
@@ -862,9 +971,8 @@ static int response_body_is_json(const char *response) {
     const char *body = strstr(response, "\r\n\r\n");
     if (!body) return 0;
     body += 4;
-    char path[] = "/tmp/d2k-body-XXXXXX";
-    int fd = mkstemp(path);
-    if (fd < 0) return 0;
+    char path[PATH_MAX];
+    int fd = temp_create(path, sizeof path, "body");
     size_t len = strlen(body);
     if (write(fd, body, len) != (ssize_t)len) { close(fd); unlink(path); return 0; }
     lseek(fd, 0, SEEK_SET);
@@ -937,10 +1045,10 @@ static int json_string_field(const char *text, const char *key, char *out, size_
 /* ПОЛЕ 04.12.2026 (ревью Астры, п. 8): PLAN_FAILED — исключение только
    для своего plan_id. Отказ плана A не должен выглядеть отказом плана B. */
 static void test_group_plan_failure_matches_plan_id(void) {
-    char dir[] = "/tmp/d2k-panel-grp-XXXXXX";
-    assert(mkdtemp(dir) != NULL);
-    char path[256];
-    snprintf(path, sizeof path, "%s/catalog.json", dir);
+    char dir[PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "grp");
+    char path[PATH_MAX];
+    path_join(path, sizeof path, dir, "catalog.json");
     FILE *f = fopen(path, "w"); assert(f);
     fputs("{\"domain_groups\":[{\"suffix\":\"example.com\",\"plan_id\":\"plan-b\","
           "\"transport\":6,\"family\":4,\"shape\":1,\"probe_path\":\"/\","
@@ -972,12 +1080,12 @@ static void test_group_plan_failure_matches_plan_id(void) {
 /* ПОЛЕ 04.12.2026: привязки и планы — отдельный постраничный запрос. Здесь
    проверяются лимит, продолжение, пустая страница, отсутствие коробок и id. */
 static void test_catalog_page_limits_and_continuation(void) {
-    char dir[] = "/tmp/d2k-panel-cat-XXXXXX";
-    assert(mkdtemp(dir) != NULL);
-    char catalog[256], live[256];
-    snprintf(catalog, sizeof catalog, "%s/catalog.json", dir);
+    char dir[PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "cat");
+    char catalog[PATH_MAX], live[PATH_MAX];
+    path_join(catalog, sizeof catalog, dir, "catalog.json");
     write_catalog_fixture(catalog);
-    snprintf(live, sizeof live, "%s/live.json", dir);
+    path_join(live, sizeof live, dir, "live.json");
     FILE *lf = fopen(live, "w");
     assert(lf);
     fprintf(lf, "{\"schema\":2,\"linked\":true,\"catalog_at\":\"%s\",\"boxes\":[]}", catalog);
@@ -1106,7 +1214,7 @@ static void test_catalog_page_limits_and_continuation(void) {
     assert(strstr(response, "\"group\":") != NULL && strstr(response, "\"revision\":") != NULL);
 
     /* Новая цепочка — отдельный файл рядом со снимком, снимок несёт счётчик. */
-    char ncpath[300];
+    char ncpath[PATH_MAX + 16];
     snprintf(ncpath, sizeof ncpath, "%s.newchain", live);
     FILE *ncf = fopen(ncpath, "w");
     assert(ncf);
@@ -1121,17 +1229,18 @@ static void test_catalog_page_limits_and_continuation(void) {
     unlink(ncpath);
 
     /* Каталога нет вовсе. */
-    snprintf(catalog, sizeof catalog, "%s/missing.json", dir);
+    char missing[PATH_MAX];
+    path_join(missing, sizeof missing, dir, "missing.json");
     FILE *w = fopen(live, "w");
     assert(w);
-    fprintf(w, "{\"schema\":2,\"linked\":true,\"catalog_at\":\"%s\",\"boxes\":[]}", catalog);
+    fprintf(w, "{\"schema\":2,\"linked\":true,\"catalog_at\":\"%s\",\"boxes\":[]}", missing);
     assert(fclose(w) == 0);
     (void)request(&cfg, "GET /api/catalog/box?index=0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
                   response, sizeof response);
     assert(strstr(response, "503 Service Unavailable") != NULL);
 
     /* Каталог без коробок: тот же честный 404, не выдуманная запись. */
-    w = fopen(catalog, "w");
+    w = fopen(missing, "w");
     assert(w);
     fputs("{\"schema\":1,\"boxes\":[]}", w);
     assert(fclose(w) == 0);
@@ -1141,6 +1250,7 @@ static void test_catalog_page_limits_and_continuation(void) {
 
     unlink(live);
     unlink(catalog);
+    unlink(missing);
     rmdir(dir);
 }
 
