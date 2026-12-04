@@ -700,9 +700,11 @@ fw_rule() {
         "$fw_tool" -t mangle "$fw_op" "$fw_chain" "$@"
         return
     fi
-    # Отсутствие правила (-C код 1) отличается от ошибки (код 2 — параметр или
-    # цепь, 4 — занятый замок xtables): ошибку вставкой не лечим, её решает
-    # перезапуск. Иначе «восстановлено» означало бы «вставили наугад».
+    # Отсутствие правила (-C код 1) отличается от ошибки (код 2 — негодный
+    # параметр, 4 — занятый замок xtables): ошибку вставкой не лечим, её решает
+    # перезапуск. Снесённая цепь на 1.4.21 тоже даёт 1 (проверено 04.12.2026 на
+    # стенде scripts/test-firewall-docker.sh) — тогда упадёт -S ниже, и это
+    # такой же честный отказ, а не вставка наугад.
     "$fw_tool" -t mangle -C "$fw_chain" "$@" 2>/dev/null
     fw_rc=$?
     case $fw_rc in
@@ -1036,7 +1038,7 @@ preflight_family() {
 # Raw release SYN/control token first enters the queue, then NF_REPEAT clears
 # only our connmark bit. Tokens are consumed; a released SYN keeps its NAT mark.
 preflight_control_rules() {
-    local wt op pc tag repeat_release repeat_token
+    local wt op pc repeat_release repeat_token
     wt=$1; op=$2
     preflight_family "$wt" || return 0
     repeat_release=$(printf '0x%x' "$((PF_RELEASE_BIT | PF_RELEASE_MARK))")
@@ -3522,7 +3524,11 @@ fw_recover_partial() (
 # в reapply было бы вторым чтением того же состояния.
 fw_recover_inplace() (
     [ "$FW_BACKEND" = iptables ] || { echo "backend=$FW_BACKEND, не iptables"; exit 1; }
-    running "$DP_PID" && running "$CT_PID" || { echo "не оба демона работают"; exit 1; }
+    # Через if, а не «A && B || C»: иначе C сработает и при успехе A (04.12.2026,
+    # замечание shellcheck SC2015 при прогоне scripts/lint-shell.sh).
+    if ! { running "$DP_PID" && running "$CT_PID"; }; then
+        echo "не оба демона работают"; exit 1
+    fi
     watch_auto_resolve
     watch_contract_matches || { echo "договор TCP_WATCH разошёлся с файлом состояния"; exit 1; }
     active=0; [ ! -f "$RUN/preflight-active" ] || active=1
@@ -3550,8 +3556,9 @@ fw_recover_inplace() (
 
     # ЯКОРЯ (см. шапку блока). Шаблон — подстрока снимка -S, поэтому собран из
     # ПОЛНЫХ признаков наших правил: портов, меток, целей и имён цепей. Чужое
-    # правило с --connbytes или --tcp-flags якорем не станет, метка 0x8000000
-    # (её так печатает часть ядер) ловится наравне с 0x08000000.
+    # правило с --connbytes или --tcp-flags якорем не станет, метка ловится и
+    # как 0x08000000, и как 0x8000000 — ровно так её печатает -S у 1.4.21
+    # (проверено 04.12.2026 на стенде scripts/test-firewall-docker.sh).
     fwa_dns=${DNS_PORTS:-53,853}
     fwa_boundary="-s 127.0.0.0/8 -j RETURN|-d 127.0.0.0/8 -j RETURN|-s ::1/128 -j RETURN|-d ::1/128 -j RETURN|-m addrtype --dst-type BROADCAST|-d 255.255.255.255 -j RETURN|-d 224.0.0.0/4 -j RETURN|-d ff00::/8 -j RETURN|-m mark --mark $(printf '0x%x' "$MARK") -j RETURN|-m mark --mark $(printf '0x%x' "$MEASURE_MARK") -j RETURN|-m multiport --dports $fwa_dns|-m multiport --sports $fwa_dns"
     fwa_pfm=$(printf '0x%x' "$PF_MARK")
