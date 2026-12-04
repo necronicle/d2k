@@ -24,7 +24,23 @@ module.exports=async function(visualFixture, options){
  const catalogAt=options.catalog?catalogPath:'local-browser-fixture';
  /* Новая цепочка — отдельный файл рядом со снимком (ревью Астры, блокер 1). */
  if(options.newchain)fs.writeFileSync(live+'.newchain',JSON.stringify(options.newchain));
- const writeLive=()=>fs.writeFileSync(live,JSON.stringify({...visualFixture.knowledge,linked:true,catalog_at:catalogAt}));
+ /* Реальный переросший снимок: старый формат с полными привязками, как на
+    роутере из поля. Никакого snapshot_too_large в данных — размер появляется
+    от самого файла, и панель обязана определить это по st_size. */
+ let oversizedText='';
+ if(options.oversizedLive){
+  const o=options.oversizedLive,count=o.count||1200;
+  const one='x'.repeat(1000);
+  const b=[];
+  for(let i=0;i<count;i++)b.push({kind:'name',target:'huge-'+i+'.example.com',plan_id:'plan-huge',
+   level:3,confirmed:'2026-12-03T00:00:00Z',successes:1,enabled:true,transport:6,family:4,shape:1,
+   probe_path:'/'+one});
+  oversizedText=JSON.stringify({schema:1,linked:true,link_note:'',catalog_at:catalogAt,
+   boxes:[{id:o.boxId||'box-huge',name:'огромная коробка',created:'2026-12-01T00:00:00Z',
+    updated:'2026-12-04T00:00:00Z',fingerprint:{method:2,signals:[]},plans:[],bindings:b}],
+   groups:[],searches:[],targets:count,confirms:1,probes_used:2,client_unfit:0});
+ }
+ const writeLive=()=>fs.writeFileSync(live,oversizedText||JSON.stringify({...visualFixture.knowledge,linked:true,catalog_at:catalogAt}));
  fs.writeFileSync(config,'MODE=apply\nTG_ENABLED=1\nTG_RELAY_URL=https://relay.example.invalid\nTG_RELAY_SECRET=public-test-fixture\n');
  for(const file of [engine,controller,telegram])fs.writeFileSync(file,pid);
  fs.writeFileSync(tgStatus,'connected\n');writeLive();
@@ -61,7 +77,7 @@ module.exports=async function(visualFixture, options){
   /* seen — проверка «команды НЕ было». waitFor для этого не годится: он
      ждёт появления и падает по тайм-ауту, то есть отрицание им стоит три
      секунды и читается как поломка. */
-  return {url,close,policyFail:on=>{const file=path.join(temp,"policy-fail");if(on)fs.writeFileSync(file,"1");else fs.rmSync(file,{force:true});},policy:()=>{const match=fs.readFileSync(config,"utf8").match(/^KEENETIC_POLICY='([^']*)'/m);return match?match[1]:"";},telegram:status=>fs.writeFileSync(tgStatus,status+'\n'),
+  return {url,close,livePath:live,catalogPath,policyFail:on=>{const file=path.join(temp,"policy-fail");if(on)fs.writeFileSync(file,"1");else fs.rmSync(file,{force:true});},policy:()=>{const match=fs.readFileSync(config,"utf8").match(/^KEENETIC_POLICY='([^']*)'/m);return match?match[1]:"";},telegram:status=>fs.writeFileSync(tgStatus,status+'\n'),
    seen:(command)=>fs.existsSync(log)&&fs.readFileSync(log,'utf8').split('\n').includes(command),
    waitFor:async(command)=>{
    for(let i=0;i<60;i++){

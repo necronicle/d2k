@@ -42,6 +42,7 @@
 #define CATALOG_GROUP_PAGE_MAX 200u
 #define CATALOG_NEWCHAIN_MAX (128u * 1024u)
 #define LIVE_SUMMARY_MAX (160u * 1024u)
+#define CATALOG_BODY_MAX (1024u * 1024u)   /* тот же предел, что BODY_MAX панели */
 
 /* Слова уровня доказательства — §4.2. Раньше их собирал движок для снимка;
    теперь снимок привязок не содержит, а страница обязана говорить теми же
@@ -1222,9 +1223,12 @@ static int live_summary_scan(const char *path, char *out, size_t cap, size_t *ou
        действительно ноль коробок. */
     int boxes_available = boxes_seen && (boxes.len > 0 || !truncated);
     pv_printf(&b, "],\"boxes_available\":%s,\"boxes_truncated\":%s,\"targets\":%zu,"
+                  "\"snapshot_too_large\":true,\"snapshot_bytes\":%llu,"
+                  "\"snapshot_limit\":%u,"
                   "\"snapshot_note\":\"снимок слишком велик, показаны итоги\"}",
               boxes_available ? "true" : "false",
-              truncated ? "true" : "false", *targets);
+              truncated ? "true" : "false", *targets,
+              bytes ? *bytes : 0ULL, (unsigned)CATALOG_BODY_MAX);
     free(boxes.p);
     if (b.failed || b.len >= cap) { free(b.p); return -1; }
     memcpy(out, b.p, b.len);

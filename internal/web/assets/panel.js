@@ -1564,7 +1564,19 @@
           }
         }
         more.appendChild(tree);
-        fold.addEventListener("click", function () { self.toggleTag(wrap, fold, more, fid); });
+        fold.addEventListener("click", function () {
+          self.toggleTag(wrap, fold, more, fid);
+          if (!self.openTags[fid]) return;
+          /* Раскрытие — это и есть запрос имён: в снимке их больше нет. */
+          var giAll = m.groups.indexOf(g);
+          var cur = self.groupPages && self.groupPages[gkey];
+          if (!cur || (!cur.loaded.evidence && !cur.failed.evidence)) {
+            self.loadGroupNames(giAll, g, "evidence", 0, false);
+          }
+          if (!cur || (!cur.loaded.exceptions && !cur.failed.exceptions)) {
+            self.loadGroupNames(giAll, g, "exceptions", 0, false);
+          }
+        });
         var sub = fold;
         var foot = el(doc, "div", "ftag-foot");
         if (g.plan_id) {
@@ -1634,8 +1646,16 @@
     var rows = [].slice.call(more.querySelectorAll("li")).slice(0, 40);
     more.hidden = false;
     tl = g.timeline({ paused: true, defaults: { ease: "power3.out" },
-      onComplete: function () { g.set([more, rows], { clearProps: "all" }); more.__tl = null; },
-      onReverseComplete: function () { more.hidden = true; g.set([more, rows], { clearProps: "all" }); more.__tl = null; } });
+      onComplete: function () {
+        /* Раскрытие семейства перерисовывает секцию: к концу анимации
+           элемент может быть уже detached, и gsap.set по нему падает. */
+        if (more.isConnected) { g.set([more, rows], { clearProps: "all" }); }
+        more.__tl = null;
+      },
+      onReverseComplete: function () {
+        if (more.isConnected) { more.hidden = true; g.set([more, rows], { clearProps: "all" }); }
+        more.__tl = null;
+      } });
     tl.fromTo(more, { height: 0, clipPath: "inset(0% 0% 100% 0%)", overflow: "hidden" },
         { height: "auto", clipPath: "inset(0% 0% 0% 0%)", duration: 0.55, ease: "power3.inOut" }, 0)
       .fromTo(mark, { rotation: 0 }, { rotation: 180, duration: 0.45, ease: "back.out(2)", transformOrigin: "50% 50%" }, 0)
@@ -1897,12 +1917,20 @@
           add(note, el(doc, "b", "", "Снимок слишком велик и не разобран. "),
             "Показаны только общие итоги: список коробок в этом снимке не прочитан. " +
             "Это не значит, что коробок нет.");
-        } else {
+        } else if (m.boxesTruncated) {
           add(note, el(doc, "b", "", "Список коробок неполон. "),
             "Снимок занимает " + Math.round((m.snapshotBytes || 0) / 1024) +
             " КБ при пределе " + Math.round((m.snapshotLimit || 1048576) / 1024) +
             " КБ, и сводка обрезана. Показаны прочитанные коробки и их число привязок; " +
             "привязки и планы читаются из каталога при раскрытии.");
+        } else {
+          /* Файл перерос предел, но сводка коробок прочитана целиком: список
+             полон, «неполон» здесь было бы неправдой. */
+          add(note, el(doc, "b", "", "Снимок перерос предел — показаны итоги. "),
+            "Снимок занимает " + Math.round((m.snapshotBytes || 0) / 1024) +
+            " КБ при пределе " + Math.round((m.snapshotLimit || 1048576) / 1024) +
+            " КБ. Список коробок и число привязок взяты из снимка; привязки и планы " +
+            "читаются из каталога при раскрытии.");
         }
         out.push(note);
         if (!m.boxesAvailable && !views.length) return out;
@@ -2274,6 +2302,20 @@
       covered.forEach(function (v) { ul.appendChild(el(doc, "li", "", targetLabel(v.bd.target) + " → *." + v.g.suffix)); });
       det.appendChild(ul);
       main.appendChild(det);
+    }
+    /* Ошибка продолжения: уже прочитанное не стирается, но экран обязан
+       сказать, что страница не пришла, и дать повторить именно её. */
+    var appended = loaded ? self.boxPages[str(b.id)] : null;
+    if (appended && appended.error) {
+      main.appendChild(el(doc, "p", "box-dates", appended.error));
+      var again = el(doc, "button", "box-more", "Повторить");
+      again.type = "button";
+      again.addEventListener("click", function (e) {
+        e.preventDefault();
+        appended.failed = false;
+        self.loadBoxPage(b, bi, list(b.bindings).length, true);
+      });
+      main.appendChild(again);
     }
     if (loaded && b.__hasMore) {
       var shown = list(b.bindings).length;
