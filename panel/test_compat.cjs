@@ -57,8 +57,15 @@ function legacyBoxCard(b, i) {
   assert.equal(cards.length, 1, 'old panel must still see the box');
   assert.equal(cards[0].title, 'Коробка 1');
   assert.equal(cards[0].first, 'подделанный сброс, TTL 127');
-  assert.equal(cards[0].total, 0, 'old panel shows the simplified view: no target names');
-  assert.equal(cards[0].planCount, 0, 'plans are not in the snapshot any more');
+  /* Старая панель показывает 0 целей и 0 планов — это УПРОЩЁННЫЙ вид
+     смешанной установки, а не верный счёт. Поэтому тест не закрепляет
+     «0 — правильно»: он проверяет, что старый код не падает, а истинные
+     числа лежат в снимке для панели schema 2. Смешанная установка —
+     переходное состояние: выпуск обновляет панель и движок вместе. */
+  assert.equal(cards[0].total, 0, 'legacy reader cannot see names in schema 2');
+  assert.equal(cards[0].planCount, 0, 'legacy reader cannot see plans in schema 2');
+  assert.equal(knowledge.boxes[0].binding_count, 420, 'true target count is still present');
+  assert.equal(knowledge.boxes[0].plan_count, 2, 'true plan count is still present');
   assert.doesNotThrow(() => JSON.stringify(knowledge));
 }
 

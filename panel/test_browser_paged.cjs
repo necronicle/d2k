@@ -51,6 +51,7 @@ const knowledge = {
   schema: 2, linked: true, searches: [], groups: [], probes_used: 0,
   /* Снимок «перерос предел»: экран обязан показать итоги и причину. */
   snapshot_too_large: true, snapshot_bytes: 1093015, snapshot_limit: 1048576,
+  newchain_count: 1,
   boxes: [
     { id: 'box-page', name: 'подделанный сброс', created: iso(3600), updated: iso(60),
       binding_count: 30, plan_count: 1, v6: true, recheck: 0, disabled: 0, protocols: [1],
@@ -94,7 +95,9 @@ async function main() {
   };
   await call('Page.enable');
   await call('Runtime.enable');
-  const panel = await require('./browser-c-fixture.cjs')({ knowledge }, { catalog });
+  const newchain = { schema: 2, count: 1, bindings: [{ name: 'chain.example', source: 'client',
+    knowledge: 1, box: 1, family: 4, protocol: 'TLS1.3', last_success_ms: Date.now() }] };
+  const panel = await require('./browser-c-fixture.cjs')({ knowledge }, { catalog, newchain });
   try {
     await call('Page.navigate', { url: panel.url });
     await until('document.querySelectorAll(".crate").length===2', 'both summary boxes must render');
@@ -104,7 +107,9 @@ async function main() {
       'a summary snapshot is not a missing snapshot');
     assert.equal(await evaluate('document.querySelector(".box-summary-note")!==null'), true,
       'an oversized snapshot must explain itself instead of showing emptiness');
-    assert.match(await evaluate('document.querySelector(".box-summary-note").textContent'), /показаны итоги/);
+    assert.match(await evaluate('document.querySelector(".box-summary-note").textContent'), /Список коробок неполон/);
+    await until('document.querySelector(".newchain-bindings")!==null', 'new chain list must load separately');
+    assert.equal(await evaluate('document.querySelector(".newchain-bindings").textContent.includes("chain.example")'), true);
 
     await evaluate('document.querySelector(".crate-lid").click()');
     await until('document.querySelectorAll(".bindings tbody tr").length===25',

@@ -790,6 +790,12 @@ static int api_status(int fd, const d2k_panel_config *cfg, const char *query) {
         int live_fresh = (!engine_started_at || lst.st_mtime >= engine_started_at) &&
             (lst.st_mtime > now ? lst.st_mtime - now <= 5 : now - lst.st_mtime <= 15);
         panel_live_meta meta;
+        /* Ревью Астры, п. 10: до выделения сводки meta должна быть
+           инициализирована. Иначе отказ malloc(LIVE_SUMMARY_MAX) на роутере
+           оставлял в meta мусор, и панель читала неинициализированные поля. */
+        memset(&meta, 0, sizeof meta);
+        meta.linked = -1;
+        meta.schema = 1;
         size_t targets = 0;
         if (!oversize_cache || oversize_cache_mtime != lst.st_mtime ||
             oversize_cache_size != (unsigned long long)lst.st_size ||
@@ -825,8 +831,9 @@ static int api_status(int fd, const d2k_panel_config *cfg, const char *query) {
             int n = snprintf(fallback, sizeof fallback,
                 "{\"schema\":%d,\"linked\":false,\"link_note\":\"снимок больше предела панели\","
                 "\"catalog_at\":\"\",\"boxes\":[],\"groups\":[],\"searches\":[],\"targets\":0,"
+                "\"boxes_available\":false,\"boxes_truncated\":true,"
                 "\"snapshot_too_large\":true,\"snapshot_bytes\":%llu,\"snapshot_limit\":%u,"
-                "\"snapshot_note\":\"снимок слишком велик, показаны итоги\"}",
+                "\"snapshot_note\":\"снимок слишком велик и не читается — показаны только итоги\"}",
                 meta.schema ? meta.schema : 1, (unsigned long long)lst.st_size,
                 (unsigned)BODY_MAX);
             if (n < 0 || (size_t)n >= sizeof fallback) { return -1; }
@@ -1291,6 +1298,8 @@ static int url_decode(const char *in, char *out, size_t cap) {
             c = hi * 16 + lo;
             i += 2;
         }
+        /* %00 обрывал бы C-строку: два разных id стали бы одним (п. 12). */
+        if (c == 0) { return -1; }
         if (n + 1 >= cap) { return -1; }
         out[n++] = (char)c;
     }
@@ -1300,18 +1309,30 @@ static int url_decode(const char *in, char *out, size_t cap) {
 
 static int api_catalog_box(int fd, const d2k_panel_config *cfg, const char *query) {
     static const char json[] = "application/json; charset=utf-8";
-    long index = -1, offset = 0, limit = CATALOG_PAGE_DEFAULT;
+    long index = -1, offset = 0, limit = 0;
     int rc = query_long(query, "index", &index);
     if (rc < 0 || (rc == 1 && index > 100000)) { goto bad_request; }
     rc = query_long(query, "offset", &offset);
     if (rc < 0 || (rc == 1 && offset > 1000000)) { goto bad_request; }
     rc = query_long(query, "limit", &limit);
     if (rc < 0) { goto bad_request; }
-    if (rc == 0) { limit = CATALOG_PAGE_DEFAULT; }
     char raw_id[512] = "", id[512] = "";
     int have_id = query_param(query, "id", raw_id, sizeof raw_id);
     if (have_id && (url_decode(raw_id, id, sizeof id) != 0 || !id[0])) { goto bad_request; }
+    /* Ревью Астры, п. 12: id и index одновременно — неоднозначный выбор.
+       Раньше index молча побеждал; теперь это отказ, а не догадка. */
+    if (index >= 0 && have_id) { goto bad_request; }
     if (index < 0 && !have_id) { goto bad_request; }
+    int section_plans = 0;
+    char section[16];
+    if (query_param(query, "section", section, sizeof section) && !strcmp(section, "plans")) {
+        section_plans = 1;
+    }
+    char q[256] = "", qraw[256] = "";
+    if (query_param(query, "q", qraw, sizeof qraw) &&
+        url_decode(qraw, q, sizeof q) != 0) { goto bad_request; }
+    char rev[32] = "";
+    if (query_param(query, "rev", rev, sizeof rev) && strlen(rev) != 16) { goto bad_request; }
 
     char catalog[768];
     if (panel_catalog_path(cfg, catalog, sizeof catalog) != 0) {
@@ -1321,7 +1342,7 @@ static int api_catalog_box(int fd, const d2k_panel_config *cfg, const char *quer
     char *page = NULL;
     size_t page_len = 0;
     rc = catalog_box_page(catalog, index, have_id ? id : NULL, (size_t)offset,
-                          (size_t)limit, &page, &page_len);
+                          (size_t)limit, q, section_plans, rev, &page, &page_len);
     if (rc == 0) {
         int sent = response_ex(fd, 200, "OK", json, "Cache-Control: no-store\r\n",
                                page, page_len);
@@ -1339,6 +1360,17 @@ static int api_catalog_box(int fd, const d2k_panel_config *cfg, const char *quer
         return response_ex(fd, 404, "Not Found", json,
                            "Cache-Control: no-store\r\n", body, sizeof body - 1);
     }
+    if (rc == -4) {
+        /* Страницы разных ревизий не склеиваются: панель начинает с первой. */
+        static const char body[] = "{\"schema\":2,\"error\":\"catalog_changed\",\"stale\":true}";
+        return response_ex(fd, 409, "Conflict", json,
+                           "Cache-Control: no-store\r\n", body, sizeof body - 1);
+    }
+    if (rc == -5) {
+        static const char body[] = "{\"schema\":2,\"error\":\"page_too_large\"}";
+        return response_ex(fd, 500, "Internal Server Error", json,
+                           "Cache-Control: no-store\r\n", body, sizeof body - 1);
+    }
     static const char body[] = "{\"schema\":2,\"error\":\"catalog_unreadable\"}";
     return response_ex(fd, 500, "Internal Server Error", json,
                        "Cache-Control: no-store\r\n", body, sizeof body - 1);
@@ -1349,6 +1381,91 @@ bad_request:
         return response_ex(fd, 400, "Bad Request", json,
                            "Cache-Control: no-store\r\n", body, sizeof body - 1);
     }
+}
+
+/* Семейства: имена доказательств/исключений больше не в снимке (ревью
+   Астры, блокер 1), панель спрашивает их по одному семейству. */
+static int api_catalog_group(int fd, const d2k_panel_config *cfg, const char *query) {
+    static const char json[] = "application/json; charset=utf-8";
+    long index = -1, offset = 0, limit = CATALOG_GROUP_PAGE_DEFAULT;
+    if (query_long(query, "index", &index) != 1 || index < 0 || index > 100000) {
+        goto bad_request;
+    }
+    if (query_long(query, "offset", &offset) < 0 || offset < 0 || offset > 1000000) {
+        goto bad_request;
+    }
+    long lim = 0;
+    int lr = query_long(query, "limit", &lim);
+    if (lr < 0) { goto bad_request; }
+    if (lr == 1) { limit = lim; }
+    char kind[16] = "evidence";
+    if (query_param(query, "kind", kind, sizeof kind) && strcmp(kind, "evidence") &&
+        strcmp(kind, "exceptions")) goto bad_request;
+    char rev[32] = "";
+    if (query_param(query, "rev", rev, sizeof rev) && strlen(rev) != 16) { goto bad_request; }
+    char catalog[768];
+    if (panel_catalog_path(cfg, catalog, sizeof catalog) != 0) {
+        static const char body[] = "{\"schema\":2,\"error\":\"catalog_unavailable\"}";
+        return response(fd, 503, "Service Unavailable", json, body, sizeof body - 1);
+    }
+    char *page = NULL;
+    size_t page_len = 0;
+    int rc = catalog_group(catalog, index, !strcmp(kind, "exceptions"),
+                           (size_t)offset, (size_t)limit, rev, &page, &page_len);
+    if (rc == 0) {
+        int sent = response_ex(fd, 200, "OK", json, "Cache-Control: no-store\r\n",
+                               page, page_len);
+        free(page);
+        return sent;
+    }
+    free(page);
+    if (rc == -1) {
+        static const char body[] = "{\"schema\":2,\"error\":\"catalog_unavailable\"}";
+        return response_ex(fd, 503, "Service Unavailable", json,
+                           "Cache-Control: no-store\r\n", body, sizeof body - 1);
+    }
+    if (rc == -3) {
+        static const char body[] = "{\"schema\":2,\"error\":\"group_not_found\"}";
+        return response_ex(fd, 404, "Not Found", json,
+                           "Cache-Control: no-store\r\n", body, sizeof body - 1);
+    }
+    if (rc == -4) {
+        static const char body[] = "{\"schema\":2,\"error\":\"catalog_changed\",\"stale\":true}";
+        return response_ex(fd, 409, "Conflict", json,
+                           "Cache-Control: no-store\r\n", body, sizeof body - 1);
+    }
+    static const char body[] = "{\"schema\":2,\"error\":\"catalog_unreadable\"}";
+    return response_ex(fd, 500, "Internal Server Error", json,
+                       "Cache-Control: no-store\r\n", body, sizeof body - 1);
+bad_request:
+    {
+        static const char body[] = "{\"schema\":2,\"error\":\"bad_request\"}";
+        return response_ex(fd, 400, "Bad Request", json,
+                           "Cache-Control: no-store\r\n", body, sizeof body - 1);
+    }
+}
+
+/* Список новой цепочки — отдельный файл рядом со снимком (ревью Астры,
+   блокер 1): снимок несёт только счётчик. */
+static int api_catalog_newchain(int fd, const d2k_panel_config *cfg) {
+    static const char json[] = "application/json; charset=utf-8";
+    char *body = NULL;
+    size_t len = 0;
+    int rc = catalog_newchain(cfg->live_path, &body, &len);
+    if (rc == 0) {
+        int sent = response_ex(fd, 200, "OK", json, "Cache-Control: no-store\r\n", body, len);
+        free(body);
+        return sent;
+    }
+    free(body);
+    if (rc == -2) {
+        static const char bad[] = "{\"schema\":2,\"error\":\"newchain_unreadable\"}";
+        return response_ex(fd, 500, "Internal Server Error", json,
+                           "Cache-Control: no-store\r\n", bad, sizeof bad - 1);
+    }
+    static const char body2[] = "{\"schema\":2,\"error\":\"newchain_unavailable\"}";
+    return response_ex(fd, 503, "Service Unavailable", json,
+                       "Cache-Control: no-store\r\n", body2, sizeof body2 - 1);
 }
 
 static int dispatch_request(int fd, const d2k_panel_config *cfg, const char *req) {
@@ -1381,6 +1498,8 @@ static int dispatch_request(int fd, const d2k_panel_config *cfg, const char *req
     }
     if (strcmp(path, "/api/status") == 0) { return api_status(fd, cfg, query); }
     if (strcmp(path, "/api/catalog/box") == 0) { return api_catalog_box(fd, cfg, query); }
+    if (strcmp(path, "/api/catalog/group") == 0) { return api_catalog_group(fd, cfg, query); }
+    if (strcmp(path, "/api/catalog/newchain") == 0) { return api_catalog_newchain(fd, cfg); }
     if (strcmp(path, "/") == 0) {
         return static_file(fd, cfg, req, "index.html", "text/html; charset=utf-8");
     }

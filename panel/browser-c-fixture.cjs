@@ -22,6 +22,8 @@ module.exports=async function(visualFixture, options){
  const catalogPath=path.join(temp,'catalog.json');
  if(options.catalog)fs.writeFileSync(catalogPath,JSON.stringify(options.catalog));
  const catalogAt=options.catalog?catalogPath:'local-browser-fixture';
+ /* Новая цепочка — отдельный файл рядом со снимком (ревью Астры, блокер 1). */
+ if(options.newchain)fs.writeFileSync(live+'.newchain',JSON.stringify(options.newchain));
  const writeLive=()=>fs.writeFileSync(live,JSON.stringify({...visualFixture.knowledge,linked:true,catalog_at:catalogAt}));
  fs.writeFileSync(config,'MODE=apply\nTG_ENABLED=1\nTG_RELAY_URL=https://relay.example.invalid\nTG_RELAY_SECRET=public-test-fixture\n');
  for(const file of [engine,controller,telegram])fs.writeFileSync(file,pid);

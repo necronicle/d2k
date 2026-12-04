@@ -234,7 +234,8 @@ cleanup_runtime() (
         case "$relative" in */*) relative=${relative#*/} ;; *) relative= ;; esac
     done
     [ -d "$runtime" ] || return 0
-    rm -f "$runtime/live.json" "$runtime/d2kd.health" "$runtime/d2kc.health" \
+    rm -f "$runtime/live.json" "$runtime/live.json.newchain" \
+        "$runtime/d2kd.health" "$runtime/d2kc.health" \
         "$runtime/d2kpanel.health" "$runtime/d2ktg.health" \
         "$runtime/shadow.queue" "$runtime/shadow.queue.seen" \
         "$runtime/shadow.queue.seen.new" "$runtime/shadow.queue.consumer"
