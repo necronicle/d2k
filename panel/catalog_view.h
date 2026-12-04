@@ -17,6 +17,12 @@
  * разбора каталога отличается от «коробки нет»: битый файл — 500, а не
  * пустая страница и не 404. Ревизия содержимого считается по всем прочитанным
  * байтам, поэтому продолжение страницы не склеивается с другой ревизией.
+ *
+ * Все функции здесь — static inline. Заголовок включают разные TU (сервер
+ * панели и тест сервера), и каждому нужна только часть страниц. gcc
+ * -Wunused-function предупреждает о неиспользуемых не-inline static, clang —
+ * о неиспользуемых static из заголовка; inline снимает предупреждение у
+ * обоих одинаково, без подавления диагностики и без изменения поведения.
  */
 
 #ifndef D2K_PANEL_CATALOG_VIEW_H
@@ -47,7 +53,7 @@
 /* Слова уровня доказательства — §4.2. Раньше их собирал движок для снимка;
    теперь снимок привязок не содержит, а страница обязана говорить теми же
    словами, иначе уровень 2 прочитают как уровень 4. */
-static const char *panel_level_name(int n) {
+static inline const char *panel_level_name(int n) {
     switch (n) {
     case 1: return "транспорт установился";
     case 2: return "сервер ответил";
@@ -66,7 +72,7 @@ typedef struct {
     int failed;
 } pv_buf;
 
-static void pv_init(pv_buf *b, size_t cap) {
+static inline void pv_init(pv_buf *b, size_t cap) {
     b->p = malloc(cap ? cap : 1);
     b->len = 0;
     b->cap = b->p ? cap : 0;
@@ -75,7 +81,7 @@ static void pv_init(pv_buf *b, size_t cap) {
     if (b->p) { b->p[0] = '\0'; }
 }
 
-static int pv_reserve(pv_buf *b, size_t extra) {
+static inline int pv_reserve(pv_buf *b, size_t extra) {
     if (b->failed) { return -1; }
     if (extra > SIZE_MAX - b->len - 1) { b->failed = 1; return -1; }
     size_t need = b->len + extra + 1;
@@ -93,17 +99,17 @@ static int pv_reserve(pv_buf *b, size_t extra) {
     return 0;
 }
 
-static void pv_putn(pv_buf *b, const char *s, size_t n) {
+static inline void pv_putn(pv_buf *b, const char *s, size_t n) {
     if (pv_reserve(b, n) != 0) { return; }
     memcpy(b->p + b->len, s, n);
     b->len += n;
     b->p[b->len] = '\0';
 }
 
-static void pv_puts(pv_buf *b, const char *s) { pv_putn(b, s, strlen(s)); }
-static void pv_putc(pv_buf *b, char c) { pv_putn(b, &c, 1); }
+static inline void pv_puts(pv_buf *b, const char *s) { pv_putn(b, s, strlen(s)); }
+static inline void pv_putc(pv_buf *b, char c) { pv_putn(b, &c, 1); }
 
-static void pv_printf(pv_buf *b, const char *fmt, ...) {
+static inline void pv_printf(pv_buf *b, const char *fmt, ...) {
     char tmp[160];
     va_list ap;
     va_start(ap, fmt);
@@ -122,7 +128,7 @@ static void pv_printf(pv_buf *b, const char *fmt, ...) {
 
 /* JSON-строка из C-строки. Байты UTF-8 пропускаются как есть; управляющие
    экранируются, иначе ответ перестаёт быть JSON. */
-static void pv_json(pv_buf *b, const char *s) {
+static inline void pv_json(pv_buf *b, const char *s) {
     pv_putc(b, '"');
     for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
         switch (*p) {
@@ -151,7 +157,7 @@ typedef struct {
     uint64_t hash;   /* FNV-1a по всем прочитанным байтам: ревизия каталога */
 } pv_stream;
 
-static int pv_fill(pv_stream *s) {
+static inline int pv_fill(pv_stream *s) {
     if (s->pos < s->len) { return 1; }
     if (s->eof) { return 0; }
     for (;;) {
@@ -165,12 +171,12 @@ static int pv_fill(pv_stream *s) {
     }
 }
 
-static int pv_peek(pv_stream *s) {
+static inline int pv_peek(pv_stream *s) {
     if (!pv_fill(s)) { return -1; }
     return s->buf[s->pos];
 }
 
-static int pv_get(pv_stream *s) {
+static inline int pv_get(pv_stream *s) {
     int c = pv_peek(s);
     if (c < 0) { return -1; }
     s->pos++;
@@ -179,7 +185,7 @@ static int pv_get(pv_stream *s) {
     return c;
 }
 
-static void pv_ws(pv_stream *s) {
+static inline void pv_ws(pv_stream *s) {
     for (;;) {
         int c = pv_peek(s);
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') { (void)pv_get(s); }
@@ -187,29 +193,29 @@ static void pv_ws(pv_stream *s) {
     }
 }
 
-static int pv_expect(pv_stream *s, char want) {
+static inline int pv_expect(pv_stream *s, char want) {
     pv_ws(s);
     return pv_get(s) == (unsigned char)want ? 0 : -1;
 }
 
-static int pv_hex(int c) {
+static inline int pv_hex(int c) {
     if (c >= '0' && c <= '9') { return c - '0'; }
     if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
     if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
     return -1;
 }
 /* Старое имя оставлено вызывающему коду панели: разбор тот же. */
-static int pjs_hex(int c) { return pv_hex(c); }
+static inline int pjs_hex(int c) { return pv_hex(c); }
 
-static int pv_long(pv_stream *s, long *out);
-static int pv_bool(pv_stream *s, int *out);
-static int pv_skip_value(pv_stream *s, int depth);
-static int pv_copy_value(pv_stream *s, pv_buf *out, int depth);
+static inline int pv_long(pv_stream *s, long *out);
+static inline int pv_bool(pv_stream *s, int *out);
+static inline int pv_skip_value(pv_stream *s, int depth);
+static inline int pv_copy_value(pv_stream *s, pv_buf *out, int depth);
 
 /* Читает JSON-строку в C-строку, раскрывая escape. Встроенный NUL — ошибка:
    иначе сравнение id обрывается на нём и два разных id становятся одним
    (ревью Астры, п. 12). */
-static int pv_string(pv_stream *s, char *out, size_t cap) {
+static inline int pv_string(pv_stream *s, char *out, size_t cap) {
     pv_ws(s);
     if (pv_get(s) != '"') { return -1; }
     size_t n = 0;
@@ -262,7 +268,7 @@ static int pv_string(pv_stream *s, char *out, size_t cap) {
     return 0;
 }
 
-static int pv_skip_string(pv_stream *s) {
+static inline int pv_skip_string(pv_stream *s) {
     char tmp[8];
     /* Длинные строки не копим, но проверяем грамматику тем же разбором:
        pv_string с малым буфером вернул бы «не влезло», а не «бито». */
@@ -286,7 +292,7 @@ static int pv_skip_string(pv_stream *s) {
     }
 }
 
-static int pv_copy_number(pv_stream *s, pv_buf *out) {
+static inline int pv_copy_number(pv_stream *s, pv_buf *out) {
     char tmp[64];
     size_t n = 0;
     int c = pv_peek(s);
@@ -321,7 +327,7 @@ static int pv_copy_number(pv_stream *s, pv_buf *out) {
     return 0;
 }
 
-static int pv_literal(pv_stream *s, const char *lit, pv_buf *out) {
+static inline int pv_literal(pv_stream *s, const char *lit, pv_buf *out) {
     size_t n = strlen(lit);
     for (size_t i = 0; i < n; i++) {
         if (pv_get(s) != (unsigned char)lit[i]) { return -1; }
@@ -330,7 +336,7 @@ static int pv_literal(pv_stream *s, const char *lit, pv_buf *out) {
     return 0;
 }
 
-static int pv_skip_value(pv_stream *s, int depth) {
+static inline int pv_skip_value(pv_stream *s, int depth) {
     if (depth > 64) { return -1; }
     pv_ws(s);
     int c = pv_peek(s);
@@ -364,7 +370,7 @@ static int pv_skip_value(pv_stream *s, int depth) {
     return pv_copy_number(s, NULL);
 }
 
-static int pv_copy_value(pv_stream *s, pv_buf *out, int depth) {
+static inline int pv_copy_value(pv_stream *s, pv_buf *out, int depth) {
     if (depth > 64) { return -1; }
     pv_ws(s);
     int c = pv_peek(s);
@@ -433,7 +439,7 @@ static int pv_copy_value(pv_stream *s, pv_buf *out, int depth) {
     return pv_copy_number(s, out);
 }
 
-static int pv_long(pv_stream *s, long *out) {
+static inline int pv_long(pv_stream *s, long *out) {
     pv_ws(s);
     int neg = 0, c = pv_peek(s);
     if (c == '-') { neg = 1; (void)pv_get(s); }
@@ -448,7 +454,7 @@ static int pv_long(pv_stream *s, long *out) {
     return 0;
 }
 
-static int pv_bool(pv_stream *s, int *out) {
+static inline int pv_bool(pv_stream *s, int *out) {
     pv_ws(s);
     int c = pv_get(s);
     if (c == 't') {
@@ -494,7 +500,7 @@ typedef struct {
     int have_id;
 } pv_box;
 
-static int pv_binding_parse(pv_stream *s, pv_binding *b) {
+static inline int pv_binding_parse(pv_stream *s, pv_binding *b) {
     memset(b, 0, sizeof *b);
     if (pv_expect(s, '{') != 0) { return -1; }
     pv_ws(s);
@@ -526,7 +532,7 @@ static int pv_binding_parse(pv_stream *s, pv_binding *b) {
     }
 }
 
-static void pv_binding_emit(pv_buf *out, const pv_binding *b) {
+static inline void pv_binding_emit(pv_buf *out, const pv_binding *b) {
     pv_puts(out, "{\"kind\":");
     pv_json(out, b->kind);
     pv_puts(out, ",\"target\":");
@@ -547,7 +553,7 @@ static void pv_binding_emit(pv_buf *out, const pv_binding *b) {
     pv_puts(out, "}");
 }
 
-static int pv_contains_ci(const char *hay, const char *needle) {
+static inline int pv_contains_ci(const char *hay, const char *needle) {
     size_t n = strlen(needle);
     if (!n) { return 1; }
     for (const char *p = hay; *p; p++) {
@@ -564,7 +570,7 @@ static int pv_contains_ci(const char *hay, const char *needle) {
    читать только bindings, коробка с одной сервисной привязкой говорит 1, а
    страница отдаёт 0 и UI сбрасывает список (ревью Астры, блокер 2). Поэтому
    оба массива идут одной нумерацией, а server_port сохраняется. */
-static int pv_bindings_array(pv_stream *s, pv_box *box, size_t offset, size_t limit,
+static inline int pv_bindings_array(pv_stream *s, pv_box *box, size_t offset, size_t limit,
                              const char *q, int emit) {
     if (pv_expect(s, '[') != 0) { return -1; }
     pv_ws(s);
@@ -591,7 +597,7 @@ static int pv_bindings_array(pv_stream *s, pv_box *box, size_t offset, size_t li
 /* Планы: для 'bindings' отдаём первые CATALOG_PLANS_INLINE, для 'plans' —
    запрошенную страницу. plans_truncated честно говорит, что планы не
    поместились, вместо «планов нет» (ревью Астры, п. 8). */
-static int pv_plans_array(pv_stream *s, pv_box *box, size_t offset, size_t limit, int emit) {
+static inline int pv_plans_array(pv_stream *s, pv_box *box, size_t offset, size_t limit, int emit) {
     if (pv_expect(s, '[') != 0) { return -1; }
     pv_ws(s);
     if (pv_peek(s) == ']') { (void)pv_get(s); return 0; }
@@ -614,7 +620,7 @@ static int pv_plans_array(pv_stream *s, pv_box *box, size_t offset, size_t limit
    id в каталоге пишется первым (core/catalog.c, write_box_elem), поэтому по
    id решение принимается до массивов; иная раскладка — ошибка формы, а не
    повод молча отдать чужую страницу. */
-static int pv_box_parse(pv_stream *s, pv_box *box, size_t offset, size_t limit,
+static inline int pv_box_parse(pv_stream *s, pv_box *box, size_t offset, size_t limit,
                         int plans_section, const char *q, const char *want_id,
                         int take_by_index) {
     if (pv_expect(s, '{') != 0) { return -1; }
@@ -666,13 +672,13 @@ static int pv_box_parse(pv_stream *s, pv_box *box, size_t offset, size_t limit,
 
 /* Дочитывает файл до конца: обрыв или мусор в хвосте — ошибка, а не
    успешная страница (ревью Астры, п. 4). */
-static int pv_finish_document(pv_stream *s) {
+static inline int pv_finish_document(pv_stream *s) {
     pv_ws(s);
     if (pv_peek(s) != -1) { return -1; }
     return s->failed ? -1 : 0;
 }
 
-static int pv_catalog_box(const char *path, long want_index, const char *want_id,
+static inline int pv_catalog_box(const char *path, long want_index, const char *want_id,
                           size_t offset, size_t limit, const char *q, int section_plans,
                           const char *rev, char **out, size_t *out_len) {
     *out = NULL; *out_len = 0;
@@ -798,14 +804,14 @@ typedef struct {
     char probe_path[PV_PATH_MAX], ech_origin[PV_ECH_MAX];
 } pv_group;
 
-static int pv_domain_member(const char *name, const char *suffix) {
+static inline int pv_domain_member(const char *name, const char *suffix) {
     size_t n = strlen(name), m = strlen(suffix);
     if (m == 0 || m > n) { return 0; }
     if (strcasecmp(name + n - m, suffix) != 0) { return 0; }
     return n == m || name[n - m - 1] == '.';
 }
 
-static int pv_catalog_group(const char *path, long want_index, int kind,
+static inline int pv_catalog_group(const char *path, long want_index, int kind,
                             size_t offset, size_t limit, const char *rev,
                             char **out, size_t *out_len) {
     *out = NULL; *out_len = 0;
@@ -967,7 +973,7 @@ gdone:
 
 /* ─── Новая цепочка: отдельный файл рядом со снимком ─── */
 
-static int pv_read_file(const char *path, size_t cap, char **out, size_t *out_len) {
+static inline int pv_read_file(const char *path, size_t cap, char **out, size_t *out_len) {
     *out = NULL; *out_len = 0;
     int fd = path && path[0] ? open(path, O_RDONLY | O_CLOEXEC) : -1;
     if (fd < 0) { return -1; }
@@ -990,7 +996,7 @@ static int pv_read_file(const char *path, size_t cap, char **out, size_t *out_le
 /* Возвращает содержимое <live>.newchain после проверки, что это целый
    JSON-объект. Нет файла — пустой список, а не ошибка: движок мог не иметь
    ни одной записи. */
-static int catalog_newchain(const char *live_path, char **out, size_t *out_len) {
+static inline int catalog_newchain(const char *live_path, char **out, size_t *out_len) {
     *out = NULL; *out_len = 0;
     char path[800];
     int n = live_path ? snprintf(path, sizeof path, "%s.newchain", live_path) : -1;
@@ -1028,7 +1034,7 @@ typedef struct {
 
 /* Читает только шапку снимка и останавливается перед "boxes". Так путь
    каталога и schema узнаются и из файла, который больше BODY_MAX. */
-static int live_meta_read(const char *path, panel_live_meta *meta) {
+static inline int live_meta_read(const char *path, panel_live_meta *meta) {
     memset(meta, 0, sizeof *meta);
     meta->linked = -1;
     meta->schema = 1;
@@ -1068,7 +1074,7 @@ static int live_meta_read(const char *path, panel_live_meta *meta) {
 
 /* Каталог лежит там, где его назвал движок (catalog_at в снимке). Если
    снимка нет или он не разобран — умолчание панели: state_dir/catalog.json. */
-static int panel_catalog_path(const d2k_panel_config *cfg, char *out, size_t cap) {
+static inline int panel_catalog_path(const d2k_panel_config *cfg, char *out, size_t cap) {
     panel_live_meta meta;
     if (cfg && cfg->live_path && live_meta_read(cfg->live_path, &meta) == 0 &&
         meta.catalog_at[0]) {
@@ -1088,7 +1094,7 @@ static int panel_catalog_path(const d2k_panel_config *cfg, char *out, size_t cap
    запятыми: массив собирается только из целиком разобранных записей, при
    переполнении остаток отбрасывается и ставится boxes_truncated. Ответ
    всегда — целый JSON. */
-static int live_summary_scan(const char *path, char *out, size_t cap, size_t *out_len,
+static inline int live_summary_scan(const char *path, char *out, size_t cap, size_t *out_len,
                              panel_live_meta *meta, unsigned long long *bytes,
                              size_t *targets) {
     *out_len = 0;
@@ -1258,14 +1264,14 @@ static int live_summary_scan(const char *path, char *out, size_t cap, size_t *ou
 }
 
 /* Имена для вызывающего кода: страница коробки и страница семейства. */
-static int catalog_box_page(const char *path, long want_index, const char *want_id,
+static inline int catalog_box_page(const char *path, long want_index, const char *want_id,
                             size_t offset, size_t limit, const char *q, int section_plans,
                             const char *rev, char **out, size_t *out_len) {
     return pv_catalog_box(path, want_index, want_id, offset, limit, q, section_plans,
                           rev, out, out_len);
 }
 
-static int catalog_group(const char *path, long want_index, int kind, size_t offset,
+static inline int catalog_group(const char *path, long want_index, int kind, size_t offset,
                          size_t limit, const char *rev, char **out, size_t *out_len) {
     return pv_catalog_group(path, want_index, kind, offset, limit, rev, out, out_len);
 }
