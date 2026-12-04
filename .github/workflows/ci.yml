@@ -185,7 +185,11 @@ jobs:
     # gated by the cheap stage 1 checks. Wall time is max(unit, san), not sum.
     needs: [lint, warnings]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 04.12.2026: на 873712f8 этот шард уложился в 25 минут, на следующем
+    # коммите тот же шард упёрся в 30-минутный предел и был снят как
+    # «cancelled» — это не провалившийся тест, а предел задания. Запас нужен,
+    # чтобы медленный раннер не превращал зелёный набор в отменённый.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       # core is split by measured weight (scripts/ci-core-san-shard.sh): one
