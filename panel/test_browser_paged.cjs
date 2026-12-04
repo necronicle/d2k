@@ -60,12 +60,16 @@ const catalog = {
   domain_observations: [
     { name: 'a.example.com', plan_id: 'plan-page', ...group, evidence: 1, at: iso(300) },
     { name: 'deep.example.com', plan_id: 'plan-page', ...group, evidence: 1, at: iso(200) },
-    { name: 'b.example.com', plan_id: 'plan-page', ...group, evidence: 2, at: iso(100) }
+    { name: 'b.example.com', plan_id: 'plan-page', ...group, evidence: 2, at: iso(100) },
+    ...Array.from({ length: 50 }, (_, i) => ({
+      name: 'ex-' + String(i + 1).padStart(2, '0') + '.example.com',
+      plan_id: 'plan-page', ...group, evidence: 2, at: iso(100 + i)
+    }))
   ]
 };
 const knowledge = {
   schema: 2, linked: true, searches: [], probes_used: 0, newchain_count: 1,
-  groups: [{ ...group, evidence_count: 2, exceptions_count: 1, active: true }],
+  groups: [{ ...group, evidence_count: 2, exceptions_count: 51, active: true }],
   boxes: [
     { id: 'box-page', name: 'подделанный сброс', created: iso(3600), updated: iso(60),
       binding_count: 30, plan_count: 11, v6: true, recheck: 0, disabled: 0, protocols: [1],
@@ -145,6 +149,20 @@ async function main() {
     await until('document.querySelector(".ftag-tree").textContent.includes("b.example.com")',
       'family exception names must load from the catalog');
     assert.match(await evaluate('document.querySelector(".ftag-tree").textContent'), /напрямую работает/);
+    assert.equal(await evaluate('document.querySelectorAll(".ftag-tree .ex").length'), 50);
+    /* Ошибка на ВТОРОЙ странице исключений: строки остаются, ошибка видна,
+       а повтор при раскрытии продолжает с offset 50, а не с нуля. */
+    fs.chmodSync(panel.catalogPath, 0o000);
+    await evaluate('Array.from(document.querySelectorAll("button")).find(b=>b.textContent.includes("Показать ещё")).click()');
+    await until('document.body.textContent.includes("Не удалось прочитать имена из каталога")',
+      'a second family page failure must be visible');
+    assert.equal(await evaluate('document.querySelectorAll(".ftag-tree .ex").length'), 50);
+    fs.chmodSync(panel.catalogPath, 0o644);
+    await evaluate('document.querySelector(".ftag-fold").click()');
+    await evaluate('document.querySelector(".ftag-fold").click()');
+    await until('document.querySelectorAll(".ftag-tree .ex").length===51',
+      'reopening the family must resume the failed page from its offset');
+    assert.equal(await evaluate('document.body.textContent.includes("Не удалось прочитать имена из каталога")'), false);
 
     await evaluate('document.querySelector(".crate-lid").click()');
     await until('document.querySelectorAll(".bindings tbody tr").length===25',

@@ -1421,7 +1421,7 @@
     if (!st.revision || typeof st.revision !== "object") {
       st.revision = { evidence: "", exceptions: "" };
     }
-    if (append && (!st.loaded[kind] || !st.revision[kind])) { append = false; offset = 0; }
+    if (append && (!st[kind].length || !st.revision[kind])) { append = false; offset = 0; }
     st.loading[kind] = true; st.failed[kind] = false; st.error = "";
     this.groupPagesVersion = (this.groupPagesVersion || 0) + 1;
     this.render();
@@ -1468,6 +1468,7 @@
       })
       .catch(function () {
         st.loading[kind] = false;
+        st.loaded[kind] = false;
         st.failed[kind] = true;
         st.error = "Не удалось прочитать имена из каталога.";
         self.groupPagesVersion++;
@@ -1521,8 +1522,8 @@
         });
         var evCount = num(g.evidence_count) !== null ? g.evidence_count : ev.length;
         var deadCount = num(g.exceptions_count) !== null ? g.exceptions_count : dead.length;
-        if (gp && gp.loaded.evidence) ev = gp.evidence;
-        if (gp && gp.loaded.exceptions) {
+        if (gp) ev = gp.evidence;
+        if (gp && (gp.loaded.exceptions || gp.exceptions.length)) {
           dead = []; seen = {};
           gp.exceptions.forEach(function (x) {
             var nm = str(x && x.name);
@@ -1561,6 +1562,7 @@
             self.loadGroupNames(giAll, g, "evidence", 0, false);
             tree.appendChild(el(doc, "li", "muted", "Читаем имена из каталога…"));
           } else if (!gp.loaded.evidence) {
+            ev.forEach(function (d) { tree.appendChild(el(doc, "li", "", d)); });
             tree.appendChild(el(doc, "li", "muted", gp.loading.evidence
               ? "Читаем имена из каталога…" : gp.error));
             if (gp.failed.evidence && !gp.loading.evidence) {
@@ -1568,7 +1570,7 @@
               er.type = "button";
               er.addEventListener("click", function (e) {
                 e.preventDefault();
-                self.loadGroupNames(giAll, g, "evidence", 0, false);
+                self.loadGroupNames(giAll, g, "evidence", ev.length, ev.length > 0);
               });
               var erli = el(doc, "li");
               erli.appendChild(er);
@@ -1592,12 +1594,17 @@
           if (!gp || (!gp.loaded.exceptions && !gp.loading.exceptions && !gp.failed.exceptions)) {
             self.loadGroupNames(giAll, g, "exceptions", 0, false);
           } else if (!gp.loaded.exceptions && gp.failed.exceptions && !gp.loading.exceptions) {
+            dead.forEach(function (x) {
+              var li = el(doc, "li", "ex");
+              add(li, x.name, el(doc, "small", "", " — " + x.reason.toLowerCase() + (x.n > 1 ? " (планов: " + x.n + ")" : "")));
+              tree.appendChild(li);
+            });
             tree.appendChild(el(doc, "li", "muted", gp.error));
             var xr = el(doc, "button", "box-more", "Повторить");
             xr.type = "button";
             xr.addEventListener("click", function (e) {
               e.preventDefault();
-              self.loadGroupNames(giAll, g, "exceptions", 0, false);
+              self.loadGroupNames(giAll, g, "exceptions", gp.exceptions.length, gp.exceptions.length > 0);
             });
             var xrli = el(doc, "li");
             xrli.appendChild(xr);
@@ -1632,10 +1639,12 @@
           /* Повторное раскрытие после ошибки — тоже повтор запроса:
              failed не должен запирать список навсегда. */
           if (!cur || !cur.loaded.evidence) {
-            self.loadGroupNames(giAll, g, "evidence", 0, false);
+            var evn = cur ? cur.evidence.length : 0;
+            self.loadGroupNames(giAll, g, "evidence", evn, evn > 0);
           }
           if (!cur || !cur.loaded.exceptions) {
-            self.loadGroupNames(giAll, g, "exceptions", 0, false);
+            var exn = cur ? cur.exceptions.length : 0;
+            self.loadGroupNames(giAll, g, "exceptions", exn, exn > 0);
           }
         });
         var sub = fold;

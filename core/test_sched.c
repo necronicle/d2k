@@ -3252,6 +3252,52 @@ static void test_live_snapshot_bounded_families(void) {
     d2k_catalog_free(&cat); /* освобождает и groups */
 }
 
+/* ПОЛЕ 04.12.2026 (ревью Астры, п. 8): DIRECT_CLEAR сильнее PLAN_FAILED.
+   Наблюдение с обоими флагами и старым plan_id остаётся исключением. */
+static void test_live_exceptions_direct_clear_wins(void) {
+    d2k_group_state *g = calloc(1, sizeof *g);
+    CHECK(g != NULL, "live-exceptions: group state");
+    if (!g) return;
+    g->n_groups = 1;
+    g->n_observations = 1;
+    d2k_domain_group *gr = &g->groups[0];
+    snprintf(gr->suffix, sizeof gr->suffix, "both.example.com");
+    snprintf(gr->plan_id, sizeof gr->plan_id, "plan-new");
+    CHECK(d2k_group_key_make(&gr->key, 6, 4, D2K_SHAPE_MODERN, "/", "") == 0,
+          "live-exceptions: key");
+    gr->evidence_count = 0;
+    d2k_group_observation *o = &g->observations[0];
+    snprintf(o->name, sizeof o->name, "both.example.com");
+    snprintf(o->plan_id, sizeof o->plan_id, "plan-old");
+    o->key = gr->key;
+    o->evidence = D2K_GROUP_DIRECT_CLEAR | D2K_GROUP_PLAN_FAILED;
+    o->at = 1700000000;
+    d2k_catalog cat = {0};
+    cat.groups = g;
+    d2k_sched *s = d2k_sched_new(&cat, -1, 0x2f);
+    CHECK(s != NULL, "live-exceptions: scheduler");
+    if (s) {
+        char path[] = "/tmp/d2k-live-exceptions-XXXXXX";
+        int fd = mkstemp(path);
+        CHECK(fd >= 0, "live-exceptions: temp file");
+        if (fd >= 0) {
+            close(fd);
+            CHECK(d2k_sched_write_live(s, path, "catalog.json") == 0,
+                  "live-exceptions: snapshot written");
+            FILE *f = fopen(path, "r");
+            static char body[65536];
+            size_t got = 0;
+            if (f) { got = fread(body, 1, sizeof body - 1, f); fclose(f); }
+            body[got] = '\0';
+            CHECK(strstr(body, "\"exceptions_count\": 1") != NULL,
+                  "both flags with an old plan_id must stay one exception");
+            unlink(path);
+        }
+        d2k_sched_free(s);
+    }
+    d2k_catalog_free(&cat);
+}
+
 /* Список новой цепочки вынесен из снимка в отдельный файл; здесь проверяется,
    что и счётчик в снимке, и файл подробностей остаются ограниченными даже
    при 64 записях с именами предельной длины. */
@@ -3564,6 +3610,7 @@ int main(int argc, char **argv) {
     test_stall_snapshot(0);
     test_live_snapshot_bounded();
     test_live_snapshot_bounded_families();
+    test_live_exceptions_direct_clear_wins();
     test_live_newchain_details_bounded();
     int runtime_only = argc == 2 && !strcmp(argv[1], "--runtime-default-only");
     d2k_sched_mark_fn saved_mark = d2k_sched_mark_hook;
