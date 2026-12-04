@@ -958,6 +958,17 @@ static int handle_binding_key(jctx *j, const char *key, void *ctx, int depth, ch
         return jparse_rfc3339(j, &out->recheck_since, "binding.recheck_since", err, errcap);
     if (strcmp(key, "budget") == 0)
         return jparse_u8(j, &out->budget, "binding.budget", err, errcap);
+    /* «Выключена самоочисткой» (ревью 05.12.2026). Отсутствие ключа — ноль:
+       старый файл не различает причину выключения, и трактовать его как
+       auto_off значило бы включать записи, которые человек выключил сам. */
+    if (strcmp(key, "auto_off") == 0) {
+        if (jparse_u8(j, &out->auto_off, "binding.auto_off", err, errcap) != 0) return -1;
+        if (out->auto_off > 1) {
+            set_err(err, errcap, "binding.auto_off must be 0 or 1");
+            return -1;
+        }
+        return 0;
+    }
     return jskip_value(j, depth + 1, err, errcap);
 }
 static int dns_binding_address_valid(const d2k_cat_binding *b) {
@@ -1608,6 +1619,12 @@ static void write_binding_elem(FILE *f, const void *e, int depth) {
         /* Только проверенная: отсутствие ключа — «не проверено» (задача 55). */
         fputs(",\n", f); wr_indent(f, depth + 1);
         fprintf(f, "\"budget\": %u", (unsigned)bd->budget);
+    }
+    if (bd->auto_off) {
+        /* Только автоматически выключенная: отсутствие ключа — «выключил
+           человек» (ревью 05.12.2026). */
+        fputs(",\n", f); wr_indent(f, depth + 1);
+        fprintf(f, "\"auto_off\": %u", (unsigned)bd->auto_off);
     }
     fputc('\n', f);
     wr_indent(f, depth); fputc('}', f);
