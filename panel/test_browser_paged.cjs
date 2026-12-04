@@ -139,15 +139,30 @@ async function main() {
     assert.equal(await evaluate('document.querySelector(".newchain-bindings").textContent.includes("chain.example")'), true);
 
     // Раскрытие семейства: имена доказательств и исключений приходят из
-    // catalog.json, а не из снимка.
+    // catalog.json, а не из снимка. Сначала подсовываем IPv6-семейство с тем
+    // же суффиксом: панель обязана отвергнуть чужие строки, а две ошибки
+    // двух списков — жить раздельно и повторяться раздельно.
+    const foreign = JSON.parse(JSON.stringify(catalog));
+    foreign.domain_groups[0].family = 6;
+    foreign.domain_observations.forEach((o) => { o.family = 6; });
+    fs.writeFileSync(panel.catalogPath, JSON.stringify(foreign));
     await evaluate('document.querySelector(".ftag-fold").click()');
+    await until('document.querySelectorAll(".ftag-tree .box-more").length===2',
+      'both family lists must report their own error');
+    assert.equal(await evaluate('document.querySelector(".ftag-tree").textContent.includes("a.example.com")'), false,
+      'an IPv6 family with the same suffix must not leak names into the IPv4 card');
+    assert.equal(await evaluate('document.querySelector(".ftag-tree").textContent.includes("b.example.com")'), false);
+    fs.writeFileSync(panel.catalogPath, JSON.stringify(catalog));
+    await evaluate('Array.from(document.querySelectorAll(".ftag-tree .box-more")).find(b=>b.textContent.trim()==="Повторить").click()');
     await until('document.querySelector(".ftag-tree").textContent.includes("a.example.com")',
-      'family evidence names must load from the catalog');
-    assert.equal(await evaluate('document.querySelector(".ftag-tree").textContent.includes("deep.example.com")'), true);
-    /* evidence и exceptions — два запроса; ждём каждый отдельно, иначе
-       тест падает от порядка их завершения (ревью Астры, п. 11). */
+      'evidence retry must load the correct family');
+    assert.equal(await evaluate('document.body.textContent.includes("Не удалось прочитать имена из каталога")'), true,
+      'retrying evidence must keep the exceptions error visible');
+    await evaluate('Array.from(document.querySelectorAll(".ftag-tree .box-more")).find(b=>b.textContent.trim()==="Повторить").click()');
     await until('document.querySelector(".ftag-tree").textContent.includes("b.example.com")',
-      'family exception names must load from the catalog');
+      'exception retry must load the correct family');
+    assert.equal(await evaluate('document.body.textContent.includes("Не удалось прочитать имена из каталога")'), false);
+    assert.equal(await evaluate('document.querySelector(".ftag-tree").textContent.includes("deep.example.com")'), true);
     assert.match(await evaluate('document.querySelector(".ftag-tree").textContent'), /напрямую работает/);
     assert.equal(await evaluate('document.querySelectorAll(".ftag-tree .ex").length'), 50);
     /* Ошибка на ВТОРОЙ странице исключений: строки остаются, ошибка видна,
