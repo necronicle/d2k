@@ -57,6 +57,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -3018,6 +3019,88 @@ static void test_stall_snapshot(int server_low) {
     d2k_catalog_free(&cat);
 }
 
+/* ПОЛЕ 04.12.2026: снимок рос с каталогом и однажды перестал читаться
+   панелью целиком. Здесь проверяется именно свойство снимка, а не вид
+   панели: 500 привязок с полными именами целей должны укладываться в 64 КБ,
+   потому что привязок в снимке больше нет — только их число. */
+static void test_live_snapshot_bounded(void) {
+    d2k_catalog cat = {0};
+    cat.boxes = calloc(2, sizeof *cat.boxes);
+    CHECK(cat.boxes != NULL, "live-bounded: boxes");
+    if (!cat.boxes) return;
+    cat.n_boxes = 2;
+    for (size_t bi = 0; bi < 2; bi++) {
+        d2k_cat_box *b = &cat.boxes[bi];
+        snprintf(b->id, sizeof b->id, "box-compact-%zu", bi);
+        b->created = 1700000000 + (int64_t)bi;
+        b->updated = b->created + 60;
+        b->fp.method = D2K_FP_METHOD;
+        b->fp.n_sig = 1;
+        snprintf(b->fp.sig[0].kind, sizeof b->fp.sig[0].kind, "rst");
+        b->fp.sig[0].ttl = 127;
+        b->fp.sig[0].seen = 3;
+        b->plans = calloc(2, sizeof *b->plans);
+        CHECK(b->plans != NULL, "live-bounded: plans");
+        if (b->plans) {
+            b->n_plans = 2;
+            for (size_t p = 0; p < 2; p++) {
+                snprintf(b->plans[p].id, sizeof b->plans[p].id, "plan-%zu-%zu", bi, p);
+                snprintf(b->plans[p].proto, sizeof b->plans[p].proto, "tls");
+                b->plans[p].enabled = 1;
+                b->plans[p].text = strdup("d2k-plan 1 1\nproto tcp tls\nsplit payload_start +1\norder reverse\n"
+                                          "fake payload=1 poison=0 repeats=1 gap_us=0 place=before\n");
+            }
+        }
+        b->binds = calloc(250, sizeof *b->binds);
+        CHECK(b->binds != NULL, "live-bounded: binds");
+        if (!b->binds) continue;
+        b->n_binds = 250;
+        for (size_t j = 0; j < b->n_binds; j++) {
+            d2k_cat_binding *bd = &b->binds[j];
+            snprintf(bd->kind, sizeof bd->kind, "name");
+            snprintf(bd->target, sizeof bd->target,
+                     "target-%03zu-%03zu.%s.example-domain-for-size.test", bi, j,
+                     bi ? "second" : "first");
+            snprintf(bd->plan_id, sizeof bd->plan_id, "plan-%zu-0", bi);
+            bd->level = 3;
+            bd->successes = 1;
+            bd->enabled = 1;
+            bd->transport = 6;
+            bd->family = j % 7 == 0 ? 6 : 4;
+            bd->shape = D2K_SHAPE_MODERN;
+            bd->confirmed = b->created + (int64_t)j;
+        }
+    }
+    d2k_sched *s = d2k_sched_new(&cat, -1, 0x2d);
+    CHECK(s != NULL, "live-bounded: scheduler");
+    if (s) {
+        char path[] = "/tmp/d2k-live-compact-XXXXXX";
+        int fd = mkstemp(path);
+        CHECK(fd >= 0, "live-bounded: temp file");
+        if (fd >= 0) {
+            close(fd);
+            CHECK(d2k_sched_write_live(s, path, "catalog.json") == 0,
+                  "live-bounded: snapshot written");
+            struct stat st;
+            CHECK(stat(path, &st) == 0, "live-bounded: stat");
+            CHECK(st.st_size < 64 * 1024, "live snapshot with 500 bindings must stay under 64 KiB");
+            FILE *f = fopen(path, "r");
+            static char body[65536];
+            size_t got = 0;
+            if (f) { got = fread(body, 1, sizeof body - 1, f); fclose(f); }
+            body[got] = '\0';
+            CHECK(strstr(body, "\"schema\": 2") != NULL, "live snapshot carries format version");
+            CHECK(strstr(body, "\"binding_count\": 250") != NULL, "live snapshot carries binding counts");
+            CHECK(strstr(body, "\"bindings\": [") == NULL, "live snapshot must not embed bindings");
+            CHECK(strstr(body, "target-000-000.") == NULL, "live snapshot must not embed target names");
+            CHECK(strstr(body, "d2k-plan") == NULL, "live snapshot must not embed plan text");
+            unlink(path);
+        }
+        d2k_sched_free(s);
+    }
+    d2k_catalog_free(&cat);
+}
+
 static void test_ct_proc_counters(void) {
     const char *nat = "ipv4 2 tcp 6 1164 ESTABLISHED "
         "src=192.168.1.94 dst=46.8.177.87 sport=55637 dport=8883 packets=4702 bytes=358437 "
@@ -3277,6 +3360,7 @@ int main(int argc, char **argv) {
     test_ct_proc_counters();
     test_stall_snapshot(1);
     test_stall_snapshot(0);
+    test_live_snapshot_bounded();
     int runtime_only = argc == 2 && !strcmp(argv[1], "--runtime-default-only");
     d2k_sched_mark_fn saved_mark = d2k_sched_mark_hook;
     int sync_report_only = argc == 2 && !strcmp(argv[1], "--sync-report-only");
@@ -6035,12 +6119,24 @@ admission_only_run:
         CHECK(native && native->family == 6, "verified IPv6 trial creates IPv6 binding");
         CHECK(d2k_sched_write_live(s, "/tmp/d2k-native-live.json", "") == 0,
               "write native live API snapshot");
-        d2k_catalog live = {0}; char live_err[160];
-        CHECK(d2k_catalog_load("/tmp/d2k-native-live.json", &live, live_err, sizeof live_err) == 0,
-              "parse native bindings from live API");
-        const d2k_cat_binding *live_native = binding_of(&live, "native-probe.example", 6);
-        CHECK(live_native && live_native->family == 6, "live API retains transport and family of binding");
-        d2k_catalog_free(&live);
+        /* ПОЛЕ 04.12.2026: привязки больше не лежат в снимке — иначе он рос
+           вместе с каталогом и перестал читаться. Здесь проверяется то, что
+           осталось: коробка и число её привязок. Транспорт и семейство
+           привязки отдаёт страница каталога (panel/test_server.c, страница
+           привязок), а не снимок. */
+        FILE *lf = fopen("/tmp/d2k-native-live.json", "rb");
+        static char live_body[65536];
+        size_t live_len = lf ? fread(live_body, 1, sizeof live_body - 1, lf) : 0;
+        if (lf) fclose(lf);
+        live_body[live_len] = '\0';
+        CHECK(strstr(live_body, "\"binding_count\": 1") != NULL,
+              "live API retains binding count of the box");
+        char id_needle[96];
+        snprintf(id_needle, sizeof id_needle, "\"id\": \"%s\"",
+                 c.n_boxes ? c.boxes[0].id : "");
+        CHECK(c.n_boxes == 1 && strstr(live_body, id_needle) != NULL,
+              "live API retains the box identity");
+        remove("/tmp/d2k-native-live.json");
         if (c.n_boxes == 1 && c.boxes[0].n_binds == 1) {
             d2k_cat_box *b = &c.boxes[0];
             d2k_cat_binding *both = realloc(b->binds, 2 * sizeof *both);
@@ -9062,7 +9158,10 @@ recheck_test:
                 CHECK(!d2k_sched_write_live(s, live_path, "catalog.json"), "recheck live write");
                 FILE *live = fopen(live_path, "r"); char body[32768] = {0};
                 if (live) { (void)!fread(body, 1, sizeof body - 1, live); fclose(live); }
-                CHECK(strstr(body, "\"recheck\": true") != NULL,
+                /* ПОЛЕ 04.12.2026: снимок больше не несёт привязок, поэтому
+                   отметка перепроверки видна в нём числом помеченных
+                   привязок коробки, а не флагом отдельной записи. */
+                CHECK(strstr(body, "\"recheck\": 1") != NULL,
                       "recheck: live status hides the recheck mark");
                 unlink(live_path);
             }
