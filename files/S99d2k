@@ -675,18 +675,59 @@ watch_contract_matches() {
     [ "${TCP_WATCH:-0}" = "$wa" ]
 }
 
+# 04.12.2026, поле (Keenetic KN-1012): NDM сносит отдельные правила из наших
+# цепочек, не трогая сами цепочки. Сторож на такой снос перезапускал оба
+# демона целиком — со стороны это выглядело падением датапата раз в 30–60
+# минут. Пропавшее правило ставится точечно, на своё место.
+#
+# МЕСТО — перед первым выжившим правилом СЛЕДУЮЩЕГО блока (метки поздней
+# доставки, окно connbytes), поэтому блоки остаются в порядке установки:
+# правило, вставшее после очереди, не увидит ни одного пакета. Шаблон задаёт
+# блок: `-m connmark --mark 0x40000000/0x40000000` не совпадает с правилом
+# УСТАНОВКИ этой метки (-j CONNMARK), а во времена TLS-сдвига записи есть ещё
+# очередь 0x10000000 — она раньше всех этих блоков и шаблонами не задета.
+FW_ANCHOR='--connbytes'
+fw_rule_repair() {
+    local fw_tool fw_chain fw_list fw_pos
+    fw_tool=$1; fw_chain=$2
+    shift 2
+    "$fw_tool" -t mangle -C "$fw_chain" "$@" 2>/dev/null && return 0
+    fw_list=$("$fw_tool" -t mangle -S "$fw_chain") || return 1
+    fw_pos=$(printf '%s\n' "$fw_list" | awk -v pat="${FW_ANCHOR:-^}" '
+        $1 == "-A" { n++; if ($0 ~ pat) { print n; exit } }')
+    if [ -n "$fw_pos" ]; then
+        "$fw_tool" -t mangle -I "$fw_chain" "$fw_pos" "$@"
+    else
+        "$fw_tool" -t mangle -A "$fw_chain" "$@"
+    fi
+}
+# $2 = repair — точечная постановка пропавшего правила; -A/-C/-D ведут себя
+# ровно как прежде, поэтому установка и проверка полноты не раздваиваются.
+fw_rule() {
+    local fw_tool fw_op fw_chain
+    fw_tool=$1; fw_op=$2; fw_chain=$3
+    shift 3
+    if [ "$fw_op" = repair ]; then
+        fw_rule_repair "$fw_tool" "$fw_chain" "$@"
+    else
+        "$fw_tool" -t mangle "$fw_op" "$fw_chain" "$@"
+    fi
+}
+
 # Used for both installation and completeness checking; never broaden DNS,
 # loopback, policy or own-raw-packet exclusions that precede these rules.
 watch_rules() {
+    local wt op
     wt=$1; op=$2
     [ "${TCP_WATCH:-0}" = 1 ] || return 0
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL \
+    FW_ANCHOR='-m connmark --mark 0x40000000/0x40000000|--connbytes'
+    fw_rule "$wt" "$op" "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL \
         -m multiport --dports "$PORTS" --tcp-flags SYN,ACK SYN \
         -j CONNMARK --set-xmark 0x40000000/0x40000000 || return 1
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL \
+    fw_rule "$wt" "$op" "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL \
         -m multiport --dports "$PORTS" -m connmark --mark 0x40000000/0x40000000 \
         -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
-    "$wt" -t mangle "$op" "$CHAIN_IN" -p tcp -m conntrack --ctdir REPLY \
+    fw_rule "$wt" "$op" "$CHAIN_IN" -p tcp -m conntrack --ctdir REPLY \
         -m multiport --sports "$PORTS" -m connmark --mark 0x40000000/0x40000000 \
         -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
 }
@@ -753,35 +794,49 @@ late_watch_rules() {
 }
 
 late_watch_rules_do() {
+    local wt op
     wt=$1; op=$2
+    FW_ANCHOR='--connbytes'
     if [ "${TCP_WATCH:-0}" != 1 ]; then
-        "$wt" -t mangle "$op" "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL \
+        fw_rule "$wt" "$op" "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL \
             -m multiport --dports "$PORTS" -m connmark --mark 0x40000000/0x40000000 \
             -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
-        "$wt" -t mangle "$op" "$CHAIN_IN" -p tcp -m conntrack --ctdir REPLY \
+        fw_rule "$wt" "$op" "$CHAIN_IN" -p tcp -m conntrack --ctdir REPLY \
             -m multiport --sports "$PORTS" -m connmark --mark 0x40000000/0x40000000 \
             -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
     fi
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -p udp -m conntrack --ctdir ORIGINAL \
+    fw_rule "$wt" "$op" "$CHAIN_OUT" -p udp -m conntrack --ctdir ORIGINAL \
         -m connmark --mark 0x40000000/0x40000000 \
         -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
-    "$wt" -t mangle "$op" "$CHAIN_IN" -p udp -m conntrack --ctdir REPLY \
+    fw_rule "$wt" "$op" "$CHAIN_IN" -p udp -m conntrack --ctdir REPLY \
         -m connmark --mark 0x40000000/0x40000000 \
         -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
     # Ядро без маски метки (4.9): d2kd кладёт правила точного кортежа в свои
     # цепочки; переход — здесь же, после исключений и RETURN меток службы.
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -j "$CHAIN_LATE_OUT" || return 1
-    "$wt" -t mangle "$op" "$CHAIN_IN" -j "$CHAIN_LATE_IN" || return 1
+    fw_rule "$wt" "$op" "$CHAIN_OUT" -j "$CHAIN_LATE_OUT" || return 1
+    fw_rule "$wt" "$op" "$CHAIN_IN" -j "$CHAIN_LATE_IN" || return 1
 }
 
 watch_release_rules() {
+    local wt op wc
     wt=$1; op=$2
     [ "${TCP_WATCH:-0}" = 1 ] || return 0
-    "$wt" -t mangle "$op" "$CHAIN_WCLR" -j CONNMARK --set-xmark 0/0x40000000 || return 1
-    "$wt" -t mangle "$op" "$CHAIN_WCLR" -j MARK --set-xmark 0/0x20000000 || return 1
-    "$wt" -t mangle "$op" "$CHAIN_WCLR" -j ACCEPT || return 1
+    # D2K_WCLR — наша цепочка целиком, поэтому её содержимое дописывается;
+    # переходы в неё обязаны стоять ДО любого правила очереди, иначе отмеченный
+    # на снятие пакет успел бы попасть в NFQUEUE.
+    FW_ANCHOR='^$'
+    fw_rule "$wt" "$op" "$CHAIN_WCLR" -j CONNMARK --set-xmark 0/0x40000000 || return 1
+    fw_rule "$wt" "$op" "$CHAIN_WCLR" -j MARK --set-xmark 0/0x20000000 || return 1
+    fw_rule "$wt" "$op" "$CHAIN_WCLR" -j ACCEPT || return 1
     for wc in "$CHAIN_OUT" "$CHAIN_IN"; do
-        "$wt" -t mangle "$op" "$wc" -m mark --mark 0x20000000/0x20000000 -j "$CHAIN_WCLR" || return 1
+        if [ "$op" = repair ] &&
+           ! "$wt" -t mangle -C "$wc" -m mark --mark 0x20000000/0x20000000 -j "$CHAIN_WCLR" 2>/dev/null; then
+            # В установке эти переходы — первые в цепочке: отмеченный на
+            # снятие пакет обязан выйти до любой очереди.
+            "$wt" -t mangle -I "$wc" 1 -m mark --mark 0x20000000/0x20000000 -j "$CHAIN_WCLR" || return 1
+        elif [ "$op" != repair ]; then
+            "$wt" -t mangle "$op" "$wc" -m mark --mark 0x20000000/0x20000000 -j "$CHAIN_WCLR" || return 1
+        fi
     done
 }
 
@@ -844,20 +899,41 @@ preflight_control_rules() {
     preflight_family "$wt" || return 0
     repeat_release=$(printf '0x%x' "$((PF_RELEASE_BIT | PF_RELEASE_MARK))")
     repeat_token=$(printf '0x%x' "$((PF_RELEASE_BIT | PF_TOKEN_MARK))")
-    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j CONNMARK --set-xmark "0/$PF_CONN_BIT" || return 1
-    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -m mark --mark "$repeat_token" -j DROP || return 1
-    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j MARK --set-xmark "$PF_MARK/0xffffffff" || return 1
-    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j ACCEPT || return 1
+    if [ "$op" = repair ] &&
+       { ! "$wt" -t mangle -C "$CHAIN_PFCLR" -j CONNMARK --set-xmark "0/$PF_CONN_BIT" 2>/dev/null ||
+         ! "$wt" -t mangle -C "$CHAIN_PFCLR" -m mark --mark "$repeat_token" -j DROP 2>/dev/null ||
+         ! "$wt" -t mangle -C "$CHAIN_PFCLR" -j MARK --set-xmark "$PF_MARK/0xffffffff" 2>/dev/null ||
+         ! "$wt" -t mangle -C "$CHAIN_PFCLR" -j ACCEPT 2>/dev/null; }; then
+        # 04.12.2026: в D2K_PFCLR лежат только наши правила, и порядок в ней
+        # важен (снятие бита, DROP, метка, ACCEPT). Пропало любое — цепочка
+        # собирается заново целиком, а не по одному правилу в хвост.
+        "$wt" -t mangle -F "$CHAIN_PFCLR" || return 1
+        "$wt" -t mangle -A "$CHAIN_PFCLR" -j CONNMARK --set-xmark "0/$PF_CONN_BIT" || return 1
+        "$wt" -t mangle -A "$CHAIN_PFCLR" -m mark --mark "$repeat_token" -j DROP || return 1
+        "$wt" -t mangle -A "$CHAIN_PFCLR" -j MARK --set-xmark "$PF_MARK/0xffffffff" || return 1
+        "$wt" -t mangle -A "$CHAIN_PFCLR" -j ACCEPT || return 1
+    elif [ "$op" != repair ]; then
+        "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j CONNMARK --set-xmark "0/$PF_CONN_BIT" || return 1
+        "$wt" -t mangle "$op" "$CHAIN_PFCLR" -m mark --mark "$repeat_token" -j DROP || return 1
+        "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j MARK --set-xmark "$PF_MARK/0xffffffff" || return 1
+        "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j ACCEPT || return 1
+    fi
+    # Управляющие правила preflight стоят перед очередью preflight и перед
+    # наблюдением TCP; шаблон — голова очереди preflight или любого позднего
+    # блока. Правило установки метки PF_CONN_BIT шаблону не подходит (-j CONNMARK,
+    # а не -j NFQUEUE), поэтому RETURN встаёт ЗА ним, а не перед ним. Очередь
+    # TLS-сдвига записи (0x10000000) остаётся выше и не задета.
+    FW_ANCHOR='0x08000000/0x08000000 -j NFQUEUE|--tcp-flags SYN,ACK SYN|-m connmark --mark 0x40000000/0x40000000|--connbytes'
     for pc in "$CHAIN_OUT" "$CHAIN_IN"; do
         for tag in "$repeat_release" "$repeat_token"; do
-            "$wt" -t mangle "$op" "$pc" -m mark --mark "$tag" -j "$CHAIN_PFCLR" || return 1
+            fw_rule "$wt" "$op" "$pc" -m mark --mark "$tag" -j "$CHAIN_PFCLR" || return 1
         done
     done
     for pc in "$PF_RELEASE_MARK" "$PF_TOKEN_MARK"; do
-        "$wt" -t mangle "$op" "$CHAIN_OUT" -p tcp -m mark --mark "$pc" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
+        fw_rule "$wt" "$op" "$CHAIN_OUT" -p tcp -m mark --mark "$pc" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
     done
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -p tcp -m mark --mark "$PF_MARK" -j CONNMARK --set-xmark "$PF_CONN_BIT/$PF_CONN_BIT" || return 1
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -m mark --mark "$PF_MARK" -j RETURN || return 1
+    fw_rule "$wt" "$op" "$CHAIN_OUT" -p tcp -m mark --mark "$PF_MARK" -j CONNMARK --set-xmark "$PF_CONN_BIT/$PF_CONN_BIT" || return 1
+    fw_rule "$wt" "$op" "$CHAIN_OUT" -m mark --mark "$PF_MARK" -j RETURN || return 1
 }
 preflight_queue_rules() {
     local wt op
@@ -866,8 +942,10 @@ preflight_queue_rules() {
     # A narrowly scoped live repair checks every other rule before restoring
     # these two. The flag exists only in that repair's subshell.
     [ "$op" != -C ] || [ "${D2K_SKIP_PREFLIGHT_QUEUE_CHECK:-0}" != 1 ] || return 0
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL -m connmark --mark "$PF_CONN_BIT/$PF_CONN_BIT" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
-    "$wt" -t mangle "$op" "$CHAIN_IN" -p tcp -m conntrack --ctdir REPLY -m connmark --mark "$PF_CONN_BIT/$PF_CONN_BIT" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
+    # Очередь preflight — перед наблюдением TCP и поздними блоками.
+    FW_ANCHOR='--tcp-flags SYN,ACK SYN|-m connmark --mark 0x40000000/0x40000000|--connbytes'
+    fw_rule "$wt" "$op" "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL -m connmark --mark "$PF_CONN_BIT/$PF_CONN_BIT" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
+    fw_rule "$wt" "$op" "$CHAIN_IN" -p tcp -m conntrack --ctdir REPLY -m connmark --mark "$PF_CONN_BIT/$PF_CONN_BIT" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
 }
 record_shift_rules() {
     local wt op direction chain ctdir
@@ -3274,6 +3352,86 @@ fw_recover_partial() (
         -m mark --mark "$MARK" -j MASQUERADE || exit 2
     exit 1
 )
+# 04.12.2026, поле (Keenetic KN-1012). ТОЧЕЧНОЕ ВОССТАНОВЛЕНИЕ ПРАВИЛ
+# НАБЛЮДЕНИЯ БЕЗ ПЕРЕЗАПУСКА ДВИЖКА.
+#
+# Что было: NDM сносит из наших цепочек отдельные правила — цепочки и зацепки
+# при этом живы. fw_recover_mangle берётся только за снесённую таблицу целиком,
+# fw_recover_partial — за очередь preflight и NAT. Всё остальное (правила
+# tcp-watch, управляющие правила preflight, поздняя доставка) лечилось
+# единственным оставшимся способом — остановкой и запуском ОБОИХ демонов.
+# В журнале владельца это 14:41:46 firewall_restart → TERM d2kc/d2kd →
+# 14:42:35 новый старт, и так каждые 30–60 минут: падения не было, движок
+# останавливали мы сами.
+#
+# Что теперь: пропавшее правило ставится на своё место при живых демонах —
+# тем же путём, каким уже возвращаются mangle и NAT. Ничего, кроме своего
+# блока, не трогается: правила d2kd точного кортежа и исключения владельца
+# остаются как были.
+#
+# Почему блоки восстанавливаются в обратном порядке установки: каждое правило
+# встаёт ПЕРЕД первым выжившим правилом более позднего блока, поэтому порядок
+# блоков сохраняется (снятие метки наблюдателя → управление preflight →
+# очередь preflight → наблюдение TCP → поздняя доставка → окно connbytes).
+#
+# В stdout — пусто, если получилось; иначе одна фраза, почему нет: её и
+# повторяет журнал перед вынужденным перезапуском. Разбирать причину заново
+# в reapply было бы вторым чтением того же состояния.
+fw_recover_inplace() (
+    [ "$FW_BACKEND" = iptables ] || { echo "backend=$FW_BACKEND, не iptables"; exit 1; }
+    running "$DP_PID" && running "$CT_PID" || { echo "не оба демона работают"; exit 1; }
+    watch_auto_resolve
+    watch_contract_matches || { echo "договор TCP_WATCH разошёлся с файлом состояния"; exit 1; }
+    active=0; [ ! -f "$RUN/preflight-active" ] || active=1
+    [ "${D2K_PREFLIGHT:-0}" = "$active" ] ||
+        { echo "договор preflight разошёлся с файлом состояния"; exit 1; }
+    [ -f "$RUN/tcp-watch-active" ] || [ "$active" = 1 ] || [ "${LATE_WATCH:-0}" = 1 ] ||
+        { echo "правила наблюдения не включены"; exit 1; }
+    fw_config=$(sha256sum < "$CONF") &&
+        [ "$fw_config" = "$(cat "$RUN/fw-config.sha256" 2>/dev/null)" ] ||
+        { echo "конфигурация изменилась, нужен перезапуск"; exit 1; }
+    D2K_PREFLIGHT_V6=0
+    if preflight_ipv6_available; then D2K_PREFLIGHT_V6=1; fi
+    if [ -f "$RUN/preflight-v6-active" ]; then [ "$D2K_PREFLIGHT_V6" = 1 ] || exit 1
+    else [ "$D2K_PREFLIGHT_V6" = 0 ] || exit 1; fi
+    fw_lock_acquire || { echo "замок правил занят"; exit 1; }
+    trap 'fw_lock_release' EXIT
+    set -- iptables
+    [ -f "$FW_V4ONLY" ] || set -- "$@" ip6tables
+    # Снесённая цепочка — забота fw_recover_mangle и перезапуска: здесь только
+    # пропавшие правила внутри живых цепочек.
+    for fw_tool in "$@"; do
+        for chain in "$CHAIN_OUT" "$CHAIN_IN"; do
+            "$fw_tool" -t mangle -n -L "$chain" >/dev/null 2>&1 ||
+                { echo "цепочка $chain снесена ($fw_tool)"; exit 1; }
+        done
+        if [ "${TCP_WATCH:-0}" = 1 ]; then
+            "$fw_tool" -t mangle -n -L "$CHAIN_WCLR" >/dev/null 2>&1 ||
+                { echo "цепочка $CHAIN_WCLR снесена ($fw_tool)"; exit 1; }
+        fi
+        if [ "$active" = 1 ] && preflight_family "$fw_tool"; then
+            "$fw_tool" -t mangle -n -L "$CHAIN_PFCLR" >/dev/null 2>&1 ||
+                { echo "цепочка $CHAIN_PFCLR снесена ($fw_tool)"; exit 1; }
+        fi
+    done
+    for fw_tool in "$@"; do
+        late_watch_rules "$fw_tool" repair || { echo "поздняя доставка не встала ($fw_tool)"; exit 1; }
+        watch_rules "$fw_tool" repair || { echo "правила наблюдения TCP не встали ($fw_tool)"; exit 1; }
+        D2K_SKIP_PREFLIGHT_QUEUE_CHECK=0
+        preflight_queue_rules "$fw_tool" repair ||
+            { echo "очередь preflight не встала ($fw_tool)"; exit 1; }
+        preflight_control_rules "$fw_tool" repair ||
+            { echo "управляющие правила preflight не встали ($fw_tool)"; exit 1; }
+        watch_release_rules "$fw_tool" repair ||
+            { echo "правила снятия метки наблюдения не встали ($fw_tool)"; exit 1; }
+    done
+    # Проверка та же, что у сторожа: чинили ли то, что он спрашивает. Если
+    # набор всё ещё неполон — пропало что-то за пределами этих блоков, и это
+    # честно уходит в перезапуск, а не в «восстановлено».
+    fw_installed || { echo "после точечной постановки набор правил всё ещё неполон"; exit 1; }
+    exit 0
+)
+
 # NDM периодически сносит чужие правила. Сторож есть: событийный хук
 # /opt/etc/ndm/netfilter.d/001-d2k.sh и периодическая страховка
 # d2k-fw-heal.sh — оба зовут ЭТУ команду, а не повторяют её содержимое.
@@ -3300,10 +3458,20 @@ reapply() {
             return 1
         fi
     fi
+    # 04.12.2026, поле (Keenetic KN-1012): правила наблюдения и preflight
+    # возвращаются на место при живых демонах. Прежний путь здесь останавливал
+    # и запускал ОБА процесса на каждый снос — человек видел «датапат падает
+    # раз в 30–60 минут» там, где движок просто перезапускали мы сами.
+    if inplace_why=$(fw_recover_inplace); then
+        svc_log "правила наблюдения и preflight восстановлены без перезапуска движка"
+        return 0
+    fi
     if [ "${TCP_WATCH:-0}" = 1 ] || [ -f "$RUN/tcp-watch-active" ] ||
        [ "${D2K_PREFLIGHT:-0}" = 1 ] || [ -f "$RUN/preflight-active" ]; then
         engine_evidence "restart:firewall"
-        svc_log "перезапуск движка для восстановления правил"
+        # Почему точечно не вышло — в журнал, а не «оно само»: без этого
+        # следующая полевая жалоба снова упрётся в догадку.
+        svc_log "перезапуск движка для восстановления правил: ${inplace_why:-точечное восстановление не применимо}"
         engine_stop && start_engine || return $?
         if [ "${1:-}" = auto ]; then svc_log "правила восстановлены сторожем"; fi
         return 0

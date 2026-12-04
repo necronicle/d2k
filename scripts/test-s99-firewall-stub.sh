@@ -1158,4 +1158,89 @@ grep -qxF 'ip6tables -A D2K_OUT -m comment --comment keep-owner -j RETURN' "$TMP
 rm -f "$TMP/run/fw-ipv6-rebuilding"
 ok "IPv6 fallback retains saved owner rules during a partial rebuild"
 
+# 04.12.2026, поле (Keenetic KN-1012). NDM сносит ОТДЕЛЬНЫЕ правила из живых
+# цепочек при включённых наблюдении TCP и preflight. Прежний сторож на каждый
+# такой снос останавливал и запускал ОБА демона (в журнале владельца —
+# firewall_restart раз в 30–60 минут, «датапат падает»). Теперь пропавшее
+# правило возвращается на место при живых демонах. Сверяем весь набор правил
+# с ЗДОРОВЫМ снимком: так проверяется и содержимое, и порядок.
+del_first() { # <tool> <chain> <awk-шаблон правила>
+    spec=$(rules "$1" mangle | awk -v c="$2" -v p="$3" \
+        '$1 == "-A" && $2 == c && $0 ~ p { sub("^-A " c " ", ""); print; exit }')
+    [ -n "$spec" ] || fail "нет правила для сноса: $2 / $3"
+    # shellcheck disable=SC2086  # спецификация правила разбивается на слова
+    FW_STATE="$TMP/fw" "$TMP/bin/$1" -t mangle -D "$2" $spec
+}
+rm -f "$TMP/state/user-rules" "$TMP/run/preflight-v6-active" "$TMP/run/unexpected-stop"
+S99_SNIPPET='D2K_PREFLIGHT=1; TCP_WATCH=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0;
+    fw_down; fw_up && fw_installed' s99 >/dev/null 2>&1 ||
+    fail "watch+preflight install for in-place repair"
+rules iptables mangle > "$TMP/healthy-inplace-v4"
+rules ip6tables mangle > "$TMP/healthy-inplace-v6"
+rules iptables nat > "$TMP/healthy-inplace-nat"
+inplace_snippet='D2K_PREFLIGHT=1; TCP_WATCH=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0;
+    RUNTIME_DIR=$RUN; CONF=$RUN/inplace-config; : > "$CONF";
+    sha256sum < "$CONF" > "$RUN/fw-config.sha256";
+    : > "$RUN/preflight-active"; : > "$RUN/tcp-watch-active";
+    running() { return 0; };
+    engine_stop() { echo stopped >> "$RUN/unexpected-stop"; return 1; };
+    reapply auto && fw_installed'
+# Пропало правило наблюдения TCP, правило внутри D2K_PFCLR и переход в неё:
+# ни mangle-путь, ни частичное восстановление preflight их не берут.
+del_first iptables D2K_OUT --tcp-flags
+del_first iptables D2K_PFCLR -j DROP
+del_first iptables D2K_IN D2K_PFCLR
+S99_SNIPPET="$inplace_snippet" s99 > "$TMP/inplace.log" 2>&1 ||
+    { cat "$TMP/inplace.log"; fail "watch/preflight rule loss was not repaired in place"; }
+[ ! -f "$TMP/run/unexpected-stop" ] ||
+    fail "watch/preflight rule loss restarted the engine"
+grep -q 'восстановлены без перезапуска движка' "$TMP/inplace.log" ||
+    fail "in-place repair is silent in the journal"
+rules iptables mangle > "$TMP/repaired-inplace-v4"
+# Точная позиция внутри «до очереди» зависит от того, какое правило уцелело:
+# важно, что набор прежний, лишних нет и блоки стоят в рабочем порядке
+# (очередь preflight → метка наблюдения → очередь наблюдения → окно connbytes).
+sort "$TMP/healthy-inplace-v4" > "$TMP/healthy-v4.sorted"
+sort "$TMP/repaired-inplace-v4" > "$TMP/repaired-v4.sorted"
+cmp -s "$TMP/repaired-v4.sorted" "$TMP/healthy-v4.sorted" ||
+    { diff -u "$TMP/healthy-v4.sorted" "$TMP/repaired-v4.sorted" || :;
+      fail "in-place repair changed the IPv4 rule set"; }
+[ -z "$(uniq -d "$TMP/repaired-v4.sorted")" ] ||
+    fail "in-place repair duplicated a rule"
+awk '
+    $1 != "-A" || $2 != "D2K_OUT" { next }
+    /0x08000000\/0x08000000 -j NFQUEUE/ && !pf { pf = NR }
+    /--tcp-flags SYN,ACK SYN -j CONNMARK/ && !mark { mark = NR }
+    /-m connmark --mark 0x40000000\/0x40000000 -j NFQUEUE/ && !watch { watch = NR }
+    /--connbytes/ && !win { win = NR }
+    END { exit !(pf && mark && watch && win && pf < mark && mark < watch && watch < win) }
+' "$TMP/repaired-inplace-v4" ||
+    { cat "$TMP/repaired-inplace-v4"; fail "in-place repair broke the queue block order (D2K_OUT)"; }
+awk '
+    $1 != "-A" || $2 != "D2K_IN" { next }
+    /0x08000000\/0x08000000 -j NFQUEUE/ && !pf { pf = NR }
+    /-m connmark --mark 0x40000000\/0x40000000 -j NFQUEUE/ && !watch { watch = NR }
+    /--connbytes/ && !win { win = NR }
+    END { exit !(pf && watch && win && pf < watch && watch < win) }
+' "$TMP/repaired-inplace-v4" ||
+    fail "in-place repair broke the queue block order (D2K_IN)"
+rules ip6tables mangle | cmp -s - "$TMP/healthy-inplace-v6" ||
+    fail "in-place repair changed IPv6 rules"
+rules iptables nat | cmp -s - "$TMP/healthy-inplace-nat" ||
+    fail "in-place repair touched NAT"
+ok "single lost watch/preflight rules return in place without restarting the engine"
+# Пропало правило ВНЕ блоков наблюдения (исключение петли) — точечно его не
+# вернуть: прежний перезапуск остаётся, но журнал обязан назвать причину.
+del_first iptables D2K_OUT '127\.0\.0\.0/8.*-j RETURN'
+rm -f "$TMP/run/unexpected-stop"
+if S99_SNIPPET="$inplace_snippet" s99 > "$TMP/inplace-fail.log" 2>&1; then
+    fail "a rule outside the watch blocks was reported as repaired"
+fi
+grep -q 'stopped' "$TMP/run/unexpected-stop" 2>/dev/null ||
+    fail "unrepairable rule loss must fall back to the engine restart"
+grep -q 'набор правил всё ещё неполон' "$TMP/inplace-fail.log" ||
+    { cat "$TMP/inplace-fail.log"; fail "fallback restart does not say why"; }
+S99_SNIPPET='D2K_PREFLIGHT=1; TCP_WATCH=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0; fw_down' s99 >/dev/null 2>&1 || true
+ok "an unrepairable loss restarts the engine and says why in the journal"
+
 echo "S99d2k firewall (stub): all checks passed"
