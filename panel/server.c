@@ -462,14 +462,21 @@ static int read_request(int fd, char *buf, size_t cap, size_t *used, long long d
     return *used + 1 >= cap ? 1 : -1;
 }
 
+/* Возврат: 0 — объект прочитан; -1 — файла нет/не объект; -2 — файл больше
+   BODY_MAX. Случаи различаются НЕ для красоты: 04.12.2026 снимок на роутере
+   вырос до 1 093 015 байт, и панель, не отличая «слишком велик» от «нет
+   данных», показала «нет свежего снимка» и пустые коробки вместо итогов. */
 static int read_status_object(const char *path, char **out, size_t *out_len, time_t *modified) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) { return -1; }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 1 ||
-        (uint64_t)st.st_size > BODY_MAX) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 1) {
         close(fd);
         return -1;
+    }
+    if ((uint64_t)st.st_size > BODY_MAX) {
+        close(fd);
+        return -2;
     }
     size_t cap = (size_t)st.st_size;
     char *buf = malloc(cap + STATUS_OVERHEAD);
@@ -542,6 +549,11 @@ static void buf_json_string(panel_buf *b, const char *s) {
     buf_puts(b, "\"");
 }
 
+/* Постраничное чтение каталога и сводка слишком большого снимка. Заголовок
+   содержит код (как policies.h) и включён здесь: ему нужны panel_buf и
+   buf_puts/buf_json_string, определённые выше. */
+#include "catalog_view.h"
+
 /* Cache validator for catalog content, not a security/authentication token. */
 static int catalog_revision(const char *json, char out[17]) {
     const char *keys[] = { "boxes", "groups" };
@@ -606,7 +618,8 @@ static void append_stage(panel_buf *b, const char *key, const char *title,
 
 static void append_snapshot(panel_buf *b, const d2k_panel_config *cfg,
                             int linked, int have_catalog, int live_fresh,
-                            int engine_running, int controller_running) {
+                            int engine_running, int controller_running,
+                            int snapshot_too_large, unsigned long long snapshot_bytes) {
     time_t now = time(NULL);
     struct tm tmv;
     char now_iso[32], started_iso[32];
@@ -641,6 +654,13 @@ static void append_snapshot(panel_buf *b, const d2k_panel_config *cfg,
     buf_puts(b, ",\"control_state\":"); buf_json_string(b, action_state);
     buf_printf(b, ",\"catalog_available\":%s", have_catalog ? "true" : "false");
     buf_printf(b, ",\"live_fresh\":%s", live_fresh ? "true" : "false");
+    /* Поле 04.12.2026: причина, по которой снимок не прочитан целиком, должна
+       быть видна в самом снимке панели. Без неё экран снова сказал бы «нет
+       свежего снимка» там, где снимок есть, просто больше предела. */
+    if (snapshot_too_large) {
+        buf_printf(b, ",\"snapshot_too_large\":true,\"snapshot_bytes\":%llu"
+                      ",\"snapshot_limit\":%u", snapshot_bytes, (unsigned)BODY_MAX);
+    }
     buf_printf(b, ",\"engine_running\":%s", engine_running ? "true" : "false");
     buf_printf(b, ",\"controller_running\":%s", controller_running ? "true" : "false");
     buf_printf(b, ",\"telegram_enabled\":%s,\"telegram_configured\":%s,\"telegram_running\":%s,\"telegram_status\":",
@@ -673,7 +693,10 @@ static void append_snapshot(panel_buf *b, const d2k_panel_config *cfg,
                           "Контроллер не подключён к датапату: применяется ли обход, отсюда не видно.", 1);
     char boxes_detail[512];
     if (have_catalog) {
-        snprintf(boxes_detail, sizeof boxes_detail, "Каталог открыт: изученные коробки и цели доступны.");
+        snprintf(boxes_detail, sizeof boxes_detail,
+                 snapshot_too_large
+                 ? "Каталог открыт; снимок больше предела панели — показаны итоги."
+                 : "Каталог открыт: изученные коробки и цели доступны.");
     } else { snprintf(boxes_detail, sizeof boxes_detail, "Каталог не открыт."); }
     append_stage(b, "boxes", "Каталог коробок", have_catalog, boxes_detail, 1);
     append_stage(b, "panel", "Панель", 1, "Показывает этот снимок.", 1);
@@ -687,11 +710,36 @@ static void append_snapshot(panel_buf *b, const d2k_panel_config *cfg,
     buf_puts(b, "]}");
 }
 
+/* Сводка из слишком большого снимка читается потоком; между опросами она
+   не меняется, а опрос идёт каждые 2 с. Кэш по (путь, mtime, размер) не
+   держит каталог и снимает повторное чтение мегабайта на роутере. Панель —
+   один процесс, поэтому статического кэша достаточно. */
+static char *oversize_cache;
+static size_t oversize_cache_len;
+static time_t oversize_cache_mtime;
+static unsigned long long oversize_cache_size;
+static char oversize_cache_path[768];
+
+static void oversize_cache_reset(void) {
+    free(oversize_cache);
+    oversize_cache = NULL;
+    oversize_cache_len = 0;
+    oversize_cache_path[0] = '\0';
+}
+
 static int api_status(int fd, const d2k_panel_config *cfg, const char *query) {
     char *live = NULL;
     size_t live_len = 0;
-    time_t modified;
-    if (cfg && cfg->live_path && read_status_object(cfg->live_path, &live, &live_len, &modified) == 0) {
+    time_t modified = 0;
+    struct stat lst;
+    int have_stat = cfg && cfg->live_path && stat(cfg->live_path, &lst) == 0 &&
+                    S_ISREG(lst.st_mode);
+    int read_rc = cfg && cfg->live_path ?
+        read_status_object(cfg->live_path, &live, &live_len, &modified) : -1;
+    if (read_rc == 0) {
+        /* Снимок снова в пределе — сводка из переросшего файла больше не
+           нужна; на роутере её 160 КБ не должны висеть до перезапуска. */
+        if (oversize_cache) { oversize_cache_reset(); }
         time_t now = time(NULL);
         time_t engine_started_at = 0;
         int engine_running = engine_pid_running(cfg, &engine_started_at);
@@ -709,9 +757,12 @@ static int api_status(int fd, const d2k_panel_config *cfg, const char *query) {
         size_t knowledge_len = update_live_knowledge(live, live_len, linked, unchanged);
         panel_buf b = { .p = live + knowledge_len,
                         .cap = live_len + STATUS_OVERHEAD - knowledge_len };
-        buf_puts(&b, "{\"snapshot\":");
+        /* schema=2 — версия ответа панели (не снимка): страница привязок и
+           сводка описаны одним форматом. Старая панель незнакомый ключ
+           пропускает. */
+        buf_puts(&b, "{\"schema\":2,\"snapshot\":");
         append_snapshot(&b, cfg, linked, have_catalog, live_fresh,
-                        engine_running, controller_running);
+                        engine_running, controller_running, 0, 0);
         buf_puts(&b, ",\"knowledge\":");
         size_t prefix_len = b.len;
         if (have_revision) {
@@ -727,6 +778,78 @@ static int api_status(int fd, const d2k_panel_config *cfg, const char *query) {
         free(live);
         return rc;
     }
+
+    if (read_rc == -2 && have_stat) {
+        /* ПОЛЕ 04.12.2026: снимок есть и свеж, но больше предела панели.
+           Показываем итоги и говорим об этом прямо. Сводка вынимается
+           потоком, поэтому привязки в память не тянутся. */
+        time_t now = time(NULL);
+        time_t engine_started_at = 0;
+        int engine_running = engine_pid_running(cfg, &engine_started_at);
+        int controller_running = controller_pid_running(cfg);
+        int live_fresh = (!engine_started_at || lst.st_mtime >= engine_started_at) &&
+            (lst.st_mtime > now ? lst.st_mtime - now <= 5 : now - lst.st_mtime <= 15);
+        panel_live_meta meta;
+        size_t targets = 0;
+        if (!oversize_cache || oversize_cache_mtime != lst.st_mtime ||
+            oversize_cache_size != (unsigned long long)lst.st_size ||
+            strcmp(oversize_cache_path, cfg->live_path) != 0) {
+            oversize_cache_reset();
+            char *summary = malloc(LIVE_SUMMARY_MAX);
+            if (summary) {
+                size_t summary_len = 0;
+                unsigned long long bytes = (unsigned long long)lst.st_size;
+                if (live_summary_scan(cfg->live_path, summary, LIVE_SUMMARY_MAX,
+                                      &summary_len, &meta, &bytes, &targets) == 0) {
+                    oversize_cache = summary;
+                    oversize_cache_len = summary_len;
+                    oversize_cache_mtime = lst.st_mtime;
+                    oversize_cache_size = (unsigned long long)lst.st_size;
+                    snprintf(oversize_cache_path, sizeof oversize_cache_path, "%s",
+                             cfg->live_path);
+                } else {
+                    free(summary);
+                }
+            }
+        } else {
+            /* Сводка уже снята; linked/catalog_at нужны и для snapshot. */
+            live_meta_read(cfg->live_path, &meta);
+            (void)targets;
+        }
+        int have_catalog = meta.catalog_at[0] != 0;
+        int linked = meta.linked == 1 && live_fresh && engine_running && controller_running;
+        char fallback[512];
+        const char *knowledge = oversize_cache;
+        size_t knowledge_len = oversize_cache_len;
+        if (!knowledge) {
+            int n = snprintf(fallback, sizeof fallback,
+                "{\"schema\":%d,\"linked\":false,\"link_note\":\"снимок больше предела панели\","
+                "\"catalog_at\":\"\",\"boxes\":[],\"groups\":[],\"searches\":[],\"targets\":0,"
+                "\"snapshot_too_large\":true,\"snapshot_bytes\":%llu,\"snapshot_limit\":%u,"
+                "\"snapshot_note\":\"снимок слишком велик, показаны итоги\"}",
+                meta.schema ? meta.schema : 1, (unsigned long long)lst.st_size,
+                (unsigned)BODY_MAX);
+            if (n < 0 || (size_t)n >= sizeof fallback) { return -1; }
+            knowledge = fallback;
+            knowledge_len = (size_t)n;
+        }
+        size_t cap = STATUS_OVERHEAD + knowledge_len + 4096;
+        char *body = malloc(cap);
+        if (!body) { return -1; }
+        panel_buf b = { .p = body, .len = 0, .cap = cap, .failed = 0 };
+        buf_puts(&b, "{\"schema\":2,\"snapshot\":");
+        append_snapshot(&b, cfg, linked, have_catalog, live_fresh,
+                        engine_running, controller_running, 1,
+                        (unsigned long long)lst.st_size);
+        buf_puts(&b, ",\"knowledge\":");
+        buf_add(&b, knowledge, knowledge_len);
+        buf_puts(&b, "}");
+        int rc = b.failed ? -1 : response(fd, 200, "OK", "application/json; charset=utf-8",
+                                          body, b.len);
+        free(body);
+        return rc;
+    }
+
     static const char unavailable_knowledge[] =
         "{\"linked\":false,\"link_note\":\"движок не отдаёт состояние\","
         "\"catalog_at\":\"\",\"boxes\":[],\"searches\":[],\"targets\":0,"
@@ -735,9 +858,9 @@ static int api_status(int fd, const d2k_panel_config *cfg, const char *query) {
     char *body = malloc(cap);
     if (!body) { return -1; }
     panel_buf b = { .p = body, .len = 0, .cap = cap, .failed = 0 };
-    buf_puts(&b, "{\"snapshot\":");
+    buf_puts(&b, "{\"schema\":2,\"snapshot\":");
     append_snapshot(&b, cfg, 0, 0, 0, engine_pid_running(cfg, NULL),
-                    controller_pid_running(cfg));
+                    controller_pid_running(cfg), 0, 0);
     buf_puts(&b, ",\"knowledge\":");
     buf_puts(&b, unavailable_knowledge);
     buf_puts(&b, "}");
@@ -1118,6 +1241,116 @@ static int api_diagnostics(int fd,const d2k_panel_config *cfg,const char *req,
     free(body);return rc;
 }
 
+/* ─── Страница привязок: /api/catalog/box ───
+   Поле 04.12.2026: привязки и планы больше не лежат в снимке. Панель просит
+   их по одной коробке и по одной странице; сервер читает catalog.json
+   потоком (catalog_view.h) и держит в памяти только запрошенную страницу. */
+
+static int query_param(const char *query, const char *name, char *out, size_t cap) {
+    if (!query || !name || !out || !cap) { return 0; }
+    size_t name_len = strlen(name);
+    const char *p = query;
+    while (*p) {
+        const char *end = strchr(p, '&');
+        if (!end) { end = p + strlen(p); }
+        const char *eq = memchr(p, '=', (size_t)(end - p));
+        if (eq && (size_t)(eq - p) == name_len && !memcmp(p, name, name_len)) {
+            size_t n = (size_t)(end - eq - 1);
+            if (n >= cap) { n = cap - 1; }
+            memcpy(out, eq + 1, n);
+            out[n] = '\0';
+            return 1;
+        }
+        p = *end ? end + 1 : end;
+    }
+    return 0;
+}
+
+static int query_long(const char *query, const char *name, long *out) {
+    char raw[32];
+    if (!query_param(query, name, raw, sizeof raw) || !raw[0]) { return 0; }
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(raw, &end, 10);
+    if (errno || !end || *end || v < 0) { return -1; }
+    *out = v;
+    return 1;
+}
+
+/* id приходит из encodeURIComponent: %D0%BA... . Декодируем только то, что
+   нужно для сравнения; недопустимая последовательность — отказ, а не «почти
+   совпало». */
+static int url_decode(const char *in, char *out, size_t cap) {
+    size_t n = 0;
+    for (size_t i = 0; in[i]; i++) {
+        int c = (unsigned char)in[i];
+        if (c == '%') {
+            int hi = pjs_hex((unsigned char)in[i + 1]);
+            int lo = hi >= 0 ? pjs_hex((unsigned char)in[i + 2]) : -1;
+            if (hi < 0 || lo < 0) { return -1; }
+            c = hi * 16 + lo;
+            i += 2;
+        }
+        if (n + 1 >= cap) { return -1; }
+        out[n++] = (char)c;
+    }
+    out[n] = '\0';
+    return 0;
+}
+
+static int api_catalog_box(int fd, const d2k_panel_config *cfg, const char *query) {
+    static const char json[] = "application/json; charset=utf-8";
+    long index = -1, offset = 0, limit = CATALOG_PAGE_DEFAULT;
+    int rc = query_long(query, "index", &index);
+    if (rc < 0 || (rc == 1 && index > 100000)) { goto bad_request; }
+    rc = query_long(query, "offset", &offset);
+    if (rc < 0 || (rc == 1 && offset > 1000000)) { goto bad_request; }
+    rc = query_long(query, "limit", &limit);
+    if (rc < 0) { goto bad_request; }
+    if (rc == 0) { limit = CATALOG_PAGE_DEFAULT; }
+    char raw_id[512] = "", id[512] = "";
+    int have_id = query_param(query, "id", raw_id, sizeof raw_id);
+    if (have_id && (url_decode(raw_id, id, sizeof id) != 0 || !id[0])) { goto bad_request; }
+    if (index < 0 && !have_id) { goto bad_request; }
+
+    char catalog[768];
+    if (panel_catalog_path(cfg, catalog, sizeof catalog) != 0) {
+        static const char body[] = "{\"schema\":2,\"error\":\"catalog_unavailable\"}";
+        return response(fd, 503, "Service Unavailable", json, body, sizeof body - 1);
+    }
+    char *page = NULL;
+    size_t page_len = 0;
+    rc = catalog_box_page(catalog, index, have_id ? id : NULL, (size_t)offset,
+                          (size_t)limit, &page, &page_len);
+    if (rc == 0) {
+        int sent = response_ex(fd, 200, "OK", json, "Cache-Control: no-store\r\n",
+                               page, page_len);
+        free(page);
+        return sent;
+    }
+    free(page);
+    if (rc == -1) {
+        static const char body[] = "{\"schema\":2,\"error\":\"catalog_unavailable\"}";
+        return response_ex(fd, 503, "Service Unavailable", json,
+                           "Cache-Control: no-store\r\n", body, sizeof body - 1);
+    }
+    if (rc == -3) {
+        static const char body[] = "{\"schema\":2,\"error\":\"box_not_found\"}";
+        return response_ex(fd, 404, "Not Found", json,
+                           "Cache-Control: no-store\r\n", body, sizeof body - 1);
+    }
+    static const char body[] = "{\"schema\":2,\"error\":\"catalog_unreadable\"}";
+    return response_ex(fd, 500, "Internal Server Error", json,
+                       "Cache-Control: no-store\r\n", body, sizeof body - 1);
+
+bad_request:
+    {
+        static const char body[] = "{\"schema\":2,\"error\":\"bad_request\"}";
+        return response_ex(fd, 400, "Bad Request", json,
+                           "Cache-Control: no-store\r\n", body, sizeof body - 1);
+    }
+}
+
 static int dispatch_request(int fd, const d2k_panel_config *cfg, const char *req) {
     char method[8], path[256], version[16];
     if (sscanf(req, "%7s %255s %15s", method, path, version) != 3 ||
@@ -1147,6 +1380,7 @@ static int dispatch_request(int fd, const d2k_panel_config *cfg, const char *req
         return response(fd, 405, "Method Not Allowed", "text/plain; charset=utf-8", "method not allowed\n", 19);
     }
     if (strcmp(path, "/api/status") == 0) { return api_status(fd, cfg, query); }
+    if (strcmp(path, "/api/catalog/box") == 0) { return api_catalog_box(fd, cfg, query); }
     if (strcmp(path, "/") == 0) {
         return static_file(fd, cfg, req, "index.html", "text/html; charset=utf-8");
     }

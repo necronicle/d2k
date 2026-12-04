@@ -739,6 +739,15 @@ main { min-width: 0; padding-bottom: 80px; }
 }
 .box-aside { display: flex; flex-direction: column; gap: 18px; }
 .box-dates { font-size: 0.8125rem; color: var(--ink-3); }
+/* Поле 04.12.2026: привязки приходят страницей — у таблицы должен быть
+   способ догрузить остаток, а у честной деградации — своя строка. */
+.box-more {
+  margin-top: 12px; min-height: 40px; padding: 8px 16px; cursor: pointer;
+  font: inherit; color: var(--ink-1); background: rgba(255, 252, 240, .5);
+  border: 1px solid var(--rule); border-radius: 8px;
+}
+.box-more:hover { border-color: var(--kraft-ink); }
+.box-summary-note { border-left: 3px solid var(--signal); padding-left: 12px; }
 
 .box h4 {
   font-size: 0.8125rem; font-weight: 650; color: var(--ink-2);

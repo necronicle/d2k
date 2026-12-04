@@ -10,13 +10,19 @@
 // Actual C HTTP executable with local files and a service recorder, never /opt or a router.
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),net=require('node:net');
 const {spawn}=require('node:child_process');
-module.exports=async function(visualFixture){
+module.exports=async function(visualFixture, options){
+ options=options||{};
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'d2k-c-browser-'));
  const config=path.join(temp,'config'),live=path.join(temp,'live.json'),log=path.join(temp,'actions');
  const engine=path.join(temp,'engine.pid'),controller=path.join(temp,'controller.pid'),telegram=path.join(temp,'telegram.pid');
  const tgStatus=path.join(temp,'tg-status'),service=path.join(temp,'service');
  const pid=String(process.pid)+'\n';
- const writeLive=()=>fs.writeFileSync(live,JSON.stringify({...visualFixture.knowledge,linked:true,catalog_at:'local-browser-fixture'}));
+ /* Поле 04.12.2026: для постраничного вида снимок несёт сводку, а
+    привязки лежат в catalog.json во временном каталоге. */
+ const catalogPath=path.join(temp,'catalog.json');
+ if(options.catalog)fs.writeFileSync(catalogPath,JSON.stringify(options.catalog));
+ const catalogAt=options.catalog?catalogPath:'local-browser-fixture';
+ const writeLive=()=>fs.writeFileSync(live,JSON.stringify({...visualFixture.knowledge,linked:true,catalog_at:catalogAt}));
  fs.writeFileSync(config,'MODE=apply\nTG_ENABLED=1\nTG_RELAY_URL=https://relay.example.invalid\nTG_RELAY_SECRET=public-test-fixture\n');
  for(const file of [engine,controller,telegram])fs.writeFileSync(file,pid);
  fs.writeFileSync(tgStatus,'connected\n');writeLive();
@@ -34,6 +40,7 @@ module.exports=async function(visualFixture){
  fs.writeFileSync(ndmc,"#!/bin/sh\nprintf '%s\\n' 'policy, name = Policy7, description = Work <devices>:' ' mark: 00ab' 'policy, name = D2Ktest:' ' mark: ff'\n",{mode:0o700});
  const child=spawn(path.join(__dirname,'d2kpanel'),['serve','--config',config,'--listen','127.0.0.1:'+port,
   '--live',live,'--assets',path.resolve(__dirname,'../internal/web/assets'),'--service',service,
+  '--state-dir',temp,
   '--engine-pid',engine,'--controller-pid',controller,'--telegram-pid',telegram,'--telegram-status',tgStatus],{stdio:'ignore',env:{...process.env,PATH:temp+path.delimiter+process.env.PATH}});
  const timer=setInterval(writeLive,2000),url='http://127.0.0.1:'+port+'/';
  const close=async()=>{
