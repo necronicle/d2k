@@ -148,14 +148,22 @@ python3 "$ROOT/scripts/test-preflight-firewall.py" "$TMP/fw" || fail "preflight 
 # mangle chain while both D2K processes, IPv6 and NAT are still live.
 cat > "$TMP/bin/iptables-restore" <<'RESTORE'
 #!/bin/sh
+# 04.12.2026 (ревью): двойник понимает всю транзакцию (-F/-A/-I), а маркер
+# $FW_STATE/.restore-fail имитирует отказ записи. Так проверяется, что
+# неудачная транзакция оставляет цепочку КАК БЫЛА, а не пустой.
 set -eu
 tool=${0##*/}; tool=${tool%-restore}
 [ "$1" = --noflush ]
+[ ! -f "${FW_STATE:-}/.restore-fail" ] || exit 1
 read -r table; [ "$table" = '*mangle' ]
-while read -r op chain pos jump target; do
-    [ "$op" != COMMIT ] || exit 0
-    [ "$op" = -I ] && [ "$pos" = 1 ] && [ "$jump" = -j ]
-    "$tool" -t mangle -I "$chain" 1 -j "$target"
+while IFS= read -r line; do
+    [ "$line" != COMMIT ] || exit 0
+    case "$line" in
+        -F\ *) "$tool" -t mangle -F ${line#-F } ;;
+        -I\ *) "$tool" -t mangle -I ${line#-I } ;;
+        -A\ *) "$tool" -t mangle -A ${line#-A } ;;
+        *) exit 1 ;;
+    esac
 done
 exit 1
 RESTORE
@@ -1158,20 +1166,25 @@ grep -qxF 'ip6tables -A D2K_OUT -m comment --comment keep-owner -j RETURN' "$TMP
 rm -f "$TMP/run/fw-ipv6-rebuilding"
 ok "IPv6 fallback retains saved owner rules during a partial rebuild"
 
-# 04.12.2026, поле (Keenetic KN-1012). NDM сносит ОТДЕЛЬНЫЕ правила из живых
-# цепочек при включённых наблюдении TCP и preflight. Прежний сторож на каждый
-# такой снос останавливал и запускал ОБА демона (в журнале владельца —
-# firewall_restart раз в 30–60 минут, «датапат падает»). Теперь пропавшее
-# правило возвращается на место при живых демонах. Сверяем весь набор правил
-# с ЗДОРОВЫМ снимком: так проверяется и содержимое, и порядок.
-del_first() { # <tool> <chain> <awk-шаблон правила>
-    spec=$(rules "$1" mangle | awk -v c="$2" -v p="$3" \
+# 04.12.2026, поле (Keenetic KN-1012) и ревью того же дня. NDM сносит
+# ОТДЕЛЬНЫЕ правила из живых цепочек при включённых наблюдении TCP и preflight.
+# Прежний сторож на каждый такой снос останавливал и запускал ОБА демона (в
+# журнале владельца — firewall_restart раз в 30–60 минут, «датапат падает»).
+#
+# Проверка идёт ПО ОДНОМУ СНЕСЁННОМУ ПРАВИЛУ за раз, по каждому члену обоих
+# управляющих блоков, обеих цепочек наблюдения и содержимого D2K_WCLR/D2K_PFCLR,
+# и сверяет снимок БЕЗ сортировки: порядок правил — часть контракта (сброс метки
+# после ACCEPT, установка PF_CONN_BIT ниже RETURN для PF_MARK и т. п.).
+del_first() { # <tool> <chain> <awk-шаблон правила> [таблица]
+    tbl=${4:-mangle}
+    spec=$(rules "$1" "$tbl" | awk -v c="$2" -v p="$3" \
         '$1 == "-A" && $2 == c && $0 ~ p { sub("^-A " c " ", ""); print; exit }')
-    [ -n "$spec" ] || fail "нет правила для сноса: $2 / $3"
+    [ -n "$spec" ] || fail "нет правила для сноса: $tbl/$2 / $3"
     # shellcheck disable=SC2086  # спецификация правила разбивается на слова
-    FW_STATE="$TMP/fw" "$TMP/bin/$1" -t mangle -D "$2" $spec
+    FW_STATE="$TMP/fw" "$TMP/bin/$1" -t "$tbl" -D "$2" $spec
 }
 rm -f "$TMP/state/user-rules" "$TMP/run/preflight-v6-active" "$TMP/run/unexpected-stop"
+rm -f "$TMP/fw/.restore-fail"
 S99_SNIPPET='D2K_PREFLIGHT=1; TCP_WATCH=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0;
     fw_down; fw_up && fw_installed' s99 >/dev/null 2>&1 ||
     fail "watch+preflight install for in-place repair"
@@ -1185,52 +1198,118 @@ inplace_snippet='D2K_PREFLIGHT=1; TCP_WATCH=1; MODE=apply; LATE_WATCH=0; VOICE_L
     running() { return 0; };
     engine_stop() { echo stopped >> "$RUN/unexpected-stop"; return 1; };
     reapply auto && fw_installed'
-# Пропало правило наблюдения TCP, правило внутри D2K_PFCLR и переход в неё:
-# ни mangle-путь, ни частичное восстановление preflight их не берут.
-del_first iptables D2K_OUT --tcp-flags
-del_first iptables D2K_PFCLR -j DROP
-del_first iptables D2K_IN D2K_PFCLR
-S99_SNIPPET="$inplace_snippet" s99 > "$TMP/inplace.log" 2>&1 ||
-    { cat "$TMP/inplace.log"; fail "watch/preflight rule loss was not repaired in place"; }
-[ ! -f "$TMP/run/unexpected-stop" ] ||
-    fail "watch/preflight rule loss restarted the engine"
-grep -q 'восстановлены без перезапуска движка' "$TMP/inplace.log" ||
+inplace_run() { # <метка> — ждёт ремонта без остановки движка и сверяет снимок
+    rm -f "$TMP/run/unexpected-stop"
+    S99_SNIPPET="$inplace_snippet" s99 > "$TMP/inplace-$1.log" 2>&1 || {
+        cat "$TMP/inplace-$1.log"; fail "точечная постановка не удалась: $1"; }
+    [ ! -f "$TMP/run/unexpected-stop" ] ||
+        fail "точечная постановка перезапустила движок: $1"
+    rules iptables mangle > "$TMP/inplace-$1-v4"
+    cmp -s "$TMP/inplace-$1-v4" "$TMP/healthy-inplace-v4" || {
+        diff -u "$TMP/healthy-inplace-v4" "$TMP/inplace-$1-v4" || :
+        fail "точечная постановка изменила правила или их порядок: $1"; }
+    rules ip6tables mangle | cmp -s - "$TMP/healthy-inplace-v6" ||
+        fail "точечная постановка изменила правила IPv6: $1"
+}
+inplace_case() { del_first "$2" "$3" "$4" "${5:-mangle}"; inplace_run "$1"; }
+
+# Управляющие правила preflight: переходы, очередь по метке, установка бита и
+# возврат. Именно установка бита ломала очередь, если вставала ниже RETURN.
+inplace_case pf-jump-rel   iptables D2K_OUT '0x4000032 -j D2K_PFCLR'
+inplace_case pf-jump-tok   iptables D2K_OUT '0x4000033 -j D2K_PFCLR'
+inplace_case pf-jump-rel6  iptables D2K_IN  '0x4000032 -j D2K_PFCLR'
+inplace_case pf-jump-tok6  iptables D2K_IN  '0x4000033 -j D2K_PFCLR'
+inplace_case pf-markq-rel  iptables D2K_OUT '--mark 0x32 -j NFQUEUE'
+inplace_case pf-markq-tok  iptables D2K_OUT '--mark 0x33 -j NFQUEUE'
+inplace_case pf-setbit     iptables D2K_OUT '--mark 0x31 -j CONNMARK'
+inplace_case pf-return     iptables D2K_OUT '--mark 0x31 -j RETURN'
+inplace_case pf-queue-out  iptables D2K_OUT '0x08000000/0x08000000 -j NFQUEUE'
+inplace_case pf-queue-in   iptables D2K_IN  '0x08000000/0x08000000 -j NFQUEUE'
+# Снятие метки наблюдения: переходы и содержимое D2K_WCLR (порядок внутри неё —
+# сброс бита до MARK и ACCEPT — и есть смысл цепочки).
+inplace_case wclr-jump-out iptables D2K_OUT '0x20000000/0x20000000 -j D2K_WCLR'
+inplace_case wclr-jump-in  iptables D2K_IN  '0x20000000/0x20000000 -j D2K_WCLR'
+inplace_case wclr-clear    iptables D2K_WCLR 'CONNMARK --set-xmark 0/0x40000000'
+inplace_case wclr-mark     iptables D2K_WCLR '-j MARK --set-xmark 0/0x20000000'
+inplace_case wclr-accept   iptables D2K_WCLR '-j ACCEPT'
+# Содержимое D2K_PFCLR: снятие бита, DROP повторного токена, метка, ACCEPT.
+inplace_case pfclr-clear   iptables D2K_PFCLR 'CONNMARK --set-xmark 0/0x08000000'
+inplace_case pfclr-drop    iptables D2K_PFCLR '-j DROP'
+inplace_case pfclr-mark    iptables D2K_PFCLR 'MARK --set-xmark 0x31/0xffffffff'
+inplace_case pfclr-accept  iptables D2K_PFCLR '-j ACCEPT'
+# Очередь наблюдения TCP: установка метки и обе очереди.
+inplace_case watch-syn     iptables D2K_OUT '--tcp-flags SYN,ACK SYN'
+inplace_case watch-outq    iptables D2K_OUT '0x40000000/0x40000000 -j NFQUEUE'
+inplace_case watch-inq     iptables D2K_IN  '0x40000000/0x40000000 -j NFQUEUE'
+# Повторный reapply на уже восстановленном наборе ничего не меняет: сторож не
+# переставляет правила и не зовёт движок.
+inplace_run idempotent
+grep -q 'восстановлены без перезапуска движка' "$TMP/inplace-watch-syn.log" ||
     fail "in-place repair is silent in the journal"
-rules iptables mangle > "$TMP/repaired-inplace-v4"
-# Точная позиция внутри «до очереди» зависит от того, какое правило уцелело:
-# важно, что набор прежний, лишних нет и блоки стоят в рабочем порядке
-# (очередь preflight → метка наблюдения → очередь наблюдения → окно connbytes).
-sort "$TMP/healthy-inplace-v4" > "$TMP/healthy-v4.sorted"
-sort "$TMP/repaired-inplace-v4" > "$TMP/repaired-v4.sorted"
-cmp -s "$TMP/repaired-v4.sorted" "$TMP/healthy-v4.sorted" ||
-    { diff -u "$TMP/healthy-v4.sorted" "$TMP/repaired-v4.sorted" || :;
-      fail "in-place repair changed the IPv4 rule set"; }
-[ -z "$(uniq -d "$TMP/repaired-v4.sorted")" ] ||
-    fail "in-place repair duplicated a rule"
-awk '
-    $1 != "-A" || $2 != "D2K_OUT" { next }
-    /0x08000000\/0x08000000 -j NFQUEUE/ && !pf { pf = NR }
-    /--tcp-flags SYN,ACK SYN -j CONNMARK/ && !mark { mark = NR }
-    /-m connmark --mark 0x40000000\/0x40000000 -j NFQUEUE/ && !watch { watch = NR }
-    /--connbytes/ && !win { win = NR }
-    END { exit !(pf && mark && watch && win && pf < mark && mark < watch && watch < win) }
-' "$TMP/repaired-inplace-v4" ||
-    { cat "$TMP/repaired-inplace-v4"; fail "in-place repair broke the queue block order (D2K_OUT)"; }
-awk '
-    $1 != "-A" || $2 != "D2K_IN" { next }
-    /0x08000000\/0x08000000 -j NFQUEUE/ && !pf { pf = NR }
-    /-m connmark --mark 0x40000000\/0x40000000 -j NFQUEUE/ && !watch { watch = NR }
-    /--connbytes/ && !win { win = NR }
-    END { exit !(pf && watch && win && pf < watch && watch < win) }
-' "$TMP/repaired-inplace-v4" ||
-    fail "in-place repair broke the queue block order (D2K_IN)"
-rules ip6tables mangle | cmp -s - "$TMP/healthy-inplace-v6" ||
-    fail "in-place repair changed IPv6 rules"
 rules iptables nat | cmp -s - "$TMP/healthy-inplace-nat" ||
     fail "in-place repair touched NAT"
-ok "single lost watch/preflight rules return in place without restarting the engine"
+ok "every single lost watch/preflight rule returns in place, in order, without restarting"
+
+# 04.12.2026 (ревью): отказ транзакции iptables-restore не должен оставлять
+# D2K_PFCLR пустой (прежние -F + -A снимали три живых правила и открывали окно).
+del_first iptables D2K_PFCLR '-j DROP'
+: > "$TMP/fw/.restore-fail"
+rm -f "$TMP/run/unexpected-stop"
+if S99_SNIPPET="$inplace_snippet" s99 > "$TMP/inplace-atomic.log" 2>&1; then
+    fail "a rejected restore transaction was reported as repaired"
+fi
+[ "$(rules iptables mangle | grep -c -- '-A D2K_PFCLR ')" = 3 ] ||
+    fail "a rejected restore transaction flushed D2K_PFCLR"
+grep -q 'stopped' "$TMP/run/unexpected-stop" 2>/dev/null ||
+    fail "a rejected restore transaction must fall back to the engine restart"
+grep -q 'управляющие правила preflight не встали' "$TMP/inplace-atomic.log" ||
+    { cat "$TMP/inplace-atomic.log"; fail "restore failure does not say why"; }
+rm -f "$TMP/fw/.restore-fail"
+inplace_run atomic-recover
+ok "a failed chain transaction leaves the live chain intact and names the reason"
+
+# 04.12.2026 (ревью): правило наблюдения и IPv4 MASQUERADE пропали вместе.
+# Раньше это уходило в перезапуск обоих демонов: часть проверки mangle
+# заканчивалась раньше NAT. Теперь mangle чинится, затем NAT тем же вызовом.
+del_first iptables D2K_OUT '--tcp-flags SYN,ACK SYN'
+del_first iptables POSTROUTING 'udp.*MASQUERADE' nat
+inplace_run nat-watch
+rules iptables nat > "$TMP/inplace-nat-watch-nat"
+cmp -s "$TMP/inplace-nat-watch-nat" "$TMP/healthy-inplace-nat" ||
+    { diff -u "$TMP/healthy-inplace-nat" "$TMP/inplace-nat-watch-nat" || :;
+      fail "joint watch+NAT loss was not repaired in place"; }
+ok "a joint watch rule and NAT loss is repaired without restarting the engine"
+
+# 04.12.2026 (ревью): выключенный при подъёме блок поздней доставки не должен
+# ставиться снова — иначе повторный отказ ядра уводил бы в engine_stop.
+S99_SNIPPET='D2K_PREFLIGHT=1; TCP_WATCH=1; LATE_WATCH=1; MODE=apply; VOICE_LATE=0;
+    fw_down; fw_up && fw_installed' s99 >/dev/null 2>&1 ||
+    fail "late-watch install for the off-marker fixture"
+: > "$TMP/run/late-watch-off.iptables"
+del_first iptables D2K_OUT '-j D2K_LATE_OUT'
+del_first iptables D2K_OUT '--tcp-flags SYN,ACK SYN'
+rm -f "$TMP/run/unexpected-stop"
+S99_SNIPPET='D2K_PREFLIGHT=1; TCP_WATCH=1; LATE_WATCH=1; MODE=apply; VOICE_LATE=0;
+    RUNTIME_DIR=$RUN; CONF=$RUN/inplace-config; : > "$CONF";
+    sha256sum < "$CONF" > "$RUN/fw-config.sha256";
+    : > "$RUN/preflight-active"; : > "$RUN/tcp-watch-active";
+    running() { return 0; };
+    engine_stop() { echo stopped >> "$RUN/unexpected-stop"; return 1; };
+    reapply auto' s99 > "$TMP/inplace-late.log" 2>&1 ||
+    { cat "$TMP/inplace-late.log"; fail "disabled late block blocked the repair"; }
+[ ! -f "$TMP/run/unexpected-stop" ] ||
+    fail "disabled late block led to an engine restart"
+rules iptables mangle | grep -q -- '-A D2K_OUT .* -j D2K_LATE_OUT' &&
+    fail "disabled late block was installed again"
+rules iptables mangle | grep -q -- '--tcp-flags SYN,ACK SYN -j CONNMARK' ||
+    fail "the watch block was not repaired while the late block stayed off"
+rm -f "$TMP/run/late-watch-off.iptables"
+ok "a late block disabled at install time is not restored by the repair"
+
 # Пропало правило ВНЕ блоков наблюдения (исключение петли) — точечно его не
 # вернуть: прежний перезапуск остаётся, но журнал обязан назвать причину.
+S99_SNIPPET='D2K_PREFLIGHT=1; TCP_WATCH=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0;
+    fw_down; fw_up' s99 >/dev/null 2>&1 || fail "reinstall for the fallback fixture"
 del_first iptables D2K_OUT '127\.0\.0\.0/8.*-j RETURN'
 rm -f "$TMP/run/unexpected-stop"
 if S99_SNIPPET="$inplace_snippet" s99 > "$TMP/inplace-fail.log" 2>&1; then
