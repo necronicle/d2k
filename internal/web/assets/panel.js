@@ -1399,6 +1399,16 @@
       g.probe_path || "/", g.ech_origin || ""]);
   };
 
+  /* Ответ группового запроса обязан быть тем же семейством, а не только
+     тем же суффиксом: IPv4 и IPv6 могут делить имя. */
+  function sameFamily(g, got) {
+    return !!got && str(got.suffix) === str(g.suffix) &&
+      num(got.family) === num(g.family) && num(got.transport) === num(g.transport) &&
+      num(got.shape) === num(g.shape) &&
+      str(got.probe_path || "/") === str(g.probe_path || "/") &&
+      str(got.ech_origin || "") === str(g.ech_origin || "");
+  }
+
   /* Имена доказательств и исключений больше не в снимке (ревью Астры,
      блокер 1): семейство несёт только счётчики, а список панель читает из
      каталога при раскрытии. Ответ привязан к ревизии каталога. */
@@ -1412,7 +1422,8 @@
              loaded: { evidence: false, exceptions: false },
              loading: { evidence: false, exceptions: false },
              failed: { evidence: false, exceptions: false },
-             error: "", revision: { evidence: "", exceptions: "" } };
+             errors: { evidence: "", exceptions: "" },
+             revision: { evidence: "", exceptions: "" } };
       this.groupPages[key] = st;
     }
     kind = kind || "evidence";
@@ -1422,7 +1433,7 @@
       st.revision = { evidence: "", exceptions: "" };
     }
     if (append && (!st[kind].length || !st.revision[kind])) { append = false; offset = 0; }
-    st.loading[kind] = true; st.failed[kind] = false; st.error = "";
+    st.loading[kind] = true; st.failed[kind] = false; st.errors[kind] = "";
     this.groupPagesVersion = (this.groupPagesVersion || 0) + 1;
     this.render();
     var url = "/api/catalog/group?index=" + encodeURIComponent(gi) +
@@ -1450,7 +1461,7 @@
         if (!data) return;
         /* Индекс мог сдвинуться вместе с каталогом: чужое семейство под
            нашим именем — та же ложь, что чужие привязки. */
-        if (!data.group || str(data.group.suffix) !== str(g.suffix)) throw new Error("family changed");
+        if (!sameFamily(g, data.group)) throw new Error("family changed");
         if (kind === "evidence") {
           st.evidence = (append ? st.evidence : []).concat(list(data.items));
           st.evTotal = num(data.total) !== null ? data.total : st.evidence.length;
@@ -1470,7 +1481,7 @@
         st.loading[kind] = false;
         st.loaded[kind] = false;
         st.failed[kind] = true;
-        st.error = "Не удалось прочитать имена из каталога.";
+        st.errors[kind] = "Не удалось прочитать имена из каталога.";
         self.groupPagesVersion++;
         self.render();
       });
@@ -1564,7 +1575,7 @@
           } else if (!gp.loaded.evidence) {
             ev.forEach(function (d) { tree.appendChild(el(doc, "li", "", d)); });
             tree.appendChild(el(doc, "li", "muted", gp.loading.evidence
-              ? "Читаем имена из каталога…" : gp.error));
+              ? "Читаем имена из каталога…" : gp.errors.evidence));
             if (gp.failed.evidence && !gp.loading.evidence) {
               var er = el(doc, "button", "box-more", "Повторить");
               er.type = "button";
@@ -1599,7 +1610,7 @@
               add(li, x.name, el(doc, "small", "", " — " + x.reason.toLowerCase() + (x.n > 1 ? " (планов: " + x.n + ")" : "")));
               tree.appendChild(li);
             });
-            tree.appendChild(el(doc, "li", "muted", gp.error));
+            tree.appendChild(el(doc, "li", "muted", gp.errors.exceptions));
             var xr = el(doc, "button", "box-more", "Повторить");
             xr.type = "button";
             xr.addEventListener("click", function (e) {
