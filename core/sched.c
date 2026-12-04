@@ -9044,7 +9044,11 @@ static void write_live_groups(FILE *f, const d2k_sched *s) {
             unsigned ex = o->evidence & (D2K_GROUP_DIRECT_CLEAR | D2K_GROUP_PLAN_FAILED);
             if (!ex || !d2k_group_key_same(&g->key, &o->key) ||
                 !d2k_domain_member(o->name, g->suffix)) continue;
-            if ((ex & D2K_GROUP_PLAN_FAILED) && strcmp(o->plan_id, g->plan_id)) continue;
+            /* DIRECT_CLEAR сильнее PLAN_FAILED: цель, работающая напрямую,
+               исключается при любом plan_id. Иначе комбинация флагов со
+               старым планом пропадала из счётчика. */
+            if (!(ex & D2K_GROUP_DIRECT_CLEAR) &&
+                (ex & D2K_GROUP_PLAN_FAILED) && strcmp(o->plan_id, g->plan_id)) continue;
             exceptions_count++;
         }
         fputs(emitted++ ? ",\n    {\"suffix\": " : "\n    {\"suffix\": ", f); json_str(f, g->suffix);

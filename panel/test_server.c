@@ -952,15 +952,19 @@ static void test_group_plan_failure_matches_plan_id(void) {
           "{\"name\":\"other.example.com\",\"plan_id\":\"plan-a\",\"transport\":6,"
           "\"family\":4,\"shape\":1,\"probe_path\":\"/\",\"ech_origin\":\"\",\"evidence\":4},"
           "{\"name\":\"direct.example.com\",\"plan_id\":\"plan-a\",\"transport\":6,"
-          "\"family\":4,\"shape\":1,\"probe_path\":\"/\",\"ech_origin\":\"\",\"evidence\":2}"
+          "\"family\":4,\"shape\":1,\"probe_path\":\"/\",\"ech_origin\":\"\",\"evidence\":2},"
+          "{\"name\":\"both.example.com\",\"plan_id\":\"plan-a\",\"transport\":6,"
+          "\"family\":4,\"shape\":1,\"probe_path\":\"/\",\"ech_origin\":\"\",\"evidence\":6}"
           "]}", f);
     assert(fclose(f) == 0);
     char *out = NULL; size_t len = 0;
     int rc = catalog_group(path, 0, 1, 0, 50, "", &out, &len);
     assert(rc == 0 && out != NULL);
-    assert(strstr(out, "\"total\":2") != NULL);
+    assert(strstr(out, "\"total\":3") != NULL);
     assert(strstr(out, "\"same.example.com\"") != NULL);
     assert(strstr(out, "\"direct.example.com\"") != NULL);
+    /* DIRECT_CLEAR|PLAN_FAILED со старым plan_id — всё ещё исключение. */
+    assert(strstr(out, "\"both.example.com\"") != NULL);
     assert(strstr(out, "\"other.example.com\"") == NULL);
     free(out);
     unlink(path); rmdir(dir);
