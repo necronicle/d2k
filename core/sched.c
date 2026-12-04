@@ -1854,6 +1854,8 @@ typedef struct {
     int64_t  first_data_ms;
     int64_t  last_data_ms;  /* данные шли и позже рукопожатия, а не одним пакетом */
     int      answered;      /* сервер вообще отвечал (рукопожатие/данные) */
+    int      observations;  /* сколько раз датапат сообщил ответ по потоку */
+    int64_t  first_obs_ms;  /* время первой обсервации ответа */
 } bind_flow;
 
 #define SCHED_BIND_FLOWS 2
@@ -7805,6 +7807,10 @@ static void forget_clear_target_bindings(d2k_sched *s, task *t, int64_t now_ms) 
                 continue;
             }
             if (bd->recheck_since) { waiting++; j++; continue; }
+            /* ВЛАДЕЛЕЦ КЛЮЧА ПРОВЕРЯЕТСЯ ДО ЛЮБОГО УДАЛЕНИЯ: DEL_ENDPOINT, как
+               и DEL_NAME, снимает по общему ключу. При ничьей удалять нечего —
+               правило на проводе принадлежит не этой строке (ревью 4, п.6). */
+            if (!bind_owner_unique(s->cat, bd)) { j++; continue; }
             /* A saved SYN program uses an endpoint key. Leave a newer owner
                of the same key alone, including an ordinary payload plan. */
             if (preflight && !newer_target_binding(s->cat, bd)) {
@@ -7817,11 +7823,9 @@ static void forget_clear_target_bindings(d2k_sched *s, task *t, int64_t now_ms) 
                     continue;
                 }
             }
-            /* DEL_NAME снимает правило по ОБЩЕМУ ключу, не спрашивая, чья
-               запись стоит на проводе. Если ключом владеет другая запись
-               (в том числе клиентская), снимать нельзя (ревью третьего круга,
-               п.9). */
-            if (!bind_owner_unique(s->cat, bd) || newer_target_binding(s->cat, bd)) {
+            /* DEL_NAME снимает правило по ОБЩЕМУ ключу: более сильную запись
+               того же имени не трогаем (ревью третьего круга, п.9). */
+            if (newer_target_binding(s->cat, bd)) {
                 j++;
                 continue;
             }
@@ -9477,7 +9481,9 @@ static int name_binding_install(d2k_sched *s, d2k_cat_box *b, d2k_cat_binding *b
    если цель всё-таки режется; залп снял бы сразу все привязки.
    --------------------------------------------------------------------- */
 
-#define SCHED_BIND_MIN_DATA_BYTES (1200ULL)  /* один прикладной ответ, не резюме */
+/* Рукопожатие TLS 1.3 с сертификатом даёт 1.4–4 КБ внешнего типа 23;
+   порог ниже этой границы доказывал бы рукопожатие, а не данные. */
+#define SCHED_BIND_MIN_DATA_BYTES (4096ULL)
 /* Данные обязаны идти И ПОЗЖЕ рукопожатия: у TLS 1.3 рукопожатие само даёт
    тип 23 и ~1.4 КБ, и один такой пакет ничего не говорит о стадии обрыва
    (ревью третьего круга, п.1). Handshake-only поток даёт «нет данных». */
@@ -9789,15 +9795,12 @@ static void bind_witness_restore_step(d2k_sched *s, int64_t now_ms) {
         s->bind_cleanup_next_ms = now_ms + SCHED_BIND_WITNESS_RETRY_MS;
         return;
     }
-    if (now_ms - w->restore_started_ms > SCHED_BIND_RESTORE_MAX_MS) {
-        say(s, "по %s правило %s вернуть не удалось за %lld мин — оставляю проходу "
-               "каталога, он поставит его снова",
-            target, bd->plan_id, (long long)(SCHED_BIND_RESTORE_MAX_MS / 60000));
-        bind_witness_drop(s);
-        s->sync_pending = 1;
-        s->bind_cleanup_next_ms = now_ms + SCHED_BIND_WITNESS_RETRY_MS;
-        return;
-    }
+    /* Слот НЕ освобождается по времени: пока ACK не пришёл, правила на
+       проводе нет, и снять защиту записи значило бы оставить ключ пустым
+       (ревью 4, п.4). После пяти минут попытки просто реже. */
+    int64_t retry_ms = SCHED_BIND_RESTORE_RETRY_MS;
+    if (now_ms - w->restore_started_ms > SCHED_BIND_RESTORE_MAX_MS)
+        retry_ms = SCHED_BIND_RESTORE_MAX_MS;
     uint8_t token[16];
     if (fresh_trial_id(token) != 0) {
         w->restore_next_ms = now_ms + SCHED_BIND_RESTORE_RETRY_MS;
@@ -9806,10 +9809,9 @@ static void bind_witness_restore_step(d2k_sched *s, int64_t now_ms) {
     if (name_binding_install(s, b, bd, 0, token) != 0) {
         w->restore_tries++;
         s->sync_pending = 1;
-        w->restore_next_ms = now_ms + SCHED_BIND_RESTORE_RETRY_MS;
+        w->restore_next_ms = now_ms + retry_ms;
         say(s, "по %s правило %s вернуть пока не удалось (попытка %d) — повторю через %lld с",
-            target, bd->plan_id, w->restore_tries,
-            (long long)(SCHED_BIND_RESTORE_RETRY_MS / 1000));
+            target, bd->plan_id, w->restore_tries, (long long)(retry_ms / 1000));
         return;
     }
     memcpy(w->token, token, sizeof w->token);
@@ -9932,6 +9934,11 @@ static int bind_witness_pick(d2k_sched *s, int64_t now_ms) {
     if (!pick) {
         if (budget_hit) {
             s->bind_cleanup_next_ms = now_ms + SCHED_BIND_WITNESS_IDLE_MS;
+        } else {
+            /* Дочитали до конца: следующий проход начинается сначала, иначе
+               начало каталога больше никогда не проверялось бы (ревью 4, п.7). */
+            s->bind_witness.scan_bi = 0;
+            s->bind_witness.scan_bj = 0;
         }
         return 0;
     }
@@ -10062,7 +10069,11 @@ static void bind_witness_event(d2k_sched *s, const d2k_ev *ev) {
     bind_flow *f = bind_flow_of(w, ev);
     if (!f) return;                 /* чужой поток этой цели */
     if (ev->kind == D2K_EV_EXCHANGE) {
-        if (ev->num) f->answered = 1;
+        if (ev->num) {
+            f->answered = 1;
+            if (!f->observations) f->first_obs_ms = now_ms;
+            f->observations++;
+        }
         /* Статус плана — часть свидетельства. */
         if (ev->planned != D2K_LINK_PLANNED_NO) { f->unclear = 1; return; }
         if (!d2k_ev_outer_appdata(ev) || ev->num == 0) return;
@@ -10080,7 +10091,9 @@ static void bind_witness_event(d2k_sched *s, const d2k_ev *ev) {
         if (ev->planned != D2K_LINK_PLANNED_NO) { f->unclear = 1; return; }
         if (f->unclear || s->dropped_seen != w->dropped_at_pick) return;
         if (!f->shape || f->shape != w->shape) return;
-        if (now_ms - f->hello_ms < SCHED_BIND_FLOW_WATCH_MS) return;
+        /* Возраст потока здесь не проверяется: примета — положительное
+           событие, и ранний обрыв обязан отменить снятие, а не потеряться
+           из-за того, что случился раньше конца окна (ревью 4, п.2). */
         d2k_cat_box *b = NULL;
         (void)bind_witness_find(s, &b);
         d2k_cat_signal sig = signal_of(ev);
@@ -10107,7 +10120,6 @@ static void bind_witness_tick(d2k_sched *s, int64_t now_ms) {
         d2k_cat_box *b = NULL;
         (void)bind_witness_find(s, &b);
         const bind_flow *pass = NULL;
-        int silent = 0;
         for (int i = 0; i < SCHED_BIND_FLOWS; i++) {
             const bind_flow *f = &w->flows[i];
             if (!f->used || f->unclear) continue;
@@ -10115,16 +10127,19 @@ static void bind_witness_tick(d2k_sched *s, int64_t now_ms) {
                формы — не свидетель этого правила. */
             if (!f->shape || f->shape != w->shape) continue;
             if (now_ms - f->hello_ms < SCHED_BIND_FLOW_WATCH_MS) continue;
+            /* ДВЕ РАЗНЫЕ ОБСЕРВАЦИИ ОТВЕТА, а не одна: датапат сообщает
+               обмен, когда ответ вообще пошёл, и отдельно — когда впервые
+               встретился внешний тип 23 (session.c). Одно сообщение с типом 23
+               может быть зашифрованным рукопожатием TLS 1.3 (сертификат), и
+               рукопожатие с последующим обрывом обязано дать «нет данных»
+               (ревью третьего круга, п.1). Поэтому нужны и первая обсервация
+               (рукопожатие), и вторая, с данными, разделённые по времени. */
             if (f->data_events > 0 && f->data_bytes >= SCHED_BIND_MIN_DATA_BYTES &&
-                f->last_data_ms - f->hello_ms >= SCHED_BIND_DATA_SPAN_MS) {
+                f->observations >= 2 &&
+                f->last_data_ms - f->first_obs_ms >= SCHED_BIND_DATA_SPAN_MS) {
                 pass = f;
                 break;
             }
-            /* Тишина — только когда сервер НЕ отвечал вовсе (иначе ServerHello
-               или рукопожатие выдавалось бы за молчание) и только приметой
-               «silent», не подменяя стадии 8/10. */
-            if (!f->answered && f->data_events == 0 &&
-                bind_box_has_kind(b, "silent")) silent = 1;
         }
         if (w->mark == 1) {
             bind_witness_restore(s, now_ms, 1, "сброс/обрыв на потоке клиента");
@@ -10132,8 +10147,6 @@ static void bind_witness_tick(d2k_sched *s, int64_t now_ms) {
             bind_witness_restore(s, now_ms, 0, "события терялись — наблюдение неполно");
         } else if (pass) {
             bind_witness_pass(s, now_ms);
-        } else if (silent) {
-            bind_witness_restore(s, now_ms, 1, "тишина после приветствия");
         } else {
             bind_witness_restore(s, now_ms, 0,
                                  w->flows[0].used ? "свидетельство недостаточно — нет данных"
@@ -16072,7 +16085,7 @@ static int base_control_passed_clean(const task *t, const d2k_vres *r) {
        («не измерено») поздняя стадия не проверена (ревью третьего круга, п.8). */
     if (t->trigger_code && (is_late_volume_suspicion(t->trigger_code) ||
                             t->trigger_code == D2K_SUSPECT_QUIC_STALL) &&
-        t->vol.rx_unmeasured) { return 0; }
+        (t->vol.rx_unmeasured || !t->vol.rx_direct_complete)) { return 0; }
     if (t->trigger_code == D2K_SUSPECT_QUIC_STALL &&
         t->vol.verdict != D2K_VOL_PASSED) { return 0; }
     if (t->vol.verdict == D2K_VOL_CUT || t->vol.rx_cut) { return 0; }

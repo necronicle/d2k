@@ -2137,6 +2137,84 @@ static size_t sent_del_name_key(const char *name, uint8_t transport, uint8_t sha
     return sent_command_count(D2K_CMD_DEL_NAME, body, nl + 4);
 }
 
+/* ПРОВОДНОЙ ПУТЬ: события кодируются в тело кадра и разбираются тем же
+   декодером, что у живого link (link.c). Тест, который кладёт готовую
+   структуру d2k_ev прямо в планировщик, закрепляет поля, которых датапат не
+   шлёт; здесь проверяется и разбор. */
+static size_t wire_key(uint8_t *b, const d2k_ev *e) {
+    memset(b, 0, 38);
+    b[0] = e->family ? e->family : 4;
+    memcpy(b + 1, e->low_ip, 16);
+    memcpy(b + 17, e->high_ip, 16);
+    b[33] = (uint8_t)(e->low_port >> 8);
+    b[34] = (uint8_t)e->low_port;
+    b[35] = (uint8_t)(e->high_port >> 8);
+    b[36] = (uint8_t)e->high_port;
+    b[37] = e->transport;
+    return 38;
+}
+
+static void feed(d2k_sched *s, const d2k_ev *e) {
+    uint8_t body[2048];
+    size_t o = wire_key(body, e);
+    switch (e->kind) {
+    case D2K_EV_HELLO: {
+        size_t nl = strlen(e->name);
+        body[o++] = (uint8_t)nl;
+        memcpy(body + o, e->name, nl);
+        o += nl;
+        break;
+    }
+    case D2K_EV_SHAPE:
+        memcpy(body + o, e->shape, e->shape_len);
+        o += e->shape_len;
+        break;
+    case D2K_EV_EXCHANGE:
+        body[o++] = e->code;
+        body[o++] = e->seen_types;
+        body[o++] = (uint8_t)(e->num >> 24);
+        body[o++] = (uint8_t)(e->num >> 16);
+        body[o++] = (uint8_t)(e->num >> 8);
+        body[o++] = (uint8_t)e->num;
+        body[o++] = e->server_hello ? 1 : 0;
+        body[o++] = e->planned;
+        break;
+    case D2K_EV_SUSPECT:
+        body[o++] = e->code;
+        body[o++] = e->ttl;
+        body[o++] = e->ref_ttl;
+        body[o++] = e->tos;
+        body[o++] = (uint8_t)(e->ipid >> 8);
+        body[o++] = (uint8_t)e->ipid;
+        body[o++] = e->planned;
+        body[o++] = e->client_shape;
+        break;
+    case D2K_EV_ACK: {
+        body[o++] = (uint8_t)(e->code >> 8);
+        body[o++] = (uint8_t)e->code;
+        body[o++] = (uint8_t)(e->num >> 8);
+        body[o++] = (uint8_t)e->num;
+        memcpy(body + o, e->trial_id, D2K_TRIAL_ID_LEN);
+        o += D2K_TRIAL_ID_LEN;
+        memset(body + o, 0, D2K_CTL_BINDING_LEN);
+        body[o + 8] = D2K_BIND_FLOW;
+        body[o + 9] = 4;
+        o += D2K_CTL_BINDING_LEN;
+        break;
+    }
+    default:
+        d2k_sched_event(s, e);
+        return;
+    }
+    d2k_ev parsed;
+    char err[128];
+    if (d2k_link_decode(e->kind, body, o, &parsed, err, sizeof err) != 0) {
+        CHECK(0, "фикстура не разбирается проводным декодером");
+        return;
+    }
+    d2k_sched_event(s, &parsed);
+}
+
 /* SET_NAME_BOUND с планом этой формы: адресная установка возврата правила. */
 static size_t sent_name_bound_shape(const char *name, uint8_t shape) {
     size_t count = 0, nl = strlen(name);
@@ -19669,7 +19747,7 @@ own_first_test:
         spin(s, 1);   /* часы планировщика — до первого события */              \
         do {                                                                    \
             d2k_ev h0 = ev_hello(6, PORT, TARGET);                              \
-            d2k_sched_event(s, &h0);                                            \
+            feed(s, &h0);                                            \
             for (int i = 0; i < 80 &&                                           \
                  sent_del_name_key(TARGET, 6, SHAPE, 4) == 0; i++) spin(s, 1);  \
         } while (0);                                                            \
@@ -19683,13 +19761,13 @@ own_first_test:
 #define CLEAN_FLOW(PORT, TARGET, SHAPE)                                         \
         do {                                                                    \
             d2k_ev hw = ev_hello(6, PORT, TARGET);                              \
-            d2k_sched_event(s, &hw);                                            \
+            feed(s, &hw);                                            \
             d2k_ev sw;                                                          \
             if (tls_shape_event(&sw, TARGET, SHAPE) == 0) {                     \
                 sw.low_port = hw.low_port; sw.high_port = hw.high_port;         \
                 memcpy(sw.low_ip, hw.low_ip, 16);                               \
                 memcpy(sw.high_ip, hw.high_ip, 16);                             \
-                d2k_sched_event(s, &sw);                                        \
+                feed(s, &sw);                                        \
             }                                                                   \
         } while (0)
 
@@ -19698,13 +19776,17 @@ own_first_test:
             CLEAN_SETUP("box-clean-pass", "rutube.clean.example", 43601,
                         D2K_SHAPE_MODERN, "rst");
             CLEAN_FLOW(43602, "rutube.clean.example", D2K_SHAPE_MODERN);
-            d2k_ev x = ev_exchange(6, 43602, 1);
+            /* Ровно то, что шлёт датапат: сначала «ответ пошёл» — ServerHello
+               (тип 22), потом однократное появление прикладных данных (23) с
+               накопленным объёмом. Бит 23 выставляется ОДИН раз. */
+            d2k_ev x = ev_exchange(6, 43602, 0);
             x.planned = D2K_LINK_PLANNED_NO;
-            d2k_sched_event(s, &x);
+            feed(s, &x);
             skip_ahead(s, 6000);                 /* поток живёт дальше рукопожатия */
             d2k_ev x2 = ev_exchange(6, 43602, 1);
+            x2.num = 5200;                       /* ответ страницы, не сертификат */
             x2.planned = D2K_LINK_PLANNED_NO;
-            d2k_sched_event(s, &x2);
+            feed(s, &x2);
             skip_ahead(s, 10 * 60 * 1000);
             CHECK(bd && !bd->enabled && bd->auto_off && bd->recheck_since != 0,
                   "bind-clean/pass: прошедший поток не снял ненужную привязку");
@@ -19719,9 +19801,14 @@ own_first_test:
             CLEAN_SETUP("box-clean-hs", "handshake.clean.example", 43801,
                         D2K_SHAPE_MODERN, "rst");
             CLEAN_FLOW(43802, "handshake.clean.example", D2K_SHAPE_MODERN);
-            d2k_ev xh = ev_exchange(6, 43802, 1);
+            d2k_ev xh = ev_exchange(6, 43802, 0);
             xh.planned = D2K_LINK_PLANNED_NO;
-            d2k_sched_event(s, &xh);
+            feed(s, &xh);
+            skip_ahead(s, 6000);
+            d2k_ev xh2 = ev_exchange(6, 43802, 1);
+            xh2.num = 3800;                      /* цепочка сертификатов TLS 1.3 */
+            xh2.planned = D2K_LINK_PLANNED_NO;
+            feed(s, &xh2);
             skip_ahead(s, 10 * 60 * 1000);
             CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,
                   "bind-clean/hs: одно рукопожатие принято за пройденную стадию");
@@ -19736,14 +19823,14 @@ own_first_test:
                         D2K_SHAPE_MODERN, "rst");
             CLEAN_FLOW(43607, "two.clean.example", D2K_SHAPE_MODERN);
             d2k_ev hb = ev_hello(6, 43608, "two.clean.example");
-            d2k_sched_event(s, &hb);
+            feed(s, &hb);
             d2k_ev xb = ev_exchange(6, 43608, 1);
             xb.planned = D2K_LINK_PLANNED_NO;
-            d2k_sched_event(s, &xb);
+            feed(s, &xb);
             skip_ahead(s, 6000);
             d2k_ev xb2 = ev_exchange(6, 43608, 1);
             xb2.planned = D2K_LINK_PLANNED_NO;
-            d2k_sched_event(s, &xb2);
+            feed(s, &xb2);
             skip_ahead(s, 10 * 60 * 1000);
             CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,
                   "bind-clean/two: форма одного клиента и данные другого сняли привязку");
@@ -19777,27 +19864,27 @@ own_first_test:
                     d2k_ev st = {0};
                     st.kind = D2K_EV_STATS;
                     st.dropped = (uint32_t)v[vi].dropped;
-                    d2k_sched_event(s, &st);
+                    feed(s, &st);
                 }
                 d2k_ev w = ev_hello(6, (uint16_t)(v[vi].port + 1), v[vi].target);
-                d2k_sched_event(s, &w);
+                feed(s, &w);
                 if (v[vi].shape_ev) {
                     d2k_ev sw;
                     if (tls_shape_event(&sw, v[vi].target, v[vi].hello) == 0) {
                         sw.low_port = w.low_port; sw.high_port = w.high_port;
                         memcpy(sw.low_ip, w.low_ip, 16);
                         memcpy(sw.high_ip, w.high_ip, 16);
-                        d2k_sched_event(s, &sw);
+                        feed(s, &sw);
                     }
                 }
                 d2k_ev x = ev_exchange(6, (uint16_t)(v[vi].port + 1), v[vi].appdata);
                 x.planned = v[vi].planned;
-                d2k_sched_event(s, &x);
+                feed(s, &x);
                 skip_ahead(s, 6000);
                 if (v[vi].appdata) {
                     d2k_ev x2 = ev_exchange(6, (uint16_t)(v[vi].port + 1), 1);
                     x2.planned = v[vi].planned;
-                    d2k_sched_event(s, &x2);
+                    feed(s, &x2);
                 }
                 skip_ahead(s, 10 * 60 * 1000);
                 CHECK(!bd || (bd->enabled && !bd->auto_off && bd->recheck_since == 0),
@@ -19823,7 +19910,7 @@ own_first_test:
             CLEAN_FLOW(43722, "late.clean.example", D2K_SHAPE_MODERN);
             d2k_ev xl = ev_exchange(6, 43722, 1);
             xl.planned = D2K_LINK_PLANNED_NO;
-            d2k_sched_event(s, &xl);
+            feed(s, &xl);
             skip_ahead(s, 7000);
             CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,
                   "bind-clean/late: короткое наблюдение принято за пройденную стадию");
@@ -19840,13 +19927,15 @@ own_first_test:
             CLEAN_FLOW(43662, "silent.clean.example", D2K_SHAPE_MODERN);
             skip_ahead(s, 10 * 60 * 1000);
             CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,
-                  "bind-clean/silent: доказанная тишина не вернула правило");
+                  "bind-clean/silent: тишина не вернула правило");
             CHECK(sent_name_bound_shape("silent.clean.example", D2K_SHAPE_MODERN) >= 1,
                   "bind-clean/silent: правило не отправлено на провод");
             CHECK(ack_last_bound_install(s, 1), "bind-clean/silent: адресной установки не было");
             drain();
-            CHECK(said("повторил примету") && said("нужна"),
-                  "bind-clean/silent: повтор приметы не записан как доказательство");
+            /* Отсутствие события — не доказательство нужности: обратное
+               направление могло просто не наблюдаться (ревью 4, п.3). */
+            CHECK(!said("повторил примету") && !said("нужна:"),
+                  "bind-clean/silent: тишина объявлена доказательством нужности");
             if (fails) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s); d2k_catalog_free(&c);
         }
@@ -19857,12 +19946,50 @@ own_first_test:
             CLEAN_FLOW(43667, "silent2.clean.example", D2K_SHAPE_MODERN);
             d2k_ev xs = ev_exchange(6, 43667, 0);   /* ServerHello, без данных */
             xs.planned = D2K_LINK_PLANNED_NO;
-            d2k_sched_event(s, &xs);
+            feed(s, &xs);
             skip_ahead(s, 10 * 60 * 1000);
             CHECK(bd && bd->enabled && !bd->auto_off,
                   "bind-clean/silent2: ответ сервера засчитан тишиной");
             CHECK(!said("повторил примету"),
                   "bind-clean/silent2: ServerHello объявлен тишиной");
+            if (fails) fprintf(stderr, "%s\n", saidbuf);
+            d2k_sched_free(s); d2k_catalog_free(&c);
+        }
+        {
+            /* ECH-ПОТОК НЕ ВЫКЛЮЧАЕТ ОБЫЧНОЕ ПРАВИЛО: датапат различает
+               ECH и TLS 1.3 (D2K_LINK_SHAPE_ECH_TCP), и свидетель обязан
+               различать так же — иначе успешный ECH-поток с тем же внешним
+               именем снял бы MODERN-привязку (ревью 4, п.8). */
+            CLEAN_SETUP("box-clean-ech", "ech.clean.example", 43811,
+                        D2K_SHAPE_MODERN, "rst");
+            uint8_t eb[2048];
+            size_t el = 0;
+            CHECK(ech_offer_hello("ech.clean.example", eb, sizeof eb, &el) == 0,
+                  "bind-clean/ech: фикстура ECH не собралась");
+            d2k_ev he = ev_hello(6, 43812, "ech.clean.example");
+            feed(s, &he);
+            d2k_ev se;
+            memset(&se, 0, sizeof se);
+            se.kind = D2K_EV_SHAPE;
+            se.low_port = he.low_port; se.high_port = he.high_port;
+            memcpy(se.low_ip, he.low_ip, 16);
+            memcpy(se.high_ip, he.high_ip, 16);
+            memcpy(se.shape, eb, el);
+            se.shape_len = el;
+            feed(s, &se);
+            d2k_ev xe = ev_exchange(6, 43812, 0);
+            xe.planned = D2K_LINK_PLANNED_NO;
+            feed(s, &xe);
+            skip_ahead(s, 6000);
+            d2k_ev xe2 = ev_exchange(6, 43812, 1);
+            xe2.num = 5200;
+            xe2.planned = D2K_LINK_PLANNED_NO;
+            feed(s, &xe2);
+            skip_ahead(s, 10 * 60 * 1000);
+            CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,
+                  "bind-clean/ech: ECH-поток выключил правило обычного TLS 1.3");
+            CHECK(!said("прошёл без приметы"),
+                  "bind-clean/ech: ECH-поток принят за свидетеля MODERN-правила");
             if (fails) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s); d2k_catalog_free(&c);
         }
@@ -19874,7 +20001,7 @@ own_first_test:
             skip_ahead(s, 61000);
             d2k_ev su = ev_suspect(6, 43672);
             su.planned = D2K_LINK_PLANNED_NO;
-            d2k_sched_event(s, &su);
+            feed(s, &su);
             drain();
             CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,
                   "bind-clean/mark: примета повторилась, а привязка осталась снятой");
@@ -19986,7 +20113,7 @@ own_first_test:
                 forget_sent();
                 spin(s, 1);
                 d2k_ev h0 = ev_hello(6, (uint16_t)(43711 + mode), b->binds[0].target);
-                d2k_sched_event(s, &h0);
+                feed(s, &h0);
                 spin(s, 5);
                 CHECK(sent_del_name_key(b->binds[0].target, 6, D2K_SHAPE_MODERN, 4) == 0,
                       "bind-clean/volume: примета бюджета/объёма не защитила правило");
@@ -19995,30 +20122,30 @@ own_first_test:
             }
         }
         {
-            /* 65 подходящих записей в одной коробке: проход упирается в бюджет
-               на 64-й, но курсор доводит дело до годной записи, а не начинает
-               каталог заново (ревью третьего круга, п.10). */
+            /* 65 ЗАПИСЕЙ, КАЖДАЯ ПРОХОДИТ ФИЛЬТРЫ ДО СЧЁТЧИКА: бюджет
+               кончается на 65-й, курсор доводит дело до неё в следующем
+               проходе, а не начинает каталог заново (ревью 4, п.7). */
             d2k_catalog c = {0};
             char pid[40];
-            own_box(&c, "box-many", pid, 44, 3, "many.clean.example", 6,
-                    D2K_SHAPE_MODERN, 4, 1790000000, 0);
-            d2k_cat_box *mb = &c.boxes[0];
-            mb->binds[0].shape = 0;                 /* 64 негодных впереди */
-            for (int k = 0; k < 63; k++) add_binding_like(mb, &mb->binds[0], 6, 0);
-            add_binding_like(mb, &mb->binds[0], 6, D2K_SHAPE_MODERN);
-            CHECK(mb->n_binds == 65, "bind-clean/many: фикстура не собрана");
+            for (int k = 0; k < 65; k++) {
+                char nm[64];
+                snprintf(nm, sizeof nm, "many%d.clean.example", k);
+                own_box(&c, "box-many", pid, 44, 3, nm, 6,
+                        D2K_SHAPE_MODERN, 4, 1790000000, 0);
+            }
+            CHECK(c.n_boxes == 65, "bind-clean/many: фикстура не собрана");
             d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
             d2k_sched_set_say(s, collect_say, NULL);
             d2k_sched_set_bind_cleanup(s, 10 * 60 * 1000);
             forget_sent();
             spin(s, 1);
-            d2k_ev hm = ev_hello(6, 43901, "many.clean.example");
-            d2k_sched_event(s, &hm);
+            d2k_ev hm = ev_hello(6, 43901, "many64.clean.example");
+            feed(s, &hm);
             spin(s, 5);
             skip_ahead(s, 5 * 60 * 1000 + 1000);
             skip_ahead(s, 5 * 60 * 1000 + 1000);
-            CHECK(sent_del_name_key("many.clean.example", 6, D2K_SHAPE_MODERN, 4) >= 1,
-                  "bind-clean/many: бюджет прохода не даёт дойти до годной записи");
+            CHECK(sent_del_name_key("many64.clean.example", 6, D2K_SHAPE_MODERN, 4) >= 1,
+                  "bind-clean/many: бюджет прохода не даёт дойти до 65-й записи");
             if (fails) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s); d2k_catalog_free(&c);
         }
