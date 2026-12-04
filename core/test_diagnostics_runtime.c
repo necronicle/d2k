@@ -374,6 +374,9 @@ int main(void) {
         assert(strstr(json,"\"owners\":{") && strstr(json,"\"worker_args_live_bytes\":0"));
         assert(strstr(json,"\"catalog_boxes_bytes\":0"));
         assert(strstr(json,"\"sample_interval_ms\":60000"));
+        /* Поле 04.12.2026: в файле с KN-1012 виновника нагрузки по процессору
+           назвать было нельзя — добавлены тики из /proc/PID/stat. */
+        assert(strstr(json,"\"utime_ticks\":") && strstr(json,"\"stime_ticks\":"));
         assert(d2k_diag_toggle(D2K_DIAG_DIR,0)==0);
         assert(stat(p,&st)<0);
         /* Export can race the panel's disable; the next controller tick cleans it. */

@@ -6547,6 +6547,37 @@ admission_only_run:
         d2k_catalog_free(&c);
     }
     {
+        /* Поле 04.12.2026 (KN-1012, «практически постоянно загружен роутер»):
+           предел одновременных замеров ниже единицы не опускается, поэтому
+           при нехватке процессора движок всё равно начинал замеры вплотную.
+           Пауза между стартами растёт по той же нехватке: свободно 10 % —
+           следующий старт не раньше чем через 45 с, иначе замер идёт за
+           замером без просвета. */
+        d2k_catalog c = {0};
+        d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+        res_ok(1);
+        tcp_calls = 0; tcp_stop_count = 0;
+        tcp_wait_until_stop = 0; tcp_release_waiters = 1;
+        tcp_answer = D2K_V_INCONCLUSIVE;
+        if (s) {
+            cpu_free_pm = 100;
+            for (int i = 0; i < 4; i++) skip_ahead(s, 1000);
+            (void)meas_ramp(s, "cpu-pace", 43100, 1);
+            int first = tcp_calls;
+            CHECK(first > 0, "cpu-pace: при нехватке процессора замер не начался вовсе");
+            (void)meas_ramp(s, "cpu-pace-b", 43110, 1);
+            CHECK(tcp_calls == first,
+                  "cpu-pace: при 10 % свободных следующий замер стартовал вплотную");
+            for (int i = 0; i < 60; i++) skip_ahead(s, 1000);
+            CHECK(tcp_calls > first, "cpu-pace: пауза не закончилась, второй замер так и не стартовал");
+            d2k_sched_free(s);
+        }
+        tcp_wait_until_stop = 0; tcp_release_waiters = 0;
+        tcp_answer = D2K_V_OPAQUE;
+        res_ok(0);
+        d2k_catalog_free(&c);
+    }
+    {
         /* conntrack: 59 % — запас, 60 % — вдвое. Память: при MemTotal
            128 МБ запас — 32 МБ (20 % меньше), 33 МБ хватает. */
         d2k_catalog c = {0};

@@ -23,7 +23,7 @@
 #define PROCESS_COUNT 4
 static const char *const names[PROCESS_COUNT]={"d2kc","d2kd","d2ktg","d2kpanel"};
 static const char *const pidfiles[PROCESS_COUNT]={"d2k.pid","d2kd.pid","d2ktg.pid","d2k-panel.pid"};
-typedef struct {long pid;int64_t rss,hwm,anon,threads,start_ticks;} proc_mem;
+typedef struct {long pid;int64_t rss,hwm,anon,threads,start_ticks,utime,stime;} proc_mem;
 typedef struct {
     uint64_t id; int64_t at,elapsed,queued,units;unsigned family,trigger,shape;
     char target[256],protocol[16],outcome[32],reason[256],ip[48],path[16],kind[8];
@@ -94,7 +94,7 @@ static int64_t value(const char *line,const char *key) {
 }
 static void read_proc(proc_mem *m,const char *proc,const char *run,size_t i) {
     char path[512],line[256];FILE *f;long pid=0;
-    *m=(proc_mem){.pid=0,.rss=-1,.hwm=-1,.anon=-1,.threads=-1,.start_ticks=-1};
+    *m=(proc_mem){.pid=0,.rss=-1,.hwm=-1,.anon=-1,.threads=-1,.start_ticks=-1,.utime=-1,.stime=-1};
     if(i==0) {
         /* The controller reads itself, independent of stale/missing pidfiles. */
         m->pid=(long)getpid();
@@ -117,6 +117,31 @@ static void read_proc(proc_mem *m,const char *proc,const char *run,size_t i) {
         if((v=value(line,"RssAnon:"))>=0)m->anon=v;
         if((v=value(line,"Threads:"))>=0)m->threads=v;
     }fclose(f);
+    /* Тики процессора из stat (поля 14 и 15). Диагностика обязана отвечать,
+       ЧЕМ занят роутер, а не только сколько памяти съедено: поле 04.12.2026,
+       KN-1012 — процессор под сотню, а по файлу виновника не назвать. */
+    char spath[512];
+    int sn=i==0?snprintf(spath,sizeof spath,"%s/self/stat",proc)
+               :snprintf(spath,sizeof spath,"%s/%ld/stat",proc,pid);
+    if(sn>0 && (size_t)sn<sizeof spath) {
+        f=fopen(spath,"r");
+        if(f) {
+            if(fgets(line,sizeof line,f)) {
+                char *end=strrchr(line,')'),*save=NULL;
+                if(end) {
+                    char *t=strtok_r(end+1," ",&save);
+                    for(int field=3;t && field<16;field++) {
+                        if(field==14 || field==15) {
+                            char *tail;errno=0;long long n=strtoll(t,&tail,10);
+                            if(!errno && tail!=t && n>=0) { if(field==14)m->utime=n; else m->stime=n; }
+                        }
+                        t=strtok_r(NULL," ",&save);
+                    }
+                }
+            }
+            fclose(f);
+        }
+    }
 }
 static void read_detail(memory_detail *m,const proc_mem *p,int64_t at,int64_t ms,const char *proc,int self) {
     memset(m,0,sizeof *m);m->pid=p->pid;m->rss=p->rss;m->anon=p->anon;m->at=at;m->mono=ms;
@@ -279,7 +304,14 @@ int d2k_diag_write(const d2k_diag *d,FILE *f) {
         for(size_t j=0;j<PROCESS_COUNT;j++) {
             const proc_mem *p=&s->procs[j];if(j)fputc(',',f);fputs("{\"name\":",f);js(f,names[j]);
             fprintf(f,",\"pid\":%ld,\"rss_kib\":",p->pid);number(f,p->rss);fputs(",\"hwm_kib\":",f);number(f,p->hwm);
-            fputs(",\"anon_kib\":",f);number(f,p->anon);fputs(",\"threads\":",f);number(f,p->threads);fputs(",\"start_ticks\":",f);number(f,p->start_ticks);fputc('}',f);
+            fputs(",\"anon_kib\":",f);number(f,p->anon);fputs(",\"threads\":",f);number(f,p->threads);fputs(",\"start_ticks\":",f);number(f,p->start_ticks);
+            /* Тики процессора только у последнего снимка: это ответ «кто занят
+               сейчас», а история тиков заняла бы в файле десятки килобайт и
+               вытолкнула отчёт за предел выгрузки (поле 04.12.2026). */
+            if(i+1==d->ns) {
+                fputs(",\"utime_ticks\":",f);number(f,p->utime);fputs(",\"stime_ticks\":",f);number(f,p->stime);
+            }
+            fputc('}',f);
         }fputs("]}",f);
     }fputs("],\"memory_details\":[",f);
     for(size_t i=0;i<PROCESS_COUNT;i++){

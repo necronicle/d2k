@@ -189,6 +189,17 @@
    для каждого старта в пределах уже измеренного. */
 #define SCHED_START_GAP_MS 250
 
+/* ПАУЗА ПО НЕХВАТКЕ ПРОЦЕССОРА (поле 04.12.2026, KN-1012: «практически
+   постоянно загружен роутер», на предыдущих выпусках 30-40 %).
+   У предела одновременных замеров есть пол — один: при нехватке процессора
+   движок опускался до него и продолжал вести замеры вплотную, один за
+   другим (итог поиска ~12-30 с и ~130 пробных вариантов). На слабом роутере
+   это занятое ядро без пауз. У паузы между стартами пола нет: она растёт по
+   той же нехватке, что и предел. Пороги те же, что у AIMD предела
+   (25 % и 40 % свободного процессора), плюс отдельная ступень ниже 10 %.
+   Нет данных о загрузке — прежние 250 мс, как и предел по умолчанию. */
+static int measure_start_gap_ms(const d2k_sched *s);
+
 /* Жизнь задачи. Дольше — и задача занимает место, давно перестав быть про
    актуальное состояние линии. */
 #define SCHED_TASK_LIFE_MS (10 * 60 * 1000)
@@ -10829,6 +10840,18 @@ static int cpu_free_pct(const d2k_sched *s) {
     return (int)((s->cpu_free_u + 5000) / 10000);
 }
 
+/* Пауза между стартами замеров по свободному процессору. Предел (meas_limit)
+   ниже единицы не опускается, поэтому на слабом роутере единственный
+   оставшийся рычаг — реже начинать: иначе движок ведёт замеры вплотную и
+   держит ядро занятым круглые сутки (поле 04.12.2026). */
+static int measure_start_gap_ms(const d2k_sched *s) {
+    if (!s->cpu_valid) return SCHED_START_GAP_MS;
+    if (s->cpu_free_u < 100000) return 45000;  /* меньше 10 % свободно */
+    if (s->cpu_free_u < SCHED_CPU_SHRINK_FREE_U) return 15000; /* меньше 25 % */
+    if (s->cpu_free_u < SCHED_CPU_GROW_FREE_U) return 5000;    /* меньше 40 % */
+    return SCHED_START_GAP_MS;
+}
+
 static uint64_t mem_reserve_kb(const d2k_sched *s) {
     /* Свободная память нужна ОДНОМУ замеру — потоку зонда и его сокетам;
        общий объём устройства об этом не говорит ничего (поле 30.11.2026). */
@@ -11200,7 +11223,7 @@ static int launch_or_queue(d2k_sched *s, task *t) {
        suspicion even while another measurement runs — a raised limit must
        not turn a traffic burst into a burst of SYN/Initial. */
     int start_gap = s->clock_seen && s->measure_start_seen &&
-                    s->now_ms - s->last_measure_start_ms < SCHED_START_GAP_MS;
+                    s->now_ms - s->last_measure_start_ms < measure_start_gap_ms(s);
     if (active >= s->meas_limit || start_gap) {
         if (queued_measurements(s) >= SCHED_MAX_QUEUED_MEASUREMENTS &&
             !make_response_queue_room(s,t)) {
@@ -15551,7 +15574,7 @@ static void quic_yield_tick(d2k_sched *s,int64_t now_ms) {
     }
     int64_t resumed_wait=-1;
     if(resume && measurements_in_flight(s)<s->meas_limit &&
-       (!s->measure_start_seen || now_ms-s->last_measure_start_ms>=SCHED_START_GAP_MS)) {
+       (!s->measure_start_seen || now_ms-s->last_measure_start_ms>=measure_start_gap_ms(s))) {
         int64_t wait=now_ms-resume->quic_parked_ms;
         if(wait>0){resume->report_queue_ms+=wait;resume->started_ms+=wait;}
         resumed_wait=wait;
@@ -15600,7 +15623,7 @@ static int queued_release(d2k_sched *s, int64_t now_ms) {
        backlog must not drain in a burst as workers finish: see
        SCHED_START_GAP_MS. */
     int start_gap = s->measure_start_seen &&
-                    now_ms - s->last_measure_start_ms < SCHED_START_GAP_MS;
+                    now_ms - s->last_measure_start_ms < measure_start_gap_ms(s);
     if (active >= s->meas_limit) return 0;
     task *t = queued_pick(s);
     if (!t || start_gap) return 0;
