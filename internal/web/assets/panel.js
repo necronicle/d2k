@@ -158,6 +158,26 @@
     return null;
   }
 
+  /* Поле 04.12.2026 (ревью Астры, блокер 1): в schema 2 имена исключений
+     приходят отдельно. Пока список не прочитан, «покрыта семейством» — это
+     догадка, а не факт: такую цель оставляем в таблице, а не прячем. */
+  function groupsWithKnownExceptions(groups, pages, keyOf) {
+    var out = [];
+    groups.forEach(function (g) {
+      var gp = pages && pages[keyOf(g)];
+      var names = null;
+      if (Array.isArray(g.exceptions)) names = g.exceptions;
+      else if (gp && gp.loaded && gp.loaded.exceptions) names = gp.exceptions;
+      else if (!num(g.exceptions_count)) names = [];
+      if (!names) return;
+      var copy = {};
+      for (var k in g) { if (Object.prototype.hasOwnProperty.call(g, k)) copy[k] = g[k]; }
+      copy.exceptions = names;
+      out.push(copy);
+    });
+    return out;
+  }
+
   /* ─── Модель: что можно честно утверждать по снимку ─── */
 
   function model(status, received, now) {
@@ -1338,12 +1358,18 @@
     if (famBody.__d2kKey !== famKey && !force) this.swingTags();
     if (this.renderBoxes(m) === false) this.catalogKey = null;
     var families = m.groups.filter(function (g) { return self.familyMatches(g); }).length;
-    var bindings = 0;
+    var bindings = 0, pendingBoxes = 0;
     m.boxes.forEach(function (b) {
       if (!self.filter) {
         bindings += Array.isArray(b.bindings) ? b.bindings.length : (num(b.binding_count) || 0);
-      } else {
+      } else if (Array.isArray(b.bindings)) {
         list(b.bindings).forEach(function (bd) { if (self.matches(bd.target)) bindings++; });
+      } else {
+        /* В schema 2 строки лежат в кэше страницы: сервер уже посчитал
+           совпадения по всему каталогу в total. */
+        var pg = self.boxPages && self.boxPages[str(b.id)];
+        if (pg && pg.loaded && pg.q === self.filter) bindings += num(pg.total) || 0;
+        else pendingBoxes++;
       }
     });
     var c = this.$("filter-count");
@@ -1354,13 +1380,18 @@
     c.textContent = this.filter
       ? (paged ? "Найдено в прочитанном: " : "Найдено: ") +
         count(families, "семейство", "семейства", "семейств") + ", " +
-        count(bindings, "цель", "цели", "целей")
+        count(bindings, "цель", "цели", "целей") +
+        (pendingBoxes ? ", " + count(pendingBoxes, "коробка ещё не проверена", "коробки ещё не проверены", "коробок ещё не проверены") : "")
       : "";
   };
 
   App.prototype.familyMatches = function (g) {
     var self = this;
-    return this.matches(g.suffix) || list(g.evidence).some(function (e) { return self.matches(e); });
+    if (this.matches(g.suffix)) return true;
+    if (list(g.evidence).some(function (e) { return self.matches(e); })) return true;
+    var gp = this.groupPages && this.groupPages[this.famKey(g)];
+    return !!(gp && gp.loaded && gp.loaded.evidence &&
+      list(gp.evidence).some(function (e) { return self.matches(e); }));
   };
 
   App.prototype.famKey = function (g) {
@@ -1381,26 +1412,32 @@
              loaded: { evidence: false, exceptions: false },
              loading: { evidence: false, exceptions: false },
              failed: { evidence: false, exceptions: false },
-             error: "", revision: "" };
+             error: "", revision: { evidence: "", exceptions: "" } };
       this.groupPages[key] = st;
     }
     kind = kind || "evidence";
     offset = offset || 0;
     if (st.loading[kind]) return;
-    if (append && (!st.loaded[kind] || st.revision === "")) { append = false; offset = 0; }
+    if (!st.revision || typeof st.revision !== "object") {
+      st.revision = { evidence: "", exceptions: "" };
+    }
+    if (append && (!st.loaded[kind] || !st.revision[kind])) { append = false; offset = 0; }
     st.loading[kind] = true; st.failed[kind] = false; st.error = "";
     this.groupPagesVersion = (this.groupPagesVersion || 0) + 1;
     this.render();
     var url = "/api/catalog/group?index=" + encodeURIComponent(gi) +
       "&kind=" + kind + "&offset=" + encodeURIComponent(offset) + "&limit=50";
-    var rev = append ? st.revision : "";
+    var rev = append ? st.revision[kind] : "";
     if (rev) url += "&rev=" + encodeURIComponent(rev);
     this.win.fetch(url, { cache: "no-store" })
       .then(function (r) {
         if (r.status === 409) {
           if (!retried) {
+            /* Снимаем флаг ДО повтора: иначе loadGroupNames отвергает
+               собственный запрос, и список навсегда остаётся пустым. */
+            st.loading[kind] = false;
             st.loaded[kind] = false;
-            st.evidence = []; st.exceptions = []; st.revision = "";
+            st[kind] = []; st.revision[kind] = "";
             self.loadGroupNames(gi, g, kind, 0, false, true);
             return null;
           }
@@ -1424,7 +1461,7 @@
           st.exMore = !!data.has_more;
         }
         st.loaded[kind] = true;
-        st.revision = str(data.revision) || st.revision;
+        st.revision[kind] = str(data.revision) || st.revision[kind];
         st.loading[kind] = false;
         self.groupPagesVersion++;
         self.render();
@@ -1526,6 +1563,17 @@
           } else if (!gp.loaded.evidence) {
             tree.appendChild(el(doc, "li", "muted", gp.loading.evidence
               ? "Читаем имена из каталога…" : gp.error));
+            if (gp.failed.evidence && !gp.loading.evidence) {
+              var er = el(doc, "button", "box-more", "Повторить");
+              er.type = "button";
+              er.addEventListener("click", function (e) {
+                e.preventDefault();
+                self.loadGroupNames(giAll, g, "evidence", 0, false);
+              });
+              var erli = el(doc, "li");
+              erli.appendChild(er);
+              tree.appendChild(erli);
+            }
           } else {
             ev.forEach(function (d) { tree.appendChild(el(doc, "li", "", d)); });
             if (gp.evMore) {
@@ -1543,6 +1591,17 @@
           }
           if (!gp || (!gp.loaded.exceptions && !gp.loading.exceptions && !gp.failed.exceptions)) {
             self.loadGroupNames(giAll, g, "exceptions", 0, false);
+          } else if (!gp.loaded.exceptions && gp.failed.exceptions && !gp.loading.exceptions) {
+            tree.appendChild(el(doc, "li", "muted", gp.error));
+            var xr = el(doc, "button", "box-more", "Повторить");
+            xr.type = "button";
+            xr.addEventListener("click", function (e) {
+              e.preventDefault();
+              self.loadGroupNames(giAll, g, "exceptions", 0, false);
+            });
+            var xrli = el(doc, "li");
+            xrli.appendChild(xr);
+            tree.appendChild(xrli);
           } else if (gp.loaded.exceptions) {
             dead.forEach(function (x) {
               var li = el(doc, "li", "ex");
@@ -1570,10 +1629,12 @@
           /* Раскрытие — это и есть запрос имён: в снимке их больше нет. */
           var giAll = m.groups.indexOf(g);
           var cur = self.groupPages && self.groupPages[gkey];
-          if (!cur || (!cur.loaded.evidence && !cur.failed.evidence)) {
+          /* Повторное раскрытие после ошибки — тоже повтор запроса:
+             failed не должен запирать список навсегда. */
+          if (!cur || !cur.loaded.evidence) {
             self.loadGroupNames(giAll, g, "evidence", 0, false);
           }
-          if (!cur || (!cur.loaded.exceptions && !cur.failed.exceptions)) {
+          if (!cur || !cur.loaded.exceptions) {
             self.loadGroupNames(giAll, g, "exceptions", 0, false);
           }
         });
@@ -1742,6 +1803,16 @@
       out.__hasMore = false; out.__plansMore = false;
       return out;
     }
+    /* Свежая сводка говорит другое число, чем прочитанная страница:
+       каталог изменился. Не подставляем старые строки под новый итог —
+       открытая коробка перечитает первую страницу. */
+    var freshB = num(b.binding_count), freshP = num(b.plan_count);
+    if ((freshB !== null && page.bindingAll !== freshB) ||
+        (freshP !== null && page.plansTotal !== freshP)) {
+      out.__loading = false; out.__error = "";
+      out.__needsReload = true; out.__hasMore = false; out.__plansMore = false;
+      return out;
+    }
     out.bindings = page.bindings;
     out.plans = page.plans;
     /* Счётчик в снимке — все привязки; под фильтром показываем совпадения,
@@ -1790,10 +1861,11 @@
       state = { bindings: [], plans: [], total: 0, bindingAll: num(b.binding_count) || 0,
                 plansTotal: num(b.plan_count) || 0, plansTruncated: false,
                 hasMore: false, hasMorePlans: false, filtered: false,
-                loaded: false, loading: false, failed: false, error: "", q: q, revision: "" };
+                loaded: false, loading: false, failed: false, error: "", q: q, revision: "",
+                errorSection: "", errorOffset: 0, errorAppend: false };
     }
     if (state.loading) return;
-    state.loading = true; state.error = "";
+    state.loading = true; state.error = ""; state.errorSection = "";
     this.boxPages[id] = state;
     this.openBox = id;
     this.boxPagesVersion++;
@@ -1853,9 +1925,14 @@
       .catch(function (e) {
         state.loading = false;
         state.failed = true;
+        state.errorSection = section;
+        state.errorOffset = offset;
+        state.errorAppend = append;
         state.error = e && e.name === "AbortError"
           ? "Каталог не ответил вовремя."
-          : "Не удалось прочитать привязки из каталога.";
+          : (section === "plans"
+            ? "Не удалось прочитать планы из каталога."
+            : "Не удалось прочитать привязки из каталога.");
         self.boxPagesVersion++;
         self.render();
       })
@@ -1964,13 +2041,18 @@
         return out.concat(newchainNodes.length ? newchainNodes : [e]);
       }
       out = out.concat(newchainNodes);
+      /* Исключения, уже прочитанные из каталога, участвуют в покрытии;
+         неизвестные — нет (иначе исключённая цель выглядит покрытой). */
+      var coverGroups = groupsWithKnownExceptions(m.groups, self.groupPages, function (g) {
+        return self.famKey(g);
+      });
       views.forEach(function (b, bi) {
         var loaded = Array.isArray(b.bindings);
         var binds = list(b.bindings);
         var visible = [], covered = [];
         binds.forEach(function (bd) {
           if (!self.matches(bd.target)) return;
-          var g = m.linked ? coveredBy(bd, m.groups) : null;
+          var g = m.linked ? coveredBy(bd, coverGroups) : null;
           (g ? covered : visible).push({ bd: bd, g: g });
         });
         /* У прочитанной постранично коробки фильтр проверяет уже сервер, а
@@ -2227,6 +2309,19 @@
           "Показаны не все планы: ответ каталога обрезан. Это не «планов нет»."));
       }
     }
+    var pstate = self.boxPages[str(b.id)];
+    if (loaded && pstate && pstate.error && pstate.errorSection === "plans") {
+      plans.appendChild(el(doc, "p", "box-dates", pstate.error));
+      var pr = el(doc, "button", "box-more", "Повторить");
+      pr.type = "button";
+      pr.addEventListener("click", function (e) {
+        e.preventDefault();
+        pstate.failed = false;
+        self.loadBoxPage(b, bi, pstate.errorOffset || 0,
+          pstate.errorAppend !== false, "plans");
+      });
+      plans.appendChild(pr);
+    }
     plansWrap.appendChild(plans);
     aside.appendChild(plansWrap);
 
@@ -2306,14 +2401,17 @@
     /* Ошибка продолжения: уже прочитанное не стирается, но экран обязан
        сказать, что страница не пришла, и дать повторить именно её. */
     var appended = loaded ? self.boxPages[str(b.id)] : null;
-    if (appended && appended.error) {
+    if (appended && appended.error && appended.errorSection !== "plans") {
       main.appendChild(el(doc, "p", "box-dates", appended.error));
       var again = el(doc, "button", "box-more", "Повторить");
       again.type = "button";
       again.addEventListener("click", function (e) {
         e.preventDefault();
         appended.failed = false;
-        self.loadBoxPage(b, bi, list(b.bindings).length, true);
+        /* Повторяем тот раздел и смещение, которые упали, а не всегда
+           привязки: иначе планы так и не появятся, а ошибка исчезнет. */
+        self.loadBoxPage(b, bi, appended.errorOffset || 0,
+          appended.errorAppend !== false, appended.errorSection || "bindings");
       });
       main.appendChild(again);
     }
@@ -2972,7 +3070,8 @@
   };
 
   var api = {
-    model: model, coveredBy: coveredBy, slotsView: slotsView, trackFor: trackFor, shapeLabel: shapeLabel,
+    model: model, coveredBy: coveredBy, groupsWithKnownExceptions: groupsWithKnownExceptions,
+    slotsView: slotsView, trackFor: trackFor, shapeLabel: shapeLabel,
     planGist: planGist, plural: plural, duration: duration, tunnelTraffic: tunnelTraffic,
     boxNeedsPage: boxNeedsPage, App: App
   };

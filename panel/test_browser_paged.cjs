@@ -41,12 +41,17 @@ for (let i = 0; i < 30; i++) {
 }
 const group = { suffix: 'example.com', plan_id: 'plan-page', transport: 6,
   family: 4, shape: 1, probe_path: '/', ech_origin: '' };
+const plans = [];
+for (let i = 0; i < 11; i++) {
+  plans.push({ id: i ? 'plan-page-' + i : 'plan-page', proto: 'tls',
+    text: 'd2k-plan 1 1\nproto tcp tls\nsplit payload_start +' + (i + 1) + '\n',
+    added: iso(3000), successes: 4, enabled: true });
+}
 const catalog = {
   schema: 1, updated: iso(0), boxes: [
     { id: 'box-page', created: iso(3600), updated: iso(60),
       fingerprint: { method: 2, signals: [{ kind: 'rst', ttl: 127, ttl_delta: -4, tos: 136, ipid: 1, volume: 0, seen: 3 }] },
-      plans: [{ id: 'plan-page', proto: 'tls', text: 'd2k-plan 1 1\nproto tcp tls\nsplit payload_start +1\n',
-        added: iso(3000), successes: 4, enabled: true }],
+      plans: plans,
       bindings: bindings },
     { id: 'box-empty-page', created: iso(3600), updated: iso(60),
       fingerprint: { method: 2, signals: [] }, plans: [], bindings: [] }
@@ -63,7 +68,7 @@ const knowledge = {
   groups: [{ ...group, evidence_count: 2, exceptions_count: 1, active: true }],
   boxes: [
     { id: 'box-page', name: 'подделанный сброс', created: iso(3600), updated: iso(60),
-      binding_count: 30, plan_count: 1, v6: true, recheck: 0, disabled: 0, protocols: [1],
+      binding_count: 30, plan_count: 11, v6: true, recheck: 0, disabled: 0, protocols: [1],
       signals: [{ kind: 'rst', human: 'подделанный сброс', seen: 3 }] },
     { id: 'box-empty-page', name: 'box-empty-page', created: iso(3600), updated: iso(60),
       binding_count: 0, plan_count: 0, v6: false, recheck: 0, disabled: 0, protocols: [],
@@ -135,7 +140,10 @@ async function main() {
     await until('document.querySelector(".ftag-tree").textContent.includes("a.example.com")',
       'family evidence names must load from the catalog');
     assert.equal(await evaluate('document.querySelector(".ftag-tree").textContent.includes("deep.example.com")'), true);
-    assert.equal(await evaluate('document.querySelector(".ftag-tree").textContent.includes("b.example.com")'), true);
+    /* evidence и exceptions — два запроса; ждём каждый отдельно, иначе
+       тест падает от порядка их завершения (ревью Астры, п. 11). */
+    await until('document.querySelector(".ftag-tree").textContent.includes("b.example.com")',
+      'family exception names must load from the catalog');
     assert.match(await evaluate('document.querySelector(".ftag-tree").textContent'), /напрямую работает/);
 
     await evaluate('document.querySelector(".crate-lid").click()');
@@ -143,6 +151,20 @@ async function main() {
       'first page must render exactly 25 rows');
     assert.equal(await evaluate('document.querySelector(".box-more")!==null'), true);
     assert.equal(await evaluate('document.querySelector(".bindings").textContent.includes("page-24.example")'), true);
+
+    // Планы: отдельная страница и отдельный повтор после EACCES. Ошибка
+    // не должна исчезать от запроса привязок, а повтор — читать не тот раздел.
+    assert.equal(await evaluate('document.querySelectorAll(".plan").length'), 10);
+    fs.chmodSync(panel.catalogPath, 0o000);
+    await evaluate('Array.from(document.querySelectorAll("button")).find(b=>b.textContent.includes("Показать ещё планы")).click()');
+    await until('document.body.textContent.includes("Не удалось прочитать планы из каталога")',
+      'a plans read failure must be shown');
+    assert.equal(await evaluate('document.querySelectorAll(".plan").length'), 10);
+    fs.chmodSync(panel.catalogPath, 0o644);
+    await evaluate('Array.from(document.querySelectorAll("button")).find(b=>b.textContent.trim()==="Повторить").click()');
+    await until('document.querySelectorAll(".plan").length===11',
+      'plans retry must load the plans page, not bindings');
+    assert.equal(await evaluate('document.body.textContent.includes("Не удалось прочитать планы из каталога")'), false);
 
     // Отказ чтения каталога: уже прочитанное остаётся, экран говорит об
     // ошибке, а не «целей нет». Затем повтор возвращает остаток.

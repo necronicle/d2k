@@ -848,6 +848,8 @@ static void test_catalog_long_fields_and_plans_page(void) {
     assert(strstr(response, "\"has_more\":false") != NULL);
     assert(strstr(response, "\"id\":\"plan-10\"") != NULL);
     assert(strstr(response, "\"id\":\"plan-09\"") == NULL);
+    /* section=plans не обнуляет binding_count непустой коробки (п. 10). */
+    assert(strstr(response, "\"binding_count\":1") != NULL);
 
     /* id с экранированием из encodeURIComponent: дефис — тот же id. */
     (void)request(&cfg, "GET /api/catalog/box?id=box%2Dlong&limit=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -931,6 +933,37 @@ static int json_string_field(const char *text, const char *key, char *out, size_
     while (p[n] && p[n] != '"' && n + 1 < cap) { out[n] = p[n]; n++; }
     out[n] = '\0';
     return 0;
+}
+
+/* ПОЛЕ 04.12.2026 (ревью Астры, п. 8): PLAN_FAILED — исключение только
+   для своего plan_id. Отказ плана A не должен выглядеть отказом плана B. */
+static void test_group_plan_failure_matches_plan_id(void) {
+    char dir[] = "/tmp/d2k-panel-grp-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char path[256];
+    snprintf(path, sizeof path, "%s/catalog.json", dir);
+    FILE *f = fopen(path, "w"); assert(f);
+    fputs("{\"domain_groups\":[{\"suffix\":\"example.com\",\"plan_id\":\"plan-b\","
+          "\"transport\":6,\"family\":4,\"shape\":1,\"probe_path\":\"/\","
+          "\"ech_origin\":\"\",\"evidence_count\":1}],"
+          "\"domain_observations\":["
+          "{\"name\":\"same.example.com\",\"plan_id\":\"plan-b\",\"transport\":6,"
+          "\"family\":4,\"shape\":1,\"probe_path\":\"/\",\"ech_origin\":\"\",\"evidence\":4},"
+          "{\"name\":\"other.example.com\",\"plan_id\":\"plan-a\",\"transport\":6,"
+          "\"family\":4,\"shape\":1,\"probe_path\":\"/\",\"ech_origin\":\"\",\"evidence\":4},"
+          "{\"name\":\"direct.example.com\",\"plan_id\":\"plan-a\",\"transport\":6,"
+          "\"family\":4,\"shape\":1,\"probe_path\":\"/\",\"ech_origin\":\"\",\"evidence\":2}"
+          "]}", f);
+    assert(fclose(f) == 0);
+    char *out = NULL; size_t len = 0;
+    int rc = catalog_group(path, 0, 1, 0, 50, "", &out, &len);
+    assert(rc == 0 && out != NULL);
+    assert(strstr(out, "\"total\":2") != NULL);
+    assert(strstr(out, "\"same.example.com\"") != NULL);
+    assert(strstr(out, "\"direct.example.com\"") != NULL);
+    assert(strstr(out, "\"other.example.com\"") == NULL);
+    free(out);
+    unlink(path); rmdir(dir);
 }
 
 /* ПОЛЕ 04.12.2026: привязки и планы — отдельный постраничный запрос. Здесь
@@ -1117,6 +1150,7 @@ int main(void) {
     test_oversized_live_broken_before_boxes();
     test_oversized_live_summary_overflow();
     test_catalog_long_fields_and_plans_page();
+    test_group_plan_failure_matches_plan_id();
     test_catalog_page_limits_and_continuation();
     test_invalid_live_json_is_not_reported_as_empty_knowledge();
     test_telegram_status_is_dynamic_and_never_exposes_secret();

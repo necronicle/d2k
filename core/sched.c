@@ -9038,9 +9038,13 @@ static void write_live_groups(FILE *f, const d2k_sched *s) {
         unsigned exceptions_count = 0;
         for (size_t j = 0; state && j < state->n_observations; j++) {
             const d2k_group_observation *o = &d2k_group_rows(state)[j];
-            if (!(o->evidence & (D2K_GROUP_DIRECT_CLEAR | D2K_GROUP_PLAN_FAILED)) ||
-                !d2k_group_key_same(&g->key, &o->key) ||
+            /* PLAN_FAILED — исключение только для ТОГО плана, который не
+               подошёл (core/groups.c, member_excluded). Иначе отказ плана A
+               приписывался бы текущему плану B. */
+            unsigned ex = o->evidence & (D2K_GROUP_DIRECT_CLEAR | D2K_GROUP_PLAN_FAILED);
+            if (!ex || !d2k_group_key_same(&g->key, &o->key) ||
                 !d2k_domain_member(o->name, g->suffix)) continue;
+            if ((ex & D2K_GROUP_PLAN_FAILED) && strcmp(o->plan_id, g->plan_id)) continue;
             exceptions_count++;
         }
         fputs(emitted++ ? ",\n    {\"suffix\": " : "\n    {\"suffix\": ", f); json_str(f, g->suffix);

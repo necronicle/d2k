@@ -194,3 +194,21 @@ assert.equal(ui.duration(3725000), '1 ч 2 мин');
   assert.equal(m.boxes[0].binding_count, 500);
 }
 console.log('panel model: all checks passed');
+
+// Исключённая цель не считается покрытой, пока список исключений не прочитан
+// (ревью Астры, блокер 1).
+{
+  const g = { suffix: 'example.com', active: true, transport: 6, family: 4, shape: 1,
+              probe_path: '/', ech_origin: '', plan_id: 'plan-a', exceptions_count: 1 };
+  const b = { kind: 'name', target: 'b.example.com', transport: 6, family: 4, shape: 1,
+              probe_path: '/', ech_origin: '' };
+  const key = () => 'g';
+  assert.equal(ui.coveredBy(b, ui.groupsWithKnownExceptions([g], {}, key)), null,
+    'unknown exceptions must not be treated as coverage');
+  const pages = { g: { loaded: { exceptions: true }, exceptions: [{ name: 'b.example.com' }] } };
+  assert.equal(ui.coveredBy(b, ui.groupsWithKnownExceptions([g], pages, key)), null,
+    'loaded exception must exclude the target from coverage');
+  assert.ok(ui.coveredBy({ ...b, target: 'a.example.com' },
+    ui.groupsWithKnownExceptions([g], pages, key)),
+    'non-excepted target stays covered');
+}

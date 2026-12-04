@@ -62,7 +62,7 @@ static const char *panel_level_name(int n) {
 
 typedef struct {
     char *p;
-    size_t len, cap;
+    size_t len, cap, max;
     int failed;
 } pv_buf;
 
@@ -70,6 +70,7 @@ static void pv_init(pv_buf *b, size_t cap) {
     b->p = malloc(cap ? cap : 1);
     b->len = 0;
     b->cap = b->p ? cap : 0;
+    b->max = SIZE_MAX;
     b->failed = b->p ? 0 : 1;
     if (b->p) { b->p[0] = '\0'; }
 }
@@ -78,6 +79,7 @@ static int pv_reserve(pv_buf *b, size_t extra) {
     if (b->failed) { return -1; }
     if (extra > SIZE_MAX - b->len - 1) { b->failed = 1; return -1; }
     size_t need = b->len + extra + 1;
+    if (need > b->max) { b->failed = 1; return -1; }
     if (need <= b->cap) { return 0; }
     size_t cap = b->cap ? b->cap : 256;
     while (cap < need) {
@@ -397,6 +399,10 @@ static int pv_copy_value(pv_stream *s, pv_buf *out, int depth) {
         pv_putc(out, '{'); (void)pv_get(s); pv_ws(s);
         if (pv_peek(s) == '}') { pv_putc(out, '}'); (void)pv_get(s); return 0; }
         for (;;) {
+            /* Ключ объекта обязан быть строкой: число здесь даёт
+               невалидный JSON в успешном ответе (ревью Астры, п. 5). */
+            pv_ws(s);
+            if (pv_peek(s) != '"') { return -1; }
             if (pv_copy_value(s, out, depth + 1) != 0) { return -1; }
             pv_ws(s);
             if (pv_expect(s, ':') != 0) { return -1; }
@@ -642,7 +648,9 @@ static int pv_box_parse(pv_stream *s, pv_box *box, size_t offset, size_t limit,
             }
         } else if (!strcmp(key, "bindings") || !strcmp(key, "endpoints")) {
             if (plans_section) {
-                if (pv_skip_value(s, 2) != 0) { return -1; }
+                /* Планы не должны обнулять binding_count непустой коробки:
+                   считаем оба массива, но ничего не копируем. */
+                if (pv_bindings_array(s, box, 0, 0, NULL, 0) != 0) { return -1; }
             } else if (pv_bindings_array(s, box, offset, limit, q, 1) != 0) {
                 return -1;
             }
@@ -678,6 +686,9 @@ static int pv_catalog_box(const char *path, long want_index, const char *want_id
     pv_box box = {0};
     pv_init(&box.page, 8192);
     pv_init(&box.plans, 4096);
+    /* Одна страница планов ограничена по памяти: план с полем в килобайты
+       не должен тянуть буфер размером с файл (ревью Астры, п. 9). */
+    box.plans.max = 256u * 1024u;
     int rc = -2, found = 0;
     size_t index = 0;
     if (pv_expect(&s, '{') == 0) {
@@ -887,7 +898,9 @@ static int pv_catalog_group(const char *path, long want_index, int kind,
                               pv_domain_member(o.target, group.suffix) &&
                               (kind == 0
                                ? (((unsigned)ev & 1u) && !strcmp(group.plan_id, o.plan_id))
-                               : (((unsigned)ev & 6u) != 0));
+                               : ((((unsigned)ev & 2u) != 0) ||
+                                  ((((unsigned)ev & 4u) != 0) &&
+                                   !strcmp(o.plan_id, group.plan_id))));
                     size_t idx = hit ? total++ : 0;
                     if (hit && idx >= offset && idx < offset + limit) {
                         if (kind == 0) {
@@ -920,6 +933,7 @@ static int pv_catalog_group(const char *path, long want_index, int kind,
     if (pv_finish_document(&s) != 0) { rc = -2; goto gdone; }
     if (!have_group) { rc = -3; goto gdone; }
     if (!have_obs) { rc = -2; goto gdone; }
+    if (items.failed) { rc = -5; goto gdone; }
     rc = 0;
     {
         char revision[17];
@@ -1086,7 +1100,7 @@ static int live_summary_scan(const char *path, char *out, size_t cap, size_t *ou
     if (fd < 0) { return -1; }
     pv_stream s = { .fd = fd, .hash = 1469598103934665603ull };
     pv_buf boxes; pv_init(&boxes, 4096);
-    int boxes_seen = 0, truncated = 0, rc = -1;
+    int boxes_seen = 0, truncated = 0, targets_complete = 1, rc = -1;
     if (pv_expect(&s, '{') == 0) {
         rc = 0;
         int done = 0;
@@ -1113,6 +1127,7 @@ static int live_summary_scan(const char *path, char *out, size_t cap, size_t *ou
                 else for (;;) {
                     int entry_ok = 0;
                     pv_buf one; pv_init(&one, 512);
+                    one.max = 16u * 1024u;
                     long bind_count = -1, plan_count = -1;
                     size_t old_binds = 0;
                     if (pv_expect(&s, '{') != 0) { free(one.p); rc = -1; break; }
@@ -1184,7 +1199,7 @@ static int live_summary_scan(const char *path, char *out, size_t cap, size_t *ou
                        иначе итоговый ответ не влезет в cap и пропадёт
                        целиком, как до правки. */
                     if (boxes.len + one.len + 2 + 1024 > cap) {
-                        free(one.p); truncated = 1; break;
+                        free(one.p); truncated = 1; targets_complete = 0; break;
                     }
                     if (pv_reserve(&boxes, one.len + 2) != 0) { free(one.p); truncated = 1; break; }
                     if (boxes.len) { pv_putc(&boxes, ','); }
@@ -1209,9 +1224,10 @@ static int live_summary_scan(const char *path, char *out, size_t cap, size_t *ou
         }
     }
     close(fd);
-    if (rc != 0) { truncated = 1; }
+    if (rc != 0) { truncated = 1; targets_complete = 0; }
     if (rc != 0 && !boxes_seen) { free(boxes.p); return -1; }
     pv_buf b; pv_init(&b, cap);
+    b.max = cap;
     pv_printf(&b, "{\"schema\":%d,\"linked\":%s,\"catalog_at\":",
               meta->schema ? meta->schema : 1,
               meta->linked == 1 ? "true" : meta->linked == 0 ? "false" : "null");
@@ -1225,10 +1241,12 @@ static int live_summary_scan(const char *path, char *out, size_t cap, size_t *ou
     pv_printf(&b, "],\"boxes_available\":%s,\"boxes_truncated\":%s,\"targets\":%zu,"
                   "\"snapshot_too_large\":true,\"snapshot_bytes\":%llu,"
                   "\"snapshot_limit\":%u,"
+                  "\"targets_complete\":%s,"
                   "\"snapshot_note\":\"снимок слишком велик, показаны итоги\"}",
               boxes_available ? "true" : "false",
               truncated ? "true" : "false", *targets,
-              bytes ? *bytes : 0ULL, (unsigned)CATALOG_BODY_MAX);
+              bytes ? *bytes : 0ULL, (unsigned)CATALOG_BODY_MAX,
+              targets_complete ? "true" : "false");
     free(boxes.p);
     if (b.failed || b.len >= cap) { free(b.p); return -1; }
     memcpy(out, b.p, b.len);
