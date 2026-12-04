@@ -11,11 +11,10 @@
 #define _DEFAULT_SOURCE
 #include "server.h"
 /* Разбор того же формата, что отдаёт панель: тест проверяет ответ целиком,
-   а не отдельные подстроки (ревью Астры, блокор 3). */
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunused-function"
+   а не отдельные подстроки (ревью Астры, блокор 3). Заголовок — static
+   inline, поэтому часть страниц, не нужных этому TU, не даёт предупреждения
+   ни в clang, ни в gcc: подавление диагностики здесь не требуется. */
 #include "catalog_view.h"
-#pragma clang diagnostic pop
 static int response_body_is_json(const char *response);
 #include <stdint.h>
 
