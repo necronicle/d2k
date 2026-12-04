@@ -19701,6 +19701,15 @@ own_first_test:
         d2k_sched_set_bind_cleanup(s, 10 * 60 * 1000);                          \
         forget_sent();                                                          \
         spin(s, 1);                                                             \
+        /* ПРЕДВАРИТЕЛЬНЫЙ HELLO ТОГО ЖЕ ПОТОКА (порт PORT) ДО ОКНА: он даёт   \
+           записи «свежий клиентский поток», без него выбор не берёт её даже  \
+           при включённом опыте, и тест не поймал бы снятие (ревью 6).        \
+           Тик после него открывает окно, если опыт включён. */               \
+        do {                                                                    \
+            d2k_ev h0 = ev_hello(6, PORT, TARGET);                              \
+            feed(s, &h0);                                                       \
+            spin(s, 5);                                                         \
+        } while (0);                                                            \
         const d2k_cat_binding *bd = binding_of(&c, TARGET, 6);                  \
         CHECK(bd && bd->enabled && !bd->auto_off && bd->recheck_since == 0,     \
               "bind-clean: запись тронута ещё до опыта")
