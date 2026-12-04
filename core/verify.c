@@ -857,8 +857,15 @@ static int redirect_path(const char *location, const char *host,
                          char *path, size_t path_cap) {
     if (!location || !location[0] || !host || !host[0] || !path || path_cap < 2) { return 0; }
     const char *p = location;
-    if (strlen(p) >= 8 && span_eq_ascii_ci((const uint8_t *)p, 8, "https://")) {
-        p += 8;
+    /* http:// того же хоста — обычный ответ сайта (поле 04.12.2026,
+       thepiratebay.org: Cloudflare отдаёт 302 на http://thepiratebay.org/
+       index.html). Запрос по этому пути всё равно уходит ТОЛЬКО внутрь уже
+       установленного TLS: схема в Location не понижает канал. */
+    size_t scheme = 0;
+    if (strlen(p) >= 8 && span_eq_ascii_ci((const uint8_t *)p, 8, "https://")) scheme = 8;
+    else if (strlen(p) >= 7 && span_eq_ascii_ci((const uint8_t *)p, 7, "http://")) scheme = 7;
+    if (scheme) {
+        p += scheme;
         const char *authority = p;
         while (*p && *p != '/' && *p != '?' && *p != '#') { p++; }
         size_t authority_len = (size_t)(p - authority);

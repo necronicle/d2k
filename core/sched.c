@@ -5777,7 +5777,15 @@ static int rst_guard_wanted(const task *t) {
     return t->transport == 6 &&
            (t->trigger_code == D2K_SUSPECT_RST ||
             t->trigger_code == D2K_SUSPECT_RST_CUT ||
-            t->trigger_code == D2K_SUSPECT_RST_AFTER_APP);
+            t->trigger_code == D2K_SUSPECT_RST_AFTER_APP ||
+            /* Поле 04.12.2026, thepiratebay.org: и базовый вопрос, и каждый
+               кандидат падали ровно сбросом в ответ на приветствие, но примета
+               у цели была «режется содержимое», и защита не вооружалась ни
+               разу — все кандидаты отметались по чужому сбросу. Сброс на
+               первом приветствии и есть тот вброшенный пакет, от которого
+               защита существует. Настоящий сброс сервера она пропускает: он
+               совпадает по TTL и seq. */
+            strstr(t->ver.reason, "reset") != NULL);
 }
 
 /* Дописывает защиту в текст плана НА МЕСТЕ: 1 — дописана, 0 — уже есть либо
