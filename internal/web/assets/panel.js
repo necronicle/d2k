@@ -15,6 +15,9 @@
   var IDLE_POLL_MS = 6000;
   var UPDATE_IDLE_POLL_MS = 60000;
   var STALE_MS = 9000;
+  /* Страница привязок: первая порция и подгрузка дальше. */
+  var PAGE = 25;      /* привязок за страницу */
+  var PLANS_PAGE = 10; /* планов за страницу: тексты планов тяжёлые */
 
   /* ─── Словарь ─── */
 
@@ -47,6 +50,9 @@
   function num(v) { return typeof v === "number" && isFinite(v) ? v : null; }
   function list(v) { return Array.isArray(v) ? v : []; }
   function str(v) { return v === undefined || v === null ? "" : String(v); }
+  /* Поле 04.12.2026: коробка либо несёт привязки массивом (старый снимок),
+     либо только их число — тогда подробности берутся страницей из каталога. */
+  function boxNeedsPage(b) { return !Array.isArray(b && b.bindings); }
 
   function shapeLabel(shape, transport) {
     var s = SHAPES[shape];
@@ -152,6 +158,26 @@
     return null;
   }
 
+  /* Поле 04.12.2026 (ревью Астры, блокер 1): в schema 2 имена исключений
+     приходят отдельно. Пока список не прочитан, «покрыта семейством» — это
+     догадка, а не факт: такую цель оставляем в таблице, а не прячем. */
+  function groupsWithKnownExceptions(groups, pages, keyOf) {
+    var out = [];
+    groups.forEach(function (g) {
+      var gp = pages && pages[keyOf(g)];
+      var names = null;
+      if (Array.isArray(g.exceptions)) names = g.exceptions;
+      else if (gp && gp.loaded && gp.loaded.exceptions) names = gp.exceptions;
+      else if (!num(g.exceptions_count)) names = [];
+      if (!names) return;
+      var copy = {};
+      for (var k in g) { if (Object.prototype.hasOwnProperty.call(g, k)) copy[k] = g[k]; }
+      copy.exceptions = names;
+      out.push(copy);
+    });
+    return out;
+  }
+
   /* ─── Модель: что можно честно утверждать по снимку ─── */
 
   function model(status, received, now) {
@@ -170,6 +196,16 @@
       running: searches.filter(function (s) { return s.phase !== QUEUED; }),
       queued: searches.filter(function (s) { return s.phase === QUEUED; }),
       groups: list(k.groups), boxes: list(k.boxes),
+      /* Поле 04.12.2026: снимок больше предела панели — это не «нет
+         снимка». Показываем итоги и говорим причину. */
+      truncated: !!k.snapshot_too_large,
+      /* Поле 04.12.2026 (ревью Астры, блокер 3): «снимок велик» и «список
+         коробок не разобран/неполон» — разные состояния. Пустой массив при
+         boxes_available:false не означает «каталог пуст». */
+      boxesAvailable: k.boxes_available !== false,
+      boxesTruncated: !!k.boxes_truncated,
+      snapshotBytes: num(k.snapshot_bytes),
+      snapshotLimit: num(k.snapshot_limit),
       mode: str(snap.mode) || "observe"
     };
 
@@ -185,6 +221,19 @@
       m.headline = ["Контроллер ", "остановлен"];
       m.state = "Контроллер остановлен";
       m.lede = "Панель видит процесс движка. Процесс контроллера не найден.";
+    } else if (m.truncated) {
+      m.tone = "warn"; m.lamp = "warn";
+      m.headline = ["Снимок ", "перерос предел"];
+      m.state = "Снимок движка больше предела панели — показаны итоги";
+      var kb = Math.round((m.snapshotBytes || 0) / 1024);
+      var lim = Math.round((m.snapshotLimit || 1048576) / 1024);
+      m.lede = m.boxesAvailable
+        ? "Снимок занимает " + kb + " КБ при пределе " + lim +
+          " КБ, поэтому цели не перечислены в нём. Коробки и число привязок взяты из снимка, " +
+          "а сами привязки и планы читаются из каталога при раскрытии коробки." +
+          (m.boxesTruncated ? " Список коробок неполон — он не поместился в сводку." : "")
+        : "Снимок занимает " + kb + " КБ при пределе " + lim +
+          " КБ и не разобран целиком. Показаны только общие итоги; список коробок в этом снимке не прочитан.";
     } else if (m.linkUnknown) {
       m.tone = "warn"; m.lamp = "warn";
       m.headline = ["Нет свежего ", "снимка"];
@@ -326,6 +375,10 @@
     this.armed = null;
     this.filter = "";
     this.openTags = {};
+    /* Привязки и планы коробок приходят по запросу на раскрытие. */
+    this.boxPages = {};
+    this.boxPagesVersion = 0;
+    this.openBox = null;
     this.flash = null;
     this.$ = function (id) { return doc.getElementById(id); };
   }
@@ -1294,7 +1347,9 @@
   App.prototype.renderCatalog = function (force) {
     var m = this.m;
     if (!m) return;
-    var key = JSON.stringify([this.filter, m.linked, m.k.catalog_at, m.groups, m.boxes, this.status.snapshot.catalog_available]);
+    var key = JSON.stringify([this.filter, m.linked, m.k.catalog_at, m.groups, m.boxes,
+      this.status.snapshot.catalog_available, this.boxPagesVersion,
+      this.groupPagesVersion || 0, m.truncated]);
     if (!force && key === this.catalogKey) return;
     this.catalogKey = key;
     var self = this;
@@ -1303,23 +1358,127 @@
     if (famBody.__d2kKey !== famKey && !force) this.swingTags();
     if (this.renderBoxes(m) === false) this.catalogKey = null;
     var families = m.groups.filter(function (g) { return self.familyMatches(g); }).length;
-    var bindings = 0;
-    m.boxes.forEach(function (b) { list(b.bindings).forEach(function (bd) { if (self.matches(bd.target)) bindings++; }); });
+    var bindings = 0, pendingBoxes = 0;
+    m.boxes.forEach(function (b) {
+      if (!self.filter) {
+        bindings += Array.isArray(b.bindings) ? b.bindings.length : (num(b.binding_count) || 0);
+      } else if (Array.isArray(b.bindings)) {
+        list(b.bindings).forEach(function (bd) { if (self.matches(bd.target)) bindings++; });
+      } else {
+        /* В schema 2 строки лежат в кэше страницы: сервер уже посчитал
+           совпадения по всему каталогу в total. */
+        var pg = self.boxPages && self.boxPages[str(b.id)];
+        if (pg && pg.loaded && pg.q === self.filter) bindings += num(pg.total) || 0;
+        else pendingBoxes++;
+      }
+    });
     var c = this.$("filter-count");
+    /* Снимок не несёт привязок, поэтому для постраничных коробок фильтр
+       видит только прочитанные строки. Говорим это прямо, а не выдаём
+       неполный счёт за полный (ревью Астры, п. 7). */
+    var paged = m.boxes.some(function (b) { return !Array.isArray(b.bindings); });
     c.textContent = this.filter
-      ? "Найдено: " + count(families, "семейство", "семейства", "семейств") + ", " + count(bindings, "цель", "цели", "целей")
+      ? (paged ? "Найдено в прочитанном: " : "Найдено: ") +
+        count(families, "семейство", "семейства", "семейств") + ", " +
+        count(bindings, "цель", "цели", "целей") +
+        (pendingBoxes ? ", " + count(pendingBoxes, "коробка ещё не проверена", "коробки ещё не проверены", "коробок ещё не проверены") : "")
       : "";
   };
 
   App.prototype.familyMatches = function (g) {
     var self = this;
-    return this.matches(g.suffix) || list(g.evidence).some(function (e) { return self.matches(e); });
+    if (this.matches(g.suffix)) return true;
+    if (list(g.evidence).some(function (e) { return self.matches(e); })) return true;
+    var gp = this.groupPages && this.groupPages[this.famKey(g)];
+    return !!(gp && gp.loaded && gp.loaded.evidence &&
+      list(gp.evidence).some(function (e) { return self.matches(e); }));
+  };
+
+  App.prototype.famKey = function (g) {
+    return JSON.stringify([g.suffix, g.family, g.transport, g.shape,
+      g.probe_path || "/", g.ech_origin || ""]);
+  };
+
+  /* Имена доказательств и исключений больше не в снимке (ревью Астры,
+     блокер 1): семейство несёт только счётчики, а список панель читает из
+     каталога при раскрытии. Ответ привязан к ревизии каталога. */
+  App.prototype.loadGroupNames = function (gi, g, kind, offset, append, retried) {
+    var self = this, key = this.famKey(g);
+    if (!this.groupPages) this.groupPages = {};
+    var st = this.groupPages[key];
+    if (!st) {
+      st = { evidence: [], evTotal: 0, evMore: false,
+             exceptions: [], exTotal: 0, exMore: false,
+             loaded: { evidence: false, exceptions: false },
+             loading: { evidence: false, exceptions: false },
+             failed: { evidence: false, exceptions: false },
+             error: "", revision: { evidence: "", exceptions: "" } };
+      this.groupPages[key] = st;
+    }
+    kind = kind || "evidence";
+    offset = offset || 0;
+    if (st.loading[kind]) return;
+    if (!st.revision || typeof st.revision !== "object") {
+      st.revision = { evidence: "", exceptions: "" };
+    }
+    if (append && (!st.loaded[kind] || !st.revision[kind])) { append = false; offset = 0; }
+    st.loading[kind] = true; st.failed[kind] = false; st.error = "";
+    this.groupPagesVersion = (this.groupPagesVersion || 0) + 1;
+    this.render();
+    var url = "/api/catalog/group?index=" + encodeURIComponent(gi) +
+      "&kind=" + kind + "&offset=" + encodeURIComponent(offset) + "&limit=50";
+    var rev = append ? st.revision[kind] : "";
+    if (rev) url += "&rev=" + encodeURIComponent(rev);
+    this.win.fetch(url, { cache: "no-store" })
+      .then(function (r) {
+        if (r.status === 409) {
+          if (!retried) {
+            /* Снимаем флаг ДО повтора: иначе loadGroupNames отвергает
+               собственный запрос, и список навсегда остаётся пустым. */
+            st.loading[kind] = false;
+            st.loaded[kind] = false;
+            st[kind] = []; st.revision[kind] = "";
+            self.loadGroupNames(gi, g, kind, 0, false, true);
+            return null;
+          }
+          throw new Error("catalog changed");
+        }
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(function (data) {
+        if (!data) return;
+        /* Индекс мог сдвинуться вместе с каталогом: чужое семейство под
+           нашим именем — та же ложь, что чужие привязки. */
+        if (!data.group || str(data.group.suffix) !== str(g.suffix)) throw new Error("family changed");
+        if (kind === "evidence") {
+          st.evidence = (append ? st.evidence : []).concat(list(data.items));
+          st.evTotal = num(data.total) !== null ? data.total : st.evidence.length;
+          st.evMore = !!data.has_more;
+        } else {
+          st.exceptions = (append ? st.exceptions : []).concat(list(data.items));
+          st.exTotal = num(data.total) !== null ? data.total : st.exceptions.length;
+          st.exMore = !!data.has_more;
+        }
+        st.loaded[kind] = true;
+        st.revision[kind] = str(data.revision) || st.revision[kind];
+        st.loading[kind] = false;
+        self.groupPagesVersion++;
+        self.render();
+      })
+      .catch(function () {
+        st.loading[kind] = false;
+        st.failed[kind] = true;
+        st.error = "Не удалось прочитать имена из каталога.";
+        self.groupPagesVersion++;
+        self.render();
+      });
   };
 
   App.prototype.renderFamilies = function (m) {
     var doc = this.doc, self = this;
     var body = this.$("families-body");
-    section(body, JSON.stringify([this.filter, m.linked, m.groups]), function () {
+    section(body, JSON.stringify([this.filter, m.linked, m.groups, this.groupPagesVersion || 0]), function () {
       var groups = m.groups.filter(function (g) { return self.familyMatches(g); });
       if (!m.groups.length) {
         var e = el(doc, "p", "empty");
@@ -1350,16 +1509,28 @@
         var stamp = el(doc, "span", "ftag-stamp", active ? "Применяется" : "Не подтверждено");
         stamp.setAttribute("data-active", String(active));
         if (!active) stamp.title = "Решение сохранено, но применение к семейству сейчас не подтверждено";
-        var ev = list(g.evidence);
-        /* Отказы узла — по одной строке на узел, с причиной: d2k хранит отказ
-           каждого плана отдельно, человеку нужен узел, а не журнал. */
-        var dead = [], seen = {};
+        var gkey = self.famKey(g), gp = self.groupPages && self.groupPages[gkey];
+        var ev = list(g.evidence), dead = [], seen = {};
+        /* Старый снимок нёс имена; новый — только счётчики, имена приходят
+           из каталога по запросу. */
         list(g.exceptions).forEach(function (x) {
           var nm = str(x && typeof x === "object" ? x.name : x);
           if (!nm || seen[nm]) { if (nm) seen[nm].n++; return; }
           seen[nm] = { name: nm, reason: str(x && x.reason) || "общий план не подошёл", n: 1 };
           dead.push(seen[nm]);
         });
+        var evCount = num(g.evidence_count) !== null ? g.evidence_count : ev.length;
+        var deadCount = num(g.exceptions_count) !== null ? g.exceptions_count : dead.length;
+        if (gp && gp.loaded.evidence) ev = gp.evidence;
+        if (gp && gp.loaded.exceptions) {
+          dead = []; seen = {};
+          gp.exceptions.forEach(function (x) {
+            var nm = str(x && x.name);
+            if (!nm || seen[nm]) { if (nm) seen[nm].n++; return; }
+            seen[nm] = { name: nm, reason: str(x && x.reason) || "общий план не подошёл", n: 1 };
+            dead.push(seen[nm]);
+          });
+        }
         var fid = wrap.getAttribute("data-flip-id");
         var open = !!self.openTags[fid] || (!!self.filter && !self.matches(g.suffix));
         var regionId = "ftag-more-" + gi;
@@ -1368,22 +1539,105 @@
         fold.setAttribute("aria-expanded", String(open));
         fold.setAttribute("aria-controls", regionId);
         var foldText = el(doc, "span", "ftag-fold-text",
-          "Подтверждено на " + count(num(g.evidence_count) || ev.length, "домене", "доменах", "доменах"));
-        if (dead.length) foldText.appendChild(el(doc, "span", "ftag-fold-dead", " · без плана " + dead.length));
+          "Подтверждено на " + count(evCount, "домене", "доменах", "доменах"));
+        if (deadCount) foldText.appendChild(el(doc, "span", "ftag-fold-dead", " · без плана " + deadCount));
         fold.appendChild(foldText);
         fold.appendChild(foldMark(doc));
         var more = el(doc, "div", "ftag-more");
         more.id = regionId;
         if (!open) more.hidden = true;
         var tree = el(doc, "ul", "ftag-tree");
-        ev.forEach(function (d) { tree.appendChild(el(doc, "li", "", d)); });
-        dead.forEach(function (x) {
-          var li = el(doc, "li", "ex");
-          add(li, x.name, el(doc, "small", "", " — " + x.reason.toLowerCase() + (x.n > 1 ? " (планов: " + x.n + ")" : "")));
-          tree.appendChild(li);
-        });
+        if (open && Array.isArray(g.evidence)) {
+          /* Старый снимок: имена уже пришли, запрос не нужен. */
+          ev.forEach(function (d) { tree.appendChild(el(doc, "li", "", d)); });
+          dead.forEach(function (x) {
+            var li = el(doc, "li", "ex");
+            add(li, x.name, el(doc, "small", "", " — " + x.reason.toLowerCase() + (x.n > 1 ? " (планов: " + x.n + ")" : "")));
+            tree.appendChild(li);
+          });
+        } else if (open) {
+          var giAll = m.groups.indexOf(g);
+          if (!gp || (!gp.loaded.evidence && !gp.loading.evidence && !gp.failed.evidence)) {
+            self.loadGroupNames(giAll, g, "evidence", 0, false);
+            tree.appendChild(el(doc, "li", "muted", "Читаем имена из каталога…"));
+          } else if (!gp.loaded.evidence) {
+            tree.appendChild(el(doc, "li", "muted", gp.loading.evidence
+              ? "Читаем имена из каталога…" : gp.error));
+            if (gp.failed.evidence && !gp.loading.evidence) {
+              var er = el(doc, "button", "box-more", "Повторить");
+              er.type = "button";
+              er.addEventListener("click", function (e) {
+                e.preventDefault();
+                self.loadGroupNames(giAll, g, "evidence", 0, false);
+              });
+              var erli = el(doc, "li");
+              erli.appendChild(er);
+              tree.appendChild(erli);
+            }
+          } else {
+            ev.forEach(function (d) { tree.appendChild(el(doc, "li", "", d)); });
+            if (gp.evMore) {
+              var em = el(doc, "button", "box-more",
+                "Показать ещё " + count(Math.max(0, gp.evTotal - ev.length), "домен", "домена", "доменов"));
+              em.type = "button";
+              em.addEventListener("click", function (e) {
+                e.preventDefault();
+                self.loadGroupNames(giAll, g, "evidence", ev.length, true);
+              });
+              var eli = el(doc, "li");
+              eli.appendChild(em);
+              tree.appendChild(eli);
+            }
+          }
+          if (!gp || (!gp.loaded.exceptions && !gp.loading.exceptions && !gp.failed.exceptions)) {
+            self.loadGroupNames(giAll, g, "exceptions", 0, false);
+          } else if (!gp.loaded.exceptions && gp.failed.exceptions && !gp.loading.exceptions) {
+            tree.appendChild(el(doc, "li", "muted", gp.error));
+            var xr = el(doc, "button", "box-more", "Повторить");
+            xr.type = "button";
+            xr.addEventListener("click", function (e) {
+              e.preventDefault();
+              self.loadGroupNames(giAll, g, "exceptions", 0, false);
+            });
+            var xrli = el(doc, "li");
+            xrli.appendChild(xr);
+            tree.appendChild(xrli);
+          } else if (gp.loaded.exceptions) {
+            dead.forEach(function (x) {
+              var li = el(doc, "li", "ex");
+              add(li, x.name, el(doc, "small", "", " — " + x.reason.toLowerCase() + (x.n > 1 ? " (планов: " + x.n + ")" : "")));
+              tree.appendChild(li);
+            });
+            if (gp.exMore) {
+              var xm = el(doc, "button", "box-more",
+                "Показать ещё " + count(Math.max(0, gp.exTotal - gp.exceptions.length), "исключение", "исключения", "исключений"));
+              xm.type = "button";
+              xm.addEventListener("click", function (e) {
+                e.preventDefault();
+                self.loadGroupNames(giAll, g, "exceptions", gp.exceptions.length, true);
+              });
+              var xli = el(doc, "li");
+              xli.appendChild(xm);
+              tree.appendChild(xli);
+            }
+          }
+        }
         more.appendChild(tree);
-        fold.addEventListener("click", function () { self.toggleTag(wrap, fold, more, fid); });
+        fold.addEventListener("click", function () {
+          self.toggleTag(wrap, fold, more, fid);
+          if (!self.openTags[fid]) return;
+          /* Раскрытие — это и есть запрос имён: в снимке их больше нет. */
+          var giAll = m.groups.indexOf(g);
+          var cur = self.groupPages && self.groupPages[gkey];
+          /* Повторное раскрытие после ошибки — тоже повтор запроса:
+             failed не должен запирать список навсегда. */
+          if (!cur || !cur.loaded.evidence) {
+            self.loadGroupNames(giAll, g, "evidence", 0, false);
+          }
+          if (!cur || !cur.loaded.exceptions) {
+            self.loadGroupNames(giAll, g, "exceptions", 0, false);
+          }
+        });
         var sub = fold;
         var foot = el(doc, "div", "ftag-foot");
         if (g.plan_id) {
@@ -1453,8 +1707,16 @@
     var rows = [].slice.call(more.querySelectorAll("li")).slice(0, 40);
     more.hidden = false;
     tl = g.timeline({ paused: true, defaults: { ease: "power3.out" },
-      onComplete: function () { g.set([more, rows], { clearProps: "all" }); more.__tl = null; },
-      onReverseComplete: function () { more.hidden = true; g.set([more, rows], { clearProps: "all" }); more.__tl = null; } });
+      onComplete: function () {
+        /* Раскрытие семейства перерисовывает секцию: к концу анимации
+           элемент может быть уже detached, и gsap.set по нему падает. */
+        if (more.isConnected) { g.set([more, rows], { clearProps: "all" }); }
+        more.__tl = null;
+      },
+      onReverseComplete: function () {
+        if (more.isConnected) { more.hidden = true; g.set([more, rows], { clearProps: "all" }); }
+        more.__tl = null;
+      } });
     tl.fromTo(more, { height: 0, clipPath: "inset(0% 0% 100% 0%)", overflow: "hidden" },
         { height: "auto", clipPath: "inset(0% 0% 0% 0%)", duration: 0.55, ease: "power3.inOut" }, 0)
       .fromTo(mark, { rotation: 0 }, { rotation: 180, duration: 0.45, ease: "back.out(2)", transformOrigin: "50% 50%" }, 0)
@@ -1513,6 +1775,197 @@
     }
   };
 
+  /* Поле 04.12.2026: снимок несёт только сводку коробки (id, имя, число
+     привязок), а привязки и планы приходят страницей из каталога. Здесь
+     сводка и уже прочитанные страницы сводятся в один вид: boxNode не
+     должен знать, откуда пришли записи. Старый снимок (массив bindings
+     прямо в коробке) поддержан без запроса — новая панель со старым
+     движком работает как раньше. */
+  App.prototype.boxView = function (b) {
+    var id = str(b && b.id);
+    var page = this.boxPages[id];
+    if (!page) return b;
+    var q = this.filter || "";
+    var out = {};
+    for (var k in b) { if (Object.prototype.hasOwnProperty.call(b, k)) out[k] = b[k]; }
+    out.__paged = true;
+    /* Фильтр сменился — прочитанная страница отвечает на другой вопрос.
+       Показываем сводку и просим страницу заново, а не фильтруем чужой
+       набор и не прячем коробку (ревью Астры, п. 7). */
+    if (page.q !== q) {
+      out.__loading = false; out.__error = ""; out.__needsReload = true;
+      out.__hasMore = false; out.__plansMore = false;
+      return out;
+    }
+    if (!page.loaded) {
+      out.__loading = page.loading;
+      out.__error = page.error;
+      out.__hasMore = false; out.__plansMore = false;
+      return out;
+    }
+    /* Свежая сводка говорит другое число, чем прочитанная страница:
+       каталог изменился. Не подставляем старые строки под новый итог —
+       открытая коробка перечитает первую страницу. */
+    var freshB = num(b.binding_count), freshP = num(b.plan_count);
+    if ((freshB !== null && page.bindingAll !== freshB) ||
+        (freshP !== null && page.plansTotal !== freshP)) {
+      out.__loading = false; out.__error = "";
+      out.__needsReload = true; out.__hasMore = false; out.__plansMore = false;
+      return out;
+    }
+    out.bindings = page.bindings;
+    out.plans = page.plans;
+    /* Счётчик в снимке — все привязки; под фильтром показываем совпадения,
+       иначе «цели» и строки таблицы расходятся. */
+    out.binding_count = page.filtered ? page.total : page.bindingAll;
+    out.plan_count = page.plansTotal;
+    out.__hasMore = page.hasMore;
+    out.__plansMore = page.hasMorePlans;
+    out.__plansTruncated = page.plansTruncated;
+    out.__error = page.error;
+    out.__loading = false;
+    return out;
+  };
+
+  App.prototype.boxPageUrl = function (b, bi, offset, section, rev) {
+    /* id первичен: порядок коробок в каталоге мог измениться между снимком
+       и раскрытием, и номер тогда указал бы на чужую коробку. Индекс —
+       только запасной путь, если id нет. */
+    var plans = section === "plans";
+    var q = "/api/catalog/box?offset=" + encodeURIComponent(offset || 0) +
+      "&limit=" + (plans ? PLANS_PAGE : PAGE);
+    if (b && str(b.id)) q += "&id=" + encodeURIComponent(str(b.id));
+    else q += "&index=" + encodeURIComponent(bi);
+    if (plans) q += "&section=plans";
+    if (this.filter) q += "&q=" + encodeURIComponent(this.filter);
+    if (rev) q += "&rev=" + encodeURIComponent(rev);
+    return q;
+  };
+
+  /* Читает одну страницу. Ошибка не стирает уже показанное и не выдаёт
+     пустой список за «целей нет» (ревью Астры, п. 6). Продолжение несёт
+     ревизию каталога: если файл изменился, сервер отвечает 409, и страница
+     начинается сначала, а не склеивается из двух ревизий (п. 5). */
+  App.prototype.loadBoxPage = function (b, bi, offset, append, section, forcedRev, retried) {
+    var self = this, id = str(b.id);
+    section = section || "bindings";
+    offset = offset || 0;
+    var q = this.filter || "";
+    var state = this.boxPages[id];
+    if (append && (!state || !state.loaded || state.q !== q)) { append = false; offset = 0; }
+    /* Повторный вызов, пока первая страница уже читается, не должен
+       сбрасывать состояние: иначе toggle, поднятый перерисовкой, заводил
+       новый запрос и новую перерисовку без конца. */
+    if (state && state.loading && state.q === q && !append) return;
+    if (!state || !append) {
+      state = { bindings: [], plans: [], total: 0, bindingAll: num(b.binding_count) || 0,
+                plansTotal: num(b.plan_count) || 0, plansTruncated: false,
+                hasMore: false, hasMorePlans: false, filtered: false,
+                loaded: false, loading: false, failed: false, error: "", q: q, revision: "",
+                errorSection: "", errorOffset: 0, errorAppend: false };
+    }
+    if (state.loading) return;
+    state.loading = true; state.error = ""; state.errorSection = "";
+    this.boxPages[id] = state;
+    this.openBox = id;
+    this.boxPagesVersion++;
+    this.render();
+    var rev = forcedRev !== undefined ? forcedRev : (append ? state.revision : "");
+    var url = this.boxPageUrl(b, bi, offset, section, rev);
+    var ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    var timeout = this.win && this.win.setTimeout ? this.win.setTimeout(function () {
+      if (ctrl) ctrl.abort();
+    }, 5000) : null;
+    this.win.fetch(url, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
+      .then(function (r) {
+        if (r.status === 409) {
+          /* Каталог сменился между страницами. Начинаем с первой без
+             ревизии; один повтор, иначе честная ошибка. */
+          if (!retried) {
+            self.boxPages[id] = null;
+            delete self.boxPages[id];
+            self.loadBoxPage(b, bi, 0, false, "bindings", "", true);
+            return null;
+          }
+          throw new Error("catalog changed");
+        }
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(function (data) {
+        if (!data) return;
+        /* Ответ обязан быть про ту же коробку: каталог мог смениться между
+           опросами, и чужие привязки под чужим именем — это ложь. */
+        if (!data.box || str(data.box.id) !== id) throw new Error("box changed");
+        if (section === "plans") {
+          state.plans = (append ? state.plans : []).concat(list(data.plans));
+          state.plansTotal = num(data.total) !== null ? data.total : state.plans.length;
+          state.hasMorePlans = !!data.has_more;
+        } else {
+          state.bindings = (append ? state.bindings : []).concat(list(data.bindings));
+          state.bindingAll = num(data.box.binding_count) !== null ? data.box.binding_count : state.bindings.length;
+          state.total = num(data.total) !== null ? data.total : state.bindings.length;
+          state.filtered = !!data.filtered;
+          state.hasMore = !!data.has_more;
+          /* Планы приходят вместе с первой страницей привязок. На
+             продолжении они уже есть; не заменяем прочитанное пустым. */
+          if (!append) {
+            state.plans = list(data.plans);
+            state.plansTotal = num(data.plans_total) !== null ? data.plans_total : state.plans.length;
+            state.plansTruncated = !!data.plans_truncated;
+            state.hasMorePlans = state.plansTruncated || state.plansTotal > state.plans.length;
+          }
+          state.revision = str(data.revision);
+        }
+        state.loaded = true;
+        state.loading = false;
+        self.boxPagesVersion++;
+        self.render();
+      })
+      .catch(function (e) {
+        state.loading = false;
+        state.failed = true;
+        state.errorSection = section;
+        state.errorOffset = offset;
+        state.errorAppend = append;
+        state.error = e && e.name === "AbortError"
+          ? "Каталог не ответил вовремя."
+          : (section === "plans"
+            ? "Не удалось прочитать планы из каталога."
+            : "Не удалось прочитать привязки из каталога.");
+        self.boxPagesVersion++;
+        self.render();
+      })
+      .then(function () { if (timeout !== null) self.win.clearTimeout(timeout); });
+  };
+
+  /* Новая цепочка больше не лежит в снимке (ревью Астры, блокер 1): движок
+     пишет её рядом со снимком, панель читает по запросу и кэширует по числу
+     записей. */
+  App.prototype.syncNewchain = function (count) {
+    if (count <= 0) { this.newchain = []; this.newchainCount = 0; return; }
+    if (this.newchain && this.newchainCount === count) return;
+    if (this.newchainLoading === count) return;
+    var self = this;
+    this.newchainLoading = count;
+    this.win.fetch("/api/catalog/newchain", { cache: "no-store" })
+      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(function (data) {
+        self.newchain = list(data && data.bindings);
+        self.newchainCount = count;
+        self.newchainLoading = null;
+        self.boxPagesVersion++;
+        self.render();
+      })
+      .catch(function () {
+        self.newchain = [];
+        self.newchainCount = count;
+        self.newchainLoading = null;
+        self.boxPagesVersion++;
+        self.render();
+      });
+  };
+
   App.prototype.renderBoxes = function (m) {
     var doc = this.doc, self = this;
     var body = this.$("boxes-body");
@@ -1521,17 +1974,57 @@
       /* Пока коробка в движении, перерисовку отложим до следующего опроса. */
       if (busy[bi0].__tl && busy[bi0].__tl.isActive()) return false;
     }
-    var available = this.status.snapshot.catalog_available !== false || m.boxes.length;
-    section(body, JSON.stringify([this.filter, m.linked, available, m.boxes, m.groups, m.k.newchain_bindings]), function () {
+    this.syncNewchain(num(m.k.newchain_count) || 0);
+    var views = m.boxes.map(function (b) { return self.boxView(b); });
+    /* Открытая коробка после смены фильтра перечитывает первую страницу:
+       старый ответ отвечал на другой запрос. */
+    views.forEach(function (b, bi) {
+      if (b.__needsReload && self.openBox === str(b.id)) {
+        self.loadBoxPage(m.boxes[bi], bi, 0, false);
+      }
+    });
+    var available = this.status.snapshot.catalog_available !== false || views.length;
+    section(body, JSON.stringify([this.filter, m.linked, available, views, m.groups,
+      this.newchain, this.boxPagesVersion, m.truncated, m.boxesAvailable, m.boxesTruncated]),
+      function () {
+      var out = [];
+      if (m.truncated) {
+        var note = el(doc, "p", "empty box-summary-note");
+        if (!m.boxesAvailable) {
+          add(note, el(doc, "b", "", "Снимок слишком велик и не разобран. "),
+            "Показаны только общие итоги: список коробок в этом снимке не прочитан. " +
+            "Это не значит, что коробок нет.");
+        } else if (m.boxesTruncated) {
+          add(note, el(doc, "b", "", "Список коробок неполон. "),
+            "Снимок занимает " + Math.round((m.snapshotBytes || 0) / 1024) +
+            " КБ при пределе " + Math.round((m.snapshotLimit || 1048576) / 1024) +
+            " КБ, и сводка обрезана. Показаны прочитанные коробки и их число привязок; " +
+            "привязки и планы читаются из каталога при раскрытии.");
+        } else {
+          /* Файл перерос предел, но сводка коробок прочитана целиком: список
+             полон, «неполон» здесь было бы неправдой. */
+          add(note, el(doc, "b", "", "Снимок перерос предел — показаны итоги. "),
+            "Снимок занимает " + Math.round((m.snapshotBytes || 0) / 1024) +
+            " КБ при пределе " + Math.round((m.snapshotLimit || 1048576) / 1024) +
+            " КБ. Список коробок и число привязок взяты из снимка; привязки и планы " +
+            "читаются из каталога при раскрытии.");
+        }
+        out.push(note);
+        if (!m.boxesAvailable && !views.length) return out;
+      }
       if (!available) {
         var na = el(doc, "p", "empty");
         add(na, el(doc, "b", "", "Каталог не открыт. "), "Сохранённые коробки и решения сейчас недоступны — это не означает, что их нет.");
-        return [na];
+        return out.concat([na]);
       }
-      var newchain = list(m.k.newchain_bindings), newchainNodes = [];
+      var newchain = list(self.newchain), newchainNodes = [];
+      if (!newchain.length && (num(m.k.newchain_count) || 0) > 0 && !self.newchainLoading) {
+        newchainNodes.push(el(doc, "p", "box-dates",
+          "Новая цепочка: " + m.k.newchain_count + " — список не прочитан из отдельного файла."));
+      }
       if (newchain.length) {
         var nc = el(doc, "section", "newchain-bindings");
-        nc.appendChild(el(doc, "h3", "", "Новая цепочка · " + newchain.length + " привязок"));
+        nc.appendChild(el(doc, "h3", "", "Новая цепочка · " + count(newchain.length, "привязка", "привязки", "привязок")));
         newchain.forEach(function (b) {
           if (!self.matches(b.name)) return;
           var source = b.source === "own" ? "своё знание" : b.source === "questions" ? "вопросы" : "источник не указан";
@@ -1541,23 +2034,36 @@
         });
         newchainNodes.push(nc);
       }
-      if (!m.boxes.length) {
+      if (!views.length) {
         var e = el(doc, "p", "empty");
         add(e, el(doc, "b", "", "Каталог пуст. "),
           "Коробка появится, когда D2K подтвердит блокировку, измерит её поведение и найдёт обход. Начальных списков нет — всё узнаётся по живому трафику.");
-        return newchainNodes.length ? newchainNodes : [e];
+        return out.concat(newchainNodes.length ? newchainNodes : [e]);
       }
-      var out = newchainNodes;
-      m.boxes.forEach(function (b, bi) {
+      out = out.concat(newchainNodes);
+      /* Исключения, уже прочитанные из каталога, участвуют в покрытии;
+         неизвестные — нет (иначе исключённая цель выглядит покрытой). */
+      var coverGroups = groupsWithKnownExceptions(m.groups, self.groupPages, function (g) {
+        return self.famKey(g);
+      });
+      views.forEach(function (b, bi) {
+        var loaded = Array.isArray(b.bindings);
         var binds = list(b.bindings);
         var visible = [], covered = [];
         binds.forEach(function (bd) {
           if (!self.matches(bd.target)) return;
-          var g = m.linked ? coveredBy(bd, m.groups) : null;
+          var g = m.linked ? coveredBy(bd, coverGroups) : null;
           (g ? covered : visible).push({ bd: bd, g: g });
         });
-        if (self.filter && !visible.length && !covered.length) return;
-        out.push(self.boxNode(b, bi, visible, covered, binds.length));
+        /* У прочитанной постранично коробки фильтр проверяет уже сервер, а
+           непрочитанное продолжение существует. Прятать её по первой
+           странице значило бы утверждать, что совпадений нет (п. 7). */
+        if (self.filter && !b.__paged) {
+          var nameHit = self.matches(b.id) || self.matches(b.name);
+          if (loaded && !visible.length && !covered.length && !nameHit) return;
+        }
+        var total = num(b.binding_count) !== null ? b.binding_count : binds.length;
+        out.push(self.boxNode(b, bi, visible, covered, total));
       });
       if (!out.length) return [el(doc, "p", "empty", "Ни одна цель в коробках не подходит под запрос.")];
       return out;
@@ -1688,20 +2194,36 @@
     var doc = this.doc;
     var crate = el(doc, "details", "crate");
     crate.addEventListener("toggle", function () {
+      /* Загрузка страницы не должна зависеть от анимации: toggle приходит
+         и во время сцены, где старый код выходил сразу. */
+      var st = self.boxPages[str(b.id)];
+      if (crate.open && !Array.isArray(b.bindings) && !(st && st.failed)) {
+        self.loadBoxPage(b, bi, 0, false);
+      } else if (!crate.open && self.openBox === str(b.id)) {
+        self.openBox = null;
+      }
       if (crate.__tl) return;
       var ic = crate.querySelector(".crate-icon");
       if (ic) setFlaps(ic, crate.open ? CRATE_OPEN.l : 0, crate.open ? CRATE_OPEN.r : 0);
     });
     crate.setAttribute("data-key", "box:" + str(b.id));
     crate.setAttribute("data-flip-id", "box:" + str(b.id));
-    if (this.filter) crate.open = true;
+    if (this.filter || this.openBox === str(b.id)) crate.open = true;
     var lid = el(doc, "summary", "crate-lid");
     var head = el(doc, "div", "crate-head");
     var sigs = list(b.signals);
     var first = sigs.length ? (str(sigs[0].human) || str(sigs[0].kind)) : "приметы не записаны";
     add(head, el(doc, "h3", "crate-name", "Коробка " + (bi + 1)),
       el(doc, "p", "crate-signal", first + (sigs.length > 1 ? " · ещё " + (sigs.length - 1) : "")));
-    var facts = boxFacts(list(b.bindings));
+    var loaded = Array.isArray(b.bindings);
+    /* Сводка коробки в новом снимке уже несёт числа, которые раньше
+       считались по массиву привязок; для старого снимка считаем как прежде. */
+    /* Числа в шапке — из сводки снимка, а не из прочитанной страницы:
+       иначе IPv6/перепроверка считались бы только по первым 25 строкам.
+       Для старого снимка (массив целиком) считаем как раньше. */
+    var facts = { protos: list(b.protocols).map(function (p) { return shapeLabel(p, 6); }),
+                  v6: !!b.v6, recheck: num(b.recheck) || 0, off: num(b.disabled) || 0 };
+    if (!facts.protos.length && loaded) facts = boxFacts(list(b.bindings));
     var meta = el(doc, "div", "crate-meta");
     facts.protos.forEach(function (p) { meta.appendChild(tag(doc, p)); });
     if (facts.v6) meta.appendChild(tag(doc, "IPv6"));
@@ -1710,7 +2232,7 @@
     if (updated) meta.appendChild(el(doc, "span", "crate-when", "обновлена " + ago(this.serverNow() - updated)));
     head.appendChild(meta);
     var label = el(doc, "div", "crate-label");
-    var nPlans = list(b.plans).length;
+    var nPlans = num(b.plan_count) !== null ? b.plan_count : list(b.plans).length;
     add(label,
       el(doc, "code", "crate-id", str(b.id)),
       el(doc, "strong", "", String(total)),
@@ -1751,6 +2273,9 @@
     var plansWrap = el(doc, "div");
     plansWrap.appendChild(el(doc, "h4", "", "Планы"));
     var plans = el(doc, "div", "plans");
+    if (!loaded) {
+      plans.appendChild(el(doc, "p", "box-dates", "Планы читаются из каталога вместе с привязками."));
+    }
     list(b.plans).forEach(function (p, pi) {
       var d = el(doc, "details", "plan");
       d.setAttribute("data-key", "plan:" + str(b.id) + ":" + (p.id || pi));
@@ -1766,13 +2291,63 @@
       add(d, sum, pre);
       plans.appendChild(d);
     });
-    if (!list(b.plans).length) plans.appendChild(el(doc, "p", "box-dates", "Планов нет"));
+    if (loaded && !list(b.plans).length) {
+      plans.appendChild(el(doc, "p", "box-dates",
+        (num(b.plan_count) || 0) > 0 ? "Планы не прочитаны из каталога." : "Планов нет"));
+    }
+    if (loaded && num(b.plan_count) !== null && num(b.plan_count) > list(b.plans).length) {
+      if (b.__plansMore) {
+        var pm = el(doc, "button", "box-more", "Показать ещё планы");
+        pm.type = "button";
+        pm.addEventListener("click", function (e) {
+          e.preventDefault();
+          self.loadBoxPage(b, bi, list(b.plans).length, true, "plans");
+        });
+        plans.appendChild(pm);
+      } else if (b.__plansTruncated) {
+        plans.appendChild(el(doc, "p", "box-dates",
+          "Показаны не все планы: ответ каталога обрезан. Это не «планов нет»."));
+      }
+    }
+    var pstate = self.boxPages[str(b.id)];
+    if (loaded && pstate && pstate.error && pstate.errorSection === "plans") {
+      plans.appendChild(el(doc, "p", "box-dates", pstate.error));
+      var pr = el(doc, "button", "box-more", "Повторить");
+      pr.type = "button";
+      pr.addEventListener("click", function (e) {
+        e.preventDefault();
+        pstate.failed = false;
+        self.loadBoxPage(b, bi, pstate.errorOffset || 0,
+          pstate.errorAppend !== false, "plans");
+      });
+      plans.appendChild(pr);
+    }
     plansWrap.appendChild(plans);
     aside.appendChild(plansWrap);
 
     var main = el(doc, "div");
     main.appendChild(el(doc, "h4", "", count(total, "цель", "цели", "целей")));
-    if (visible.length) {
+    if (!loaded) {
+      var loadNote = el(doc, "p", "box-dates");
+      var page = self.boxPages[str(b.id)];
+      loadNote.textContent = page && page.loading
+        ? "Читаем привязки из каталога…"
+        : page && page.error
+          ? page.error
+          : "Привязки читаются из каталога при открытии коробки.";
+      main.appendChild(loadNote);
+      if (page && page.error) {
+        var retry = el(doc, "button", "box-more", "Повторить");
+        retry.type = "button";
+        retry.addEventListener("click", function (e) {
+          e.preventDefault();
+          var p = self.boxPages[str(b.id)];
+          if (p) p.failed = false;
+          self.loadBoxPage(b, bi, 0, false);
+        });
+        main.appendChild(retry);
+      }
+    } else if (visible.length) {
       var table = el(doc, "table", "bindings");
       var cg = el(doc, "colgroup");
       ["c-target", "c-proto", "c-level", "c-wins", "c-when"].forEach(function (c) { cg.appendChild(el(doc, "col", c)); });
@@ -1789,6 +2364,7 @@
         tr.setAttribute("data-enabled", String(bd.enabled !== false));
         var t = el(doc, "td", "t", targetLabel(bd.target));
         if (bd.kind === "addr") t.appendChild(el(doc, "small", "", "адрес"));
+        if (bd.server_port) t.appendChild(el(doc, "small", "", "порт " + bd.server_port));
         var proto = el(doc, "td", "n c-proto", shapeLabel(bd.shape, bd.transport) + " · " + familyLabel(bd.family));
         var lv = el(doc, "td", "c-level");
         add(lv, tag(doc, str(bd.level_name) || "не измерено", (bd.level || 0) >= 3 ? "ok" : (bd.level || 0) > 0 ? "warn" : "mute"));
@@ -1807,7 +2383,10 @@
       add(table, thead, tb);
       main.appendChild(table);
     } else if (!covered.length) {
-      main.appendChild(el(doc, "p", "box-dates", "Привязанных целей нет"));
+      main.appendChild(el(doc, "p", "box-dates",
+        b.__paged && self.filter && b.__hasMore
+          ? "На прочитанной странице совпадений нет; продолжение ещё не прочитано."
+          : "Привязанных целей нет"));
     }
     if (covered.length) {
       var det = el(doc, "details", "covered");
@@ -1818,6 +2397,34 @@
       covered.forEach(function (v) { ul.appendChild(el(doc, "li", "", targetLabel(v.bd.target) + " → *." + v.g.suffix)); });
       det.appendChild(ul);
       main.appendChild(det);
+    }
+    /* Ошибка продолжения: уже прочитанное не стирается, но экран обязан
+       сказать, что страница не пришла, и дать повторить именно её. */
+    var appended = loaded ? self.boxPages[str(b.id)] : null;
+    if (appended && appended.error && appended.errorSection !== "plans") {
+      main.appendChild(el(doc, "p", "box-dates", appended.error));
+      var again = el(doc, "button", "box-more", "Повторить");
+      again.type = "button";
+      again.addEventListener("click", function (e) {
+        e.preventDefault();
+        appended.failed = false;
+        /* Повторяем тот раздел и смещение, которые упали, а не всегда
+           привязки: иначе планы так и не появятся, а ошибка исчезнет. */
+        self.loadBoxPage(b, bi, appended.errorOffset || 0,
+          appended.errorAppend !== false, appended.errorSection || "bindings");
+      });
+      main.appendChild(again);
+    }
+    if (loaded && b.__hasMore) {
+      var shown = list(b.bindings).length;
+      var more = el(doc, "button", "box-more",
+        "Показать ещё " + Math.min(PAGE, Math.max(0, total - shown)));
+      more.type = "button";
+      more.addEventListener("click", function (e) {
+        e.preventDefault();
+        self.loadBoxPage(b, bi, shown, true);
+      });
+      main.appendChild(more);
     }
     add(art, aside, main);
     add(crate, lid, art);
@@ -2463,8 +3070,10 @@
   };
 
   var api = {
-    model: model, coveredBy: coveredBy, slotsView: slotsView, trackFor: trackFor, shapeLabel: shapeLabel,
-    planGist: planGist, plural: plural, duration: duration, tunnelTraffic: tunnelTraffic, App: App
+    model: model, coveredBy: coveredBy, groupsWithKnownExceptions: groupsWithKnownExceptions,
+    slotsView: slotsView, trackFor: trackFor, shapeLabel: shapeLabel,
+    planGist: planGist, plural: plural, duration: duration, tunnelTraffic: tunnelTraffic,
+    boxNeedsPage: boxNeedsPage, App: App
   };
   if (typeof module === "object" && module.exports) module.exports = api;
   if (global && global.document && global.document.getElementById) {

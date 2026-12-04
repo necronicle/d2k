@@ -214,12 +214,55 @@ int d2k_newchain_signal(const d2k_newchain *n,const char *name,const d2k_ev *ev,
     }
     return 0;
 }
+/* ПОЛЕ 04.12.2026 (ревью Астры, блокер 1): периодический снимок несёт только
+   СЧЁТЧИК новой цепочки. Список — отдельный файл, который панель читает по
+   запросу (/api/catalog/newchain). Иначе запись на каждую активную привязку
+   снова делала бы live.json зависимым от объёма знания. */
 void d2k_newchain_json(const d2k_newchain *n,FILE *f) {
-    fprintf(f,"\"newchain_count\": %zu, \"newchain_bindings\": [",d2k_newchain_count(n));size_t count=0;
-    for(size_t i=0;i<n->count;i++) {
-        const d2k_newchain_value *v=&n->entries[i].active;if(!v->name[0])continue;
-        fprintf(f,"%s{\"name\":\"%s\",\"source\":\"%s\",\"knowledge\":%u,\"box\":%u,\"family\":%u,\"protocol\":\"TLS%s\",\"last_success_ms\":%" PRIu64 "}",
-            count++?",":"",v->name,v->source,v->knowledge,v->box,v->family,v->shape==D2K_SHAPE_LEGACY?"1.2":"1.3",v->last_success);
+    fprintf(f,"\"newchain_count\": %zu",d2k_newchain_count(n));
+}
+
+static void newchain_json_string(FILE *f,const char *s) {
+    fputc('"',f);
+    for(const unsigned char *p=(const unsigned char *)(s?s:"");*p;p++) {
+        if(*p=='"'||*p=='\\')fprintf(f,"\\%c",*p);
+        else if(*p<0x20)fprintf(f,"\\u%04x",*p);
+        else fputc(*p,f);
     }
-    fputs("]",f);
+    fputc('"',f);
+}
+
+/* Подробности новой цепочки — рядом со снимком, отдельным атомарным файлом.
+   Так список не попадает в периодический снимок и не может его раздуть;
+   панель отдаёт его страницей по запросу. Нет записей — файла нет вовсе. */
+int d2k_newchain_write_details(const d2k_newchain *n,const char *live_path) {
+    if(!live_path||!live_path[0])return -1;
+    char path[768],tmp[800];
+    int pn=snprintf(path,sizeof path,"%s.newchain",live_path);
+    int tn=snprintf(tmp,sizeof tmp,"%s.newchain.new",live_path);
+    if(pn<0||(size_t)pn>=sizeof path||tn<0||(size_t)tn>=sizeof tmp)return -1;
+    size_t count=n?d2k_newchain_count(n):0;
+    if(!count){unlink(path);return 0;}
+    FILE *f=fopen(tmp,"wb");
+    if(!f)return -1;
+    fprintf(f,"{\"schema\":2,\"count\":%zu,\"bindings\":[",count);
+    size_t emitted=0;
+    for(size_t i=0;i<n->count;i++) {
+        const d2k_newchain_value *v=&n->entries[i].active;
+        if(!v->name[0])continue;
+        if(emitted++)fputc(',',f);
+        fputs("{\"name\":",f);newchain_json_string(f,v->name);
+        fputs(",\"source\":",f);newchain_json_string(f,v->source);
+        fprintf(f,",\"knowledge\":%u,\"box\":%u,\"family\":%u,\"protocol\":\"TLS%s\","
+                  "\"last_success_ms\":%" PRIu64 "}",
+                v->knowledge,v->box,v->family,
+                v->shape==D2K_SHAPE_LEGACY?"1.2":"1.3",v->last_success);
+    }
+    fputs("]}\n",f);
+    int failed=ferror(f);
+    if(!failed&&(fflush(f)!=0||fsync(fileno(f))!=0))failed=1;
+    if(fclose(f)!=0)failed=1;
+    if(failed){remove(tmp);return -1;}
+    if(rename(tmp,path)!=0){remove(tmp);return -1;}
+    return 0;
 }

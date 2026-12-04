@@ -49,4 +49,5 @@ int d2k_newchain_protects(const d2k_newchain *,const char *,uint8_t tr,uint8_t f
 int d2k_newchain_signal(const d2k_newchain *,const char *,const d2k_ev *,d2k_shadow_record *);
 size_t d2k_newchain_count(const d2k_newchain *);
 void d2k_newchain_json(const d2k_newchain *,FILE *);
+int d2k_newchain_write_details(const d2k_newchain *,const char *live_path);
 #endif

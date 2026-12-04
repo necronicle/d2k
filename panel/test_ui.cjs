@@ -165,4 +165,50 @@ assert.equal(ui.duration(3725000), '1 ч 2 мин');
   const outMean = plan.out.reduce((s, p) => s + p.w, 0) / plan.out.length;
   assert.ok(backMean > outMean, 'responses are larger than requests');
 }
+
+// Поле 04.12.2026: снимок больше предела — это не «нет свежего снимка».
+// Экран обязан сказать причину и показать итоги, а не пустоту.
+{
+  const m = ui.model({
+    snapshot: snap({ live_fresh: true }),
+    knowledge: { linked: true, snapshot_too_large: true, snapshot_bytes: 1093015,
+      snapshot_limit: 1048576, boxes: [{ id: 'box-a', binding_count: 129 }] }
+  });
+  assert.equal(m.truncated, true);
+  assert.equal(m.linked, true, 'oversized but fresh snapshot still links');
+  assert.match(m.headline.join(''), /Снимок/);
+  assert.match(m.state, /больше предела/);
+  assert.match(m.lede, /КБ/);
+  assert.doesNotMatch(m.headline.join('') + m.state, /Нет свежего/);
+  assert.equal(m.boxes.length, 1);
+}
+
+// Сводка коробки: привязок нет, есть их число — подробности пойдут страницей.
+{
+  const summary = { id: 'box-a', name: 'подделанный сброс', binding_count: 500 };
+  const legacy = { id: 'box-b', bindings: [{ target: 'a.example' }] };
+  assert.equal(ui.boxNeedsPage(summary), true);
+  assert.equal(ui.boxNeedsPage(legacy), false);
+  const m = ui.model({ snapshot: snap(), knowledge: { linked: true, boxes: [summary, legacy] } });
+  assert.equal(m.boxes.length, 2);
+  assert.equal(m.boxes[0].binding_count, 500);
+}
 console.log('panel model: all checks passed');
+
+// Исключённая цель не считается покрытой, пока список исключений не прочитан
+// (ревью Астры, блокер 1).
+{
+  const g = { suffix: 'example.com', active: true, transport: 6, family: 4, shape: 1,
+              probe_path: '/', ech_origin: '', plan_id: 'plan-a', exceptions_count: 1 };
+  const b = { kind: 'name', target: 'b.example.com', transport: 6, family: 4, shape: 1,
+              probe_path: '/', ech_origin: '' };
+  const key = () => 'g';
+  assert.equal(ui.coveredBy(b, ui.groupsWithKnownExceptions([g], {}, key)), null,
+    'unknown exceptions must not be treated as coverage');
+  const pages = { g: { loaded: { exceptions: true }, exceptions: [{ name: 'b.example.com' }] } };
+  assert.equal(ui.coveredBy(b, ui.groupsWithKnownExceptions([g], pages, key)), null,
+    'loaded exception must exclude the target from coverage');
+  assert.ok(ui.coveredBy({ ...b, target: 'a.example.com' },
+    ui.groupsWithKnownExceptions([g], pages, key)),
+    'non-excepted target stays covered');
+}

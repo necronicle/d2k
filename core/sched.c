@@ -8438,19 +8438,11 @@ static void json_time(FILE *f, int64_t unix_s) {
     json_str(f, buf);
 }
 
-/* Уровень доказательства словами — §4.2. Те же слова, что у status.LevelName
-   на Go-стороне: подобраны так, чтобы уровень 2 нельзя было прочитать как
-   уровень 4. Панель берёт готовую строку и не толкует число сама. */
-static const char *level_name(int n) {
-    switch (n) {
-    case 1: return "транспорт установился";
-    case 2: return "сервер ответил";
-    case 3: return "обмен прошёл";
-    case 4: return "прикладной обмен в проверенном объёме";
-    case 5: return "подтверждён последующими соединениями";
-    default: return "не измерено";
-    }
-}
+/* Уровень доказательства словами — §4.2. С 04.12.2026 эти слова нужны
+   странице привязок панели (panel/catalog_view.h), а не снимку: снимок
+   больше не несёт привязок, и держать здесь неиспользуемую таблицу значило
+   бы завести второй источник тех же слов. Сами слова — по-прежнему §4.2:
+   подобраны так, чтобы уровень 2 нельзя было прочитать как уровень 4. */
 
 /* Примета словами. Шаблон панели не должен знать, что 0x88 это ToS, а 54321 —
    идентификатор IP: собирается здесь, как и на Go-стороне. */
@@ -8562,19 +8554,58 @@ int d2k_sched_publish_live(d2k_sched *s, const char *path, const char *catalog_p
     size_t targets = 0;
     for (size_t i = 0; i < s->cat->n_boxes; i++) { targets += s->cat->boxes[i].n_binds; }
 
-    fputs("{\n", f);
+    /* ПОЛЕ 04.12.2026: снимок перерос предел панели (1 093 015 байт при
+       1 048 576), и та показала пустоту вместо коробок. Причина — снимок
+       целиком нёс все привязки и тексты планов, то есть рос с размером
+       каталога. Теперь здесь только то, что нужно с одного взгляда:
+       коробка, её имя и СКОЛЬКО у неё привязок. Сами привязки и планы
+       отдаются панелью постранично из catalog.json
+       (panel/catalog_view.h), поэтому размер снимка не зависит от числа
+       привязок. Формат помечен schema=2: старая панель не знает ключа и
+       показывает упрощённый вид (коробки без раскрытых целей), а не падает. */
+    fputs("{\n  \"schema\": 2,\n", f);
     d2k_newchain_json(&s->newchain,f);fputs(",\n",f);
     fputs("  \"linked\": true,\n  \"link_note\": \"\",\n  \"catalog_at\": ", f);
     json_str(f, catalog_path ? catalog_path : "");
     fputs(",\n  \"boxes\": [", f);
     for (size_t i = 0; i < s->cat->n_boxes; i++) {
         const d2k_cat_box *b = &s->cat->boxes[i];
+        /* Сводка по привязкам — те же числа, что панель раньше считала по
+           полному массиву. Считаются здесь, у владельца данных: панель не
+           должна толковать привязки, которых у неё нет. */
+        int v6 = 0, recheck = 0, disabled = 0;
+        unsigned shapes[16]; size_t n_shapes = 0;
+        for (size_t j = 0; j < b->n_binds; j++) {
+            const d2k_cat_binding *bd = &b->binds[j];
+            if (bd->family == 6) { v6 = 1; }
+            if (bd->recheck_since) { recheck++; }
+            if (!bd->enabled) { disabled++; }
+            unsigned shape = (unsigned)bd->shape;
+            size_t k = 0;
+            while (k < n_shapes && shapes[k] != shape) { k++; }
+            if (k == n_shapes && n_shapes < sizeof shapes / sizeof shapes[0]) {
+                shapes[n_shapes++] = shape;
+            }
+        }
         fputs(i ? ",\n    {" : "\n    {", f);
         fputs("\"id\": ", f); json_str(f, b->id);
+        /* Имя — не выдумка панели: первая измеренная примета коробки, то же
+           слово, что раньше стояло подписью. Панель нумерует коробки сама
+           по порядку, но имя нужно и для старой панели, и для поиска. */
+        char box_name[200];
+        if (b->fp.n_sig) { signal_human(&b->fp.sig[0], box_name, sizeof box_name); }
+        else { snprintf(box_name, sizeof box_name, "%s", b->id); }
+        fputs(", \"name\": ", f); json_str(f, box_name);
         fputs(", \"created\": ", f); json_time(f, b->created);
         fputs(", \"updated\": ", f); json_time(f, b->updated);
-
-        fputs(", \"signals\": [", f);
+        fprintf(f, ", \"binding_count\": %zu, \"plan_count\": %zu", b->n_binds, b->n_plans);
+        fprintf(f, ", \"v6\": %s, \"recheck\": %d, \"disabled\": %d",
+                v6 ? "true" : "false", recheck, disabled);
+        fputs(", \"protocols\": [", f);
+        for (size_t k = 0; k < n_shapes; k++) {
+            fprintf(f, k ? ", %u" : "%u", shapes[k]);
+        }
+        fputs("], \"signals\": [", f);
         for (size_t j = 0; j < b->fp.n_sig; j++) {
             char human[200];
             signal_human(&b->fp.sig[j], human, sizeof human);
@@ -8582,35 +8613,6 @@ int d2k_sched_publish_live(d2k_sched *s, const char *path, const char *catalog_p
             fputs("\"kind\": ", f); json_str(f, b->fp.sig[j].kind);
             fputs(", \"human\": ", f); json_str(f, human);
             fprintf(f, ", \"seen\": %d}", b->fp.sig[j].seen);
-        }
-        fputs("], \"plans\": [", f);
-        for (size_t j = 0; j < b->n_plans; j++) {
-            fputs(j ? ", {" : "{", f);
-            fputs("\"id\": ", f); json_str(f, b->plans[j].id);
-            fputs(", \"proto\": ", f); json_str(f, b->plans[j].proto);
-            fprintf(f, ", \"successes\": %d, \"enabled\": %s",
-                    b->plans[j].successes, b->plans[j].enabled ? "true" : "false");
-            /* Human панель собирает сама из текста — здесь его и отдаём, а
-               второго толкователя плана не заводим. */
-            fputs(", \"human\": \"\", \"text\": ", f);
-            json_str(f, b->plans[j].text ? b->plans[j].text : "");
-            fputc('}', f);
-        }
-        fputs("], \"bindings\": [", f);
-        for (size_t j = 0; j < b->n_binds; j++) {
-            const d2k_cat_binding *bd = &b->binds[j];
-            fputs(j ? ", {" : "{", f);
-            fputs("\"target\": ", f); json_str(f, bd->target);
-            fprintf(f, ", \"family\": %u, \"transport\": %u, \"shape\": %u",
-                    (unsigned)(bd->family ? bd->family : 4),
-                    (unsigned)(bd->transport ? bd->transport : 6), (unsigned)bd->shape);
-            fputs(", \"kind\": ", f); json_str(f, bd->kind);
-            fprintf(f, ", \"level\": %d, ", bd->level);
-            fputs("\"level_name\": ", f); json_str(f, level_name(bd->level));
-            fprintf(f, ", \"successes\": %d, ", bd->successes);
-            fputs("\"confirmed\": ", f); json_time(f, bd->confirmed);
-            fprintf(f, ", \"enabled\": %s, \"recheck\": %s}", bd->enabled ? "true" : "false",
-                    bd->recheck_since ? "true" : "false");
         }
         fputs("]}", f);
     }
@@ -8803,6 +8805,10 @@ int d2k_sched_publish_live(d2k_sched *s, const char *path, const char *catalog_p
         if (rename(tmp,path) != 0) error=errno;
     }
     if (error) { (void)remove(tmp); errno=error; return -1; }
+    /* Список новой цепочки — отдельно от периодического снимка (ревью Астры,
+       блокер 1). Ошибка этого файла не отменяет снимок: панель покажет
+       счётчик и честно скажет, что списка нет. */
+    (void)d2k_newchain_write_details(&s->newchain, path);
     return 0;
 }
 
@@ -9179,6 +9185,12 @@ static int desired_has_key(const d2k_sched *s, const installed_area *a) {
     return 0;
 }
 
+/* ПОЛЕ 04.12.2026 (ревью Астры, блокер 1): имена доказательств и исключений
+   НЕ идут в периодический снимок. Каждое семейство раньше тянуло оба списка,
+   то есть снимок рос с числом наблюдений, а не только привязок. Здесь
+   остаются счётчики; списки панель читает по запросу из catalog.json
+   (panel/catalog_view.h, /api/catalog/group). Двойного обхода наблюдений
+   ради вывода имён больше нет — только подсчёт для счётчика. */
 static void write_live_groups(FILE *f, const d2k_sched *s) {
     const d2k_group_state *state = s->cat->groups;
     fputs("  \"groups\": [", f);
@@ -9187,9 +9199,22 @@ static void write_live_groups(FILE *f, const d2k_sched *s) {
         d2k_domain_group value;
         if (!d2k_group_at(state,i,&value)) continue;
         const d2k_domain_group *g = &value;
+        unsigned exceptions_count = 0;
+        for (size_t j = 0; state && j < state->n_observations; j++) {
+            const d2k_group_observation *o = &d2k_group_rows(state)[j];
+            /* PLAN_FAILED — исключение только для ТОГО плана, который не
+               подошёл (core/groups.c, member_excluded). Иначе отказ плана A
+               приписывался бы текущему плану B. */
+            unsigned ex = o->evidence & (D2K_GROUP_DIRECT_CLEAR | D2K_GROUP_PLAN_FAILED);
+            if (!ex || !d2k_group_key_same(&g->key, &o->key) ||
+                !d2k_domain_member(o->name, g->suffix)) continue;
+            if ((ex & D2K_GROUP_PLAN_FAILED) && strcmp(o->plan_id, g->plan_id)) continue;
+            exceptions_count++;
+        }
         fputs(emitted++ ? ",\n    {\"suffix\": " : "\n    {\"suffix\": ", f); json_str(f, g->suffix);
-        fprintf(f, ", \"transport\": %u, \"family\": %u, \"shape\": %u, \"evidence_count\": %u",
-            g->key.transport, g->key.family, g->key.shape, g->evidence_count);
+        fprintf(f, ", \"transport\": %u, \"family\": %u, \"shape\": %u, \"evidence_count\": %u"
+                   ", \"exceptions_count\": %u",
+            g->key.transport, g->key.family, g->key.shape, g->evidence_count, exceptions_count);
         fputs(", \"plan_id\": ", f); json_str(f, g->plan_id);
         fputs(", \"probe_path\": ", f); json_str(f, g->key.probe_path);
         fputs(", \"ech_origin\": ", f); json_str(f, g->key.ech_origin);
@@ -9199,29 +9224,7 @@ static void write_live_groups(FILE *f, const d2k_sched *s) {
                 if (s->areas[j].confirmed && area_key_same(&a, &s->areas[j]) &&
                     !strcmp(a.plan_id, s->areas[j].plan_id)) active = 1;
         }
-        fprintf(f, ", \"active\": %s, \"evidence\": [", active ? "true" : "false");
-        int first = 1;
-        for (size_t j = 0; j < state->n_observations; j++) {
-            const d2k_group_observation *o = &d2k_group_rows(state)[j];
-            if (!(o->evidence & D2K_GROUP_BLOCKED_CONFIRMED) ||
-                !d2k_group_key_same(&g->key, &o->key) || strcmp(g->plan_id, o->plan_id) ||
-                !d2k_domain_member(o->name, g->suffix)) continue;
-            if (!first) fputs(", ", f);
-            first = 0;
-            json_str(f, o->name);
-        }
-        fputs("], \"exceptions\": [", f); first = 1;
-        for (size_t j = 0; j < state->n_observations; j++) {
-            const d2k_group_observation *o = &d2k_group_rows(state)[j];
-            if (!(o->evidence & (D2K_GROUP_DIRECT_CLEAR | D2K_GROUP_PLAN_FAILED)) ||
-                !d2k_group_key_same(&g->key, &o->key) || !d2k_domain_member(o->name, g->suffix)) continue;
-            if (!first) fputs(", ", f);
-            first = 0;
-            fputs("{\"name\": ", f); json_str(f, o->name);
-            fputs(", \"reason\": ", f); json_str(f, o->evidence & D2K_GROUP_DIRECT_CLEAR ?
-                "Напрямую работает" : "Общий план не подошёл"); fputc('}', f);
-        }
-        fputs("]}", f);
+        fprintf(f, ", \"active\": %s}", active ? "true" : "false");
     }
     fputs(count ? "\n  ],\n" : "],\n", f);
 }

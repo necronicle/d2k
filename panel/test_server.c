@@ -7,7 +7,17 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
+#define _DEFAULT_SOURCE
 #include "server.h"
+/* Разбор того же формата, что отдаёт панель: тест проверяет ответ целиком,
+   а не отдельные подстроки (ревью Астры, блокор 3). */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#include "catalog_view.h"
+#pragma clang diagnostic pop
+static int response_body_is_json(const char *response);
+#include <stdint.h>
 
 #include <assert.h>
 #include <stdio.h>
@@ -612,10 +622,536 @@ static void test_diagnostic_history_controls_and_download(void) {
     assert(rmdir(dir)==0);
 }
 
+/* Новый снимок (schema 2) в обычном размере: коробка приходит сводкой, без
+   массива привязок; старая панель такой снимок тоже читает — упрощённо. */
+static void test_status_carries_summary_boxes(void) {
+    char dir[] = "/tmp/d2k-panel-summary-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char live[256], pid[256];
+    snprintf(live, sizeof live, "%s/live.json", dir);
+    snprintf(pid, sizeof pid, "%s/pid", dir);
+    FILE *f = fopen(pid, "w");
+    assert(f); fprintf(f, "%ld\n", (long)getpid()); assert(fclose(f) == 0);
+    f = fopen(live, "w");
+    assert(f);
+    fputs("{\"schema\":2,\"linked\":true,\"catalog_at\":\"/tmp/cat.json\","
+          "\"boxes\":[{\"id\":\"box-s\",\"name\":\"примета\",\"binding_count\":7,"
+          "\"plan_count\":2,\"created\":\"2026-12-01T00:00:00Z\","
+          "\"updated\":\"2026-12-04T00:00:00Z\",\"signals\":[{\"kind\":\"rst\",\"human\":\"примета\",\"seen\":1}]}],"
+          "\"groups\":[],\"searches\":[]}", f);
+    assert(fclose(f) == 0);
+    d2k_panel_config cfg = { .live_path = live, .engine_pid_path = pid,
+        .controller_pid_path = pid, .state_dir = dir, .mode = "apply", .started_epoch = 1 };
+    static char response[32768];
+    (void)request(&cfg, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n", response, sizeof response);
+    assert(strstr(response, "HTTP/1.1 200 OK") != NULL);
+    assert(strstr(response, "\"schema\":2") != NULL);
+    assert(strstr(response, "\"binding_count\":7") != NULL);
+    assert(strstr(response, "\"bindings\"") == NULL);
+    assert(strstr(response, "\"snapshot_too_large\"") == NULL);
+    unlink(live); unlink(pid); rmdir(dir);
+}
+
+/* ПОЛЕ 04.12.2026: снимок перерос BODY_MAX, и панель показала «нет свежего
+   снимка» вместо коробок. Теперь такой файл обязан дать 200, сводку коробок
+   и честную пометку snapshot_too_large — но не пустоту. */
+static void test_oversized_live_reports_summary_not_emptiness(void) {
+    char dir[] = "/tmp/d2k-panel-big-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char live[256], pid[256];
+    snprintf(live, sizeof live, "%s/live.json", dir);
+    snprintf(pid, sizeof pid, "%s/pid", dir);
+    write_temp_file(pid, "1\n"); /* перезапишем настоящим pid ниже */
+    FILE *pf = fopen(pid, "w");
+    assert(pf); fprintf(pf, "%ld\n", (long)getpid()); assert(fclose(pf) == 0);
+    FILE *f = fopen(live, "wb");
+    assert(f);
+    /* Коробок немного, привязок 52 000 — в старом формате это были бы
+       мегабайты. Здесь они свёрнуты в binding_count, а размер файла
+       раздувается хвостом, как на роутере: groups и evidence. */
+    fputs("{\"schema\":2,\"linked\":true,\"link_note\":\"\",\"catalog_at\":\"", f);
+    fputs("/tmp/d2k-panel-big-catalog.json", f);
+    fputs("\",\"boxes\":[{\"id\":\"box-large\",\"name\":\"подделанный сброс\","
+          "\"created\":\"2026-12-01T00:00:00Z\",\"updated\":\"2026-12-04T00:00:00Z\","
+          "\"binding_count\":52000,\"plan_count\":3,\"v6\":true,\"recheck\":4,"
+          "\"protocols\":[1,3],\"signals\":[{\"kind\":\"rst\",\"human\":\"подделанный сброс\",\"seen\":9}]},"
+          "{\"id\":\"box-legacy\",\"created\":\"2026-12-01T00:00:00Z\",\"updated\":\"2026-12-04T00:00:00Z\","
+          "\"signals\":[],\"plans\":[],\"bindings\":[", f);
+    /* Старый формат: привязки массивом. Такие снимки уже стоят на роутерах,
+       и сводка обязана посчитать их, не загружая в память. */
+    for (int i = 0; i < 3000; i++) {
+        fprintf(f, "%s{\"kind\":\"name\",\"target\":\"legacy-%05d.long-target.example\","
+                   "\"plan_id\":\"plan-x\",\"level\":3,\"successes\":1,\"enabled\":true,"
+                   "\"transport\":6,\"family\":4,\"shape\":1}",
+                i ? "," : "", i);
+    }
+    fputs("]}"
+          "],\"groups\":[{\"suffix\":\"big.example\",\"evidence\":[", f);
+    for (int i = 0; i < 60000; i++) {
+        fprintf(f, "%s\"evidence-%05d.big.example\"", i ? "," : "", i);
+    }
+    fputs("],\"exceptions\":[]}],\"searches\":[],\"probes_used\":7}", f);
+    assert(fclose(f) == 0);
+    struct stat st;
+    assert(stat(live, &st) == 0 && (uint64_t)st.st_size > 1024u * 1024u);
+
+    d2k_panel_config cfg = {
+        .live_path = live,
+        .asset_dir = "panel/assets",
+        .engine_pid_path = pid,
+        .controller_pid_path = pid,
+        .state_dir = dir,
+        .mode = "apply",
+        .started_epoch = 1,
+    };
+    static char response[65536];
+    (void)request(&cfg, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "HTTP/1.1 200 OK") != NULL);
+    assert(strstr(response, "\"schema\":2") != NULL);
+    assert(strstr(response, "\"snapshot_too_large\":true") != NULL);
+    assert(strstr(response, "\"snapshot_note\":\"снимок слишком велик, показаны итоги\"") != NULL);
+    assert(strstr(response, "\"binding_count\":52000") != NULL);
+    assert(strstr(response, "\"id\":\"box-large\"") != NULL);
+    assert(strstr(response, "\"id\":\"box-legacy\"") != NULL);
+    assert(strstr(response, "\"binding_count\":3000") != NULL);
+    assert(strstr(response, "\"linked\":true") != NULL);
+    assert(strstr(response, "\"live_fresh\":true") != NULL);
+    assert(strstr(response, "движок не отдаёт состояние") == NULL);
+    unlink(pid);
+    unlink(live);
+    rmdir(dir);
+}
+
+/* ПОЛЕ 04.12.2026 (ревью Астры, блокер 3): снимок больше предела, но
+   повреждён до ключа boxes. Ответ обязан быть 200, целым JSON и честно
+   говорить, что список коробок не прочитан, — а не «нет свежего снимка». */
+static void test_oversized_live_broken_before_boxes(void) {
+    char dir[] = "/tmp/d2k-panel-broken-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char live[256], pid[256];
+    snprintf(live, sizeof live, "%s/live.json", dir);
+    snprintf(pid, sizeof pid, "%s/pid", dir);
+    FILE *pf = fopen(pid, "w"); assert(pf);
+    fprintf(pf, "%ld\n", (long)getpid()); assert(fclose(pf) == 0);
+    FILE *f = fopen(live, "wb"); assert(f);
+    fputs("{\"schema\":2,\"linked\":true,\"catalog_at\":\"/tmp/x\",\"pad\":\"", f);
+    for (int i = 0; i < 1100000; i++) fputc('x', f);
+    fputs("\",\"boxes\":[{\"id\":\"box-a\"", f);
+    assert(fclose(f) == 0);
+    struct stat st;
+    assert(stat(live, &st) == 0 && (uint64_t)st.st_size > 1024u * 1024u);
+
+    d2k_panel_config cfg = { .live_path = live, .engine_pid_path = pid,
+        .controller_pid_path = pid, .state_dir = dir, .mode = "apply", .started_epoch = 1 };
+    static char response[262144];
+    (void)request(&cfg, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "HTTP/1.1 200 OK") != NULL);
+    assert(strstr(response, "\"snapshot_too_large\":true") != NULL);
+    assert(strstr(response, "\"boxes_available\":false") != NULL);
+    assert(strstr(response, "\"boxes_truncated\":true") != NULL);
+    assert(strstr(response, "\"boxes\":[]") != NULL);
+    assert(strstr(response, "Нет свежего снимка") == NULL);
+    assert(response_body_is_json(response) == 1);
+    /* Пустой фрагмент между запятыми — та самая поломка, из-за которой
+       ответ переставал быть JSON. */
+    assert(strstr(response, ",,") == NULL);
+    assert(strstr(response, ",\"boxes\":[,") == NULL);
+    unlink(live); unlink(pid); rmdir(dir);
+}
+
+/* Сводка коробок не помещается в отведённые 160 КиБ: показываем
+   прочитанные записи и отдельный признак «список неполон», а не пустой
+   каталог при ненулевом числе целей. */
+static void test_oversized_live_summary_overflow(void) {
+    char dir[] = "/tmp/d2k-panel-overflow-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char live[256], pid[256];
+    snprintf(live, sizeof live, "%s/live.json", dir);
+    snprintf(pid, sizeof pid, "%s/pid", dir);
+    FILE *pf = fopen(pid, "w"); assert(pf);
+    fprintf(pf, "%ld\n", (long)getpid()); assert(fclose(pf) == 0);
+    FILE *f = fopen(live, "wb"); assert(f);
+    fputs("{\"schema\":2,\"linked\":true,\"catalog_at\":\"/tmp/x\",\"pad\":\"", f);
+    for (int i = 0; i < 800000; i++) fputc('y', f);
+    fputs("\",\"boxes\":[", f);
+    for (int i = 0; i < 4000; i++) {
+        fprintf(f, "%s{\"id\":\"box-%05d\",\"name\":\"box-%05d\",\"binding_count\":3,"
+                   "\"plan_count\":1,\"v6\":false,\"recheck\":0,\"disabled\":0,"
+                   "\"created\":\"2026-12-01T00:00:00Z\",\"updated\":\"2026-12-04T00:00:00Z\"}",
+                i ? "," : "", i, i);
+    }
+    fputs("]}", f);
+    assert(fclose(f) == 0);
+    struct stat st;
+    assert(stat(live, &st) == 0 && (uint64_t)st.st_size > 1024u * 1024u);
+
+    d2k_panel_config cfg = { .live_path = live, .engine_pid_path = pid,
+        .controller_pid_path = pid, .state_dir = dir, .mode = "apply", .started_epoch = 1 };
+    static char response[524288];
+    (void)request(&cfg, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "HTTP/1.1 200 OK") != NULL);
+    assert(strstr(response, "\"snapshot_too_large\":true") != NULL);
+    assert(strstr(response, "\"boxes_truncated\":true") != NULL);
+    assert(strstr(response, "\"boxes_available\":true") != NULL);
+    assert(strstr(response, "\"id\":\"box-00000\"") != NULL);
+    assert(strstr(response, ",,") == NULL);
+    assert(response_body_is_json(response) == 1);
+    unlink(live); unlink(pid); rmdir(dir);
+}
+
+/* Допустимая запись движка: probe_path до 1023 байт и 20 планов. Страница
+   обязана отдать их целиком, а лишние планы — пометить plans_truncated и
+   отдать отдельной страницей (ревью Астры, пп. 8-9). */
+static void test_catalog_long_fields_and_plans_page(void) {
+    char dir[] = "/tmp/d2k-panel-long-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char catalog[256], live[256];
+    snprintf(catalog, sizeof catalog, "%s/catalog.json", dir);
+    snprintf(live, sizeof live, "%s/live.json", dir);
+    FILE *f = fopen(catalog, "w"); assert(f);
+    fputs("{\"boxes\":[{\"id\":\"box-long\",\"created\":\"2026-12-01T00:00:00Z\","
+          "\"updated\":\"2026-12-04T00:00:00Z\",\"plans\":[", f);
+    for (int i = 0; i < 20; i++) {
+        fprintf(f, "%s{\"id\":\"plan-%02d\",\"proto\":\"tls\",\"text\":\"d2k-plan %d\","
+                   "\"added\":\"2026-12-01T00:00:00Z\",\"successes\":1,\"enabled\":true}",
+                i ? "," : "", i, i);
+    }
+    fputs("],\"bindings\":[{\"kind\":\"name\",\"target\":\"long.example.com\","
+          "\"plan_id\":\"plan-00\",\"level\":3,\"confirmed\":\"2026-12-03T00:00:00Z\","
+          "\"successes\":1,\"enabled\":true,\"transport\":6,\"family\":4,\"shape\":1,"
+          "\"probe_path\":\"/", f);
+    for (int i = 0; i < 1000; i++) fputc('a', f);
+    fputs("\"}]}]}", f);
+    assert(fclose(f) == 0);
+    FILE *lf = fopen(live, "w"); assert(lf);
+    fprintf(lf, "{\"schema\":2,\"linked\":true,\"catalog_at\":\"%s\",\"boxes\":[]}", catalog);
+    assert(fclose(lf) == 0);
+    d2k_panel_config cfg = { .live_path = live, .state_dir = dir, .asset_dir = "panel/assets" };
+    static char response[262144];
+    (void)request(&cfg, "GET /api/catalog/box?index=0&limit=25 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "HTTP/1.1 200 OK") != NULL);
+    assert(strstr(response, "\"plans_total\":20") != NULL);
+    assert(strstr(response, "\"plans_truncated\":true") != NULL);
+    /* первый десяток в ответе, остальные — отдельной страницей */
+    assert(strstr(response, "\"id\":\"plan-09\"") != NULL);
+    assert(strstr(response, "\"id\":\"plan-10\"") == NULL);
+    assert(strstr(response, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") != NULL);
+
+    (void)request(&cfg, "GET /api/catalog/box?index=0&section=plans&offset=10&limit=10 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "HTTP/1.1 200 OK") != NULL);
+    assert(strstr(response, "\"total\":20") != NULL);
+    assert(strstr(response, "\"has_more\":false") != NULL);
+    assert(strstr(response, "\"id\":\"plan-10\"") != NULL);
+    assert(strstr(response, "\"id\":\"plan-09\"") == NULL);
+    /* section=plans не обнуляет binding_count непустой коробки (п. 10). */
+    assert(strstr(response, "\"binding_count\":1") != NULL);
+
+    /* id с экранированием из encodeURIComponent: дефис — тот же id. */
+    (void)request(&cfg, "GET /api/catalog/box?id=box%2Dlong&limit=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "HTTP/1.1 200 OK") != NULL);
+    assert(strstr(response, "\"id\":\"box-long\"") != NULL);
+    unlink(live); unlink(catalog); rmdir(dir);
+}
+
+static int response_body_is_json(const char *response) {
+    const char *body = strstr(response, "\r\n\r\n");
+    if (!body) return 0;
+    body += 4;
+    char path[] = "/tmp/d2k-body-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) return 0;
+    size_t len = strlen(body);
+    if (write(fd, body, len) != (ssize_t)len) { close(fd); unlink(path); return 0; }
+    lseek(fd, 0, SEEK_SET);
+    pv_stream s = { .fd = fd };
+    pv_ws(&s);
+    int ok = pv_skip_value(&s, 0);
+    pv_ws(&s);
+    if (ok != 0 || pv_peek(&s) != -1) ok = -1;
+    close(fd);
+    unlink(path);
+    return ok == 0;
+}
+
+static void write_catalog_fixture(const char *path) {
+    FILE *f = fopen(path, "w");
+    assert(f);
+    fputs("{\n  \"schema\": 1,\n  \"updated\": \"2026-12-04T00:00:00Z\",\n  \"boxes\": [\n"
+          "    {\"id\": \"box-a\", \"created\": \"2026-12-01T00:00:00Z\", \"updated\": \"2026-12-04T00:00:00Z\",\n"
+          "     \"fingerprint\": {\"method\": 2, \"signals\": [{\"kind\": \"rst\", \"ttl\": 127,\n"
+          "       \"ttl_delta\": -4, \"tos\": 136, \"ipid\": 54321, \"volume\": 0, \"seen\": 3}]},\n"
+          "     \"plans\": [{\"id\": \"plan-a\", \"proto\": \"tls\", \"text\": \"d2k-plan 1 1\\nproto tcp tls\\nsplit payload_start +1\\n\",\n"
+          "       \"added\": \"2026-12-01T00:00:00Z\", \"successes\": 4, \"enabled\": true}],\n"
+          "     \"bindings\": [\n"
+          "       {\"kind\": \"name\", \"target\": \"a.example.com\", \"plan_id\": \"plan-a\", \"level\": 3,\n"
+          "        \"confirmed\": \"2026-12-03T00:00:00Z\", \"successes\": 2, \"enabled\": true,\n"
+          "        \"transport\": 6, \"family\": 4, \"shape\": 1},\n"
+          "       {\"kind\": \"name\", \"target\": \"b.example.com\", \"plan_id\": \"plan-a\", \"level\": 2,\n"
+          "        \"confirmed\": \"2026-12-03T00:00:00Z\", \"successes\": 1, \"enabled\": true,\n"
+          "        \"transport\": 6, \"family\": 6, \"shape\": 3, \"recheck_since\": \"2026-12-04T00:00:00Z\"}\n"
+          "     ],\n"
+          "     \"endpoints\": [\n"
+          "       {\"kind\": \"service\", \"target\": \"c.example.com\", \"plan_id\": \"plan-a\", \"level\": 1,\n"
+          "        \"confirmed\": \"2026-12-02T00:00:00Z\", \"successes\": 0, \"enabled\": false,\n"
+          "        \"transport\": 6, \"family\": 4, \"shape\": 1, \"server_port\": 8443}\n"
+          "     ]},\n"
+          "    {\"id\": \"box-empty\", \"created\": \"2026-12-01T00:00:00Z\", \"updated\": \"2026-12-01T00:00:00Z\",\n"
+          "     \"fingerprint\": {\"method\": 2, \"signals\": []}, \"plans\": [], \"bindings\": []}\n"
+          "  ],\n  \"domain_groups\": [{\"suffix\":\"example.com\",\"plan_id\":\"plan-a\","
+          "\"transport\":6,\"family\":4,\"shape\":1,\"probe_path\":\"/\","
+          "\"ech_origin\":\"\",\"evidence_count\":2}],\n"
+          "  \"domain_observations\": [\n"
+          "    {\"name\":\"a.example.com\",\"plan_id\":\"plan-a\",\"transport\":6,"
+          "\"family\":4,\"shape\":1,\"probe_path\":\"/\",\"ech_origin\":\"\","
+          "\"evidence\":1,\"at\":\"2026-12-03T00:00:00Z\"},\n"
+          "    {\"name\":\"deep.example.com\",\"plan_id\":\"plan-a\",\"transport\":6,"
+          "\"family\":4,\"shape\":1,\"probe_path\":\"/\",\"ech_origin\":\"\","
+          "\"evidence\":1,\"at\":\"2026-12-03T00:00:01Z\"},\n"
+          "    {\"name\":\"b.example.com\",\"plan_id\":\"plan-a\",\"transport\":6,"
+          "\"family\":4,\"shape\":1,\"probe_path\":\"/\",\"ech_origin\":\"\","
+          "\"evidence\":2,\"at\":\"2026-12-03T00:00:02Z\"},\n"
+          "    {\"name\":\"other.example.org\",\"plan_id\":\"plan-a\",\"transport\":6,"
+          "\"family\":4,\"shape\":1,\"probe_path\":\"/\",\"ech_origin\":\"\","
+          "\"evidence\":1,\"at\":\"2026-12-03T00:00:03Z\"}\n"
+          "  ]\n}\n", f);
+    assert(fclose(f) == 0);
+}
+
+static int json_string_field(const char *text, const char *key, char *out, size_t cap) {
+    char pat[80];
+    snprintf(pat, sizeof pat, "\"%s\":\"", key);
+    const char *p = strstr(text, pat);
+    if (!p) return -1;
+    p += strlen(pat);
+    size_t n = 0;
+    while (p[n] && p[n] != '"' && n + 1 < cap) { out[n] = p[n]; n++; }
+    out[n] = '\0';
+    return 0;
+}
+
+/* ПОЛЕ 04.12.2026 (ревью Астры, п. 8): PLAN_FAILED — исключение только
+   для своего plan_id. Отказ плана A не должен выглядеть отказом плана B. */
+static void test_group_plan_failure_matches_plan_id(void) {
+    char dir[] = "/tmp/d2k-panel-grp-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char path[256];
+    snprintf(path, sizeof path, "%s/catalog.json", dir);
+    FILE *f = fopen(path, "w"); assert(f);
+    fputs("{\"domain_groups\":[{\"suffix\":\"example.com\",\"plan_id\":\"plan-b\","
+          "\"transport\":6,\"family\":4,\"shape\":1,\"probe_path\":\"/\","
+          "\"ech_origin\":\"\",\"evidence_count\":1}],"
+          "\"domain_observations\":["
+          "{\"name\":\"same.example.com\",\"plan_id\":\"plan-b\",\"transport\":6,"
+          "\"family\":4,\"shape\":1,\"probe_path\":\"/\",\"ech_origin\":\"\",\"evidence\":4},"
+          "{\"name\":\"other.example.com\",\"plan_id\":\"plan-a\",\"transport\":6,"
+          "\"family\":4,\"shape\":1,\"probe_path\":\"/\",\"ech_origin\":\"\",\"evidence\":4},"
+          "{\"name\":\"direct.example.com\",\"plan_id\":\"plan-a\",\"transport\":6,"
+          "\"family\":4,\"shape\":1,\"probe_path\":\"/\",\"ech_origin\":\"\",\"evidence\":2}"
+          "]}", f);
+    assert(fclose(f) == 0);
+    char *out = NULL; size_t len = 0;
+    int rc = catalog_group(path, 0, 1, 0, 50, "", &out, &len);
+    assert(rc == 0 && out != NULL);
+    assert(strstr(out, "\"total\":2") != NULL);
+    assert(strstr(out, "\"same.example.com\"") != NULL);
+    assert(strstr(out, "\"direct.example.com\"") != NULL);
+    assert(strstr(out, "\"other.example.com\"") == NULL);
+    free(out);
+    unlink(path); rmdir(dir);
+}
+
+/* ПОЛЕ 04.12.2026: привязки и планы — отдельный постраничный запрос. Здесь
+   проверяются лимит, продолжение, пустая страница, отсутствие коробок и id. */
+static void test_catalog_page_limits_and_continuation(void) {
+    char dir[] = "/tmp/d2k-panel-cat-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char catalog[256], live[256];
+    snprintf(catalog, sizeof catalog, "%s/catalog.json", dir);
+    write_catalog_fixture(catalog);
+    snprintf(live, sizeof live, "%s/live.json", dir);
+    FILE *lf = fopen(live, "w");
+    assert(lf);
+    fprintf(lf, "{\"schema\":2,\"linked\":true,\"catalog_at\":\"%s\",\"boxes\":[]}", catalog);
+    assert(fclose(lf) == 0);
+    d2k_panel_config cfg = { .live_path = live, .state_dir = dir, .asset_dir = "panel/assets" };
+    static char response[65536];
+
+    (void)request(&cfg, "GET /api/catalog/box?index=0&offset=0&limit=2 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+        assert(strstr(response, "HTTP/1.1 200 OK") != NULL);
+    assert(strstr(response, "\"schema\":2") != NULL);
+    assert(strstr(response, "\"id\":\"box-a\"") != NULL);
+    assert(strstr(response, "\"total\":3") != NULL);
+    assert(strstr(response, "\"has_more\":true") != NULL);
+    assert(strstr(response, "\"target\":\"a.example.com\"") != NULL);
+    assert(strstr(response, "\"target\":\"b.example.com\"") != NULL);
+    assert(strstr(response, "\"target\":\"c.example.com\"") == NULL);
+    assert(strstr(response, "\"level_name\":\"обмен прошёл\"") != NULL);
+    assert(strstr(response, "\"recheck\":true") != NULL);
+    assert(strstr(response, "d2k-plan 1 1") != NULL);
+
+    (void)request(&cfg, "GET /api/catalog/box?index=0&offset=2&limit=2 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "\"total\":3") != NULL);
+    assert(strstr(response, "\"has_more\":false") != NULL);
+    assert(strstr(response, "\"target\":\"c.example.com\"") != NULL);
+    assert(strstr(response, "\"target\":\"a.example.com\"") == NULL);
+    /* Сервисная привязка из endpoints идёт той же нумерацией и сохраняет
+       server_port (ревью Астры, блокер 2). */
+    assert(strstr(response, "\"server_port\":8443") != NULL);
+    assert(strstr(response, "\"kind\":\"service\"") != NULL);
+
+    /* Фильтр считает совпадения по всему каталогу, а не по первой странице. */
+    (void)request(&cfg, "GET /api/catalog/box?index=0&q=b.example&offset=0&limit=2 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "\"total\":1") != NULL);
+    assert(strstr(response, "\"filtered\":true") != NULL);
+    assert(strstr(response, "\"target\":\"b.example.com\"") != NULL);
+    assert(strstr(response, "\"target\":\"a.example.com\"") == NULL);
+
+    /* Ревизия: продолжение с ней принимается; после изменения каталога —
+       409, а не склейка двух ревизий (ревью Астры, п. 5). */
+    char rev[32] = "";
+    (void)request(&cfg, "GET /api/catalog/box?index=0&offset=0&limit=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(json_string_field(response, "revision", rev, sizeof rev) == 0);
+    char req[256];
+    snprintf(req, sizeof req, "GET /api/catalog/box?index=0&offset=1&limit=1&rev=%s HTTP/1.1\r\nHost: localhost\r\n\r\n", rev);
+    (void)request(&cfg, req, response, sizeof response);
+    assert(strstr(response, "HTTP/1.1 200 OK") != NULL);
+    FILE *mut = fopen(catalog, "a");
+    assert(mut); fputs(" ", mut); assert(fclose(mut) == 0);
+    (void)request(&cfg, req, response, sizeof response);
+    assert(strstr(response, "409 Conflict") != NULL && strstr(response, "catalog_changed") != NULL);
+
+    /* Пустая страница за концом: это не ошибка и не «коробки нет». */
+    (void)request(&cfg, "GET /api/catalog/box?index=0&offset=10&limit=25 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "HTTP/1.1 200 OK") != NULL);
+    assert(strstr(response, "\"total\":3") != NULL);
+    assert(strstr(response, "\"bindings\":[]") != NULL);
+    assert(strstr(response, "\"has_more\":false") != NULL);
+
+    /* Коробка без привязок. */
+    (void)request(&cfg, "GET /api/catalog/box?index=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "\"id\":\"box-empty\"") != NULL);
+    assert(strstr(response, "\"total\":0") != NULL);
+    assert(strstr(response, "\"bindings\":[]") != NULL);
+
+    /* Запрос по id — тот же ответ, что по индексу. */
+    (void)request(&cfg, "GET /api/catalog/box?id=box-a&limit=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "\"id\":\"box-a\"") != NULL);
+    assert(strstr(response, "\"total\":3") != NULL);
+    assert(strstr(response, "\"has_more\":true") != NULL);
+
+    /* Предел страницы ограничен сверху: запрос «всё» не превращается в
+       копию каталога на роутере. */
+    (void)request(&cfg, "GET /api/catalog/box?index=0&limit=999 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "\"limit\":50") != NULL);
+
+    /* Без номера и id, или с мусором вместо числа — 400. */
+    (void)request(&cfg, "GET /api/catalog/box HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "400 Bad Request") != NULL);
+    (void)request(&cfg, "GET /api/catalog/box?index=abc HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "400 Bad Request") != NULL);
+
+    /* Нет такой коробки — 404, а не пустой экран с 200. */
+    (void)request(&cfg, "GET /api/catalog/box?index=9 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "404 Not Found") != NULL && strstr(response, "box_not_found") != NULL);
+
+    /* id+index и NUL в id — неоднозначный выбор, а не догадка (п. 12). */
+    (void)request(&cfg, "GET /api/catalog/box?id=box-a&index=0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "400 Bad Request") != NULL);
+    (void)request(&cfg, "GET /api/catalog/box?id=box%00a HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "400 Bad Request") != NULL);
+
+    /* Битый каталог — 500, а не 404 и не успешная пустая страница (п. 4). */
+    FILE *broken = fopen(catalog, "w");
+    assert(broken); fputs("{\"boxes\":[{\"id\":\"box-a\",\"bindings\":[}", broken);
+    assert(fclose(broken) == 0);
+    (void)request(&cfg, "GET /api/catalog/box?index=0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "500 Internal Server Error") != NULL);
+    assert(strstr(response, "catalog_unreadable") != NULL);
+    write_catalog_fixture(catalog);
+
+    /* Семейство: имена читаются по запросу, а не из снимка. */
+    (void)request(&cfg, "GET /api/catalog/group?index=0&kind=evidence HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "HTTP/1.1 200 OK") != NULL);
+    assert(strstr(response, "\"total\":2") != NULL);
+    assert(strstr(response, "\"deep.example.com\"") != NULL);
+    assert(strstr(response, "\"other.example.org\"") == NULL);
+    (void)request(&cfg, "GET /api/catalog/group?index=0&kind=exceptions HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "\"total\":1") != NULL);
+    assert(strstr(response, "Напрямую работает") != NULL);
+    assert(strstr(response, "\"group\":") != NULL && strstr(response, "\"revision\":") != NULL);
+
+    /* Новая цепочка — отдельный файл рядом со снимком, снимок несёт счётчик. */
+    char ncpath[300];
+    snprintf(ncpath, sizeof ncpath, "%s.newchain", live);
+    FILE *ncf = fopen(ncpath, "w");
+    assert(ncf);
+    fputs("{\"schema\":2,\"count\":1,\"bindings\":[{\"name\":\"nc.example.com\","
+          "\"source\":\"client\",\"knowledge\":1,\"box\":1,\"family\":4,"
+          "\"protocol\":\"TLS1.3\",\"last_success_ms\":1700000000000}]}", ncf);
+    assert(fclose(ncf) == 0);
+    (void)request(&cfg, "GET /api/catalog/newchain HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "HTTP/1.1 200 OK") != NULL);
+    assert(strstr(response, "\"count\":1") != NULL && strstr(response, "nc.example.com") != NULL);
+    unlink(ncpath);
+
+    /* Каталога нет вовсе. */
+    snprintf(catalog, sizeof catalog, "%s/missing.json", dir);
+    FILE *w = fopen(live, "w");
+    assert(w);
+    fprintf(w, "{\"schema\":2,\"linked\":true,\"catalog_at\":\"%s\",\"boxes\":[]}", catalog);
+    assert(fclose(w) == 0);
+    (void)request(&cfg, "GET /api/catalog/box?index=0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "503 Service Unavailable") != NULL);
+
+    /* Каталог без коробок: тот же честный 404, не выдуманная запись. */
+    w = fopen(catalog, "w");
+    assert(w);
+    fputs("{\"schema\":1,\"boxes\":[]}", w);
+    assert(fclose(w) == 0);
+    (void)request(&cfg, "GET /api/catalog/box?index=0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                  response, sizeof response);
+    assert(strstr(response, "404 Not Found") != NULL);
+
+    unlink(live);
+    unlink(catalog);
+    rmdir(dir);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_diagnostic_history_controls_and_download();
     test_api_exposes_live_knowledge();
+    test_status_carries_summary_boxes();
+    test_oversized_live_reports_summary_not_emptiness();
+    test_oversized_live_broken_before_boxes();
+    test_oversized_live_summary_overflow();
+    test_catalog_long_fields_and_plans_page();
+    test_group_plan_failure_matches_plan_id();
+    test_catalog_page_limits_and_continuation();
     test_invalid_live_json_is_not_reported_as_empty_knowledge();
     test_telegram_status_is_dynamic_and_never_exposes_secret();
     test_update_state_is_served_from_file();

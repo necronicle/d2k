@@ -20,7 +20,7 @@ DIRTY ?= 0
 
 all: d2kpanel
 
-d2kpanel: main.c server.h server.c ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h
+d2kpanel: main.c server.h server.c catalog_view.h ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h
 	$(CC) $(CFLAGS) -o $@ main.c server.c
 
 TARGET ?= aarch64-linux-musl
@@ -29,17 +29,17 @@ ARCH ?= arm64
 BUILDDIR ?= ../builds
 .PHONY: release
 d2kpanel-linux-arm64: release
-release: main.c server.h server.c ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h
+release: main.c server.h server.c catalog_view.h ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h
 	mkdir -p $(BUILDDIR)
 	$(ZIG) cc -target $(TARGET) $(TARGET_FLAGS) -static -Wl,-S -Os -std=c11 -Wall -Wextra -Werror \
 		-D_POSIX_C_SOURCE=200809L -DD2K_RELEASE_ID='"$(RELEASE_ID)"' -DD2K_PANEL_VERSION='"$(VERSION)"' \
 		-DD2K_PANEL_COMMIT='"$(COMMIT)"' -DD2K_PANEL_BUILT='"$(BUILT)"' \
 		-DD2K_PANEL_DIRTY=$(DIRTY) -o $(BUILDDIR)/d2kpanel-linux-$(ARCH) main.c server.c
 
-test_server: test_server.c server.h server.c
+test_server: test_server.c server.h server.c catalog_view.h
 	$(CC) $(CFLAGS) -DD2K_PANEL_ACTION_TIMEOUT_MS=1000 -pthread -o $@ test_server.c server.c
 
-test_server_san: test_server.c server.h server.c
+test_server_san: test_server.c server.h server.c catalog_view.h
 	$(CC) $(CFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-DD2K_PANEL_ACTION_TIMEOUT_MS=1000 -pthread -o $@ test_server.c server.c
 
@@ -66,8 +66,16 @@ clean: clean-header-deadline
 clean-header-deadline:
 	$(RM) test_header_deadline test_response_deadline
 
+# Браузерные проверки требуют локального Chrome, поэтому не входят в `test`:
+# make -C panel test-browser
+.PHONY: test-browser
+test-browser: d2kpanel
+	node test_browser.cjs
+	node test_browser_paged.cjs
+
 test-js:
 	node test_ui.cjs
+	node test_compat.cjs
 	node test_poll.cjs
 	node test_status_cache.cjs
 	node test_updates.cjs
@@ -147,4 +155,4 @@ clean: clean-response-memory
 clean-response-memory:
 	$(RM) test_response_memory
 
-d2kpanel release server.o test_server test_server_san test_config_values test_header_deadline test_response_deadline test_status_cache test_diagnostics test_policies test_policy_review test_response_memory: ../runtime/d2k_json_reader.h ../runtime/d2k_lifecycle.h ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h ../runtime/d2k_diagnostics_files.h
+d2kpanel release server.o test_server test_server_san test_config_values test_header_deadline test_response_deadline test_status_cache test_diagnostics test_policies test_policy_review test_response_memory: ../runtime/d2k_json_reader.h catalog_view.h ../runtime/d2k_lifecycle.h ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h ../runtime/d2k_diagnostics_files.h

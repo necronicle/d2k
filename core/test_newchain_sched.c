@@ -82,7 +82,11 @@ int main(void) {
     verify_confirm(s,t,2000);assert(t->state==T_FREE);assert(b->n_binds==1);no_command(sv[1]);
     char live[512];snprintf(live,sizeof live,"%s/live",dir);assert(!d2k_sched_write_live(s,live,NULL));
     FILE *f=fopen(live,"r");assert(f);char text[8192];size_t n=fread(text,1,sizeof text-1,f);text[n]=0;fclose(f);
-    assert(strstr(text,"\"newchain_count\": 1") && strstr(text,"\"source\":\"questions\"") && strstr(text,"\"knowledge\":1"));
+    /* ПОЛЕ 04.12.2026: снимок несёт только счётчик, подробности — рядом. */
+    assert(strstr(text,"\"newchain_count\": 1") && !strstr(text,"newchain_bindings"));
+    char details[600];snprintf(details,sizeof details,"%s.newchain",live);
+    f=fopen(details,"r");assert(f);n=fread(text,1,sizeof text-1,f);text[n]=0;fclose(f);
+    assert(strstr(text,"\"source\":\"questions\"") && strstr(text,"\"knowledge\":1"));
     /* A fresh controller restores valid knowledge before old catalog work. */
     d2k_sched_free(s);close(sv[0]);close(sv[1]);assert(!socketpair(AF_UNIX,SOCK_STREAM,0,sv));
     s=d2k_sched_new(&cat,sv[0],0x2d);assert(s);s->now_ms=1000;s->clock_seen=1;s->meas_limit=0;
@@ -109,6 +113,7 @@ int main(void) {
     assert(!d2k_newchain_count(&s->newchain));
     d2k_sched_sync(s);while(d2k_sched_sync_pending(s))d2k_sched_sync_step(s);drain_command(sv[1],D2K_CMD_SET_NAME);
     assert(b->n_binds==1 && bd->enabled && !bd->recheck_since && !strcmp(bd->plan_id,"old-plan"));
-    d2k_sched_free(s);d2k_catalog_free(&cat);close(sv[0]);close(sv[1]);unlink(path);unlink(queue);unlink(live);assert(!rmdir(dir));
+    d2k_sched_free(s);d2k_catalog_free(&cat);close(sv[0]);close(sv[1]);unlink(path);unlink(queue);unlink(live);
+    unlink(details);assert(!rmdir(dir));
     puts("newchain scheduler ownership, queue, old workers/catalog, live JSON: ok");return 0;
 }
