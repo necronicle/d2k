@@ -2330,6 +2330,11 @@ static int stub_ack(const char *ip, uint16_t port, uint32_t mark,
    рукопожатии, после которой планировщик сначала пробует свои планы. */
 static int base_calls;
 static int base_blocked_answer = 1;
+/* ПОДМЕНА ОТВЕТА ПО НОМЕРУ ВЫЗОВА (поле 04.12.2026): -1 — как
+   base_blocked_answer, иначе свой ответ для первого/последующих вызовов.
+   Нужно проверке «два прямых контроля подряд»: первый прошёл, второй упал. */
+static int base_blocked_first = -1;
+static int base_blocked_rest = -1;
 static int base_wait_until_stop;
 static d2k_vres stub_base(const char *ip, uint16_t port, d2k_hello trigger,
                           d2k_hello control, uint32_t mark, int repeats,
@@ -2351,14 +2356,18 @@ static d2k_vres stub_base(const char *ip, uint16_t port, d2k_hello trigger,
         snprintf(r.reason, sizeof r.reason, "базовый вопрос брошен");
         return r;
     }
+    int blocked = base_calls == 1 ? (base_blocked_first >= 0 ? base_blocked_first
+                                                             : base_blocked_answer)
+                                  : (base_blocked_rest >= 0 ? base_blocked_rest
+                                                            : base_blocked_answer);
     r.owns_search = 1;
     r.probes = 3;
-    r.base_blocked = base_blocked_answer;
+    r.base_blocked = blocked ? 1 : 0;
     r.base.valid = 1; r.base.repeats = 3;
-    r.base.pass = base_blocked_answer ? 0 : 3;
+    r.base.pass = blocked ? 0 : 3;
     r.base.fail = 3 - r.base.pass;
-    r.verdict = base_blocked_answer ? D2K_V_INCONCLUSIVE : D2K_V_CLEAR;
-    snprintf(r.reason, sizeof r.reason, "%s", base_blocked_answer
+    r.verdict = blocked ? D2K_V_INCONCLUSIVE : D2K_V_CLEAR;
+    snprintf(r.reason, sizeof r.reason, "%s", blocked
              ? "подменённая база: 0 из 3" : "подменённая база: 3 из 3");
     return r;
 }
@@ -18490,8 +18499,11 @@ own_first_test:
         }
 
         /* (e) База донора не показала блокировки рукопожатия — своих планов
-           не пробуем, идёт полный замер как прежде (рабочий трафик не
-           подбирается, подозрение не равно блокировке). */
+           не пробуем. С 04.12.2026 двух таких ответов ПОДРЯД достаточно,
+           чтобы вовсе не запускать поиск: цель отвечает сама, полный перебор
+           был бы поиском по исправной цели (поле: rutube.ru, dzen.ru и др.).
+           Одиночное прохождение поиск не останавливает — это проверяет
+           блок ниже («один успех, второй отказ»). */
         {
             d2k_catalog c = {0};
             char pid[40];
@@ -18506,10 +18518,11 @@ own_first_test:
             d2k_ev h = ev_hello(6, 42141, "clear-second.own"); d2k_sched_event(s, &h);
             d2k_ev su = ev_suspect(6, 42141); d2k_sched_event(s, &su);
             settle(s);
-            CHECK(base_calls == 1 && tcp_calls == 1 && ver_calls == 0 &&
+            CHECK(base_calls == 2 && tcp_calls == 0 && ver_calls == 0 &&
                   !said("пробую свои подтверждённые"),
                   "own-first: свои планы испытаны без блокировки на рукопожатии");
-            CHECK(said("напрямую проходит"), "own-first: вердикт CLEAR полного замера потерян");
+            CHECK(said("outcome=not-blocked"),
+                  "own-first: два прохождения прямого контроля не остановили поиск");
             CHECK(!binding_of(&c, "clear-second.own", 6), "own-first: рабочей цели привязан план");
             if (fails) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s); d2k_catalog_free(&c);
@@ -19465,6 +19478,201 @@ own_first_test:
             ver_budget_n = 0; ver_budget_status = 200;
             vol_rx_cut = 0; vol_rx_at_kb = 24; vol_rx_packets = 0;
             tcp_answer = D2K_V_OPAQUE;
+        }
+
+        /* --- ПУНКТ 2: ДВА ПРЯМЫХ КОНТРОЛЯ ПОДРЯД (поле 04.12.2026) ----------
+           Одиночное прохождение контроля бывает случайным: цель могла
+           ответить нашему зонду и всё равно резать клиентский поток. Поэтому
+           поиск останавливает только ВТОРОЙ успех подряд, и тогда ни коробки,
+           ни привязки не появляется, а цель отдыхает заметно дольше. */
+        {
+            d2k_catalog c = {0};
+            char pid[40];
+            own_box(&c, "box-nb", pid, 33, 4, "other.nb.own", 6, D2K_SHAPE_MODERN, 4,
+                    1790000000, 0);
+            tcp_answer = D2K_V_OPAQUE; ver_answer = D2K_VER_APPLICATION;
+            base_calls = tcp_calls = ver_calls = vol_calls = 0;
+            base_blocked_answer = 1;
+            base_blocked_first = 0; base_blocked_rest = 0;
+            base_wait_until_stop = 0;
+            d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+            saidbuf[0] = '\0';
+            d2k_sched_set_say(s, collect_say, NULL);
+            spin(s, 1);
+            d2k_ev h = ev_hello(6, 43501, "healthy.nb.example");
+            d2k_sched_event(s, &h);
+            d2k_ev su = ev_suspect(6, 43501);
+            d2k_sched_event(s, &su);
+            for (int i = 0; i < 800 && !said("outcome=not-blocked"); i++) spin(s, 5);
+            CHECK(base_calls == 2,
+                  "not-blocked: прямой контроль не спрошен дважды подряд");
+            CHECK(tcp_calls == 0,
+                  "not-blocked: после двух прошедших контролей всё равно начат полный перебор");
+            CHECK(!binding_of(&c, "healthy.nb.example", 6),
+                  "not-blocked: цель без блокировки получила привязку");
+            CHECK(said("outcome=not-blocked") && said("дважды подряд"),
+                  "not-blocked: исход поиска не назван");
+            CHECK(said("отдых 60 мин"),
+                  "not-blocked: цель не отправлена в отдых заметно дольше обычного");
+            /* Отдых действительно держит: тот же клиентский запрос сразу
+               после решения нового поиска не заводит. */
+            int b_before = base_calls, t_before = tcp_calls;
+            d2k_ev h2 = ev_hello(6, 43502, "healthy.nb.example");
+            d2k_sched_event(s, &h2);
+            d2k_ev s2 = ev_suspect(6, 43502);
+            d2k_sched_event(s, &s2);
+            spin(s, 40);
+            CHECK(base_calls == b_before && tcp_calls == t_before,
+                  "not-blocked: цель не отдыхает — новый запрос сразу завёл поиск");
+            if (fails) fprintf(stderr, "%s\n", saidbuf);
+            d2k_sched_free(s); d2k_catalog_free(&c);
+            base_blocked_first = base_blocked_rest = -1;
+            base_blocked_answer = 1;
+        }
+        {
+            /* ОДИН УСПЕХ — НЕ ОСНОВАНИЕ ОСТАНАВЛИВАТЬ ПОИСК: второй контроль
+               не прошёл, значит цель режется, и полный перебор обязан идти. */
+            d2k_catalog c = {0};
+            tcp_answer = D2K_V_OPAQUE; ver_answer = D2K_VER_APPLICATION;
+            base_calls = tcp_calls = ver_calls = vol_calls = 0;
+            base_blocked_answer = 1;
+            base_blocked_first = 0; base_blocked_rest = 1;
+            base_wait_until_stop = 0;
+            d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+            saidbuf[0] = '\0';
+            d2k_sched_set_say(s, collect_say, NULL);
+            spin(s, 1);
+            d2k_ev h = ev_hello(6, 43511, "flaky.nb.example");
+            d2k_sched_event(s, &h);
+            d2k_ev su = ev_suspect(6, 43511);
+            d2k_sched_event(s, &su);
+            for (int i = 0; i < 800 && tcp_calls == 0; i++) spin(s, 5);
+            CHECK(base_calls == 2,
+                  "not-blocked: второй прямой контроль не задан");
+            CHECK(tcp_calls >= 1,
+                  "not-blocked: один успех и отказ не вернули полный перебор");
+            CHECK(said("повторный — нет"),
+                  "not-blocked: случайность одиночного успеха не названа");
+            CHECK(!said("outcome=not-blocked"),
+                  "not-blocked: цель с отказом второго контроля объявлена незаблокированной");
+            if (fails) fprintf(stderr, "%s\n", saidbuf);
+            d2k_sched_free(s); d2k_catalog_free(&c);
+            base_blocked_first = base_blocked_rest = -1;
+            base_blocked_answer = 1;
+        }
+
+        /* --- ПУНКТ 1: САМООЧИСТКА ПРИВЯЗОК ПО СВИДЕТЕЛЮ-КЛИЕНТУ ------------
+           Своё приветствие проходит и там, где клиент режется, поэтому
+           привязку судит только поток настоящего клиента. Правило снимается
+           с провода на время окна; без свидетеля возвращается. */
+        {
+            /* Клиентский поток прошёл без приметы — привязка не нужна. */
+            d2k_catalog c = {0};
+            char pid[40];
+            own_box(&c, "box-clean-pass", pid, 41, 3, "rutube.clean.example", 6,
+                    D2K_SHAPE_MODERN, 4, 1790000000, 0);
+            d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+            saidbuf[0] = '\0';
+            d2k_sched_set_say(s, collect_say, NULL);
+            d2k_sched_set_bind_cleanup(s, 10 * 60 * 1000);
+            forget_sent();
+            spin(s, 1);
+            d2k_ev h = ev_hello(6, 43601, "rutube.clean.example");
+            d2k_sched_event(s, &h);
+            skip_ahead(s, 1000);
+            const d2k_cat_binding *bd = binding_of(&c, "rutube.clean.example", 6);
+            CHECK(bd && bd->recheck_since != 0,
+                  "bind-clean/pass: привязка не снята с провода");
+            CHECK(sent_del_name_key("rutube.clean.example", 6, D2K_SHAPE_MODERN, 4) >= 1,
+                  "bind-clean/pass: DEL_NAME своего ключа не ушёл");
+            CHECK(said("ждёт поток клиента"),
+                  "bind-clean/pass: ожидание свидетеля не названо");
+            /* Настоящий поток после снятия: приветствие и данные. */
+            d2k_ev h2 = ev_hello(6, 43602, "rutube.clean.example");
+            d2k_sched_event(s, &h2);
+            d2k_ev x = ev_exchange(6, 43602, 1);
+            x.planned = D2K_LINK_PLANNED_NO;
+            d2k_sched_event(s, &x);
+            skip_ahead(s, 10 * 60 * 1000 + 1000);
+            CHECK(bd && !bd->enabled && bd->recheck_since != 0,
+                  "bind-clean/pass: прошедший поток не снял ненужную привязку");
+            CHECK(said("прошёл без приметы"),
+                  "bind-clean/pass: снятие по клиентскому потоку не названо");
+            if (fails) fprintf(stderr, "%s\n", saidbuf);
+            d2k_sched_free(s); d2k_catalog_free(&c);
+        }
+        {
+            /* Примета повторилась — правило возвращается, привязка нужна. */
+            d2k_catalog c = {0};
+            char pid[40];
+            own_box(&c, "box-clean-mark", pid, 42, 3, "blocked.clean.example", 6,
+                    D2K_SHAPE_MODERN, 4, 1790000000, 0);
+            d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+            saidbuf[0] = '\0';
+            d2k_sched_set_say(s, collect_say, NULL);
+            d2k_sched_set_bind_cleanup(s, 10 * 60 * 1000);
+            forget_sent();
+            spin(s, 1);
+            d2k_ev h = ev_hello(6, 43611, "blocked.clean.example");
+            d2k_sched_event(s, &h);
+            skip_ahead(s, 1000);
+            const d2k_cat_binding *bd = binding_of(&c, "blocked.clean.example", 6);
+            CHECK(bd && bd->recheck_since != 0,
+                  "bind-clean/mark: привязка не снята с провода — условие не собралось");
+            forget_sent();
+            /* Поток клиента: приветствие и тишина после него. */
+            d2k_ev h2 = ev_hello(6, 43612, "blocked.clean.example");
+            d2k_sched_event(s, &h2);
+            d2k_ev x = ev_exchange(6, 43612, 0);
+            x.planned = D2K_LINK_PLANNED_NO;
+            d2k_sched_event(s, &x);
+            skip_ahead(s, 10 * 60 * 1000 + 1000);
+            CHECK(bd && bd->enabled && !bd->recheck_since,
+                  "bind-clean/mark: примета повторилась, а правило не вернулось");
+            CHECK(sent_set_name_shape("blocked.clean.example", D2K_SHAPE_MODERN) >= 1,
+                  "bind-clean/mark: нужная привязка не поставлена на провод");
+            CHECK(said("повторил примету") && said("правило возвращено"),
+                  "bind-clean/mark: доказательство нужности не записано");
+            CHECK(said("доказательство:"),
+                  "bind-clean/mark: в доказательстве нет времени/приметы");
+            if (fails) fprintf(stderr, "%s\n", saidbuf);
+            d2k_sched_free(s); d2k_catalog_free(&c);
+        }
+        {
+            /* Свидетеля нет — не снимается ничего: правило возвращается,
+               привязка не тронута, следующая попытка отложена. */
+            d2k_catalog c = {0};
+            char pid[40];
+            own_box(&c, "box-clean-none", pid, 43, 3, "quiet.clean.example", 6,
+                    D2K_SHAPE_MODERN, 4, 1790000000, 0);
+            d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+            saidbuf[0] = '\0';
+            d2k_sched_set_say(s, collect_say, NULL);
+            d2k_sched_set_bind_cleanup(s, 10 * 60 * 1000);
+            forget_sent();
+            spin(s, 1);
+            d2k_ev h = ev_hello(6, 43621, "quiet.clean.example");
+            d2k_sched_event(s, &h);
+            skip_ahead(s, 1000);
+            const d2k_cat_binding *bd = binding_of(&c, "quiet.clean.example", 6);
+            CHECK(bd && bd->recheck_since != 0,
+                  "bind-clean/none: привязка не снята — условие не собралось");
+            forget_sent();
+            skip_ahead(s, 10 * 60 * 1000 + 1000);
+            CHECK(bd && bd->enabled && !bd->recheck_since,
+                  "bind-clean/none: без свидетеля привязка осталась снятой");
+            CHECK(sent_set_name_shape("quiet.clean.example", D2K_SHAPE_MODERN) >= 1,
+                  "bind-clean/none: правило не вернулось на провод");
+            CHECK(said("свидетеля-клиента за окно не было"),
+                  "bind-clean/none: отсутствие свидетеля не названо");
+            /* Вторая попытка отложена: сразу после окна правило снова не
+               снимается. */
+            forget_sent();
+            skip_ahead(s, 1000);
+            CHECK(sent_del_name_key("quiet.clean.example", 6, D2K_SHAPE_MODERN, 4) == 0,
+                  "bind-clean/none: следующая попытка не отложена");
+            if (fails) fprintf(stderr, "%s\n", saidbuf);
+            d2k_sched_free(s); d2k_catalog_free(&c);
         }
 
         d2k_sched_tcp_base_hook = saved_base;

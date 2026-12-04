@@ -189,6 +189,17 @@
    для каждого старта в пределах уже измеренного. */
 #define SCHED_START_GAP_MS 250
 
+/* ПАУЗА ПО НЕХВАТКЕ ПРОЦЕССОРА (поле 04.12.2026, KN-1012: «практически
+   постоянно загружен роутер», на предыдущих выпусках 30-40 %).
+   У предела одновременных замеров есть пол — один: при нехватке процессора
+   движок опускался до него и продолжал вести замеры вплотную, один за
+   другим (итог поиска ~12-30 с и ~130 пробных вариантов). На слабом роутере
+   это занятое ядро без пауз. У паузы между стартами пола нет: она растёт по
+   той же нехватке, что и предел. Пороги те же, что у AIMD предела
+   (25 % и 40 % свободного процессора), плюс отдельная ступень ниже 10 %.
+   Нет данных о загрузке — прежние 250 мс, как и предел по умолчанию. */
+static int measure_start_gap_ms(const d2k_sched *s);
+
 /* Жизнь задачи. Дольше — и задача занимает место, давно перестав быть про
    актуальное состояние линии. */
 #define SCHED_TASK_LIFE_MS (10 * 60 * 1000)
@@ -205,6 +216,28 @@
 
 /* Отдых цели после неудачи: не долбить одну и ту же цель подряд. */
 #define SCHED_REST_MS (2 * 60 * 1000)
+/* ЦЕЛЬ НЕ РЕЖЕТСЯ — ОТДЫХ ЗАМЕТНО ДОЛЬШЕ (поле 04.12.2026). Два прямых
+   контроля подряд прошли без плана: цель отвечает сама, искать нечего.
+   Обычные 2 минуты здесь мало: следующее подозрение к той же цели (её же
+   клиентский поток) снова завело бы поиск через десять минут, и незаблокированная
+   цель платила бы за это перебором. Час — не измерение срока блокировки, а
+   цена ошибки: пока цель отдыхает, ложного поиска нет, а новый запрос после
+   отдыха снова спросит контроль. */
+#define SCHED_NOT_BLOCKED_REST_MS (60LL * 60 * 1000)
+
+/* САМООЧИСТКА ПРИВЯЗОК ПО СВИДЕТЕЛЮ-КЛИЕНТУ (поле 04.12.2026).
+   Кандидат берётся только у цели, которую НАСТОЯЩИЙ клиент посещал недавно:
+   без живого потока снимать правило не для кого, и такая попытка была бы
+   только порчей провода. Окно наблюдения — сколько ждём поток после снятия;
+   пауза между попытками — чтобы не дёргать провода; отложенная попытка —
+   когда свидетеля не было вовсе; столько же помним привязку, чью нужность
+   клиент подтвердил, и второй раз её не трогаем. */
+#define SCHED_BIND_WITNESS_SEEN_MS (15LL * 60 * 1000)
+#define SCHED_BIND_WITNESS_WINDOW_MS (10LL * 60 * 1000)
+#define SCHED_BIND_WITNESS_GAP_MS (10LL * 60 * 1000)
+#define SCHED_BIND_WITNESS_RETRY_MS (30LL * 60 * 1000)
+#define SCHED_BIND_NEEDED_KEEP_MS (24LL * 60 * 60 * 1000)
+#define SCHED_BIND_NEEDED_SLOTS 16
 /* Отрицательное наблюдение — оперативная защита от повторного сканирования,
    а НЕ знание каталога. Повторные CLEAR увеличивают паузу до одного часа. */
 #define SCHED_CLEAR_BACKOFF_1_MS (10LL * 60 * 1000)
@@ -1207,6 +1240,12 @@ typedef struct {
        рукопожатие не прошло (цель действительно режется), 0 — прошло, и
        тогда удача под планом ничего не доказывает. */
     int        base_blocked;
+    /* ВТОРОЙ ПРЯМОЙ КОНТРОЛЬ ПОДРЯД (поле 04.12.2026). Первое прохождение
+       без плана бывает случайным: один удачный ответ ещё не говорит, что
+       цель не режется. Поэтому после первого успеха контроль спрашивается
+       ещё раз; только два успеха подряд останавливают поиск (not-blocked).
+       Один успех и следующий отказ — обычный полный перебор, как прежде. */
+    int        base_second;
     /* ПРОВЕРКА ПОЯВИВШЕГОСЯ ПЛАНА, А НЕ НОВЫЙ ПОИСК (24.10.2026). Такая
        задача заводится без запроса клиента: в каталоге появился
        подтверждённый план коробки, а цель уже отдыхала. Своих планов не
@@ -1886,6 +1925,42 @@ struct d2k_sched {
     struct { char key[300]; int64_t until_ms; } quiet[SCHED_QUIET_SLOTS];
     size_t       quiet_next;
     quic_deny_slot quic_deny[SCHED_QUIC_DENY_SLOTS];
+    /* САМООЧИСТКА ПРИВЯЗОК: ОДНА ЗА РАЗ, ПО СВИДЕТЕЛЮ-КЛИЕНТУ (поле
+       04.12.2026). Правило снимается с провода, и привязка остаётся снятой,
+       только если НАСТОЯЩИЙ поток клиента после этого прошёл без приметы:
+       данные дошли, сброса/тишины/обрыва не было. Если примета повторилась,
+       правило возвращается и привязка признаётся нужной. Свидетеля нет —
+       снятия не было вовсе: правило возвращается, попытка откладывается.
+       Включение — d2k_sched_set_bind_cleanup: снятие правила с живого провода
+       слишком заметно, чтобы включаться молча. */
+    int          bind_cleanup;
+    int64_t      bind_cleanup_window_ms;
+    int64_t      bind_cleanup_next_ms;
+    struct {
+        int      used;
+        char     box_id[40];
+        char     target[256];
+        char     plan_id[40];
+        uint8_t  transport;
+        uint8_t  family;
+        int64_t  started_ms;
+        int64_t  deadline_ms;
+        int      hello_seen;    /* поток клиента начался ПОСЛЕ снятия правила */
+        int      data_seen;     /* сервер отдал данные в этом потоке */
+        int      mark;          /* 0 нет, 1 сброс/подозрение, 2 тишина */
+        char     box_mark[24];  /* примета коробки, по которой цель в каталоге */
+        /* Поток, который считается свидетелем: данные другого потока к
+           прямому пути не относятся (он мог начаться до снятия правила). */
+        uint8_t  hello_low_ip[16], hello_high_ip[16];
+        uint16_t hello_low_port, hello_high_port;
+    } bind_witness;
+    /* Привязки, чью нужность подтвердил клиент: сутки не трогаем. */
+    struct bind_needed_slot {
+        char target[256];
+        uint8_t transport, family;
+        int64_t until_ms;
+    } bind_needed[SCHED_BIND_NEEDED_SLOTS];
+    size_t       bind_needed_next;
     /* proven — обрыв на этом пути ИЗМЕРЕН (d2k_vol_result.measured_path), а не
        только упомянут в чужом HTML: такой путь спрашивается первым и не
        вытесняется упоминанием (задача 26). */
@@ -2397,6 +2472,24 @@ uint64_t d2k_sched_shadow_dropped(const d2k_sched *s) {
 void d2k_sched_set_send_cap(d2k_sched *s, uint32_t cap) {
     if (!s) { return; }
     s->send_cap = cap;
+}
+
+/* САМООЧИСТКА ЛОЖНЫХ ПРИВЯЗОК (поле 04.12.2026). window_ms — сколько ждать
+   настоящий клиентский поток после снятия правила; 0 — выключить. Почему
+   выключено по умолчанию: функция снимает подтверждённое правило с живого
+   провода, и включать её должен тот, кто отвечает за службу (d2kc), а не
+   побочный эффект заведения планировщика. */
+void d2k_sched_set_bind_cleanup(d2k_sched *s, int64_t window_ms) {
+    if (!s) { return; }
+    if (window_ms <= 0) {
+        s->bind_cleanup = 0;
+        s->bind_cleanup_window_ms = 0;
+        s->bind_witness.used = 0;
+        return;
+    }
+    s->bind_cleanup = 1;
+    s->bind_cleanup_window_ms = window_ms;
+    s->bind_cleanup_next_ms = s->now_ms;
 }
 
 void d2k_sched_set_say(d2k_sched *s, d2k_sched_say_fn fn, void *ctx) {
@@ -9204,6 +9297,306 @@ static int name_binding_install(d2k_sched *s, d2k_cat_box *b, d2k_cat_binding *b
     return 0;
 }
 
+/* ---------------------------------------------------------------------
+   САМООЧИСТКА ПРИВЯЗОК ПО СВИДЕТЕЛЮ-КЛИЕНТУ (поле 04.12.2026).
+
+   ЗАЧЕМ. В каталог попали привязки к целям, которые не блокируются: rutube.ru,
+   dzen.ru, iv.okcdn.ru, gosuslugi.ru, avito.ru, ozon.ru, wildberries.ru. Их
+   наш собственный зонд «подтверждал», потому что цель отвечает и без обхода.
+   Список исключений владелец отверг: «надо по-уму фильтровать, не исключать
+   списком». Нашёлся и повод не доверять собственному приветствию: на роутере
+   перепроверка своим TLS-приветствием за 15 секунд сняла шесть привязок,
+   которые у клиента РЕЖУТСЯ по отпечатку приветствия, — наше приветствие
+   проходило. Значит судья только настоящий клиентский поток: своё соединение
+   о клиентском трафике не говорит ничего.
+
+   КАК. Одна привязка за раз снимается с провода своим ключом
+   (d2k_link_del_name_family) и помечается recheck_since — проход каталога её
+   не вернёт. Дальше ждём поток настоящего клиента к этой цели (окно —
+   bind_cleanup_window_ms, по умолчанию 10 минут):
+     • поток прошёл, данные дошли, приметы не было — привязка не нужна:
+       enabled=0, recheck_since остаётся, каталог сохраняется;
+     • примета повторилась (сброс/обрыв/тишина после приветствия) — правило
+       возвращается на провод, привязка признаётся нужной, в журнал пишется
+       доказательство: время и примета;
+     • свидетеля не было вовсе — снятия не было: правило возвращается, а
+       следующая попытка откладывается. Без свидетеля не снимается ничего.
+   Почему по одной: снятие правила — это временное ухудшение для человека,
+   если цель всё-таки режется; залп снял бы сразу все привязки.
+   Почему только цели с недавним клиентским потоком: без него окно всё равно
+   кончится без свидетеля, и правило будет только дёрнуто зря.
+   --------------------------------------------------------------------- */
+
+static int bind_needed_recent(const d2k_sched *s, const char *target,
+                              uint8_t transport, uint8_t family, int64_t now_ms) {
+    for (size_t i = 0; i < SCHED_BIND_NEEDED_SLOTS; i++) {
+        const struct bind_needed_slot *n = &s->bind_needed[i];
+        if (!n->until_ms || now_ms >= n->until_ms) continue;
+        if (n->transport == transport && n->family == family &&
+            !strcmp(n->target, target)) return 1;
+    }
+    return 0;
+}
+
+static void bind_needed_remember(d2k_sched *s, const char *target,
+                                 uint8_t transport, uint8_t family, int64_t now_ms) {
+    size_t slot = SCHED_BIND_NEEDED_SLOTS;
+    for (size_t i = 0; i < SCHED_BIND_NEEDED_SLOTS; i++) {
+        if (!s->bind_needed[i].until_ms || now_ms >= s->bind_needed[i].until_ms) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == SCHED_BIND_NEEDED_SLOTS) {
+        slot = s->bind_needed_next % SCHED_BIND_NEEDED_SLOTS;
+        s->bind_needed_next++;
+    }
+    snprintf(s->bind_needed[slot].target, sizeof s->bind_needed[slot].target, "%s", target);
+    s->bind_needed[slot].transport = transport;
+    s->bind_needed[slot].family = family;
+    s->bind_needed[slot].until_ms = now_ms + SCHED_BIND_NEEDED_KEEP_MS;
+}
+
+/* Был ли у цели поток настоящего клиента за последние минуты. Без него
+   снимать правило не для кого: окно кончится без свидетеля. */
+static int bind_has_recent_client(const d2k_sched *s, const char *target,
+                                  uint8_t family, int64_t now_ms) {
+    for (size_t i = 0; i < SCHED_SEEN; i++) {
+        const seen_name *w = &s->seen[i];
+        if (!w->used || w->transport != 6 || !w->name[0]) continue;
+        if ((w->family ? w->family : 4) != family) continue;
+        if (strcmp(w->name, target)) continue;
+        if (now_ms - w->observed_ms > SCHED_BIND_WITNESS_SEEN_MS) continue;
+        return 1;
+    }
+    return 0;
+}
+
+/* Примета коробки, по которой цель попала в каталог: первая объявленная
+   примета записи. Это не измерение здесь, а напоминание читателю журнала,
+   КАКУЮ примету ждать; решение всё равно принимает поток клиента. */
+static void bind_box_mark_text(const d2k_cat_box *b, char *out, size_t cap) {
+    snprintf(out, cap, "%s", "не описана");
+    if (!b) return;
+    for (size_t i = 0; i < b->fp.n_sig; i++) {
+        const char *k = b->fp.sig[i].kind;
+        if (!k[0]) continue;
+        snprintf(out, cap, "%s", k);
+        return;
+    }
+}
+
+static d2k_cat_binding *bind_witness_find(d2k_sched *s, d2k_cat_box **box_out) {
+    if (box_out) *box_out = NULL;
+    if (!s || !s->cat || !s->bind_witness.used) return NULL;
+    for (size_t bi = 0; bi < s->cat->n_boxes; bi++) {
+        d2k_cat_box *b = &s->cat->boxes[bi];
+        if (strcmp(b->id, s->bind_witness.box_id)) continue;
+        for (size_t j = 0; j < b->n_binds; j++) {
+            d2k_cat_binding *bd = &b->binds[j];
+            if (strcmp(bd->target, s->bind_witness.target) ||
+                (bd->transport ? bd->transport : 6) != s->bind_witness.transport ||
+                (bd->family ? bd->family : 4) != s->bind_witness.family ||
+                strcmp(bd->plan_id, s->bind_witness.plan_id)) continue;
+            if (box_out) *box_out = b;
+            return bd;
+        }
+    }
+    return NULL;
+}
+
+/* Клиентский поток прошёл без приметы: привязка не нужна. Она остаётся в
+   каталоге выключенной и с recheck_since — проход её не вернёт, а человек
+   ничего не потеряет: прямой путь этой цели работает. */
+static void bind_witness_pass(d2k_sched *s, int64_t now_ms) {
+    d2k_cat_box *b = NULL;
+    d2k_cat_binding *bd = bind_witness_find(s, &b);
+    int64_t took = s->bind_witness.started_ms && now_ms > s->bind_witness.started_ms
+        ? (now_ms - s->bind_witness.started_ms) / 1000 : 0;
+    if (bd) {
+        bd->enabled = 0;
+        bd->recheck_since = wall_s(s, now_ms);
+        bd->recheck_mono_ms = now_ms ? now_ms : 1;
+        b->updated = bd->recheck_since;
+        s->cat->revision++;
+        say(s, "по %s клиентский поток прошёл без приметы за %lld с — привязка %s "
+               "не нужна: снята с провода, в каталоге выключена",
+            bd->target, (long long)took, bd->plan_id);
+    }
+    s->bind_witness.used = 0;
+    s->bind_cleanup_next_ms = now_ms + SCHED_BIND_WITNESS_GAP_MS;
+}
+
+/* Примета повторилась или свидетеля не было: правило возвращается. Нужность
+   привязки (при mark) запоминается сутками, чтобы не снимать её снова; само
+   доказательство — в журнале: время и примета. */
+static void bind_witness_restore(d2k_sched *s, int64_t now_ms, int mark,
+                                 const char *why) {
+    d2k_cat_box *b = NULL;
+    d2k_cat_binding *bd = bind_witness_find(s, &b);
+    char target[256];
+    snprintf(target, sizeof target, "%s", s->bind_witness.target);
+    int64_t evidence = wall_s(s, now_ms);
+    if (bd) {
+        bd->recheck_since = 0;
+        bd->recheck_mono_ms = 0;
+        b->updated = evidence;
+        s->cat->revision++;
+        if (name_binding_install(s, b, bd, 0) != 0) {
+            say(s, "по %s правило %s вернуть не удалось — привязка осталась снятой, "
+                   "проход каталога поставит её снова", target, bd->plan_id);
+        }
+        if (mark) {
+            bind_needed_remember(s, target, s->bind_witness.transport,
+                                 s->bind_witness.family, now_ms);
+            say(s, "по %s клиентский поток повторил примету (%s; примета коробки: %s) — "
+                   "привязка %s нужна: правило возвращено; доказательство: %lld, примета %s",
+                target, why, s->bind_witness.box_mark[0] ? s->bind_witness.box_mark : "не описана",
+                bd->plan_id, (long long)evidence,
+                s->bind_witness.box_mark[0] ? s->bind_witness.box_mark : "не описана");
+        } else {
+            say(s, "по %s свидетеля-клиента за окно не было — правило %s возвращено, "
+                   "привязка не тронута, следующая попытка отложена на %lld мин",
+                target, bd->plan_id, (long long)(SCHED_BIND_WITNESS_RETRY_MS / 60000));
+        }
+    }
+    s->bind_witness.used = 0;
+    s->bind_cleanup_next_ms = now_ms + (mark ? SCHED_BIND_WITNESS_GAP_MS
+                                             : SCHED_BIND_WITNESS_RETRY_MS);
+}
+
+/* Берёт ОДНУ привязку и снимает её с провода. Возвращает 1, если наблюдение
+   началось. */
+static int bind_witness_pick(d2k_sched *s, int64_t now_ms) {
+    if (!s || !s->cat || s->link_fd < 0) return 0;
+    d2k_cat_box *pick_box = NULL;
+    d2k_cat_binding *pick = NULL;
+    for (size_t bi = 0; bi < s->cat->n_boxes; bi++) {
+        d2k_cat_box *b = &s->cat->boxes[bi];
+        for (size_t j = 0; j < b->n_binds; j++) {
+            d2k_cat_binding *bd = &b->binds[j];
+            if (!bd->enabled || bd->recheck_since) continue;
+            if (strcmp(bd->kind, "name") || bd->server_port) continue;
+            uint8_t tr = bd->transport ? bd->transport : 6;
+            uint8_t fam = bd->family ? bd->family : 4;
+            if (tr != 6 || (fam != 4 && fam != 6)) continue;
+            if (bd->level > 0 && bd->level < 3) continue;
+            if (!bd->target[0] || !bd->plan_id[0]) continue;
+            /* Только записи, чьё доказательство — НАШ зонд (в том числе
+               старые записи без источника, verified_by=0): именно они и
+               бывают ложными, когда цель отвечает и без плана. Привязку,
+               подтверждённую потоком клиента, не пересматриваем — он уже
+               сказал своё слово. */
+            if (bd->verified_by == D2K_VERBY_CLIENT ||
+                bd->verified_by == D2K_VERBY_STUN ||
+                bd->verified_by == D2K_VERBY_VOICE_DISCOVERY ||
+                bd->verified_by == D2K_VERBY_VOICE_CONNTRACK) continue;
+            if (bind_needed_recent(s, bd->target, tr, fam, now_ms)) continue;
+            if (task_of(s, bd->target, tr, fam)) continue;      /* цель сейчас в работе */
+            if (!bind_has_recent_client(s, bd->target, fam, now_ms)) continue;
+            /* Самая старая по подтверждению: у неё больше всего шансов быть
+               накопленной ошибкой, а свежая ещё пригодится. */
+            if (!pick || bd->confirmed < pick->confirmed) { pick = bd; pick_box = b; }
+        }
+    }
+    if (!pick) return 0;
+    uint8_t tr = pick->transport ? pick->transport : 6;
+    uint8_t fam = pick->family ? pick->family : 4;
+    uint8_t wire_shape = pick->shape ? pick->shape : (uint8_t)D2K_LINK_SHAPE_GRANDFATHER;
+    char err[200];
+    err[0] = '\0';
+    if (d2k_link_del_name_family(s->link_fd, pick->target, tr, wire_shape, fam,
+                                 err, sizeof err) != 0) {
+        say(s, "по %s привязку %s не удалось снять с провода (%s) — самоочистку откладываю",
+            pick->target, pick->plan_id, err[0] ? err : "ошибка записи");
+        s->bind_cleanup_next_ms = now_ms + SCHED_BIND_WITNESS_RETRY_MS;
+        return 0;
+    }
+    memset(&s->bind_witness, 0, sizeof s->bind_witness);
+    s->bind_witness.used = 1;
+    snprintf(s->bind_witness.box_id, sizeof s->bind_witness.box_id, "%s", pick_box->id);
+    snprintf(s->bind_witness.target, sizeof s->bind_witness.target, "%s", pick->target);
+    snprintf(s->bind_witness.plan_id, sizeof s->bind_witness.plan_id, "%s", pick->plan_id);
+    s->bind_witness.transport = tr;
+    s->bind_witness.family = fam;
+    s->bind_witness.started_ms = now_ms;
+    s->bind_witness.deadline_ms = now_ms +
+        (s->bind_cleanup_window_ms > 0 ? s->bind_cleanup_window_ms
+                                       : SCHED_BIND_WITNESS_WINDOW_MS);
+    bind_box_mark_text(pick_box, s->bind_witness.box_mark,
+                       sizeof s->bind_witness.box_mark);
+    pick->recheck_since = wall_s(s, now_ms);
+    pick->recheck_mono_ms = now_ms ? now_ms : 1;
+    pick_box->updated = pick->recheck_since;
+    s->cat->revision++;
+    say(s, "по %s привязка %s снята с провода и ждёт поток клиента %lld мин: "
+           "нужна она, только если примета (%s) повторится; без свидетеля правило вернётся",
+        pick->target, pick->plan_id,
+        (long long)((s->bind_witness.deadline_ms - now_ms) / 60000),
+        s->bind_witness.box_mark[0] ? s->bind_witness.box_mark : "не описана");
+    return 1;
+}
+
+/* Событие настоящего клиента к снятой цели. Только чтение: решение принимает
+   tick по сроку окна, чтобы порядок событий не решал за человека. */
+static void bind_witness_event(d2k_sched *s, const d2k_ev *ev) {
+    if (!s->bind_cleanup || !s->bind_witness.used || !ev) return;
+    if (ev->transport != 6 ||
+        (ev->family ? ev->family : 4) != s->bind_witness.family) return;
+    if (ev->kind == D2K_EV_HELLO) {
+        if (strcmp(ev->name, s->bind_witness.target)) return;
+        /* Новый поток той же цели: предыдущий, если так и не отдал данные,
+           замолчал — это и есть примета «тишина после приветствия». */
+        if (s->bind_witness.hello_seen && !s->bind_witness.data_seen)
+            s->bind_witness.mark = 2;
+        s->bind_witness.hello_seen = 1;
+        s->bind_witness.data_seen = 0;
+        memcpy(s->bind_witness.hello_low_ip, ev->low_ip, 16);
+        memcpy(s->bind_witness.hello_high_ip, ev->high_ip, 16);
+        s->bind_witness.hello_low_port = ev->low_port;
+        s->bind_witness.hello_high_port = ev->high_port;
+        return;
+    }
+    const char *nm = ev->name[0] ? ev->name : recall(s, ev);
+    if (!nm || strcmp(nm, s->bind_witness.target)) return;
+    if (ev->kind == D2K_EV_EXCHANGE) {
+        /* Данные считаются только ТЕКУЩЕГО потока — того, что начался после
+           снятия правила. Обмен потока, начавшегося раньше, о прямом пути
+           ничего не говорит: план на него мог не успеть лечь или лечь. */
+        if (!s->bind_witness.hello_seen || s->bind_witness.mark) return;
+        if (ev->low_port != s->bind_witness.hello_low_port ||
+            ev->high_port != s->bind_witness.hello_high_port ||
+            memcmp(ev->low_ip, s->bind_witness.hello_low_ip, 16) ||
+            memcmp(ev->high_ip, s->bind_witness.hello_high_ip, 16)) return;
+        if (d2k_ev_outer_appdata(ev) || ev->server_hello)
+            s->bind_witness.data_seen = 1;
+        return;
+    }
+    if (ev->kind == D2K_EV_SUSPECT)
+        s->bind_witness.mark = 1;   /* сброс, обрыв или тишина на потоке */
+}
+
+static void bind_witness_tick(d2k_sched *s, int64_t now_ms) {
+    if (!s->bind_cleanup || s->synthesis_only) return;
+    if (s->bind_witness.used) {
+        if (now_ms < s->bind_witness.deadline_ms) return;
+        if (s->bind_witness.mark == 1) {
+            bind_witness_restore(s, now_ms, 1, "сброс/обрыв на потоке клиента");
+        } else if (s->bind_witness.mark == 2) {
+            bind_witness_restore(s, now_ms, 1, "тишина после приветствия");
+        } else if (s->bind_witness.hello_seen && s->bind_witness.data_seen) {
+            bind_witness_pass(s, now_ms);
+        } else if (s->bind_witness.hello_seen) {
+            bind_witness_restore(s, now_ms, 1, "тишина после приветствия");
+        } else {
+            bind_witness_restore(s, now_ms, 0, "свидетеля нет");
+        }
+        return;
+    }
+    if (now_ms < s->bind_cleanup_next_ms) return;
+    (void)bind_witness_pick(s, now_ms);
+}
+
 int d2k_sched_sync_step(d2k_sched *s) {
     if (!s) { return 0; }
     if(s->synthesis_only) {s->sync_active=s->sync_pending=0;return 0;}
@@ -10849,6 +11242,18 @@ static int cpu_free_pct(const d2k_sched *s) {
     return (int)((s->cpu_free_u + 5000) / 10000);
 }
 
+/* Пауза между стартами замеров по свободному процессору. Предел (meas_limit)
+   ниже единицы не опускается, поэтому на слабом роутере единственный
+   оставшийся рычаг — реже начинать: иначе движок ведёт замеры вплотную и
+   держит ядро занятым круглые сутки (поле 04.12.2026). */
+static int measure_start_gap_ms(const d2k_sched *s) {
+    if (!s->cpu_valid) return SCHED_START_GAP_MS;
+    if (s->cpu_free_u < 100000) return 45000;  /* меньше 10 % свободно */
+    if (s->cpu_free_u < SCHED_CPU_SHRINK_FREE_U) return 15000; /* меньше 25 % */
+    if (s->cpu_free_u < SCHED_CPU_GROW_FREE_U) return 5000;    /* меньше 40 % */
+    return SCHED_START_GAP_MS;
+}
+
 static uint64_t mem_reserve_kb(const d2k_sched *s) {
     /* Свободная память нужна ОДНОМУ замеру — потоку зонда и его сокетам;
        общий объём устройства об этом не говорит ничего (поле 30.11.2026). */
@@ -11220,7 +11625,7 @@ static int launch_or_queue(d2k_sched *s, task *t) {
        suspicion even while another measurement runs — a raised limit must
        not turn a traffic burst into a burst of SYN/Initial. */
     int start_gap = s->clock_seen && s->measure_start_seen &&
-                    s->now_ms - s->last_measure_start_ms < SCHED_START_GAP_MS;
+                    s->now_ms - s->last_measure_start_ms < measure_start_gap_ms(s);
     if (active >= s->meas_limit || start_gap) {
         if (queued_measurements(s) >= SCHED_MAX_QUEUED_MEASUREMENTS &&
             !make_response_queue_room(s,t)) {
@@ -15049,6 +15454,18 @@ static int plain_trial_event(task *t,const d2k_ev *event) {
     return 1;
 }
 
+/* ПРЯМОЙ КОНТРОЛЬ ПРОШЁЛ — И НЕ ОСТАВИЛ ИЗМЕРЕННОЙ ПРИМЕТЫ ОБРЫВА.
+   «Соединение состоялось» ещё не значит «цель не режется»: обрыв ответа после
+   рукопожатия — измеренная блокировка, и останавливать по ней поиск нельзя
+   (поле 14.10.2026, fast.com: рукопожатие проходило, а ответ обрывался на
+   16 КБ). Уже доказанный обрыв или частичный ответ сильнее ответа контроля. */
+static int base_control_passed_clean(const task *t, const d2k_vres *r) {
+    if (!r || r->base_blocked) { return 0; }
+    if (t->vol.verdict == D2K_VOL_CUT || t->vol.rx_cut) { return 0; }
+    if (t->vol.rx_partial_bytes || t->vol.rx_partial_wire_bytes) { return 0; }
+    return 1;
+}
+
 int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
     if (!s || !ev) { return -1; }
     if (ev->kind == D2K_EV_SUSPECT) controller_rst_log(s, ev, 1, "input", -1);
@@ -15120,6 +15537,9 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
         if (stun_client_event(s->tasks[i], ev)) { wake_loop(s); return 0; }
         if (stun_candidate_event(s->tasks[i], ev)) { wake_loop(s); return 0; }
     }
+    /* Самоочистка привязок: событие настоящего клиента к снятой цели — до
+       любых ветвлений, потому что HELLO уходит из switch раньше остальных. */
+    bind_witness_event(s, ev);
     switch (ev->kind) {
     case D2K_EV_HELLO:
         preflight_observe_named_path(s,ev,0);
@@ -15587,7 +16007,7 @@ static void quic_yield_tick(d2k_sched *s,int64_t now_ms) {
     }
     int64_t resumed_wait=-1;
     if(resume && measurements_in_flight(s)<s->meas_limit &&
-       (!s->measure_start_seen || now_ms-s->last_measure_start_ms>=SCHED_START_GAP_MS)) {
+       (!s->measure_start_seen || now_ms-s->last_measure_start_ms>=measure_start_gap_ms(s))) {
         int64_t wait=now_ms-resume->quic_parked_ms;
         if(wait>0){resume->report_queue_ms+=wait;resume->started_ms+=wait;}
         resumed_wait=wait;
@@ -15636,7 +16056,7 @@ static int queued_release(d2k_sched *s, int64_t now_ms) {
        backlog must not drain in a burst as workers finish: see
        SCHED_START_GAP_MS. */
     int start_gap = s->measure_start_seen &&
-                    now_ms - s->last_measure_start_ms < SCHED_START_GAP_MS;
+                    now_ms - s->last_measure_start_ms < measure_start_gap_ms(s);
     if (active >= s->meas_limit) return 0;
     task *t = queued_pick(s);
     if (!t || start_gap) return 0;
@@ -16040,6 +16460,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
        Acknowledge that pause before applying any network/task deadline. */
     quic_yield_tick(s,now_ms);
     quic_deny_tick(s, now_ms);
+    bind_witness_tick(s, now_ms);
     flowwatch_tick(s, now_ms);
     plan_news_tick(s, now_ms);
     /* Отказы узлов семейства стареют: узел, который неделю никто не встречал,
@@ -16741,6 +17162,10 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                 t->researched = 0;
                 t->n_plans = 0;
                 t->next_plan = 0;
+                /* Вход замера сменился (байты клиента вместо заготовки):
+                   прежний прямой контроль относится к другим байтам, и
+                   двойное подтверждение начинается заново. */
+                t->base_second = 0;
                 /* ОТВЕЧЕННОЕ НЕ ПЕРЕСПРАШИВАЕТСЯ. Обрыв ответа этим прогоном
                    уже доказан парой измерений и забран выше; второй, непарный
                    замер объёма — ровно то, чем поле 12.10 стирало полученное
@@ -16768,6 +17193,51 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                полным ответом. Иначе — полный прогон как прежде; ответ базы в
                его вердикт не идёт. */
             if (t->own_first == 1) {
+                /* ДВА ПРЯМЫХ КОНТРОЛЯ ПОДРЯД — ТОЛЬКО ОНИ ОСТАНАВЛИВАЮТ ПОИСК
+                   (поле 04.12.2026). Один ответ «без плана проходит» бывает
+                   случайным: цель могла ответить на наш зонд и всё равно
+                   резаться на клиентском потоке (обрыв ответа после
+                   рукопожатия). Остановка поиска на одиночном прохождении
+                   сломала бы починку реально заблокированных сайтов, поэтому
+                   второй такой же вопрос задаётся сразу — до полного
+                   перебора, и без перерыва, чтобы оба ответа относились к
+                   одной линии. Два успеха подряд — цель не режется: поиска
+                   нет, привязки нет, отдых длиннее обычного. Любой отказ
+                   (в первом или во втором) — полный перебор как прежде. */
+                if (base_control_passed_clean(t, &r) && !t->base_second) {
+                    t->base_second = 1;
+                    t->own_first = 1;
+                    t->res_ready = 0;
+                    t->started_ms = now_ms;
+                    say(s, "по %s прямой контроль прошёл без плана (%s) — спрашиваю его "
+                           "ещё раз: одиночное прохождение бывает случайным, поиск "
+                           "остановят только два успеха подряд", t->name, r.reason);
+                    if (start_worker(s, t, JOB_CLASSIFY) != 0) { task_fail(s, t, now_ms); }
+                    moved++;
+                    continue;
+                }
+                if (base_control_passed_clean(t, &r) && t->base_second) {
+                    /* ЦЕЛЬ НЕ РЕЖЕТСЯ. Ни коробки, ни привязки: удача под
+                       планом здесь ничего не доказывала бы, а плана ещё и не
+                       было — поиск останавливается до первого кандидата.
+                       Отдых заметно длиннее обычного, чтобы следующий
+                       клиентский запрос той же цели не завёл перебор
+                       заново через десять минут. */
+                    t->base_asked = 1;
+                    t->base_blocked = 0;
+                    say(s, "по %s прямой контроль прошёл без плана дважды подряд (%s) — "
+                           "цель не режется: поиск не запускаю, привязки нет, отдых %lld мин",
+                        t->name, r.reason, (long long)(SCHED_NOT_BLOCKED_REST_MS / 60000));
+                    search_report(s, t, now_ms, "not-blocked", "direct-control",
+                                  "два прямых контроля подряд прошли без плана");
+                    t->state = T_RESTING;
+                    t->rest_until_ms = now_ms + SCHED_NOT_BLOCKED_REST_MS;
+                    t->n_plans = 0;
+                    t->next_plan = 0;
+                    t->fb_queue = 0;
+                    moved++;
+                    continue;
+                }
                 t->own_first = 3;
                 t->seed = r.base;
                 /* Ответ прямого контроля запоминается на задаче: позже
@@ -16798,9 +17268,15 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     continue;
                 }
                 if (r.base_blocked) {
-                    say(s, "по %s базовый вопрос донора: рукопожатие не проходит (%s), "
-                           "своих подтверждённых планов этой формы нет — продолжаю полный замер",
-                        t->name, r.reason);
+                    if (t->base_second) {
+                        say(s, "по %s прямой контроль прошёл один раз, а повторный — нет "
+                               "(%s): одиночный успех случайным и остаётся — продолжаю полный замер",
+                            t->name, r.reason);
+                    } else {
+                        say(s, "по %s базовый вопрос донора: рукопожатие не проходит (%s), "
+                               "своих подтверждённых планов этой формы нет — продолжаю полный замер",
+                            t->name, r.reason);
+                    }
                 } else {
                     say(s, "по %s базовый вопрос донора не подтвердил блокировку рукопожатия "
                            "(%s) — свои планы не пробую, продолжаю полный замер",
