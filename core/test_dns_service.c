@@ -87,9 +87,60 @@ static void dot_keeps_service_identity(void) {
     d2k_sched_free(again);d2k_catalog_free(&loaded);
     d2k_sched_free(s);d2k_catalog_free(&c);
 }
+/* СВОЙ CLEAR НЕ ТРОГАЕТ ТО, ЧТО ДОКАЗАЛ КЛИЕНТ (решение 05.12.2026,
+ * sched.c:7950-7955). У записи verified_by == D2K_VERBY_CLIENT судья только
+ * клиентский поток: зонд не помечает её, не снимает и не убирает её
+ * DNS-маршрут. Вторая половина той же защиты — свидетельство bind_witness
+ * ещё держится (наше правило снято опытом и возвращается): CLEAR его тоже не
+ * трогает. */
+static void clear_keeps_client_proof_route(void) {
+    d2k_catalog c={0};d2k_sched *s=d2k_sched_new(&c,-1,0x2e);assert(s);
+    task *probe=prepare(s,0,"192.0.2.51",1);
+    verify_confirm(s,probe,1000);
+    s->n_doh=1;
+    doh_target *d=&s->doh[0];
+    snprintf(d->host,sizeof d->host,"resolver.test");
+    strcpy(d->ip,"192.0.2.51");d->port=8443;strcpy(d->path,"/private-query?account=fixture");
+    assert(dns_saved_route(s,d));
+    d2k_cat_binding *bd=NULL;const char *box_id=NULL;
+    for(size_t i=0;i<c.n_boxes;i++)for(size_t j=0;j<c.boxes[i].n_binds;j++)
+        if(!strcmp(c.boxes[i].binds[j].kind,"service")) {
+            bd=&c.boxes[i].binds[j];box_id=c.boxes[i].id;
+        }
+    assert(bd && bd->dns_authenticated && bd->verified_by==D2K_VERBY_PROBE);
+    task *clear=prepare(s,1,"192.0.2.51",1);
+    unsigned deletes_before=deletes,endpoint_before=endpoint_deletes;
+
+    /* 1. Доказательство дал настоящий клиентский поток. */
+    bd->verified_by=D2K_VERBY_CLIENT;
+    uint64_t rev=c.revision;
+    forget_clear_target_bindings(s,clear,2000);
+    assert(deletes==deletes_before && endpoint_deletes==endpoint_before);
+    assert(bd->enabled && !bd->recheck_since && bd->verified_by==D2K_VERBY_CLIENT);
+    assert(c.revision==rev && !d2k_sched_dns_save_pending(s,rev));
+    assert(dns_saved_route(s,d));
+
+    /* 2. Свидетельство ещё держится: правило снято нашим опытом, запись наша. */
+    bd->verified_by=D2K_VERBY_PROBE;
+    memset(&s->bind_witness,0,sizeof s->bind_witness);
+    s->bind_witness.used=1;
+    snprintf(s->bind_witness.box_id,sizeof s->bind_witness.box_id,"%s",box_id);
+    snprintf(s->bind_witness.kind,sizeof s->bind_witness.kind,"%s",bd->kind);
+    snprintf(s->bind_witness.target,sizeof s->bind_witness.target,"%s",bd->target);
+    snprintf(s->bind_witness.plan_id,sizeof s->bind_witness.plan_id,"%s",bd->plan_id);
+    s->bind_witness.transport=bd->transport;s->bind_witness.family=bd->family;
+    s->bind_witness.shape=bd->shape;s->bind_witness.server_port=bd->server_port;
+    rev=c.revision;
+    forget_clear_target_bindings(s,clear,3000);
+    assert(deletes==deletes_before && endpoint_deletes==endpoint_before);
+    assert(bd->enabled && !bd->recheck_since && c.revision==rev);
+    assert(dns_saved_route(s,d));
+    d2k_sched_free(s);d2k_catalog_free(&c);
+}
 int main(void) {
     colliding_service_routes();
     dot_keeps_service_identity();
+    clear_keeps_client_proof_route();
     d2k_catalog c={0};d2k_sched *s=d2k_sched_new(&c,-1,0x2e);assert(s);
     s->clock_seen=1;s->wall_base_s=1700000000;s->now_ms=1000;
     task *a=prepare(s,0,"192.0.2.51",1),*b=prepare(s,1,"192.0.2.52",2);
@@ -174,11 +225,40 @@ int main(void) {
     assert(installs==2);
     task *direct=prepare(again,0,"192.0.2.51",1);
     uint64_t before_retirement=restored.revision;
+    unsigned deletes_before=deletes,endpoint_before=endpoint_deletes;
     forget_clear_target_bindings(again,direct,2000);
+    /* СВОЙ CLEAR — ПОВОД ПРОВЕРИТЬ ПОЗЖЕ, А НЕ УДАЛЕНИЕ (решение 05.12.2026,
+       sched.c:7940-7983): измеренная привязка остаётся в каталоге включённой,
+       DEL_ENDPOINT/DEL_NAME не шлются. Меняется только пометка recheck_since,
+       поэтому каталог требует сохранения. */
     assert(d2k_sched_dns_save_pending(again,before_retirement));
-    assert(endpoint_deletes==1);
+    assert(deletes==deletes_before && endpoint_deletes==endpoint_before);
+    unsigned marked=0,clean=0;
+    for(size_t i=0;i<restored.n_boxes;i++)for(size_t j=0;j<restored.boxes[i].n_binds;j++) {
+        d2k_cat_binding *binding=restored.boxes[i].binds+j;
+        if(strcmp(binding->kind,"service") || !binding->dns_authenticated)continue;
+        assert(binding->enabled && binding->budget==D2K_CAT_BUDGET_PASSED);
+        if(!strcmp(binding->target,"192.0.2.51")) {
+            assert(binding->verified_by==D2K_VERBY_PROBE && binding->recheck_since!=0);
+            marked++;
+        } else {
+            assert(!binding->recheck_since);clean++;
+        }
+    }
+    assert(marked==1 && clean==1);
+    /* МАРШРУТ ПОМЕЧЕННОЙ ПРИВЯЗКИ НЕ ПУБЛИКУЕТСЯ. dns_saved_route
+       (sched_dns.inc:485) требует доказательства, которому доверяют, а
+       recheck_since — «не доверять до повторной проверки»; это прежнее правило
+       отбора маршрутов, смена семантики CLEAR его не касалась. Сама привязка и
+       её правило на проводе целы: проход каталога помеченную запись не ставит
+       заново, но и не снимает. */
+    assert(d2k_sched_dns_routes(again,file)==1);
     for(size_t i=0;i<again->n_doh;i++)
         assert(dns_saved_route(again,again->doh+i)==(strcmp(again->doh[i].ip,"192.0.2.51")!=0));
+    /* Проход каталога после пометки: .52 ставится, .51 не переставляется;
+       удалений нет — правило, стоявшее на проводе, CLEAR не снял. */
+    installs=0;assert(!d2k_sched_sync(again));while(again->sync_active)d2k_sched_sync_step(again);
+    assert(installs==1 && deletes==deletes_before && endpoint_deletes==endpoint_before);
     d2k_sched_free(again);d2k_catalog_free(&restored);d2k_sched_free(s);d2k_catalog_free(&c);unlink(file);
-    puts("DNS service: two independent promotions, retired legacy shadow, exact sync and durable endpoint proofs PASS");return 0;
+    puts("DNS service: two independent promotions, retired legacy shadow, exact sync, durable endpoint proofs and CLEAR mark-not-delete PASS");return 0;
 }
