@@ -14,6 +14,11 @@
 #include <stdio.h>
 #include "d2k_ip6frag_send.h"
 #include "d2k_ipfrag.h"
+#if !defined(__linux__)
+/* Фикстура живая только на Linux: veth-пара и AF_PACKET. На других
+   системах файл обязан собираться пустым, иначе не проверить линковку. */
+int main(void) { return 0; }
+#else
 int main(int argc, char **argv) {
     uint8_t src[16], dst[16], wire[512], payload[32] = {0};
     assert(inet_pton(AF_INET6, "2001:db8:1::1", src) == 1);
@@ -50,3 +55,4 @@ int main(int argc, char **argv) {
     puts("IPv6 fragments: marked route, gateway neighbor, Ethernet bytes/order passed");
     return 0;
 }
+#endif /* __linux__ */

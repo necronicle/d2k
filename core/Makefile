@@ -1528,7 +1528,7 @@ TESTS += test_http_runtime
 check: test-http-runtime
 .PHONY: test-http-runtime
 test_http_runtime: $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) ../datapath/test_runtime_trace.h test_http_runtime.c test_httpsearch.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c libd2k_udp.a tls13core.o x25519.o
-	$(CC) $(CFLAGS) -o $@ test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) $(TEST_LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c net4.o $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) $(TEST_LDFLAGS)
 test-http-runtime: test_http_runtime
 	./test_http_runtime
 
@@ -1536,7 +1536,7 @@ TESTS += test_http_live
 check: test-http-live
 .PHONY: test-http-live
 test_http_live: $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) test_http_live.c test_httpsearch.c ../datapath/test_runtime_trace.h d2kc httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c ../datapath/ctl.c ../datapath/ctlsrv.c libd2k_udp.a tls13core.o x25519.o link.o
-	$(CC) $(CFLAGS) -o $@ test_http_live.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c ../datapath/ctl.c ../datapath/ctlsrv.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) $(TEST_LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ test_http_live.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c net4.o ../datapath/ctl.c ../datapath/ctlsrv.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) $(TEST_LDFLAGS)
 test-http-live: test_http_live
 	./test_http_live
 
