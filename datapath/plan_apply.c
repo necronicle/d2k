@@ -423,6 +423,13 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
         out->refuse_why = "в пакете нет полезной нагрузки";
         return -1;
     }
+    /* Фрагментация TCP измерена только на IPv6: путь AF_PACKET с заголовком
+       Fragment есть только там, а IPv4-фрагмент TCP датапат собрать не
+       умеет. Отказ вместо «почти того же» действия. */
+    if (p->ipfrag && p->transport == 6 && in->family != 6) {
+        out->refuse_why = "фрагментация TCP измерена только на IPv6";
+        return -1;
+    }
     /* HTTP-план — только запросу HTTP, прочий план — только не ему (шаг 4
        задачи 51): якоря «sni_*» у них считаются от разного. */
     if ((p->proto == D2K_PLAN_PROTO_HTTP) != (in->is_http != 0)) {

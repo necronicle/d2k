@@ -805,8 +805,66 @@ static void test_split_beyond_segment_refused(void) {
     d2k_plan_free(p);
 }
 
+static void test_tcp_ipfrag6_gate(void) {
+    uint8_t plan[256], hello[120] = {0};
+    size_t n = 0;
+    memcpy(plan, "D2KP", 4); n = 4;
+    put16(plan, &n, 1);      /* schema */
+    put16(plan, &n, 23);     /* minexec: TCP ipfrag over IPv6 */
+    put16(plan, &n, 0);      /* flags */
+    put16(plan, &n, 5);      /* records */
+    uint8_t id[16] = {0}; putrec(plan, &n, 0x0001, id, sizeof id);
+    uint8_t proto[2] = {6, 1}; putrec(plan, &n, 0x0002, proto, sizeof proto);
+    putrec(plan, &n, 0x010a, NULL, 0);            /* input tls-sni */
+    uint8_t wire = 2; putrec(plan, &n, 0x0109, &wire, 1); /* tcp-template-v1 */
+    uint8_t frag = 1; putrec(plan, &n, 0x010c, &frag, 1); /* ipfrag 1 */
+
+    hello[0] = 0x16; hello[1] = 3; hello[2] = 1;
+    hello[3] = 0; hello[4] = 115;                 /* record total 120 */
+    hello[5] = 1; hello[6] = 0; hello[7] = 0; hello[8] = 111; /* hello total 120 */
+    memcpy(hello + 50, "rutracker.org", 13);
+
+    d2k_plan *p = NULL; char err[160];
+    d2k_actions out;
+    memset(&out, 0, sizeof out);
+    CHECK(d2k_plan_load(plan, n, &p, err, sizeof err) == 0,
+          "TCP ipfrag plan loads");
+    if (p) {
+        d2k_pkt in = {0};
+        in.payload = hello; in.payload_len = sizeof hello; in.seq = 1000;
+        in.have_sni = 1; in.sni_off = 50; in.sni_len = 13; in.family = 6;
+        CHECK(d2k_plan_apply(p, NULL, &in, &out) == 0,
+              "TCP ipfrag applies on IPv6");
+        CHECK(out.n == 1 && out.v && out.v[0].kind == D2K_EMIT_PAYLOAD &&
+              out.v[0].ipfrag == 1 && out.v[0].len == sizeof hello &&
+              out.v[0].wire_profile == D2K_WIRE_TCP_TEMPLATE,
+              "TCP ipfrag hands one whole segment to the fragmenter");
+        CHECK(out.fate == D2K_ORIG_DROP, "TCP ipfrag owns the original");
+        d2k_actions_free(&out);
+        memset(&out, 0, sizeof out);
+        in.family = 4;
+        CHECK(d2k_plan_apply(p, NULL, &in, &out) != 0 && out.refuse_why &&
+              strstr(out.refuse_why, "IPv6"),
+              "TCP ipfrag refuses IPv4 instead of faking it");
+        d2k_actions_free(&out);
+        memset(&out, 0, sizeof out);
+        in.family = 0;
+        CHECK(d2k_plan_apply(p, NULL, &in, &out) != 0,
+              "TCP ipfrag refuses an unknown family");
+        d2k_actions_free(&out);
+        d2k_plan_free(p);
+        p = NULL;
+    }
+    /* Гейт версии: старый исполнитель обязан отказать целиком. */
+    plan[7] = 22;
+    CHECK(d2k_plan_load(plan, n, &p, err, sizeof err) != 0,
+          "TCP ipfrag without minexec 23 is rejected");
+    if (p) { d2k_plan_free(p); }
+}
+
 int main(void) {
     test_record_boundary_never_silent();
+    test_tcp_ipfrag6_gate();
     d2k_plan *p = NULL;
     char err[160];
     d2k_flow f;

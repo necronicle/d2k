@@ -402,6 +402,10 @@ typedef struct {
     int  no_raw;
     int  control_vouched;
     int  preflight_auto; /* the raw gate measures its own baseline */
+    /* 1 — контроллер разрешил вопрос «ответ по малому окну» для ЭТОГО адреса:
+       есть живая клиентская запись памяти preflight. Без него вопрос не
+       задаётся вовсе, даже при preflight_auto. */
+    int  preflight_allowed;
     int  preflight_combined; /* permit explicit composed application trials */
     int  preflight_ipv6; /* IPv6 path with the matching firewall rules */
     const char *response_probe_name; /* name from a recent direct exchange */

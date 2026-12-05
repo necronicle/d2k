@@ -3569,6 +3569,368 @@ static void test_voice_watch(int fd, int answered) {
     d2k_catalog_free(&cU);
 }
 
+/* (а,б) ПОДОЗРЕНИЕ ПОД ПРИВЯЗКОЙ: СВОЯ ПРОБА НЕ СНИМАЕТ И НЕ ГЛУШИТ.
+   Поле 05.12.2026, rutracker.org: цель блокируется по ОТПЕЧАТКУ ПРИВЕТСТВИЯ
+   КЛИЕНТА, а наша проба без плана проходит. Поэтому чистый прямой контроль
+   НЕ доказывает «не блокируется»: он не вправе ни запретить запись, ни
+   снять существующую привязку, ни остановить поиск. Здесь три утверждения:
+   (а) подозрение под привязкой + чистый контроль → поиск идёт, привязка
+       цела (это и есть rutracker.org);
+   (б) то же подозрение + провал контроля → поиск идёт, привязка цела:
+       провал лишь подтверждает блокировку, а не отменяет правило;
+   (в) повторное подозрение не снимает правило: снятие по собственной пробе
+       запрещено, а клиентского свидетельства «получил данные после
+       рукопожатия» в этом выпуске нет (выключено решением 05.12.2026). */
+static void binding_guard_tests(int link_fd) {
+    d2k_sched_tcp_fn saved_base = d2k_sched_tcp_base_hook;
+    d2k_sched_quic_base_fn saved_qbase = d2k_sched_quic_base_hook;
+    d2k_sched_tcp_base_hook = stub_base;
+    d2k_sched_quic_base_hook = stub_quic_base;
+
+    /* (а) ЧИСТЫЙ КОНТРОЛЬ — ПОИСК ИДЁТ, ПРИВЯЗКА ЖИВА (rutracker.org). */
+    {
+        d2k_catalog c = {0};
+        char pid[40];
+        own_box(&c, "box-rutracker", pid, 7, 3, "rutracker.example", 6,
+                D2K_SHAPE_MODERN, 4, 1790000000, 0);
+        base_blocked_first = 0; base_blocked_rest = 0; base_flaky_answer = 0;
+        base_calls = tcp_calls = vol_calls = 0;
+        tcp_answer = D2K_V_INCONCLUSIVE; vol_answer = D2K_VOL_PASSED;
+        d2k_sched *s = d2k_sched_new(&c, link_fd, 0x2d);
+        CHECK(s != NULL, "rutracker: планировщик не завёлся");
+        if (s) {
+            saidbuf[0] = '\0';
+            d2k_sched_set_say(s, collect_say, NULL);
+            forget_sent();
+            d2k_ev h = ev_hello(6, 42601, "rutracker.example"); d2k_sched_event(s, &h);
+            d2k_ev su = ev_suspect(6, 42601);
+            su.planned = D2K_LINK_PLANNED_YES; su.code = D2K_SUSPECT_RST;
+            d2k_sched_event(s, &su);
+            settle(s);
+            const d2k_cat_binding *bd = binding_of(&c, "rutracker.example", 6);
+            CHECK(base_calls >= 1, "rutracker: прямой контроль не спрошен");
+            CHECK(tcp_calls >= 1,
+                  "rutracker: чистый контроль остановил поиск — цель не подбирается");
+            CHECK(bd && bd->enabled == 1 && bd->recheck_since == 0 && !bd->auto_off,
+                  "rutracker: привязка снята или помечена по собственной пробе");
+            CHECK(sent_del_name_key("rutracker.example", 6, D2K_SHAPE_MODERN, 4) == 0,
+                  "rutracker: правило снято с провода по собственной пробе");
+            CHECK(said("привязку по своей пробе не снимаю"),
+                  "rutracker: решение не названо в журнале");
+            CHECK(!said("цель не режется: поиск не запускаю"),
+                  "rutracker: цель объявлена незаблокированной по своей пробе");
+            if (fails) fprintf(stderr, "%s\n", saidbuf);
+            d2k_sched_free(s);
+        }
+        d2k_catalog_free(&c);
+    }
+
+    /* (б) КОНТРОЛЬ ПРОВАЛИЛСЯ — ПОИСК ИДЁТ, ПРИВЯЗКА ЖИВА. */
+    {
+        d2k_catalog c = {0};
+        char pid[40];
+        own_box(&c, "box-blocked-bind", pid, 8, 3, "blocked.bind.example", 6,
+                D2K_SHAPE_MODERN, 4, 1790000000, 0);
+        base_blocked_first = 1; base_blocked_rest = 1; base_flaky_answer = 0;
+        base_calls = tcp_calls = vol_calls = 0;
+        tcp_answer = D2K_V_INCONCLUSIVE; vol_answer = D2K_VOL_PASSED;
+        d2k_sched *s = d2k_sched_new(&c, link_fd, 0x2d);
+        CHECK(s != NULL, "blocked bind: планировщик не завёлся");
+        if (s) {
+            saidbuf[0] = '\0';
+            d2k_sched_set_say(s, collect_say, NULL);
+            forget_sent();
+            d2k_ev h = ev_hello(6, 42602, "blocked.bind.example"); d2k_sched_event(s, &h);
+            d2k_ev su = ev_suspect(6, 42602);
+            su.planned = D2K_LINK_PLANNED_YES; su.code = D2K_SUSPECT_RST;
+            d2k_sched_event(s, &su);
+            settle(s);
+            const d2k_cat_binding *bd = binding_of(&c, "blocked.bind.example", 6);
+            CHECK(base_calls >= 1, "blocked bind: прямой контроль не спрошен");
+            CHECK(said("начинаю поиск") && said("рукопожатие не проходит"),
+                  "blocked bind: поиск не начался после провала контроля");
+            CHECK(bd && bd->enabled == 1 && bd->recheck_since == 0 && !bd->auto_off,
+                  "blocked bind: нужную привязку сняли или пометили");
+            CHECK(sent_del_name_key("blocked.bind.example", 6, D2K_SHAPE_MODERN, 4) == 0,
+                  "blocked bind: правило снято с провода");
+            if (fails) fprintf(stderr, "%s\n", saidbuf);
+            d2k_sched_free(s);
+        }
+        d2k_catalog_free(&c);
+    }
+
+    /* (в) ПОВТОРНОЕ ПОДОЗРЕНИЕ — ПРАВИЛО НЕ СНИМАЕТСЯ. */
+    {
+        d2k_catalog c = {0};
+        char pid[40];
+        own_box(&c, "box-repeat-bind", pid, 9, 3, "repeat.bind.example", 6,
+                D2K_SHAPE_MODERN, 4, 1790000000, 0);
+        base_blocked_first = 0; base_blocked_rest = 0; base_flaky_answer = 0;
+        base_calls = tcp_calls = vol_calls = 0;
+        tcp_answer = D2K_V_INCONCLUSIVE; vol_answer = D2K_VOL_PASSED;
+        d2k_sched *s = d2k_sched_new(&c, link_fd, 0x2d);
+        CHECK(s != NULL, "repeat bind: планировщик не завёлся");
+        if (s) {
+            saidbuf[0] = '\0';
+            d2k_sched_set_say(s, collect_say, NULL);
+            forget_sent();
+            for (int i = 0; i < 2; i++) {
+                d2k_ev h = ev_hello(6, (uint16_t)(42610 + i), "repeat.bind.example");
+                d2k_sched_event(s, &h);
+                d2k_ev su = ev_suspect(6, (uint16_t)(42610 + i));
+                su.planned = D2K_LINK_PLANNED_YES; su.code = D2K_SUSPECT_RST;
+                d2k_sched_event(s, &su);
+                settle(s);
+            }
+            const d2k_cat_binding *bd = binding_of(&c, "repeat.bind.example", 6);
+            CHECK(bd && bd->enabled == 1 && bd->recheck_since == 0 && !bd->auto_off,
+                  "repeat bind: повторное подозрение сняло привязку");
+            CHECK(sent_del_name_key("repeat.bind.example", 6, D2K_SHAPE_MODERN, 4) == 0,
+                  "repeat bind: правило снято с провода");
+            if (fails) fprintf(stderr, "%s\n", saidbuf);
+            d2k_sched_free(s);
+        }
+        d2k_catalog_free(&c);
+    }
+
+    d2k_sched_tcp_base_hook = saved_base;
+    d2k_sched_quic_base_hook = saved_qbase;
+    base_blocked_first = base_blocked_rest = -1;
+    base_flaky_answer = 0;
+}
+
+/* (г) СНИМОК ЖИВОГО КАТАЛОГА: ЗАГРУЗКА НЕ ТЕРЯЕТ НИ ОДНОЙ ПРИВЯЗКИ.
+ *
+ * Поле 05.12.2026: собственная проба не вправе снимать или запрещать
+ * привязку, а загрузка каталога не должна терять уже подобранное. Поэтому
+ * проверка идёт на НАСТОЯЩЕМ файле роутера владельца, а не на синтетической
+ * коробке: testdata/catalog-field-2026-12-05.json снят
+ * `ssh -p 222 root@192.168.1.1 cat /opt/d2k/state/catalog.json` (только
+ * чтение). В снимок ДОБАВЛЕНА одна запись — rutracker.org: цель режется
+ * отпечатком приветствия клиента, а наша проба без плана проходит. Именно
+ * этот случай дал регрессию выпущенной сборки, и привязка обязана остаться.
+ *
+ * Что утверждается:
+ *  1. d2k_catalog_load читает снимок без отказов, число привязок не ноль.
+ *  2. Проход каталога (d2k_sched_sync + sync_step — тот же путь, которым
+ *     восстановление идёт при старте) не теряет НИ ОДНОЙ записи: каждая
+ *     остаётся на месте, enabled, с прежним level и без recheck_since.
+ *  3. На провод уходит по правилу на каждый РАЗЛИЧНЫЙ проводной ключ
+ *     (kind+target+transport+family+shape+port). В снимке 41 привязка и 40
+ *     ключей: gateway.discord.gg записан дважды, и более сильное
+ *     доказательство (budget 3 против 1, binding_beats) владеет ключом.
+ *     Слабая запись при этом НЕ теряется из каталога — это знание, а не
+ *     правило; тест требует ровно этого.
+ *  4. Загрузка не заводит ни одной задачи поиска и не снимает правило
+ *     (ни одной DEL-команды). То же — после тика и после подозрения под
+ *     привязкой rutracker.org с чистым собственным контролем: цель обязана
+ *     остаться, а поиск — идти.
+ *
+ * Тест падает, если потеряна хотя бы одна привязка, если хоть одна помечена
+ * recheck_since, если правил на проводе меньше числа различных ключей или
+ * если загрузка/тик/чистая проба сняли правило. */
+typedef struct {
+    char     box[40];
+    char     target[256];
+    char     kind[8];
+    char     plan_id[40];
+    uint8_t  transport, family, shape;
+    uint16_t server_port;
+    int      level;
+} snap_bind;
+
+static int snap_key_same(const snap_bind *a, const snap_bind *b) {
+    return !strcmp(a->kind, b->kind) && !strcmp(a->target, b->target) &&
+           a->transport == b->transport && a->family == b->family &&
+           a->shape == b->shape && a->server_port == b->server_port;
+}
+
+static const d2k_cat_binding *snap_bind_find(const d2k_catalog *c, const snap_bind *r) {
+    for (size_t i = 0; i < c->n_boxes; i++) {
+        if (strcmp(c->boxes[i].id, r->box)) continue;
+        for (size_t j = 0; j < c->boxes[i].n_binds; j++) {
+            const d2k_cat_binding *bd = &c->boxes[i].binds[j];
+            if (!strcmp(bd->kind, r->kind) && !strcmp(bd->target, r->target) &&
+                !strcmp(bd->plan_id, r->plan_id) &&
+                (bd->transport ? bd->transport : 6) == r->transport &&
+                (bd->family ? bd->family : 4) == r->family &&
+                bd->shape == r->shape && bd->server_port == r->server_port)
+                return bd;
+        }
+    }
+    return NULL;
+}
+
+static size_t snap_del_commands(void) {
+    return sent_command_count(D2K_CMD_DEL_NAME, NULL, 0) +
+           sent_command_count(D2K_CMD_DEL_ADDR, NULL, 0) +
+           sent_command_count(D2K_CMD_DEL_ENDPOINT, NULL, 0);
+}
+
+/* СНИМОК ПИШЕТ БОЛЬШЕ, ЧЕМ ВЛЕЗАЕТ В СОКЕТ. В каталоге роутера планы
+   настоящие (сотни байт текста, на проводе — их hex), и порция прохода в
+   восемь команд переполняет буфер socketpair: d2k_link_set_addr_family
+   встаёт в write навсегда. Поэтому на время прохода и тиков читает
+   отдельный поток, а не только sync_out между порциями. Тест владеет
+   sentbuf единолично до join: главный поток его не трогает, пока поток
+   жив. */
+static pthread_mutex_t snap_mu = PTHREAD_MUTEX_INITIALIZER;
+static volatile int snap_draining;
+static void *snap_drainer(void *arg) {
+    (void)arg;
+    uint8_t buf[8192];
+    while (snap_draining) {
+        ssize_t n = read(drain_fd, buf, sizeof buf);
+        if (n <= 0) { usleep(500); continue; }
+        size_t take = (size_t)n;
+        pthread_mutex_lock(&snap_mu);
+        if (sent_len + take > sizeof sentbuf) { sent_len = 0; }
+        if (take > sizeof sentbuf) { take = sizeof sentbuf; }
+        memcpy(sentbuf + sent_len, buf, take);
+        sent_len += take;
+        pthread_mutex_unlock(&snap_mu);
+    }
+    return NULL;
+}
+
+static void snap_start_drainer(pthread_t *th) {
+    snap_draining = 1;
+    CHECK(pthread_create(th, NULL, snap_drainer, NULL) == 0, "снимок: поток-читатель не завёлся");
+}
+
+static void snap_stop_drainer(pthread_t th) {
+    snap_draining = 0;
+    (void)pthread_join(th, NULL);
+    drain(); /* хвост, который поток не успел прочитать */
+}
+
+static void catalog_snapshot_tests(int link_fd) {
+    const char *path = "testdata/catalog-field-2026-12-05.json";
+    d2k_catalog c = {0};
+    char err[256] = {0};
+    if (d2k_catalog_load(path, &c, err, sizeof err) != 0) {
+        printf("ПРОВАЛ: снимок каталога %s не загрузился: %s\n", path, err);
+        fails++;
+        return;
+    }
+    size_t n = total_bindings(&c);
+    CHECK(n > 0, "снимок: в каталоге нет ни одной привязки");
+    snap_bind *rec = calloc(n ? n : 1, sizeof *rec);
+    CHECK(rec != NULL, "снимок: память под перечень привязок");
+    if (!rec) { d2k_catalog_free(&c); return; }
+    size_t k = 0;
+    for (size_t i = 0; i < c.n_boxes; i++) {
+        const d2k_cat_box *b = &c.boxes[i];
+        for (size_t j = 0; j < b->n_binds; j++) {
+            const d2k_cat_binding *bd = &b->binds[j];
+            snap_bind *r = &rec[k++];
+            snprintf(r->box, sizeof r->box, "%s", b->id);
+            snprintf(r->target, sizeof r->target, "%s", bd->target);
+            snprintf(r->kind, sizeof r->kind, "%s", bd->kind);
+            snprintf(r->plan_id, sizeof r->plan_id, "%s", bd->plan_id);
+            r->transport = bd->transport ? bd->transport : 6;
+            r->family = bd->family ? bd->family : 4;
+            r->shape = bd->shape;
+            r->server_port = bd->server_port;
+            r->level = bd->level;
+        }
+    }
+    CHECK(k == n, "снимок: перечень привязок не совпал с их числом");
+    size_t distinct = 0;
+    for (size_t i = 0; i < k; i++) {
+        int dup = 0;
+        for (size_t j = 0; j < i && !dup; j++) dup = snap_key_same(&rec[i], &rec[j]);
+        if (!dup) distinct++;
+    }
+
+    d2k_sched *s = d2k_sched_new(&c, link_fd, 0x2d);
+    CHECK(s != NULL, "снимок: планировщик не завёлся");
+    if (s) {
+        saidbuf[0] = '\0';
+        d2k_sched_set_say(s, collect_say, NULL);
+        forget_sent();
+        pthread_t drainer;
+        snap_start_drainer(&drainer);
+        d2k_sched_sync(s);
+        for (int i = 0; i < 1000; i++) {
+            int more = d2k_sched_sync_step(s);
+            if (!more) break;
+        }
+        /* Ждать !sync_pending нельзя: области каталога ждут ACK датапата, а
+           его в тесте нет. Восстановление привязок кончается до областей, и
+           ниже проверяется именно оно — правила на проводе. */
+
+        CHECK(total_bindings(&c) == n, "снимок: загрузка потеряла привязки из каталога");
+        for (size_t i = 0; i < k; i++) {
+            const d2k_cat_binding *bd = snap_bind_find(&c, &rec[i]);
+            CHECK(bd != NULL, "снимок: привязка потеряна при восстановлении");
+            if (!bd) { printf("  потеряна: %s %s %s %s\n", rec[i].box, rec[i].kind,
+                              rec[i].target, rec[i].plan_id); continue; }
+            CHECK(bd->enabled, "снимок: привязка выключена при восстановлении");
+            CHECK(bd->recheck_since == 0, "снимок: привязка помечена recheck_since при восстановлении");
+            CHECK(bd->level == rec[i].level, "снимок: уровень привязки изменился при восстановлении");
+        }
+        CHECK(d2k_sched_active(s) == 0, "снимок: загрузка завела задачу поиска");
+        CHECK(!said("начинаю поиск"), "снимок: загрузка начала поиск");
+
+        /* Тик после загрузки: очистка по свидетелю и перепроверки не должны
+           трогать уже подобранное без клиентского повода. */
+        settle(s);
+        CHECK(total_bindings(&c) == n, "снимок: тик после загрузки потерял привязки");
+        for (size_t i = 0; i < k; i++) {
+            const d2k_cat_binding *bd = snap_bind_find(&c, &rec[i]);
+            CHECK(bd && bd->enabled && bd->recheck_since == 0,
+                  "снимок: тик после загрузки тронул привязку");
+        }
+        CHECK(d2k_sched_active(s) == 0, "снимок: тик после загрузки завёл поиск");
+
+        /* RUTRACKER.ORG — ЦЕЛЬ РЕЖЕТСЯ ОТПЕЧАТКОМ, НАША ПРОБА ЧИСТА.
+           Собственный контроль без плана проходит, но это не доказывает
+           доступность: подозрение под привязкой не должно ни снять правило,
+           ни остановить поиск. Проверяется на том же загруженном снимке. */
+        d2k_sched_tcp_fn saved_base = d2k_sched_tcp_base_hook;
+        d2k_sched_tcp_base_hook = stub_base;
+        base_blocked_first = 0; base_blocked_rest = 0; base_flaky_answer = 0;
+        base_calls = tcp_calls = vol_calls = 0;
+        tcp_answer = D2K_V_INCONCLUSIVE; vol_answer = D2K_VOL_PASSED;
+        {
+            d2k_ev rh = ev_hello(6, 42700, "rutracker.org"); d2k_sched_event(s, &rh);
+            d2k_ev rs = ev_suspect(6, 42700);
+            rs.planned = D2K_LINK_PLANNED_YES; rs.code = D2K_SUSPECT_RST;
+            d2k_sched_event(s, &rs);
+        }
+        settle(s);
+        const d2k_cat_binding *rb = binding_of(&c, "rutracker.org", 6);
+        CHECK(rb && rb->enabled && rb->recheck_since == 0 && !rb->auto_off,
+              "снимок: привязка rutracker.org снята чистой собственной пробой");
+        CHECK(tcp_calls >= 1,
+              "снимок: чистая проба остановила поиск rutracker.org");
+        d2k_sched_tcp_base_hook = saved_base;
+        base_blocked_first = base_blocked_rest = -1;
+
+        /* Поток-читатель останавливается только теперь: всё, что проход и
+           тики отправили, уже в sentbuf, и главный поток его больше не
+           делит ни с кем. */
+        snap_stop_drainer(drainer);
+        size_t rules = sent_command_count(D2K_CMD_SET_NAME, NULL, 0) +
+                       sent_command_count(D2K_CMD_SET_ADDR, NULL, 0) +
+                       sent_command_count(D2K_CMD_SET_ENDPOINT, NULL, 0);
+        CHECK(rules == distinct, "снимок: на провод ушло не по правилу на каждый различный ключ");
+        if (rules != distinct)
+            printf("  правил на проводе: %zu, различных ключей: %zu\n", rules, distinct);
+        for (size_t i = 0; i < k; i++) {
+            if (strcmp(rec[i].kind, "name")) continue;
+            CHECK(sent_has(rec[i].target), "снимок: правило имени не ушло на провод");
+        }
+        CHECK(snap_del_commands() == 0, "снимок: загрузка или тик сняли правило с провода");
+        if (fails) fprintf(stderr, "%s\n", saidbuf);
+        d2k_sched_free(s);
+    }
+    printf("снимок каталога: привязок %zu, различных ключей %zu\n", n, distinct);
+    free(rec);
+    d2k_catalog_free(&c);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--rst-diagnostics-only")) return test_rst_diagnostics();
     if (test_rst_diagnostics()) return 1;
@@ -3636,7 +3998,9 @@ int main(int argc, char **argv) {
     int ech_only = argc == 2 && strcmp(argv[1], "--ech-only") == 0;
     int measure_only = argc == 2 && strcmp(argv[1], "--measure-only") == 0; /* этап 23: оркестрация замера */
     int record_only = argc == 2 && strcmp(argv[1], "--record-candidate-only") == 0;
-    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !lifecycle_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
+    int binding_guard_only = argc == 2 && strcmp(argv[1], "--binding-guard-only") == 0;
+    int catalog_snapshot_only = argc == 2 && strcmp(argv[1], "--catalog-snapshot-only") == 0;
+    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !lifecycle_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only && !binding_guard_only && !catalog_snapshot_only) {
         fprintf(stderr, "usage: test_sched [--voice-only|--rst-only|--admission-only|--question-only|--retire-only|--recheck-only|--lifecycle-only|--own-first-only|--measured-only|--ech-only|--addr-only|--measure-only]\n");
         return 2;
     }
@@ -3690,6 +4054,20 @@ int main(int argc, char **argv) {
         int fl = fcntl(drain_fd, F_GETFL, 0);
     if (fl >= 0) { (void)fcntl(drain_fd, F_SETFL, fl | O_NONBLOCK); }
     }
+    if (binding_guard_only) {
+        binding_guard_tests(sv[0]);
+        printf(fails ? "ПРОВАЛОВ: %d\n" : "привязка под подозрением: все проверки прошли\n", fails);
+        close(sv[0]); close(sv[1]);
+        return fails ? 1 : 0;
+    }
+    if (catalog_snapshot_only) {
+        catalog_snapshot_tests(sv[0]);
+        printf(fails ? "ПРОВАЛОВ: %d\n" : "снимок каталога: все проверки прошли\n", fails);
+        close(sv[0]); close(sv[1]);
+        return fails ? 1 : 0;
+    }
+    if (argc == 1) binding_guard_tests(sv[0]);
+    if (argc == 1) catalog_snapshot_tests(sv[0]);
     if (runtime_only || voice_only || argc == 1) {
         test_voice_watch(sv[0], 1);
         test_voice_watch(sv[0], 0);
@@ -3856,7 +4234,11 @@ int main(int argc, char **argv) {
         h = ev_hello(6, 40305, "clean.googlevideo.com"); d2k_sched_event(s, &h);
         d2k_ev su = ev_suspect(6, 40305); d2k_sched_event(s, &su); settle(s);
         CHECK(d2k_group_match(c.groups, "rr-other.googlevideo.com", &key, &match), "direct clean exception preserves family");
-        CHECK(!d2k_group_match(c.groups, "clean.googlevideo.com", &key, &match), "complete direct application records bypass exception");
+        /* СВОЙ CLEAR НЕ ОБЪЯВЛЯЕТ ЦЕЛЬ НЕБЛОКИРОВАННОЙ (решение 05.12.2026):
+           исключение из области не записывается, цель остаётся под семейным
+           планом до клиентского свидетельства. */
+        CHECK(d2k_group_match(c.groups, "clean.googlevideo.com", &key, &match),
+              "own CLEAR must not record a bypass exception");
         vol_direct_complete = 0;
         h = ev_hello(6, 40306, "unfit.googlevideo.com"); d2k_sched_event(s, &h);
         d2k_ev refusal = h; refusal.kind = D2K_EV_REFUSED; refusal.code = D2K_REFUSE_TOO_LONG;
@@ -4332,7 +4714,7 @@ int main(int argc, char **argv) {
                 CHECK(tcp_last_wire == ech_len, "ECH: GREASE мерился не байтами клиента");
                 CHECK(!said("повторяю поиск"), "ECH: GREASE перезапустил готовый поиск");
                 CHECK(said("GREASE"), "ECH: GREASE не назван в журнале");
-                CHECK(said("напрямую проходит"), "ECH: GREASE-поиск не дошёл до итога");
+                CHECK(said("наш замер чист"), "ECH: GREASE-поиск не дошёл до итога");
             } else {
                 /* ПОЛЕ 04.10.2026, Chrome → Cloudflare: свидетеля нет — мерим
                    байтами самого клиента (его ECH-приветствие повтором на
@@ -4341,7 +4723,7 @@ int main(int argc, char **argv) {
                 CHECK(tcp_calls == 1 && tcp_last_wire == ech_len,
                       "ECH replay: без свидетеля база не мерилась байтами клиента");
                 CHECK(said("байтами клиента"), "ECH replay: замер повтором не назван в журнале");
-                CHECK(said("напрямую проходит"), "ECH replay: проходящий повтор не дал «обходить нечего»");
+                CHECK(said("наш замер чист"), "ECH replay: проходящий повтор не дал «обходить нечего»");
                 CHECK(!said("ПОДТВЕРЖДЕНО") && total_bindings(&empty) == 0,
                       "ECH replay: проходящий повтор завёл план");
                 /* Повтор подозрения в окне не заводит тот же опыт. */
@@ -4688,7 +5070,7 @@ int main(int argc, char **argv) {
             CHECK(quic_calls == 1, "QUIC→TCP: повтор QUIC в отдыхе запустил замер");
             tcp_release_waiters = 1;
             settle(s);
-            CHECK(tcp_calls == 1 && said("напрямую проходит"),
+            CHECK(tcp_calls == 1 && said("наш замер чист"),
                   "QUIC→TCP: TCP-поиск после GREASE не дошёл до своего итога");
             if (fails) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s);
@@ -9443,9 +9825,12 @@ recheck_test:
         CHECK(legacy && !legacy->recheck_since && ech && !ech->recheck_since,
               "recheck: TLS1.3 CLEAR touched TLS1.2/ECH bindings it did not measure");
         CHECK(quic && !quic->recheck_since, "recheck: TCP CLEAR touched the QUIC binding");
-        CHECK(sent_command_count(D2K_CMD_DEL_NAME, NULL, 0) == 1 &&
-              sent_del_name_key(nm, 6, D2K_SHAPE_MODERN, 4) == 1,
-              "recheck: CLEAR must take off the wire exactly (name, TCP, TLS1.3, IPv4)");
+        /* СВОЙ CLEAR НЕ СНИМАЕТ ПРАВИЛО С ПРОВОДА (решение 05.12.2026): он
+           только помечает привязку. Рабочий обход не рвётся из-за нашей пробы;
+           снять правило может только клиентское свидетельство. */
+        CHECK(sent_command_count(D2K_CMD_DEL_NAME, NULL, 0) == 0 &&
+              sent_del_name_key(nm, 6, D2K_SHAPE_MODERN, 4) == 0,
+              "recheck: own CLEAR must not take the rule off the wire");
         CHECK(sent_command_count(D2K_CMD_DEL_NAME_PROBE, NULL, 0) == 0,
               "recheck: CLEAR removed a trial entry it does not own");
         CHECK(c.revision > 0, "recheck: mark not flagged for persistence");
@@ -9498,8 +9883,10 @@ recheck_test:
             }
         }
 
-        /* 3. Второй независимый прямой проход (отдельный замер после
-           ограничителя) — привязка удаляется; остальное цело. */
+        /* 3. Второй такой же прямой проход НИЧЕГО НЕ УДАЛЯЕТ (решение
+           05.12.2026): привязка остаётся в каталоге и на проводе, пометка
+           повторяется. Снять привязку или правило может только клиентское
+           свидетельство, не наш зонд. */
         skip_ahead(s, 61LL * 60 * 1000);
         saidbuf[0] = '\0';
         forget_sent();
@@ -9510,20 +9897,21 @@ recheck_test:
         d2k_sched_event(s, &su);
         settle(s);
         CHECK(tcp_calls == 1, "recheck: second direct measurement did not run");
-        CHECK(binding_shape(&c, nm, 6, D2K_SHAPE_MODERN) == NULL,
-              "recheck: second independent CLEAR did not delete the binding");
+        modern = binding_shape(&c, nm, 6, D2K_SHAPE_MODERN);
+        CHECK(modern && modern->recheck_since != 0,
+              "recheck: second CLEAR deleted the binding (own probe must only mark)");
         legacy = binding_shape(&c, nm, 6, D2K_SHAPE_LEGACY);
         ech = binding_shape(&c, nm, 6, D2K_LINK_SHAPE_ECH_TCP);
         quic = binding_shape(&c, nm, 17, D2K_LINK_SHAPE_QUIC);
-        CHECK(total_bindings(&c) == 3 && legacy && !legacy->recheck_since &&
+        CHECK(total_bindings(&c) == 4 && legacy && !legacy->recheck_since &&
               ech && !ech->recheck_since && quic && !quic->recheck_since,
               "recheck: second CLEAR touched other shapes/transports");
-        CHECK(sent_command_count(D2K_CMD_DEL_NAME, NULL, 0) <= 1 &&
+        CHECK(sent_command_count(D2K_CMD_DEL_NAME, NULL, 0) == 0 &&
               sent_del_name_key(nm, 6, D2K_SHAPE_LEGACY, 4) == 0 &&
               sent_del_name_key(nm, 6, D2K_LINK_SHAPE_ECH_TCP, 4) == 0 &&
               sent_del_name_key(nm, 17, D2K_LINK_SHAPE_QUIC, 4) == 0,
-              "recheck: second CLEAR sent a delete outside its measured shape");
-        CHECK(said("второй независимый"), "recheck: deletion not reported");
+              "recheck: second CLEAR sent a delete (own probe must not remove)");
+        CHECK(said("уже ждут повторной проверки"), "recheck: repeated mark not reported");
         d2k_sched_free(s);
         d2k_catalog_free(&c);
     }
@@ -9593,9 +9981,11 @@ recheck_test:
               !binding_shape(&c, nm, 6, D2K_SHAPE_LEGACY)->recheck_since &&
               !binding_shape(&c, nm, 6, D2K_LINK_SHAPE_ECH_TCP)->recheck_since,
               "recheck/quic: unknown-shape CLEAR touched TLS bindings it did not measure");
-        CHECK(sent_command_count(D2K_CMD_DEL_NAME, NULL, 0) == 1 &&
-              sent_del_name_key(nm, 17, D2K_LINK_SHAPE_QUIC, 4) == 1,
-              "recheck/quic: QUIC CLEAR must delete exactly (name, UDP, QUIC)");
+        /* Свой CLEAR не снимает правило с провода (решение 05.12.2026):
+           QUIC-привязка только помечена, рабочий обход не тронут. */
+        CHECK(sent_command_count(D2K_CMD_DEL_NAME, NULL, 0) == 0 &&
+              sent_del_name_key(nm, 17, D2K_LINK_SHAPE_QUIC, 4) == 0,
+              "recheck/quic: own CLEAR must not take the QUIC rule off the wire");
         d2k_sched_free(s);
         d2k_catalog_free(&c);
         quic_answer = D2K_V_OPAQUE;
@@ -12186,7 +12576,7 @@ sync_report_block:
         settle(s);
         CHECK(tcp_calls == 1 && vol_calls == 1,
               "CLEAR классификатора не дополнен объёмным замером");
-        CHECK(said("напрямую проходит") && total_bindings(&cP) == 0,
+        CHECK(said("наш замер чист") && total_bindings(&cP) == 0,
               "CLEAR без обрыва объёма не остался прямым путём");
         d2k_sched_free(s); d2k_catalog_free(&cP);
         tcp_answer = D2K_V_OPAQUE;
@@ -17595,8 +17985,9 @@ measured_test:
             d2k_ev su = ev_suspect(6, 42429);
             d2k_sched_event(s, &h); d2k_sched_event(s, &su);
             settle(s);
-            CHECK(said("outcome=probe-direct path=direct") && !said("outcome=failed"),
-                  "summary: direct success was lost or reported as failure");
+            CHECK(said("outcome=inconclusive") && !said("outcome=failed") &&
+                  !said("outcome=probe-direct"),
+                  "summary: own CLEAR must be inconclusive, not a direct-success verdict or a failure");
             d2k_sched_free(s);
             const char *row = strstr(saidbuf, "итог поиска:");
             CHECK(row && !strstr(row + 1, "итог поиска:"),
@@ -18905,11 +19296,10 @@ own_first_test:
         }
 
         /* (e) База донора не показала блокировки рукопожатия — своих планов
-           не пробуем. С 04.12.2026 двух таких ответов ПОДРЯД достаточно,
-           чтобы вовсе не запускать поиск: цель отвечает сама, полный перебор
-           был бы поиском по исправной цели (поле: rutube.ru, dzen.ru и др.).
-           Одиночное прохождение поиск не останавливает — это проверяет
-           блок ниже («один успех, второй отказ»). */
+           не пробуем, но ПОИСК НЕ ОСТАНАВЛИВАЕМ (поле 05.12.2026,
+           rutracker.org): наша проба проходит там, где режется отпечаток
+           приветствия клиента, и «без плана прошло» не доказывает, что цель
+           не блокируется. Чистый контроль ведёт в обычный полный замер. */
         {
             d2k_catalog c = {0};
             char pid[40];
@@ -18924,11 +19314,12 @@ own_first_test:
             d2k_ev h = ev_hello(6, 42141, "clear-second.own"); d2k_sched_event(s, &h);
             d2k_ev su = ev_suspect(6, 42141); d2k_sched_event(s, &su);
             settle(s);
-            CHECK(base_calls == 2 && tcp_calls == 0 && ver_calls == 0 &&
-                  !said("пробую свои подтверждённые"),
+            CHECK(base_calls >= 1 && !said("пробую свои подтверждённые"),
                   "own-first: свои планы испытаны без блокировки на рукопожатии");
-            CHECK(said("outcome=not-blocked"),
-                  "own-first: два прохождения прямого контроля не остановили поиск");
+            CHECK(tcp_calls >= 1,
+                  "own-first: чистый контроль остановил полный замер — цель не подбирается");
+            CHECK(!said("outcome=not-blocked"),
+                  "own-first: чистая своя проба объявила цель незаблокированной");
             CHECK(!binding_of(&c, "clear-second.own", 6), "own-first: рабочей цели привязан план");
             if (fails) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s); d2k_catalog_free(&c);
@@ -19886,11 +20277,11 @@ own_first_test:
             tcp_answer = D2K_V_OPAQUE;
         }
 
-        /* --- ПУНКТ 2: ДВА ПРЯМЫХ КОНТРОЛЯ ПОДРЯД (поле 04.12.2026) ----------
-           Одиночное прохождение контроля бывает случайным: цель могла
-           ответить нашему зонду и всё равно резать клиентский поток. Поэтому
-           поиск останавливает только ВТОРОЙ успех подряд, и тогда ни коробки,
-           ни привязки не появляется, а цель отдыхает заметно дольше. */
+        /* --- ПУНКТ 2: ЧИСТЫЙ КОНТРОЛЬ НЕ ОСТАНАВЛИВАЕТ ПОИСК (05.12.2026) --
+           Наша проба без плана проходит и там, где коробка режет отпечаток
+           приветствия клиента (rutracker.org). Поэтому чистый ответ контроля
+           не объявляет цель незаблокированной: поиск идёт полным замером,
+           привязки без успеха под планом не появляется. */
         {
             d2k_catalog c = {0};
             char pid[40];
@@ -19909,29 +20300,16 @@ own_first_test:
             d2k_sched_event(s, &h);
             d2k_ev su = ev_suspect(6, 43501);
             d2k_sched_event(s, &su);
-            for (int i = 0; i < 800 && !said("outcome=not-blocked"); i++) spin(s, 5);
-            CHECK(base_calls == 2,
-                  "not-blocked: прямой контроль не спрошен дважды подряд");
-            CHECK(tcp_calls == 0,
-                  "not-blocked: после двух прошедших контролей всё равно начат полный перебор");
+            for (int i = 0; i < 800 && tcp_calls == 0; i++) spin(s, 5);
+            CHECK(base_calls >= 1, "not-blocked: прямой контроль не спрошен");
+            CHECK(tcp_calls >= 1,
+                  "not-blocked: чистый контроль остановил полный перебор — цель не подбирается");
             CHECK(!binding_of(&c, "healthy.nb.example", 6),
-                  "not-blocked: цель без блокировки получила привязку");
-            CHECK(said("outcome=not-blocked") && said("дважды подряд"),
-                  "not-blocked: исход поиска не назван");
-            CHECK(said("отдых 60 мин"),
-                  "not-blocked: цель не отправлена в отдых заметно дольше обычного");
-            CHECK(d2k_sched_active(s) == 0,
-                  "not-blocked: слот задачи не освобождён — отдых занимает очередь");
-            /* Отдых действительно держит: тот же клиентский запрос сразу
-               после решения нового поиска не заводит. */
-            int b_before = base_calls, t_before = tcp_calls;
-            d2k_ev h2 = ev_hello(6, 43502, "healthy.nb.example");
-            d2k_sched_event(s, &h2);
-            d2k_ev s2 = ev_suspect(6, 43502);
-            d2k_sched_event(s, &s2);
-            spin(s, 40);
-            CHECK(base_calls == b_before && tcp_calls == t_before,
-                  "not-blocked: цель не отдыхает — новый запрос сразу завёл поиск");
+                  "not-blocked: цель без успеха под планом получила привязку");
+            CHECK(!said("outcome=not-blocked"),
+                  "not-blocked: чистая своя проба объявила цель незаблокированной");
+            CHECK(!said("отдых 60 мин"),
+                  "not-blocked: чистая своя проба отправила цель в часовой отдых");
             if (fails) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s); d2k_catalog_free(&c);
             base_blocked_first = base_blocked_rest = -1;
@@ -19955,14 +20333,12 @@ own_first_test:
             d2k_ev su = ev_suspect(6, 43511);
             d2k_sched_event(s, &su);
             for (int i = 0; i < 800 && tcp_calls == 0; i++) spin(s, 5);
-            CHECK(base_calls == 2,
-                  "not-blocked: второй прямой контроль не задан");
+            CHECK(base_calls >= 1,
+                  "not-blocked: прямой контроль не задан");
             CHECK(tcp_calls >= 1,
-                  "not-blocked: один успех и отказ не вернули полный перебор");
-            CHECK(said("повторный — нет"),
-                  "not-blocked: случайность одиночного успеха не названа");
+                  "not-blocked: контроль не вернул полный перебор");
             CHECK(!said("outcome=not-blocked"),
-                  "not-blocked: цель с отказом второго контроля объявлена незаблокированной");
+                  "not-blocked: цель объявлена незаблокированной по своей пробе");
             if (fails) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s); d2k_catalog_free(&c);
             base_blocked_first = base_blocked_rest = -1;

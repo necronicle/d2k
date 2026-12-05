@@ -35,7 +35,13 @@ int main(void)
     }
     CHECK(d2km_outcome_next(D2KM_TRIAL_FAIL) == D2KM_NEXT_ASK);
     CHECK(d2km_outcome_next(D2KM_DEGRADED) == D2KM_NEXT_DIRECT);
-    CHECK(d2km_outcome_next(D2KM_BLOCK_GONE) == D2KM_NEXT_UNBIND_CLOSE);
+    /* Решение владельца 05.12.2026 (D2KM_BIND_CLEANUP_RELEASE 0): BLOCK_GONE —
+       наш собственный прямой опыт после деградации. «Не блокируется» вправе
+       утверждать только клиентский поток, получивший данные напрямую, поэтому
+       собственный опыт закрывает задачу (NEXT_CLOSE), но не предписывает снять
+       привязку (NEXT_UNBIND_CLOSE). Прежнее ожидание UNBIND_CLOSE было
+       отменено вместе с автоснятием. */
+    CHECK(d2km_outcome_next(D2KM_BLOCK_GONE) == D2KM_NEXT_CLOSE);
     CHECK(d2km_outcome_next(D2KM_NO_RESOURCES) == D2KM_NEXT_WAIT);
 
     /* §4.6: полный путь до APPLIED. */

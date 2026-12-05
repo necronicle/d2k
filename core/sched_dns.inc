@@ -162,6 +162,7 @@ static void dns_observe_answer_paths(d2k_sched *s,const d2k_dns_answer *a,int64_
         slot->family=family;
         memcpy(slot->address,a->addresses[j],width);
         snprintf(slot->name,sizeof slot->name,"%s",a->question);
+        slot->source=1; /* ответ DNS, а не имя из ClientHello */
         slot->expires_ms=expiry;
         if(exact_client && paths[j]) {slot->client_family=family;memcpy(slot->client,a->client,width);slot->path=paths[j];}
         if(exact_client && paths[j])preflight_dns_reconcile(s,a->client,family,a->addresses[j],paths[j],now);
@@ -231,17 +232,25 @@ static void preflight_observe_named_path(d2k_sched *s,const d2k_ev *ev,uint32_t 
     if(!path){a.ingress=named_client_interface(a.client,a.family);path=dns_route_path(&a,a.addresses[0],a.family);}
     if(!path)return;
     dns_address_name *slot=NULL,*oldest=&s->dns_names[0];
+    int matched=0;
     for(size_t i=0;i<SCHED_SEEN;i++) {
         dns_address_name *r=&s->dns_names[i];
         if(r->family==a.family&&r->client_family==a.family&&r->path==path&&
            !memcmp(r->client,a.client,16)&&!memcmp(r->address,a.addresses[0],16)&&
-           !strcasecmp(r->name,a.question)){slot=r;break;}
+           !strcasecmp(r->name,a.question)){slot=r;matched=1;break;}
         if(r->expires_ms<oldest->expires_ms)oldest=r;
     }
+    /* УТОЧНЕНИЕ ИСТОЧНИКА НЕ УХУДШАЕТ ЗАПИСЬ (решение 05.12.2026, замечание
+       Астры). Если та же пара уже пришла в ответе DNS (source=1), наблюдение
+       ClientHello не понижает её до source=2: иначе точная DNS-строка
+       перестала бы подтверждать принадлежность памяти адресов, хотя DNS её
+       действительно подтвердил. Source=2 ставится только новой записи. */
+    uint8_t source = matched && slot->source==1 ? 1 : 2;
     if(!slot)slot=oldest;
     memset(slot,0,sizeof *slot);slot->family=slot->client_family=a.family;slot->path=path;
     memcpy(slot->client,a.client,16);memcpy(slot->address,a.addresses[0],16);
     snprintf(slot->name,sizeof slot->name,"%s",a.question);
+    slot->source=source; /* 1 — ответ DNS; 2 — имя из ClientHello */
     slot->observed_port=low?ev->high_port:ev->low_port;slot->observed_shape=ev->client_shape;
     /* Same ten-minute observation lifetime as seen_name, not a DNS TTL. */
     slot->expires_ms=s->now_ms+600000;

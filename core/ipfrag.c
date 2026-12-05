@@ -52,6 +52,7 @@ size_t d2k_ipfrag_cuts(size_t total, const d2k_ipfrag_plan *p, d2k_ipfrag_span c
     return 3;
 }
 static void wr16(uint8_t *p,uint16_t v){p[0]=(uint8_t)(v>>8);p[1]=(uint8_t)v;}
+static void wr32(uint8_t *p,uint32_t v){p[0]=(uint8_t)(v>>24);p[1]=(uint8_t)(v>>16);p[2]=(uint8_t)(v>>8);p[3]=(uint8_t)v;}
 static uint32_t sum16(const uint8_t *p,size_t n,uint32_t sum) {
     for(size_t i=0;i<n;i+=2)sum+=(uint32_t)p[i]*256+(i+1<n?p[i+1]:0);
     return sum;
@@ -130,6 +131,111 @@ size_t d2k_udpfrag6_build_ex(const uint8_t src[16], const uint8_t dst[16],
         for (size_t j = 0; j < c.len; j++) {
             size_t logical = c.off + j;
             f[48 + j] = logical < 8 ? udp[logical] : payload[logical - 8];
+        }
+        spans[i] = (d2k_ipfrag_span){used, 48 + c.len}; used += 48 + c.len;
+    }
+    return n;
+}
+
+/* ---- TCP over IPv6 ----------------------------------------------------
+ *
+ * Same wire shape as d2k_udpfrag6_build_ex, but the fragmentable part is a
+ * TCP segment instead of a UDP datagram. The reason this exists at all is
+ * the field case of 05.12.2026: on IPv6 the box reassembles TCP and judges
+ * the whole TLS record, so every TCP-level cut (seqovl, disorder, oob,
+ * badsum) fails. IP fragments arrive as separate IPv6 packets; a box that
+ * decides on the first one never sees the SNI because the first cut ends
+ * before it, while the server reassembles the segment and its checksum.
+ *
+ * The first cut is the largest multiple of 8 strictly below the name. It is
+ * NOT the MTU-sized chunk: the whole point is that fragment one is short.
+ * Only the tail is chunked by the path MTU, because the name is normally
+ * within the first 1.4 KiB of a ClientHello.
+ */
+size_t d2k_tcpfrag6_cuts(size_t seg_len, size_t tcp_hdr, size_t sni_abs,
+                         size_t mtu, d2k_ipfrag_span cuts[], size_t max_cuts) {
+    if (!cuts || !max_cuts || mtu < 1280 || mtu > 65535) return 0;
+    if (tcp_hdr < 20 || tcp_hdr > seg_len || (tcp_hdr & 3)) return 0;
+    if (sni_abs <= tcp_hdr || sni_abs >= seg_len) return 0;
+    /* 40-byte IPv6 header + 8-byte Fragment header; every fragment but the
+       last must be a multiple of 8 octets (RFC 8200 §4.5). */
+    size_t chunk = (mtu - 48) & ~(size_t)7;
+    if (chunk < 8) return 0;
+    size_t cut = sni_abs & ~(size_t)7;
+    /* The TCP header must not be split and the first fragment must carry at
+       least one 8-byte unit. A name that close to the header is not a
+       ClientHello this technique can hide. */
+    if (cut < tcp_hdr) return 0;
+    size_t n = 0, pos = 0;
+    while (pos < cut) {
+        size_t len = cut - pos;
+        if (len > chunk) len = chunk;
+        if (n >= max_cuts) return 0;
+        cuts[n].off = pos; cuts[n].len = len; n++; pos += len;
+    }
+    while (pos < seg_len) {
+        size_t len = seg_len - pos;
+        if (len > chunk) len = chunk;
+        if (n >= max_cuts) return 0;
+        cuts[n].off = pos; cuts[n].len = len; n++; pos += len;
+    }
+    return n;
+}
+
+size_t d2k_ip6_tcpfrag_build(const uint8_t src[16], const uint8_t dst[16],
+    uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, uint16_t window,
+    const uint8_t *opts, size_t opt_len, uint8_t hop, uint8_t tc,
+    uint32_t flow, const uint8_t *payload, size_t len, size_t sni_off,
+    size_t mtu, uint32_t id, uint8_t *out, size_t cap,
+    d2k_ipfrag_span spans[], size_t max_spans) {
+    if (!src || !dst || (!payload && len) || (!opts && opt_len) || !out ||
+        !spans || !id || !hop || flow > 0xfffff) return 0;
+    /* The wire builder emits at most 40 bytes of TCP options and the header
+       length field is 4-bit in 4-byte units. */
+    if (opt_len > 40 || (opt_len & 3)) return 0;
+    size_t hdr = 20 + opt_len;
+    if (len > 65535u - hdr) return 0;
+    size_t seg_len = hdr + len;
+    if (sni_off > len) return 0;
+    d2k_ipfrag_span cuts[D2K_TCPFRAG_MAX];
+    size_t n = d2k_tcpfrag6_cuts(seg_len, hdr, hdr + sni_off, mtu,
+                                 cuts, max_spans < D2K_TCPFRAG_MAX
+                                       ? max_spans : D2K_TCPFRAG_MAX);
+    if (!n) return 0;
+    size_t needed = 0;
+    for (size_t i = 0; i < n; i++) needed += 48 + cuts[i].len;
+    if (needed > cap) return 0;
+
+    uint8_t th[60] = {0}, pseudo[40] = {0};
+    wr16(th, sport); wr16(th + 2, dport);
+    wr32(th + 4, seq); wr32(th + 8, ack);
+    th[12] = (uint8_t)((hdr / 4) << 4);
+    th[13] = 0x18;                      /* PSH | ACK, as d2k_wire_build */
+    wr16(th + 14, window);
+    if (opt_len) memcpy(th + 20, opts, opt_len);
+    memcpy(pseudo, src, 16); memcpy(pseudo + 16, dst, 16);
+    wr16(pseudo + 34, (uint16_t)seg_len); pseudo[39] = 6;
+    uint16_t ck = fold(sum16(payload, len,
+                    sum16(th, hdr, sum16(pseudo, 40, 0))));
+    wr16(th + 16, ck);                  /* same value d2k_wire_build writes */
+
+    size_t used = 0;
+    for (size_t i = 0; i < n; i++) {
+        d2k_ipfrag_span c = cuts[i];
+        uint8_t *f = out + used;
+        memset(f, 0, 48);
+        wr32(f, 0x60000000u | ((uint32_t)tc << 20) | (flow & 0xfffffu));
+        wr16(f + 4, (uint16_t)(8 + c.len));
+        f[6] = 44; f[7] = hop;
+        memcpy(f + 8, src, 16); memcpy(f + 24, dst, 16);
+        f[40] = 6;                      /* fragmentable part is TCP */
+        /* Offset is in 8-octet units; cuts are 8-aligned, so the byte offset
+           itself is the shifted field. */
+        wr16(f + 42, (uint16_t)(c.off | (i + 1 < n ? 1 : 0)));
+        wr16(f + 44, (uint16_t)(id >> 16)); wr16(f + 46, (uint16_t)id);
+        for (size_t j = 0; j < c.len; j++) {
+            size_t logical = c.off + j;
+            f[48 + j] = logical < hdr ? th[logical] : payload[logical - hdr];
         }
         spans[i] = (d2k_ipfrag_span){used, 48 + c.len}; used += 48 + c.len;
     }

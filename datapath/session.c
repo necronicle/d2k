@@ -666,20 +666,18 @@ int d2k_session_preflight_packet_path(d2k_session *s, const uint8_t *bytes, size
             ip.src.bytes, v.dst.bytes, dport, path, now);
         if (lease) use = lease->plan;
     }
-    int provider_ip=!use && dport==htons(443) &&
-        d2k_provider_ips_has(&s->provider_ips,v.dst.bytes,v.dst.family,(uint64_t)time(NULL));
-    if (!provider_ip && (!use || !use->binding_temporary || !use->pf_hello || !use->pf_hello_len)) return 0;
+    /* ГОЛЫЙ SYN БОЛЬШЕ НЕ ЗАПУСКАЕТ PREFLIGHT (решение 05.12.2026).
+       Прежде адрес из DNS-пула провайдера запускал пробу сам, без аренды и
+       без имени: это была та же ошибка Z2K — список адресов вместо
+       доказательства. Теперь пробу открывает только план/аренда контроллера с
+       областью (клиент, сервер, имя, порт, форма) и сроком. */
+    if (!use || !use->binding_temporary || !use->pf_hello || !use->pf_hello_len) return 0;
     for (unsigned i = 0; i < s->preflight_context_extent; i++)
         if (!s->preflight_contexts[i].used) { context = &s->preflight_contexts[i]; break; }
     if (!context && s->preflight_context_extent < s->preflight.cap)
         context = &s->preflight_contexts[s->preflight_context_extent++];
     if (!context) return 0;
-    d2k_pf_params params = provider_ip ? (d2k_pf_params){
-        .window=1,.wscale=1,.pieces=1,.reference_hello=1,
-        .timeout_ms=4000,.resyn_delay_ms=60,.resyn_sends=6,
-        .resyn_timeout_ms=500,.hello=s->provider_probe_hello,
-        .hello_len=s->provider_probe_len,.send_cap=s->preflight_send_cap
-    } : (d2k_pf_params){ .window=use->pf_window, .wscale=use->pf_wscale,
+    d2k_pf_params params = (d2k_pf_params){ .window=use->pf_window, .wscale=use->pf_wscale,
         .pieces=use->pf_pieces, .hello_own=use->pf_hello_own, .timeout_ms=use->pf_timeout_ms,
         .reference_hello=!use->pf_hello_own && use->pf_wscale==D2K_PF_REFERENCE_WSCALE &&
                          use->pf_pieces==1,
@@ -1460,6 +1458,7 @@ static void udp_execute(d2k_session *s, d2k_flow *fl, const d2k_key *keyp, const
     in.have_sni = 0;
     in.sni_off = 0;
     in.sni_len = 0;
+    in.family = ip->family;
     /* ОРИГИНАЛ ПОСЛЕ ФАЛЬШИВОК — СВОЕЙ ПОСЫЛКОЙ (задача 42). Наши сырые
        фальшивки несут тот же кортеж, создают и ПОДТВЕРЖДАЮТ запись conntrack
        первыми (у транзита — с трансляцией по метке, S99d2k), а удержанный в
@@ -3893,6 +3892,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
     in.sni_off = tls.sni_off;
     in.sni_len = tls.sni_len;
     in.segment_cap = tcp_segment_cap;
+    in.family = ip.family;
     if (http_hello) {
         in.is_http = 1;
         in.have_sni = 1;
@@ -3969,8 +3969,16 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         return 0;
     }
     size_t used = 0;
-    size_t n = acts.n;
-    for (size_t i = 0; i < n; i++) {
+    size_t n = 0;
+    /* ПРЕДЕЛ ПУТИ ДЛЯ ФРАГМЕНТОВ IPv6. d2kd отдал сессии предел полезной
+       части сегмента (MTU маршрута минус заголовок IPv6 и худший заголовок
+       TCP), поэтому MTU восстанавливается из него той же арифметикой.
+       Вызывающий без маршрута (стенд) получает 1280 — минимум, который
+       обязан нести любой канал IPv6 (RFC 8200 §5). */
+    size_t frag_mtu = tcp_segment_cap ? tcp_segment_cap + 40u + 32u : 1280u;
+    if (frag_mtu < 1280u) { frag_mtu = 1280u; }
+    if (frag_mtu > 65535u) { frag_mtu = 65535u; }
+    for (size_t i = 0; i < acts.n; i++) {
         if (acts.v[i].wire_profile == D2K_WIRE_TCP_TEMPLATE) {
             size_t tcp_header = (size_t)(t[12] >> 4) * 4;
             c.tcp_options_len = (uint8_t)(tcp_header - 20);
@@ -3984,11 +3992,71 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             c.tcp_options_len = (uint8_t)(tcp_header - 20);
             memcpy(c.tcp_options, t + 20, c.tcp_options_len);
         }
-        size_t made = d2k_wire_build(&c, &acts.v[i], buf + used, bufcap - used);
-        if (made == 0) {
-            /* Не поместилось. Отменяем то, что ещё не ушло, и спрашиваем
-               исполнитель, что делать с оригиналом: половина выпущенного плана
-               — это отмена, а у неё есть определённые правила.
+        const char *why = NULL;
+        if (acts.v[i].ipfrag) {
+            /* ФРАГМЕНТАЦИЯ СЕГМЕНТА TCP НА IPv6 (поле 05.12.2026): коробка
+               пересобирает TCP и решает по целой TLS-записи. Режется сам
+               сегмент; первый фрагмент кончается ДО имени, поэтому SNI в нём
+               нет, а сервер собирает запись и проверяет сумму по целому.
+               Место имени — из разбора этого же пакета; без него резать
+               нечего и план НЕ применяется (голый зонд честнее выдумки). */
+            size_t start = acts.v[i].bytes && in.payload
+                ? (size_t)(acts.v[i].bytes - in.payload) : 0;
+            size_t sni_off = tls.have_sni && tls.sni_off >= start
+                ? tls.sni_off - start : (size_t)-1;
+            d2k_ipfrag_span spans[D2K_TCPFRAG_MAX];
+            size_t count = 0;
+            if (ip.family == 6 && acts.v[i].kind == D2K_EMIT_PAYLOAD &&
+                !acts.v[i].pre_len && !acts.v[i].seq_shift &&
+                !acts.v[i].ack_shift && !acts.v[i].poison &&
+                acts.v[i].wire_profile == D2K_WIRE_TCP_TEMPLATE &&
+                sni_off != (size_t)-1) {
+                count = d2k_ip6_tcpfrag_build(c.src_ip6, c.dst_ip6,
+                    rd16((const uint8_t *)&c.src_port),
+                    rd16((const uint8_t *)&c.dst_port),
+                    acts.v[i].seq, c.ack, c.window, c.tcp_options,
+                    c.tcp_options_len, c.ttl ? c.ttl : 64, c.traffic_class,
+                    c.flow_label, acts.v[i].bytes, acts.v[i].len, sni_off,
+                    frag_mtu, next_fragment_id(s), buf + used, bufcap - used,
+                    spans, D2K_TCPFRAG_MAX);
+            }
+            if (!count) {
+                why = "фрагментация TCP не собралась: имя не отделяется от "
+                      "первого фрагмента или не помещается в буфер";
+            } else if (n + count > D2K_RESULT_MAX) {
+                why = "план описывает больше посылок, чем вмещает буфер результата";
+            } else {
+                if (acts.v[i].kind == D2K_EMIT_PAYLOAD && out->first_payload == 0xFF) {
+                    out->first_payload = (uint8_t)n;
+                }
+                for (size_t k = 0; k < count; k++, n++) {
+                    out->out[n].delay_us = k ? 0 : acts.v[i].delay_us;
+                    out->out[n].off = used + spans[k].off;
+                    out->out[n].len = spans[k].len;
+                }
+                used += spans[count - 1].off + spans[count - 1].len;
+                continue;
+            }
+        } else {
+            size_t made = d2k_wire_build(&c, &acts.v[i], buf + used, bufcap - used);
+            if (made) {
+                if (acts.v[i].kind == D2K_EMIT_PAYLOAD && out->first_payload == 0xFF) {
+                    out->first_payload = (uint8_t)n;
+                }
+                out->out[n].delay_us = acts.v[i].delay_us;
+                out->out[n].off = used;
+                out->out[n].len = made;
+                used += made;
+                n++;
+                continue;
+            }
+            why = "буфер отправки кончился";
+        }
+        {
+            /* Не поместилось или не собралось. Отменяем то, что ещё не ушло,
+               и спрашиваем исполнитель, что делать с оригиналом: половина
+               выпущенного плана — это отмена, а у неё есть определённые
+               правила.
 
                СОБРАНО — НЕ ОТПРАВЛЕНО. Мы на СБОРКЕ, до единой отправки:
                посылки уйдут позже, из out->out[]. Исполнителю сообщается ноль
@@ -4004,18 +4072,11 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             if (cancel.stream_damaged) {
                 fl->damaged = 1;
             }
-            out->skipped = "буфер отправки кончился";
+            out->skipped = why ? why : "буфер отправки кончился";
             if (!http_hello) { refuse(s, now_ns, &key, out->skipped); }
             d2k_actions_free(&acts);
             return 0;
         }
-        if (acts.v[i].kind == D2K_EMIT_PAYLOAD && out->first_payload == 0xFF) {
-            out->first_payload = (uint8_t)i;
-        }
-        out->out[i].delay_us = acts.v[i].delay_us;
-        out->out[i].off = used;
-        out->out[i].len = made;
-        used += made;
     }
     if (acts.fate == D2K_ORIG_HOLD) {
         /* Удержание оригинала датапат не умеет: пакет в очереди нельзя держать

@@ -8,6 +8,11 @@
 
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE
+/* Прямой успех собственного теневого опыта не публикуется как «цель работает
+ * напрямую»: решение владельца 05.12.2026 — это может утверждать только
+ * клиентский поток. Исход остаётся в журнале формы, но очередь прямого
+ * успеха не пополняется. */
+#define D2K_SHADOW_DIRECT_RELEASE 0
 #include "d2k_shadow.h"
 #include "d2k_domain.h"
 #include "d2km_tls.h"
@@ -409,7 +414,7 @@ int d2k_shadow_run(const d2k_shadow_record *r,const d2k_exp_options *options,d2k
         if(journal && d2km_journal_append(journal,&why,NULL)!=D2KM_WHY_OK)
             fprintf(stderr,"d2kshadow: отказ записи причины ошибки сборки задачи\n");
     }
-    if(options->shadow_queue) {
+    if(options->shadow_queue && D2K_SHADOW_DIRECT_RELEASE) {
         if(report->outcome==D2KM_DIRECT_OK || report->outcome==D2KM_BLOCK_GONE) {
             if(note_direct_success(options->shadow_queue,r,(uint64_t)time(NULL)))
                 fprintf(stderr,"d2kshadow: отказ сохранения DIRECT_OK\n");

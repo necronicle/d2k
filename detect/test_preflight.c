@@ -602,7 +602,7 @@ static void test_classifier_returns_gate(void)
     fixture(1,1);classifier_fixture=1;d2k_trigger t;d2k_opts o={0};d2k_result r;char err[100];
     CHECK(d2k_trigger_tls(own_name,1,&t,err,sizeof err)==0);
     snprintf(o.only,sizeof o.only,"model-no-poison");
-    o.preflight_auto=1;o.timeout_ms=20;o.repeats=1;
+    o.preflight_auto=1;o.preflight_allowed=1;o.timeout_ms=20;o.repeats=1;
     o.seed_whole=1;o.seed_repeats=1;o.seed_fail=1;
     d2k_classify_run("198.51.100.7:443",&t,&o,&r);
     CHECK(r.verdict==D2K_DV_RESPONSE_GATE && r.preflight.pieces_needed==3);
@@ -622,7 +622,7 @@ static void test_classifier_rejects_alternative_hello(void)
     opt.white.accept=D2K_ACCEPT_TLSRECORD;
     opt.response_probe_name=white_name;
     snprintf(opt.only,sizeof opt.only,"model-no-poison");
-    opt.preflight_auto=1;
+    opt.preflight_auto=1;opt.preflight_allowed=1;
     opt.timeout_ms=20;
     opt.repeats=1;
     opt.seed_whole=1;
@@ -644,7 +644,7 @@ static void test_automatic_gate_ignores_second_probe_name(void)
     cfg.need_pieces=1;
     cfg.max_window=2;
     accepted_alternate=reference_alternate=observed;
-    d2k_opts opt={.preflight_auto=1,.timeout_ms=20,.response_probe_name=observed};
+    d2k_opts opt={.preflight_auto=1,.preflight_allowed=1,.timeout_ms=20,.response_probe_name=observed};
     d2k_trigger trigger;
     d2k_preflight_meas result;
     char err[100];
@@ -665,7 +665,7 @@ static void test_automatic_gate_without_observed_name(void)
     fixture(1,0);
     classifier_fixture=1;
     cfg.need_pieces=1;
-    d2k_opts opt={.preflight_auto=1,.timeout_ms=20};
+    d2k_opts opt={.preflight_auto=1,.preflight_allowed=1,.timeout_ms=20};
     d2k_trigger trigger;
     d2k_preflight_meas result;
     char err[100];
@@ -680,7 +680,7 @@ static void test_automatic_gate_without_observed_name(void)
 static void test_failed_direct_carry_no_foreign_candidate(void)
 {
     fixture(0,0);classifier_fixture=1;cfg.need_pieces=1;cfg.max_window=2;
-    d2k_opts opt={.preflight_auto=1,.preflight_combined=1,.timeout_ms=20,
+    d2k_opts opt={.preflight_auto=1,.preflight_allowed=1,.preflight_combined=1,.timeout_ms=20,
         .response_probe_name=white_name};
     d2k_trigger tr;d2k_preflight_meas m;char err[100];
     CHECK(!d2k_trigger_tls(own_name,1,&tr,err,sizeof err));
@@ -701,7 +701,7 @@ static void test_classifier_fresh_direct_reply_stops(void)
     d2k_trigger t;d2k_opts o={0};d2k_result r;char err[100];
     CHECK(d2k_trigger_tls(own_name,1,&t,err,sizeof err)==0);
     snprintf(o.only,sizeof o.only,"model-no-poison");
-    o.control_vouched=1;o.timeout_ms=20;o.repeats=1;
+    o.control_vouched=1;o.preflight_allowed=1;o.timeout_ms=20;o.repeats=1;
     o.seed_whole=1;o.seed_repeats=1;o.seed_fail=1;
     stop_gate=0;o.cancel.fn=stop_gate_check;o.on_obs=stop_after_gate;
     d2k_classify_run("198.51.100.7:443",&t,&o,&r);

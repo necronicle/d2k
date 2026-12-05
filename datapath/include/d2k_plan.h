@@ -63,7 +63,10 @@
 #define D2K_EXEC_EMISSION_ORDER 21
 /* Version 22 adds an explicit, length-changing TLS record boundary. */
 #define D2K_EXEC_TLS_RECORD_BOUNDARY 22
-#define D2K_EXEC_VERSION D2K_EXEC_TLS_RECORD_BOUNDARY
+/* Version 23 adds IPv6 IP-fragmentation of a TCP ClientHello segment, with
+ * the first fragment cut before the SNI (ipfrag on proto tcp). */
+#define D2K_EXEC_TCP_IPFRAG6 23
+#define D2K_EXEC_VERSION D2K_EXEC_TCP_IPFRAG6
 #define D2K_RECORD_BOUNDARY_SNI 0x8000u
 #define D2K_RECORD_BOUNDARY_VALUE 0x7fffu
 #define D2K_PLAN_PROTO_HTTP 4
@@ -260,6 +263,10 @@ typedef struct {
      * Borrowed for the duration of the call; existing Plan users omit it. */
     const uint8_t *wire;
     size_t wire_len;
+    /* Address family of the input packet. Zero for callers that never ran a
+       family-specific operation (old tests); IPv6-only operations must name
+       their family instead of guessing it. */
+    uint8_t family;
 } d2k_pkt;
 
 /* Состояние потока определяется в d2k_track.h. Здесь только опережающее

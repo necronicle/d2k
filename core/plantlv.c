@@ -859,10 +859,25 @@ static int parse_text(const char *text, pl_plan *p, char *err, size_t errcap) {
     if (p->delay_us && p->minexec < 6) {
         say(err, errcap, "выдержка перед посылкой требует minexec=6"); goto bad;
     }
-    if (p->ipfrag && (p->minexec<7 || p->transport!=17 || p->n_splits ||
+    if (p->ipfrag && p->transport == 17 && (p->minexec<7 || p->n_splits ||
         p->n_seqovls || p->order || p->input_len || p->input_tls ||
         p->settle_us || p->segment_size || p->wire_profile || p->guards)) {
         say(err,errcap,"ipfrag требует minexec=7 и UDP без TCP-операций"); goto bad;
+    }
+    /* Фрагментация TCP на IPv6: первый фрагмент кончается до имени. */
+    if (p->ipfrag && p->transport == 6) {
+        if (p->minexec < 23 || !p->input_tls || p->wire_profile != 2 ||
+            p->n_splits || p->n_seqovls || p->n_fakes || p->n_poisons ||
+            p->order || p->input_len || p->settle_us || p->segment_size ||
+            p->guards || p->oob_enabled || p->pace_us || p->delay_us ||
+            p->udplen || p->qsplit || p->qdeny || p->preflight ||
+            p->record_boundary_offset || p->has_stream_offset || p->after_length) {
+            say(err,errcap,"ipfrag для TCP требует minexec=23, вход tls-sni, "
+                "wire tcp-template-v1 и план без разрезов/фальшивок/порчи"); goto bad;
+        }
+    }
+    if (p->ipfrag && p->transport != 6 && p->transport != 17) {
+        say(err,errcap,"ipfrag бывает только для TCP или UDP"); goto bad;
     }
     if (p->udplen && (p->minexec < 9 || p->transport != 17 || p->ipfrag ||
         p->n_splits || p->n_seqovls || p->order || p->input_len || p->input_tls ||

@@ -27,7 +27,12 @@ static d2k_box_props gate_props(void){d2k_box_props p={0};p.response_gate=p.gate
 typedef struct {int sv[2];d2k_catalog c;d2k_sched *s;task *t;} fixture;
 static fixture setup(void){fixture f={0};CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,f.sv),"socketpair");f.s=d2k_sched_new(&f.c,f.sv[0],0);return f;}
 static void init(fixture *f){f->s->cat=&f->c;f->t=test_task_at(f->s, 0);task *t=f->t;task_reset(f->s,t);t->state=T_ASKING;t->family=4;t->transport=6;t->port=443;strcpy(t->ip,"192.0.2.8");strcpy(t->name,"video.example");t->trigger_code=D2K_SUSPECT_SILENT;t->trigger_shape=D2K_SHAPE_MODERN;t->trigger_planned=D2K_LINK_PLANNED_NO;t->started_ms=1000;
+    /* Живая запись адреса: preflight разрешён только по ней. Два клиентских
+       SILENT-наблюдения на тот же адрес. */
+    uint8_t seed[16];int64_t now=(int64_t)time(NULL);
+    if(inet_pton(AF_INET,t->ip,seed)==1){d2k_pf_mem_observe(&f->s->pf_mem,seed,4,443,t->name,D2K_SHAPE_MODERN,now);d2k_pf_mem_observe(&f->s->pf_mem,seed,4,443,t->name,D2K_SHAPE_MODERN,now);d2k_pf_mem_confirm(&f->s->pf_mem,seed,4,443,t->name,D2K_PFM_VERIFY_DNS,now);}
     CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,t->name,t->trig,sizeof t->trig,&t->trig_len),"hello fixture");t->trig_snapped=1;t->res.verdict=D2K_V_RESPONSE_GATE;t->res.box_props=gate_props();t->res_ready=1;wirelen=0;logbuf[0]=0;d2k_sched_set_say(f->s,logger,NULL);}
+static void forget_mem(fixture *f){memset(&f->s->pf_mem,0,sizeof f->s->pf_mem);}
 static void finish(fixture *f){d2k_sched_free(f->s);d2k_catalog_free(&f->c);close(f->sv[0]);close(f->sv[1]);}
 static void step(fixture *f,int64_t ms){d2k_sched_tick(f->s,ms);drain_gate(f->sv[1]);}
 static int installed(fixture *f,d2k_ev *ack){step(f,1100);size_t n=0;const uint8_t *b=command(D2K_CMD_SET_PREFLIGHT_TRIAL,&n);CHECK(b&&n>36,"gate must install endpoint bound");if(!b||n<36)return 0;CHECK(b[0]==4&&b[1]==192&&b[4]==8&&b[18]==1&&b[19]==187,"gate endpoint has IPv4 address and port 443");memset(ack,0,sizeof *ack);ack->kind=D2K_EV_ACK;ack->code=D2K_CMD_SET_PREFLIGHT_TRIAL;ack->num=0x100;memcpy(ack->trial_id,b+n-16,16);ack->execution_binding.temporary=1;ack->execution_binding.kind=D2K_BIND_ADDR;ack->execution_binding.family=4;ack->execution_binding.shape=D2K_SHAPE_MODERN;ack->execution_binding.generation=8;ack->execution_binding.epoch[0]=3;return 1;}
@@ -224,7 +229,34 @@ static void test_healthy_no_gate(void){fixture f=setup();init(&f);f.t->res.verdi
 static void test_own_box_solution_checked_first(void){fixture f=setup();init(&f);task *t=f.t;t->state=T_FREE;t->fp.method=D2K_FP_METHOD;t->fp.n_sig=1;strcpy(t->fp.sig[0].kind,"silent");d2k_cat_box *b=box_ensure(&f.c,"saved-gate");b->fp=t->fp;b->n_props=1;b->props[0].p=gate_props();b->props[0].p.client_shape=t->trigger_shape;t->res_ready=0;CHECK(launch_or_queue(f.s,t),"launch saved gate");drain_gate(f.sv[1]);size_t n=0;CHECK(command(D2K_CMD_SET_PREFLIGHT_TRIAL,&n),"saved compatible gate checked before measurement");CHECK(!t->th_live,"reuse must not start classifier");finish(&f);}
 static void test_gate_gave_up_removes_only_own_candidate(void){fixture f=setup();init(&f);d2k_ev a;if(installed(&f,&a)){d2k_sched_event(f.s,&a);d2k_ev e={0};e.kind=D2K_EV_PREFLIGHT_GAVE_UP;e.family=4;e.transport=6;e.low_port=443;e.high_port=41008;inet_pton(AF_INET,f.t->ip,e.low_ip);e.execution_binding=a.execution_binding;memcpy(e.trial_id,a.trial_id,16);char id[40];plan_ident(f.t->plans[0],id,sizeof id,e.plan_id);e.trial_id[0]^=1;d2k_sched_event(f.s,&e);CHECK(!f.t->ver_unsent_seen,"foreign gave up ignored");e.trial_id[0]^=1;d2k_sched_event(f.s,&e);CHECK(f.t->ver_unsent_seen==1,"own gave up retained until exact verifier flow is known");}finish(&f);}
 static void test_preflight_default_enabled(void){unsetenv("D2K_PREFLIGHT");fixture f=setup();init(&f);d2k_ev ack;CHECK(installed(&f,&ack),"default controller must run a measured response gate");finish(&f);setenv("D2K_PREFLIGHT","1",1);}
-static void test_direct_application_retires_exact_gate(void) {
+static void test_preflight_needs_live_address_record(void) {
+    fixture f=setup();init(&f);forget_mem(&f);
+    step(&f,1100);
+    size_t n=0;
+    CHECK(!command(D2K_CMD_SET_PREFLIGHT_TRIAL,&n),
+          "без живой записи адреса preflight не устанавливается");
+    CHECK(strstr(logbuf,"нет живой записи адреса")!=NULL,
+          "отказ по отсутствию записи назван в журнале");
+    finish(&f);
+}
+static void test_preflight_memory_survives_restart(void) {
+    char path[]="/tmp/d2k-pfmem-XXXXXX";
+    int fd=mkstemp(path);
+    if(fd<0){CHECK(0,"pfmem temp");return;}
+    close(fd);
+    uint8_t addr[4]={192,0,2,8};int64_t now=(int64_t)time(NULL);
+    d2k_pf_mem tmp={0};
+    d2k_pf_mem_observe(&tmp,addr,4,443,"video.example",D2K_SHAPE_MODERN,now);
+    d2k_pf_mem_observe(&tmp,addr,4,443,"video.example",D2K_SHAPE_MODERN,now);
+    d2k_pf_mem_confirm(&tmp,addr,4,443,"video.example",D2K_PFM_VERIFY_DNS,now);
+    CHECK(!d2k_pf_mem_save(&tmp,path,now),"pfmem save");
+    fixture f=setup();
+    CHECK(!d2k_sched_set_preflight_mem(f.s,path),"scheduler loads pfmem");
+    CHECK(d2k_pf_mem_live(&f.s->pf_mem,addr,4,443,"video.example",now+1),
+          "живая запись переживает перезапуск");
+    finish(&f);unlink(path);
+}
+static void test_direct_application_does_not_retire_gate(void) {
     fixture f=setup();
     init(&f);
     task *t=f.t;
@@ -240,33 +272,22 @@ static void test_direct_application_retires_exact_gate(void) {
     snprintf(box->binds[0].preflight_name,sizeof box->binds[0].preflight_name,"%s",t->name);
     snprintf(box->binds[1].preflight_name,sizeof box->binds[1].preflight_name,"%s",t->name);
 
+    size_t n=0;
     forget_clear_target_bindings(f.s,t,1200);
     drain_gate(f.sv[1]);
-    size_t n=0;
-    CHECK(!box->binds[0].recheck_since && !command(D2K_CMD_DEL_ENDPOINT,&n),
-          "handshake alone cannot retire a saved gate");
-
     t->vol.rx_direct_complete=1;
-    strcpy(t->name,"neighbour.example");
     forget_clear_target_bindings(f.s,t,1300);
+    /* Второй такой же проход ничего не удаляет — только повторяет пометку
+       (решение 05.12.2026: свой CLEAR не снимает привязку и правило, он
+       лишь повод проверить позже). */
+    forget_clear_target_bindings(f.s,t,1300+61000);
     drain_gate(f.sv[1]);
-    CHECK(!box->binds[0].recheck_since && !command(D2K_CMD_DEL_ENDPOINT,&n),
-          "direct proof for a different virtual host cannot retire the gate");
-    strcpy(t->name,"video.example");
-    forget_clear_target_bindings(f.s,t,1400);
-    drain_gate(f.sv[1]);
-    const uint8_t *b=command(D2K_CMD_DEL_ENDPOINT,&n);
-    CHECK(b && n==20 && b[0]==4 && b[1]==192 && b[4]==8 &&
-          b[17]==D2K_SHAPE_MODERN && b[18]==1 && b[19]==187,
-          "direct application proof retires only the matching gate endpoint");
-    CHECK(box->n_binds==2 && box->binds[0].recheck_since && !box->binds[1].recheck_since,
-          "first direct success preserves exactly the retired binding for recheck");
-
-    forget_clear_target_bindings(f.s,t,1500);
-    CHECK(box->n_binds==2,"repeated handling of the same observation retains knowledge");
-    forget_clear_target_bindings(f.s,t,1400+SCHED_RECHECK_GAP_MS);
-    CHECK(box->n_binds==1 && box->binds[0].server_port==8443,
-          "second independent direct success forgets only its endpoint");
+    CHECK(box->n_binds==2,
+          "собственный прямой ответ не снимает preflight-привязки");
+    CHECK(box->binds[0].recheck_since!=0 && box->binds[1].recheck_since==0,
+          "собственный прямой ответ помечает на перепроверку только измеренный endpoint");
+    CHECK(!command(D2K_CMD_DEL_ENDPOINT,&n),
+          "собственный прямой ответ не удаляет endpoint");
     finish(&f);
 }
 
@@ -499,4 +520,56 @@ static void test_gate_dns_lease_ack_transaction(void) {
         finish(&f);
     }
 }
-int main(void){setenv("D2K_PREFLIGHT","1",1);d2k_sched_bind_hook=no_bind;d2k_sched_mark_hook=mark_ok;d2k_sched_ver_hook=gate_ver;d2k_sched_preflight_ver_hook=gate_ver;d2k_sched_tcp_hook=gate_classify;test_task_without_target_never_takes_a_slot();test_search_without_target_never_probes();test_queued_task_without_target_leaves_in_one_tick();test_gate_marks_owned_verifier();test_combined_gate_requires_both_executions();test_partial_gate_keeps_ordinary_trials_first();test_gate_dns_lease_ack_transaction();test_gate_catalog_commit_transaction();test_preflight_default_enabled();test_response_candidate_admitted_to_full_queue();test_direct_application_retires_exact_gate();test_gate_live_suspect_to_classifier();test_gate_application_and_execution();test_gate_cleanup_and_refusal();test_gate_reuse_failure_remeasures();test_gate_plan_bound_by_endpoint();test_gate_success_needs_app_reply();test_gate_no_carry_no_plan();test_gate_refuses_decoy_name();test_preflight_off_no_gate_plans();test_healthy_no_gate();test_own_box_solution_checked_first();test_gate_gave_up_removes_only_own_candidate();if(fails){fprintf(stderr,"gate failures: %d\n",fails);return 1;}puts("scheduler gate: all checks passed");return 0;}
+static void test_preflight_by_addr_uses_dns_record(void) {
+    fixture f=setup();
+    f.s->now_ms=1000;
+    d2k_dns_answer a={.family=4,.type=1,.count=1,.ttl=30};
+    strcpy(a.question,"video.example");
+    assert(inet_pton(AF_INET,"192.168.1.9",a.client)==1);
+    assert(inet_pton(AF_INET,"192.0.2.8",a.addresses[0])==1);
+    d2k_sched_dns_observe_answer_path(f.s,&a,1000,7);
+    d2k_ev e={.kind=D2K_EV_SUSPECT,.code=D2K_SUSPECT_SILENT,.family=4,.transport=6,
+        .client_side=D2K_CLIENT_SIDE_HIGH,.client_shape=D2K_SHAPE_MODERN,
+        .low_port=443,.high_port=50123,.planned=D2K_LINK_PLANNED_NO};
+    memcpy(e.low_ip,a.addresses[0],4);
+    memcpy(e.high_ip,a.client,4);
+    /* Два клиентских SILENT-наблюдения без SNI на том же адресе. */
+    preflight_addr_observe(f.s,&e,"",1);
+    preflight_addr_observe(f.s,&e,"",1);
+    uint8_t addr[4]={192,0,2,8};
+    CHECK(d2k_pf_mem_live(&f.s->pf_mem,addr,4,443,"video.example",(int64_t)time(NULL)),
+          "by_addr: имя из ответа DNS записано в память адреса");
+    task *t=test_task_at(f.s,0);
+    task_reset(f.s,t);
+    t->family=4;t->transport=6;t->port=443;t->by_addr=1;
+    strcpy(t->ip,"192.0.2.8");strcpy(t->name,"192.0.2.8");
+    CHECK(preflight_addr_live(f.s,t),
+          "by_addr с DNS-подтверждённым адресом должен разрешать preflight (SNI не виден)");
+    finish(&f);
+}
+static void test_client_clear_does_not_rest(void) {
+    fixture f=setup();init(&f);
+    f.t->res.verdict=D2K_V_CLEAR;
+    memset(&f.t->res.box_props,0,sizeof f.t->res.box_props);
+    step(&f,1100);
+    CHECK(f.t->state!=T_RESTING,
+          "клиентский CLEAR не должен уводить цель в отдых как «не блокируется»");
+    CHECK(strstr(logbuf,"не вердикт о цели")!=NULL,
+          "клиентский CLEAR назван неубедительным в журнале");
+    finish(&f);
+}
+static void test_plan_retry_clear_is_not_a_verdict(void) {
+    fixture f=setup();init(&f);
+    f.t->plan_retry=1;
+    f.t->res.verdict=D2K_V_CLEAR;
+    memset(&f.t->res.box_props,0,sizeof f.t->res.box_props);
+    step(&f,1100);
+    CHECK(!strstr(logbuf,"обходить нечего"),
+          "фоновая проверка не пишет «обходить нечего» по своему чистому замеру");
+    CHECK(strstr(logbuf,"наш замер чист") && !strstr(logbuf,"напрямую проходит"),
+          "фоновая проверка называет свой замер неубедительным, а не «проходит»");
+    CHECK(f.t->state==T_RESTING,
+          "фоновая проверка остаётся ограничителем (отдых), а не вердиктом о цели");
+    finish(&f);
+}
+int main(void){setenv("D2K_PREFLIGHT","1",1);d2k_sched_bind_hook=no_bind;d2k_sched_mark_hook=mark_ok;d2k_sched_ver_hook=gate_ver;d2k_sched_preflight_ver_hook=gate_ver;d2k_sched_tcp_hook=gate_classify;test_task_without_target_never_takes_a_slot();test_search_without_target_never_probes();test_queued_task_without_target_leaves_in_one_tick();test_gate_marks_owned_verifier();test_combined_gate_requires_both_executions();test_partial_gate_keeps_ordinary_trials_first();test_gate_dns_lease_ack_transaction();test_gate_catalog_commit_transaction();test_preflight_default_enabled();test_preflight_needs_live_address_record();test_preflight_memory_survives_restart();test_preflight_by_addr_uses_dns_record();test_client_clear_does_not_rest();test_plan_retry_clear_is_not_a_verdict();test_response_candidate_admitted_to_full_queue();test_direct_application_does_not_retire_gate();test_gate_live_suspect_to_classifier();test_gate_application_and_execution();test_gate_cleanup_and_refusal();test_gate_reuse_failure_remeasures();test_gate_plan_bound_by_endpoint();test_gate_success_needs_app_reply();test_gate_no_carry_no_plan();test_gate_refuses_decoy_name();test_preflight_off_no_gate_plans();test_healthy_no_gate();test_own_box_solution_checked_first();test_gate_gave_up_removes_only_own_candidate();if(fails){fprintf(stderr,"gate failures: %d\n",fails);return 1;}puts("scheduler gate: all checks passed");return 0;}

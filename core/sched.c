@@ -77,6 +77,7 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include "d2k_preflight_mem.h"
 #ifdef __linux__
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
@@ -256,6 +257,18 @@ static int measure_start_gap_ms(const d2k_sched *s);
  * Флаг внутренний: пути включения из конфигурации или из d2kc нет, стенд им
  * не пользуется — он проверяет выпуск, а не опыт. */
 #define D2K_BIND_CLEANUP_RELEASE 0
+/* ПОМЕТКА НА ПЕРЕПРОВЕРКУ — МОЖНО; СНЯТИЕ ПРИВЯЗКИ И ПРАВИЛА — НЕЛЬЗЯ.
+ *
+ * Решение владельца 05.12.2026 (план preflight, вопрос A): «не блокируется»
+ * может доказать только клиентский поток, получивший данные по прямому пути.
+ * Собственный CLEAR — наше соединение; на rutracker.org он проходит там, где
+ * режется отпечаток приветствия клиента (поле 05.12.2026). Поэтому свой CLEAR:
+ *   - МОЖЕТ пометить измеренную привязку recheck_since (повод проверить позже)
+ *     и отложить повторный поиск ограничителем;
+ *   - НЕ МОЖЕТ снять привязку из каталога, снять правило с провода, объявить
+ *     цель неблокированной, отправить клиентскую задачу в отдых как «нечего
+ *     обходить» или подавить поиск по другому семейству.
+ * Снятие привязки и вердикт — только по клиентскому свидетельству. */
 #define SCHED_BIND_NEEDED_KEEP_MS (24LL * 60 * 60 * 1000)
 #define SCHED_BIND_NEEDED_SLOTS 16
 /* Отрицательное наблюдение — оперативная защита от повторного сканирования,
@@ -363,7 +376,7 @@ static int measure_start_gap_ms(const d2k_sched *s);
  * трафиком, а не работой человека — раньше каждый зонд шёл за его счёт. */
 #define SCHED_MAX_PROBES \
     ((int)(D2K_PROPS_QUESTIONS + SCHED_MAX_PLANS + \
-           D2K_RX_VOLUME_PLAN_VARIANTS + d2k_fallback_arms()))
+           D2K_RX_VOLUME_PLAN_VARIANTS + d2k_fallback_arms_family(6)))
 
 /* Сколько раз повторять испытание кандидата после ВРЕМЕННОГО отказа отправки.
  *
@@ -1260,12 +1273,6 @@ typedef struct {
        рукопожатие не прошло (цель действительно режется), 0 — прошло, и
        тогда удача под планом ничего не доказывает. */
     int        base_blocked;
-    /* ВТОРОЙ ПРЯМОЙ КОНТРОЛЬ ПОДРЯД (поле 04.12.2026). Первое прохождение
-       без плана бывает случайным: один удачный ответ ещё не говорит, что
-       цель не режется. Поэтому после первого успеха контроль спрашивается
-       ещё раз; только два успеха подряд останавливают поиск (not-blocked).
-       Один успех и следующий отказ — обычный полный перебор, как прежде. */
-    int        base_second;
     /* ПРОВЕРКА ПОЯВИВШЕГОСЯ ПЛАНА, А НЕ НОВЫЙ ПОИСК (24.10.2026). Такая
        задача заводится без запроса клиента: в каталоге появился
        подтверждённый план коробки, а цель уже отдыхала. Своих планов не
@@ -1829,6 +1836,10 @@ typedef struct {
     uint32_t path;
     uint16_t observed_port;
     uint8_t observed_shape;
+    /* 1 — ответ DNS, 2 — имя из ClientHello. Различие обязательно: иначе
+       память адресов выдала бы «принадлежность подтверждена DNS» по имени,
+       которое мы сами увидели в приветствии. */
+    uint8_t source;
     char name[256];
     int64_t expires_ms;
 } dns_address_name;
@@ -1944,6 +1955,11 @@ struct d2k_sched {
     family_dns_a family_a[64];
     char family_path[512];
     sched_preflight_lease preflight_leases[SCHED_SEEN];
+    /* Память адресов preflight: только клиентские наблюдения тишины до SNI.
+       Запись разрешает preflight, но привязкой не является. */
+    d2k_pf_mem pf_mem;
+    char pf_mem_path[512];
+    int64_t pf_mem_saved_ms;
     d2k_newchain newchain;
     int synthesis_only;
     d2k_shadow_writer shadow;
@@ -2408,6 +2424,76 @@ static int preflight_text(const char *text) {
 static int preflight_substitutes_name(const char *text) {
     return preflight_text(text) && strstr(text,"hello=white")!=NULL;
 }
+/* ПАМЯТЬ АДРЕСОВ PREFLIGHT (решение 05.12.2026).
+ *
+ * Разрешение на preflight даёт только живая запись, созданная клиентским
+ * наблюдением тишины до SNI и повторённая на том же адресе. Имя в записи
+ * нужно для проверки принадлежности: безымянная запись (by_addr) хранится как
+ * свидетельство, но не используется. Собственная проба записей не создаёт. */
+static void server_of(const d2k_ev *, char *, size_t, uint16_t *);
+static int server_is_low(const d2k_ev *);
+static int preflight_addr_bytes(const task *t, uint8_t *out) {
+    if (!t || !t->ip[0] || (t->family != 4 && t->family != 6)) return 0;
+    return inet_pton(t->family == 6 ? AF_INET6 : AF_INET, t->ip, out) == 1;
+}
+static int preflight_addr_live(d2k_sched *s, const task *t) {
+    if (!s || !t || !t->port) return 0;
+    uint8_t address[16];
+    if (!preflight_addr_bytes(t, address)) return 0;
+    /* BY_ADDR (SNI не был виден): имя из ClientHello взять нечем, но ответ
+       DNS этому же клиенту мог связать имя и адрес — это и есть проверка
+       принадлежности для случая «блокировка наступила раньше, чем имя стало
+       известно». Запись без подтверждённой принадлежности пробу не
+       разрешает. */
+    if (t->by_addr)
+        return d2k_pf_mem_live_addr(&s->pf_mem, address, t->family, t->port,
+                                    (int64_t)time(NULL));
+    if (!t->name[0]) return 0;
+    return d2k_pf_mem_live(&s->pf_mem, address, t->family, t->port, t->name,
+                           (int64_t)time(NULL));
+}
+static void preflight_addr_observe(d2k_sched *s, const d2k_ev *ev, const char *name, int by_addr) {
+    if (!s || !ev || ev->kind != D2K_EV_SUSPECT || ev->transport != 6) return;
+    if (ev->code != D2K_SUSPECT_SILENT) return;
+    /* Поток под нашим планом говорит о плане, а не об адресе. */
+    if (ev->planned == D2K_LINK_PLANNED_YES) return;
+    if (ev->family != 4 && ev->family != 6) return;
+    char ip[INET6_ADDRSTRLEN]; uint16_t port = 0;
+    server_of(ev, ip, sizeof ip, &port);
+    uint8_t address[16];
+    if (!ip[0] || !port || inet_pton(ev->family == 6 ? AF_INET6 : AF_INET, ip, address) != 1) return;
+    int64_t now = (int64_t)time(NULL);
+    size_t width = ev->family == 6 ? 16 : 4;
+    const char *record_name = (!by_addr && name && name[0]) ? name : NULL;
+    /* BY_ADDR: имя в приветствии не видно, но ответ DNS этому же клиенту мог
+       связать имя и адрес. Берём его — иначе принадлежность проверить нечем,
+       и запись осталась бы свидетельством без права на пробу. */
+    if (!record_name) {
+        const uint8_t *client = server_is_low(ev) ? ev->high_ip : ev->low_ip;
+        for (size_t i = 0; i < SCHED_SEEN; i++) {
+            const dns_address_name *r = &s->dns_names[i];
+            if (r->source != 1 || r->family != ev->family || r->expires_ms <= s->now_ms) continue;
+            if (!r->name[0] || memcmp(r->address, address, width) ||
+                memcmp(r->client, client, width)) continue;
+            record_name = r->name;
+            break;
+        }
+    }
+    d2k_pf_mem_observe(&s->pf_mem, address, ev->family, port,
+                       record_name, ev->client_shape, now);
+    /* Принадлежность уже подтверждена ответом DNS этому клиенту? */
+    if (record_name && record_name[0]) {
+        for (size_t i = 0; i < SCHED_SEEN; i++) {
+            const dns_address_name *r = &s->dns_names[i];
+            if (r->source != 1 || r->family != ev->family || r->expires_ms <= s->now_ms) continue;
+            if (!r->name[0] || strcasecmp(r->name, record_name)) continue;
+            if (memcmp(r->address, address, width)) continue;
+            d2k_pf_mem_confirm(&s->pf_mem, address, ev->family, port, record_name,
+                               D2K_PFM_VERIFY_DNS, now);
+            break;
+        }
+    }
+}
 static void gate_retire(d2k_sched *s,task *t) {
     if(t->gate_installed) {
         uint8_t ip[16]={0};char err[160];
@@ -2558,6 +2644,18 @@ uint64_t d2k_sched_shadow_dropped(const d2k_sched *s) {
 void d2k_sched_set_send_cap(d2k_sched *s, uint32_t cap) {
     if (!s) { return; }
     s->send_cap = cap;
+}
+/* Память адресов preflight: путь к файлу состояния. Загружается сразу;
+   запись — по тику и на выходе. Пустой path отключает хранение (стенд). */
+int d2k_sched_set_preflight_mem(d2k_sched *s, const char *path) {
+    if (!s) return -1;
+    s->pf_mem_path[0] = '\0';
+    s->pf_mem_saved_ms = 0;
+    if (!path || !path[0]) return 0;
+    if (strlen(path) >= sizeof s->pf_mem_path) return -1;
+    snprintf(s->pf_mem_path, sizeof s->pf_mem_path, "%s", path);
+    (void)d2k_pf_mem_load(&s->pf_mem, s->pf_mem_path, (int64_t)time(NULL));
+    return 0;
 }
 
 /* САМООЧИСТКА ЛОЖНЫХ ПРИВЯЗОК (поле 04.12.2026). window_ms — сколько ждать
@@ -3465,35 +3563,6 @@ static target_cooldown *cooldown_victim(d2k_sched *s) {
         }
     }
     return best;
-}
-
-/* ОТДЫХ БЕЗ ЗАДАЧИ (ревью 04.12.2026, п.7). Not-blocked держал целый слот
-   task на час: при 60 таких целях из 64 слотов очереди и замеров оставалось
-   четыре. Срок живёт в таблице остывания — той же, что помнит провалившиеся
-   поиски, — а задача освобождается сразу: тик не тратит слот на цель, о
-   которой уже всё сказано. Серия negative_streak не двигается: это не провал
-   поиска, а его отсутствие. Код приметы запоминается, поэтому ДРУГАЯ примета
-   той же цели (новый симптом) меряется сразу, не дожидаясь часа. */
-static void cooldown_hold(d2k_sched *s, const task *t, int64_t until_ms) {
-    if (!s || !t || !t->name[0]) { return; }
-    target_cooldown *c = cooldown_find(s, t->name, t->transport, t->family);
-    if (!c) {
-        c = cooldown_victim(s);
-        memset(c, 0, sizeof *c);
-        snprintf(c->name, sizeof c->name, "%s", t->name);
-        c->transport = t->transport;
-        c->family = t->family;
-        c->used = 1;
-    }
-    snprintf(c->ip, sizeof c->ip, "%s", t->ip);
-    c->port = t->port;
-    c->trigger_shape = t->trigger_shape;
-    c->signal_code = t->trigger_code;
-    c->challenge = 0;
-    c->denied = 0;
-    c->exhausted = 0;
-    c->late_rst_only = 0;
-    if (c->until_ms < until_ms) { c->until_ms = until_ms; }
 }
 
 /* ИСПЫТАННОЕ ЭТИМ ПОИСКОМ — В ПАМЯТЬ ОСТЫВАНИЯ: по ней решается, есть ли
@@ -5094,6 +5163,15 @@ static void *worker_run(void *vp) {
         int ok=!t->stop && !transport_failed && !local && dns_application_proved(&dns);
         t->doh_trial=transport_failed || (!ok && !local &&
             (dns.budget==D2K_BUDGET_CUT || dns.status==0 || (dns.status==200 && !dns.body_complete)));
+        if (t->doh_trial) {
+            /* ПРЯМОЙ КОНТРОЛЬ DNS-ЦЕЛИ (поле 05.12.2026). Только что тем же
+               DoH-запросом БЕЗ плана задан вопрос цели, и он не прошёл
+               (обрыв бюджета, пустой статус или неполное тело). Это и есть
+               свежий прямой контроль для единого шлюза привязки: запись
+               DNS-сервиса ниже опирается на него, а не на удачу под планом. */
+            t->base_asked = 1;
+            t->base_blocked = 1;
+        }
 
         if (!t->doh_trial) {
             pthread_mutex_lock(&s->mu);
@@ -5262,6 +5340,7 @@ static void *worker_run(void *vp) {
         extra.known = t->known_valid ? &t->known_props : NULL;
         extra.refuted = t->n_arm_refuted ? t->arm_refuted : NULL;
         extra.n_refuted = t->n_arm_refuted;
+        extra.preflight_allowed = preflight_addr_live(s, t);
         r = d2k_sched_tcp_hook(t->ip, t->port, trig, ctl, s->measure_mark, 0, 0, 0, &t->stop, &extra);
     }
 
@@ -5743,6 +5822,41 @@ static int bind_confirmed(d2k_catalog *c, const char *box_id, const char *plan_i
     b->n_binds++;
     c->revision++;
     return 0;
+}
+
+/* ЕДИНЫЙ ШЛЮЗ ЗАПИСИ ПРИВЯЗКИ (поле 05.12.2026).
+ *
+ * Все пути планировщика, которые пишут привязку, идут сюда, а не в
+ * bind_confirmed напрямую: одно место, где видно, ЧТО записано и на каком
+ * основании.
+ *
+ * ЧЕГО ШЛЮЗ НЕ ДЕЛАЕТ. Он НЕ отказывает по чистому собственному прямому
+ * контролю. Поле 05.12.2026 (rutracker.org): наша проба проходит там, где
+ * режется ОТПЕЧАТОК ПРИВЕТСТВИЯ КЛИЕНТА, — «прошло без плана» не доказывает
+ * доступность цели. Строить на этом запрет значило бы не подбирать реально
+ * блокируемые цели. Чистый контроль годится только как измерение; доказать
+ * «не блокируется» может лишь клиентский поток, получивший данные после
+ * рукопожатия по прямому пути, и такой источник в этом выпуске выключен
+ * решением владельца 05.12 (событие обмена не отличает рукопожатие TLS 1.3
+ * от прикладных данных).
+ *
+ * Поэтому шлюз только пишет и называет основание в журнале, если контроль
+ * показал блокировку. */
+static int bind_confirmed_gated(d2k_sched *s, task *t, const char *box_id,
+                                const char *plan_id, const char *plan_text,
+                                const char *proto, const char *target,
+                                const char *kind, uint8_t transport, uint8_t family,
+                                uint8_t shape, uint16_t server_port,
+                                uint8_t verified_by, uint8_t input, int64_t at_s,
+                                const d2k_cat_fp *fp, const d2k_box_props *props,
+                                int *props_conflicts) {
+    if (t && t->base_asked && t->base_blocked)
+        say(s, "по %s привязка %s (%s %s): прямой контроль без плана не прошёл — "
+               "цель режется, запись опирается на измеренную блокировку",
+            t->name[0] ? t->name : target, plan_id, proto, kind);
+    return bind_confirmed(s->cat, box_id, plan_id, plan_text, proto, target, kind,
+                          transport, family, shape, server_port, verified_by, input,
+                          at_s, fp, props, props_conflicts);
 }
 
 /* Идентификатор коробки и плана — из содержимого, а не счётчиком: тот же
@@ -6310,6 +6424,27 @@ static void task_fail(d2k_sched *s, task *t, int64_t now_ms) {
     t->fb_queue = 0;
 }
 
+/* КЛИЕНТСКИЙ CLEAR — НЕ ОТДЫХ (решение 05.12.2026, замечание Астры).
+ *
+ * Собственный чистый замер не доказывает «цель не блокируется»: на
+ * rutracker.org наша проба проходит там, где режется отпечаток приветствия
+ * клиента. Поэтому клиентская задача после inconclusive закрывается, а не
+ * уходит в T_RESTING: отдых записывается только по неудаче поиска, а не по
+ * отсутствию доказательства. Следующее клиентское подозрение начнёт поиск
+ * заново, с чистого листа. Каталог не трогается: снятие по собственной пробе
+ * выключено (D2K_CLEAR_CLEANUP_RELEASE 0). */
+static void task_close_inconclusive(d2k_sched *s, task *t, int64_t now_ms) {
+    (void)now_ms;
+    t->partial_valid = 0;
+    join_worker(t);
+    contact_close(t);
+    trial_retire(s, t);
+    prop_close(t);
+    ver_close(t);
+    s->sync_pending = 1;
+    task_reset(s, t); /* search_report уже закрыт; state -> T_FREE */
+}
+
 static quic_deny_slot *quic_deny_find(d2k_sched *s, const char *name, uint8_t family) {
     for (size_t i = 0; i < SCHED_QUIC_DENY_SLOTS; i++) {
         quic_deny_slot *q = &s->quic_deny[i];
@@ -6683,10 +6818,11 @@ static size_t refill_from_fallback(d2k_sched *s, task *t) {
     }
     while (added < cap) {
         char text[sizeof t->plans[0]];
-        if (d2k_fallback_plan(t->fb_next, sh, SCHED_DECOY, s->send_cap,
-                              text, sizeof text) != 0) {
+        if (d2k_fallback_plan_family(t->fb_next, sh, SCHED_DECOY, s->send_cap,
+                                     t->family, t->res.verdict == D2K_V_OPAQUE,
+                                     text, sizeof text) != 0) {
             t->fb_next++;
-            if (t->fb_next > D2K_FALLBACK_MAX) { break; }
+            if (t->fb_next > d2k_fallback_arms_family(t->family)) { break; }
             continue;
         }
         t->fb_next++;
@@ -7766,127 +7902,71 @@ static int clear_preflight_endpoint(const d2k_cat_box *box, const d2k_cat_bindin
     return plan && preflight_text(plan->text);
 }
 
-/* ОДИН ПРЯМОЙ ПРОХОД НЕ СТИРАЕТ ПОДТВЕРЖДЁННОЕ (задача 21, D2K_SPEC §3.7,
- * §7, §9.7).
+/* СВОЙ CLEAR — ТОЛЬКО ПОМЕТКА «ПРОВЕРИТЬ ПОЗЖЕ» (задача 21, §3.7, §9.7;
+ * решение 05.12.2026).
  *
  * Прежде первый же CLEAR удалял привязку из каталога и слал широкую DEL_NAME:
  * та уносила все записи имени в датапате — пробу параллельной QUIC-задачи,
  * подтверждённое TLS 1.2/ECH — и восстанавливала «выжившие» повтором. Один
  * transient (коробка на минуту замолчала) стирал знание, оплаченное поиском.
  *
- * Теперь:
- *   1. Первый CLEAR — привязка той формы, что мерилась (clear_measured_shape),
- *      помечается «требует повторной проверки» (recheck_since), снимается с
- *      провода ровно своим ключом (DEL_NAME v9: имя, транспорт, форма на
- *      проводе, семейство; пробы не трогаются) и проходом каталога больше не
- *      ставится. Цель идёт прямым путём — это и есть «блок исчез — прямой
- *      путь» до решения. Если блок вернётся, новое подозрение ведёт к замеру,
- *      и знакомая коробка сначала проверяет свои планы (known_plans,
- *      rx_saved_bootstrap) — подтверждение того же плана снимает пометку
- *      (bind_confirmed) и возвращает привязку на провод.
- *   2. Второй НЕЗАВИСИМЫЙ CLEAR — привязка удаляется из каталога.
+ * Теперь свой CLEAR только помечает ИЗМЕРЕННУЮ форму (clear_measured_shape)
+ * как «требует повторной проверки» (recheck_since):
+ *   - привязка остаётся в каталоге, правило остаётся на проводе;
+ *   - проход каталога помеченную привязку не ставит заново (пометка = «не
+ *     доверять до проверки»), но и не снимает уже стоящую;
+ *   - новое клиентское подозрение ведёт к замеру, и подтверждение того же
+ *     плана снимает пометку (bind_confirmed) и возвращает привязку на провод;
+ *   - второй такой же прямой проход ничего не удаляет — он лишь повторяет
+ *     пометку. Снять привязку или правило может только клиентское
+ *     свидетельство, не наш зонд.
  *
- * НЕЗАВИСИМОСТЬ — по тому же принципу, что у позднего RST (задача 18:
- * другой поток, а не повтор того же): второй CLEAR должен прийти из
- * ОТДЕЛЬНОГО прямого замера. Каждый прямой замер открывает свои соединения
- * (новые местные порты — другой 4-tuple), а на одну цель одновременно идёт
- * одна задача; отделённость замеров во времени закреплена порогом
- * SCHED_RECHECK_GAP_MS от пометки в этом процессе (прямые замеры цели и так
- * разнесены временным ограничителем CLEAR ≥ 10 мин). Пометка, пережившая
- * перезапуск (recheck_mono_ms == 0), заведомо поставлена другим замером.
- * Верхнего окна нет: до решения привязка уже снята с провода, и ждать второго
- * замера сколько угодно безвредно — ни обход, ни знание не теряются. */
-#define SCHED_RECHECK_GAP_MS (60LL * 1000)
+ * Почему так: на rutracker.org наша проба проходит там, где режется отпечаток
+ * приветствия клиента (поле 05.12.2026). Свой CLEAR — повод проверить позже,
+ * а не вердикт «не блокируется» и не разрешение стереть рабочее правило. */
 
 static void forget_clear_target_bindings(d2k_sched *s, task *t, int64_t now_ms) {
     if(s && t && newchain_task(s,t))return;
 
     if (!s || !s->cat || !t || t->by_addr) { return; }
     uint8_t measured = clear_measured_shape(t);
-    size_t marked = 0, removed = 0, waiting = 0;
-    char err[200];
+    size_t marked = 0, waiting = 0;
     for (size_t bi = 0; bi < s->cat->n_boxes; bi++) {
         d2k_cat_box *b = &s->cat->boxes[bi];
-        for (size_t j = 0; j < b->n_binds;) {
+        for (size_t j = 0; j < b->n_binds; j++) {
             d2k_cat_binding *bd = &b->binds[j];
-            /* ПРИВЯЗКУ, ДОКАЗАННУЮ КЛИЕНТОМ, СВОЙ ЗОНД НЕ СНИМАЕТ (ревью
+            /* ПРИВЯЗКУ, ДОКАЗАННУЮ КЛИЕНТОМ, СВОЙ ЗОНД НЕ ТРОГАЕТ (ревью
                05.12.2026, п.9). CLEAR — это НАШЕ соединение; для записи, чьё
                доказательство дал настоящий клиентский поток, судья только он
-               (см. самоочистку). Иначе прекращение поиска по результату зонда
-               снова снимало бы правило без свидетеля. */
+               (см. самоочистку). */
             if (bd->verified_by == D2K_VERBY_CLIENT ||
-                bind_witness_holds(s, b, bd)) { j++; continue; }
+                bind_witness_holds(s, b, bd)) { continue; }
             int preflight = clear_preflight_endpoint(b, bd, t, measured);
-            if (!preflight && !clear_binding_matches(bd, t, measured)) { j++; continue; }
-            if (bd->recheck_since &&
-                (bd->recheck_mono_ms == 0 ||
-                 now_ms - bd->recheck_mono_ms >= SCHED_RECHECK_GAP_MS)) {
-                /* Второй независимый прямой проход: привязка не нужна. С
-                   провода она снята ещё при пометке. */
-                memmove(bd, bd + 1, (b->n_binds - j - 1) * sizeof *bd);
-                b->n_binds--;
-                b->updated = wall_s(s, now_ms);
-                removed++;
-                continue;
-            }
-            if (bd->recheck_since) { waiting++; j++; continue; }
-            /* ВЛАДЕЛЕЦ КЛЮЧА ПРОВЕРЯЕТСЯ ДО ЛЮБОГО УДАЛЕНИЯ: DEL_ENDPOINT, как
-               и DEL_NAME, снимает по общему ключу. При ничьей удалять нечего —
-               правило на проводе принадлежит не этой строке (ревью 4, п.6). */
-            if (!bind_owner_unique(s->cat, bd)) { j++; continue; }
-            /* A saved SYN program uses an endpoint key. Leave a newer owner
-               of the same key alone, including an ordinary payload plan. */
-            if (preflight && !newer_target_binding(s->cat, bd)) {
-                uint8_t address[16];
-                if (inet_pton(t->family == 6 ? AF_INET6 : AF_INET, t->ip, address) != 1 ||
-                    d2k_link_del_endpoint(s->link_fd, address, t->family, htons(t->port),
-                                          bd->shape, err, sizeof err)) {
-                    say(s, "по %s не удалось снять программу пробы %s", t->name, bd->plan_id);
-                    j++;
-                    continue;
-                }
-            }
-            /* DEL_NAME снимает правило по ОБЩЕМУ ключу: более сильную запись
-               того же имени не трогаем (ревью третьего круга, п.9). */
-            if (newer_target_binding(s->cat, bd)) {
-                j++;
-                continue;
-            }
+            if (!preflight && !clear_binding_matches(bd, t, measured)) { continue; }
+            if (bd->recheck_since) { waiting++; continue; }
+            /* ВЛАДЕЛЕЦ КЛЮЧА ПРОВЕРЯЕТСЯ ДО ПОМЕТКИ: помечать чужую запись,
+               чьё правило на проводе принадлежит другой строке, нельзя. */
+            if (!bind_owner_unique(s->cat, bd)) { continue; }
+            if (newer_target_binding(s->cat, bd)) { continue; }
+            /* ТОЛЬКО ПОМЕТКА «ТРЕБУЕТ ПОВТОРНОЙ ПРОВЕРКИ». Привязка остаётся
+               в каталоге, правило остаётся на проводе: свой CLEAR не снимает
+               ни того, ни другого (см. решение выше). Второй такой же проход
+               ничего не удаляет — он лишь повторяет пометку. */
             bd->recheck_since = wall_s(s, now_ms);
             bd->recheck_mono_ms = now_ms ? now_ms : 1;
-            uint8_t tr = bd->transport ? bd->transport : 6;
-            uint8_t wire_shape = bd->shape ? bd->shape : (uint8_t)D2K_LINK_SHAPE_GRANDFATHER;
-            int rc;
-            if (preflight) rc = 0;
-            else if(encrypted_dns_task(t)) {
-                uint8_t address[16];
-                rc=inet_pton(t->family==6?AF_INET6:AF_INET,t->ip,address)!=1 ? -1 :
-                    d2k_link_del_endpoint(s->link_fd,address,t->family,htons(t->port),wire_shape,err,sizeof err);
-            } else rc=d2k_link_del_name_family(s->link_fd,t->name,tr,wire_shape,t->family,err,sizeof err);
-            if (rc != 0) {
-                say(s, "по %s привязку %s не удалось снять с провода: %s",
-                    t->name, bd->plan_id, err);
-            }
             marked++;
-            j++;
         }
     }
-    if (marked || removed) {
+    if (marked) {
         s->cat->revision++;
         if (encrypted_dns_task(t)) s->encrypted_dns_revision = s->cat->revision;
-    }
-    if (marked) {
-        say(s, "по %s напрямую проходит — привязок требуют повторной проверки: %zu "
-               "(сняты с провода, в каталоге сохранены до второго независимого замера)",
+        say(s, "по %s наш замер чист — привязок требуют повторной проверки: %zu "
+               "(в каталоге сохранены, правило с провода не снимаю; снимет только клиентское свидетельство)",
             t->name, marked);
     }
-    if (removed) {
-        say(s, "по %s второй независимый прямой проход — удалено привязок: %zu; "
-               "цель идёт прямым путём", t->name, removed);
-    }
     if (waiting) {
-        say(s, "по %s прямой проход не независим от пометки (тот же замер) — "
-               "привязок ждут второго замера: %zu", t->name, waiting);
+        say(s, "по %s наш замер чист — привязки уже ждут повторной проверки: %zu",
+            t->name, waiting);
     }
 }
 
@@ -8815,6 +8895,8 @@ int d2k_sched_publish_live(d2k_sched *s, const char *path, const char *catalog_p
 void d2k_sched_free(d2k_sched *s) {
     if(s)d2k_newchain_set(&s->newchain,NULL);
     if (!s) { return; }
+    if (s->pf_mem_path[0] && s->pf_mem.dirty)
+        (void)d2k_pf_mem_save(&s->pf_mem, s->pf_mem_path, (int64_t)time(NULL));
     for (size_t i = 0; i < s->task_count; i++) {
         char err[160];
         if (s->tasks[i]->state==T_DNS_PLAIN_TRIAL)join_worker(s->tasks[i]);
@@ -8895,6 +8977,21 @@ static void preflight_lease_retire(d2k_sched *s,sched_preflight_lease *l) {
     (void)d2k_link_del_preflight_lease(s->link_fd,&l->scope,l->id,err,sizeof err);
     memset(l,0,sizeof *l);
 }
+/* Опровергнутая запись адреса больше не разрешает пробу: аренды этой пары
+   снимаются, иначе датапат продолжал бы запускать preflight по выданному
+   ранее сроку. */
+static void preflight_lease_revoke_addr(d2k_sched *s,const uint8_t *server,uint8_t family,
+    uint16_t port,const char *name) {
+    if(!s||!server||!name||!name[0])return;
+    size_t width=family==6?16:4;
+    for(size_t i=0;i<SCHED_SEEN;i++) {
+        sched_preflight_lease *l=&s->preflight_leases[i];
+        if((!l->pending&&!l->active)||l->scope.family!=family||
+           ntohs(l->scope.server_port)!=port||strcasecmp(l->scope.name,name)||
+           memcmp(l->scope.server,server,width))continue;
+        preflight_lease_retire(s,l);
+    }
+}
 static sched_preflight_lease *preflight_lease_slot(d2k_sched *s,int64_t now) {
     sched_preflight_lease *old=&s->preflight_leases[0];
     for(size_t i=0;i<SCHED_SEEN;i++) {
@@ -8948,6 +9045,13 @@ static void preflight_dns_reconcile(d2k_sched *s,const uint8_t *client,uint8_t f
             }
             if(incompatible)continue;
             const d2k_cat_plan *plan=plan_by_id(box,bd->plan_id);if(!plan||!plan->text)continue;
+            /* АРЕНДА — ТОЛЬКО ПО ЖИВОЙ АДРЕСНОЙ ПАМЯТИ (решение 05.12.2026).
+               Привязка каталога говорит, что план подтверждён, но не что
+               клиент на этом адресе снова упёрся в тишину. Без записи памяти
+               аренда не выдаётся; срок аренды не длиннее срока записи. */
+            int64_t pf_remain=d2k_pf_mem_remaining(&s->pf_mem,server,family,bd->server_port,name,
+                (int64_t)time(NULL));
+            if(pf_remain<=0)continue;
             d2k_pf_scope scope={0};scope.family=family;scope.shape=bd->shape;scope.path=path;
             scope.server_port=htons(bd->server_port);memcpy(scope.client,client,width);memcpy(scope.server,server,width);
             snprintf(scope.name,sizeof scope.name,"%s",name);
@@ -8959,7 +9063,10 @@ static void preflight_dns_reconcile(d2k_sched *s,const uint8_t *client,uint8_t f
             if(strlen(plan->text)>=sizeof wire||fresh_trial_id(lease->id))continue;
             snprintf(wire,sizeof wire,"%s",plan->text);
             if(stamp_plan_id(wire,wire_id)||d2k_plan_text_to_hex(wire,hex,sizeof hex,err,sizeof err))continue;
-            uint64_t remain=(uint64_t)(expiry-now);uint32_t lease_ms=remain>D2K_PREFLIGHT_LEASE_MAX_MS?
+            uint64_t remain=(uint64_t)(expiry-now);
+            uint64_t pf_ms=(uint64_t)pf_remain*1000u;
+            if(remain>pf_ms)remain=pf_ms;
+            uint32_t lease_ms=remain>D2K_PREFLIGHT_LEASE_MAX_MS?
                 D2K_PREFLIGHT_LEASE_MAX_MS:(uint32_t)remain;
             if(!lease_ms||d2k_link_set_preflight_lease(s->link_fd,&scope,lease_ms,hex,lease->id,err,sizeof err)) {
                 memset(lease,0,sizeof *lease);continue;
@@ -11001,7 +11108,11 @@ static int start_search(d2k_sched *s, task *t) {
            (поле 04.12.2026): без него привязка ставится с одного удачного
            ответа под планом, хотя цель могла отвечать и без него — так в
            каталог попали незаблокированные .ru цели. Один лишний прямой
-           запрос на поиск дешевле ложной привязки. */
+           запрос на поиск дешевле ложной привязки.
+           ЧИСТЫЙ ОТВЕТ ЭТОГО КОНТРОЛЯ НИЧЕГО НЕ РЕШАЕТ (поле 05.12.2026,
+           rutracker.org): наша проба проходит там, где режется отпечаток
+           приветствия клиента. Он годится только как «блокировка есть»,
+           когда провалился. */
         t->own_first = (t->transport == 17 ? d2k_sched_quic_base_hook != NULL
                                            : d2k_sched_tcp_base_hook != NULL) &&
                        !t->family_reuse ? 1 : 0;
@@ -11017,7 +11128,8 @@ static int start_search(d2k_sched *s, task *t) {
         return 0;
     }
     say(s, "по %s (%s) начинаю поиск: %s:%u, приветствие %zu байт%s",
-        t->name, t->transport == 17 ? "QUIC" : "TCP", t->ip, (unsigned)t->port,
+        t->name, t->transport == 17 ? "QUIC" : "TCP",
+        t->ip, (unsigned)t->port,
         t->trig_len, t->shape_armed ? ", снимок заказан" : "");
     if (t->own_first == 1)
         say(s, "по %s сначала базовый вопрос донора: если рукопожатие режется, "
@@ -11699,6 +11811,13 @@ static void voice_finish_measure(d2k_sched *s, task *t, int64_t now_ms) {
         task_fail(s, t, now_ms);
         return;
     }
+    /* ПРЯМОЙ КОНТРОЛЬ ГОЛОСА (поле 05.12.2026). Вердикт BLOCKED поставлен
+       C-замером по живому потоку БЕЗ плана: это измеренный прямой отказ
+       цели, а не удача под приманкой. Единый шлюз привязки читает эту пару
+       так же, как базовый вопрос TCP; без неё голосовая привязка не
+       записывалась бы вовсе. */
+    t->base_asked = 1;
+    t->base_blocked = 1;
     /* СВЕРЯЕМ ТОЛЬКО СТОРОНУ СЕРВЕРА (поле 03.12.2026): клиент Discord берёт
        новый исходный порт на каждой попытке, и за двадцать секунд замера он
        уже другой — прежняя сверка по всему кортежу отвергала верный arm.
@@ -12370,7 +12489,7 @@ static void voice_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     return;
     }
     if(!t->voice_install_acked || t->voice_install_refused)return;
-    int saved=bind_confirmed(s->cat, box_id, plan_id, text,
+    int saved=bind_confirmed_gated(s, t, box_id, plan_id, text,
                          is_stun ? "stun" : "voice",
                          t->ip, "service", 17, t->family, D2K_LINK_SHAPE_VOICE,
                          t->port,
@@ -12393,7 +12512,7 @@ static void voice_confirm(d2k_sched *s, task *t, int64_t now_ms) {
        описывает приём коробки, а не способ, которым его подтвердили. */
     if (is_voice_class(t->name,t->transport) &&
         (by_conntrack || t->voice_discovery_verified) &&
-        bind_confirmed(s->cat,box_id,plan_id,text,"voice",D2K_LINK_VOICE_CLASS,
+        bind_confirmed_gated(s, t, box_id, plan_id, text,"voice",D2K_LINK_VOICE_CLASS,
                        "name",17,t->family,D2K_LINK_SHAPE_VOICE,0,
                        D2K_VERBY_VOICE_CONNTRACK,D2K_INPUT_PROFILE,
                        wall_s(s,now_ms),NULL,NULL,NULL))
@@ -12920,7 +13039,7 @@ static void raw_suspect(d2k_sched *s, const d2k_ev *ev) {
 static void raw_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     raw_measure_watch_done(s,t,1);
     trial_retire(s, t);
-    (void)bind_confirmed(s->cat, t->plan_boxes[0], t->raw_plan_id, t->plans[0],
+    (void)bind_confirmed_gated(s, t, t->plan_boxes[0], t->raw_plan_id, t->plans[0],
                          t->raw_proto[0] ? t->raw_proto : (t->transport == 17 ? "quic" : "tls"),
                          t->ip, "service", t->transport, t->family,
                          D2K_LINK_SHAPE_RAW, t->port, D2K_VERBY_CLIENT, D2K_INPUT_CLIENT,
@@ -13046,6 +13165,9 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     int by_addr = name[0] == '\0' &&
                   (ev->transport == 17 || (ev->transport == 6 && noname));
     int stun_target = by_addr && ev->client_shape == D2K_LINK_SHAPE_VOICE;
+    /* Память адресов preflight пополняется ДО отдыха и дедупликации: это
+       клиентское наблюдение, и отдых цели его не отменяет. */
+    preflight_addr_observe(s, ev, name, by_addr);
     if (stun_target && ev->client_side != D2K_CLIENT_SIDE_LOW &&
         ev->client_side != D2K_CLIENT_SIDE_HIGH) {
         say(s, "STUN: направление потока не наблюдалось — адрес цели не угадываю, замер не запускаю");
@@ -13445,6 +13567,24 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         fp_add(&t->fp, &sig);
     }
     t->rx_volume_only = late_app_rst;
+    /* ПОДОЗРЕНИЕ ПОД СУЩЕСТВУЮЩЕЙ ПРИВЯЗКОЙ (поле 05.12.2026, ir-20.ozone.ru
+       и rutracker.org). Клиент под подтверждённым планом получил RST — это
+       ещё не доказательство ни блокировки, ни её отсутствия: сервер рвёт
+       соединения и сам, а наша собственная проба проходит там, где режется
+       ОТПЕЧАТОК ПРИВЕТСТВИЯ КЛИЕНТА. Поэтому привязка НЕ снимается по нашей
+       пробе, и поиск с подозрения не подавляется: задача идёт обычным путём.
+       «Не блокируется» может утверждать только клиентский поток, реально
+       получивший данные после рукопожатия по прямому пути; источник такого
+       свидетельства в этом выпуске выключен решением владельца 05.12.2026
+       (событие обмена не отличает рукопожатие TLS 1.3 от прикладных данных). */
+    if (t->transport == 6 && !t->by_addr && t->trigger_planned == D2K_LINK_PLANNED_YES &&
+        !is_voice_class(t->name, t->transport) &&
+        binding_covering(s, t->name, 6, t->family, t->trigger_shape)) {
+        say(s, "по %s поток шёл под подтверждённой привязкой, а сервер закрыл "
+               "соединение — привязку по своей пробе не снимаю и поиск не "
+               "подавляю: «не блокируется» доказывает только клиентский поток "
+               "с данными после рукопожатия", t->name);
+    }
     if (is_voice_class(t->name, t->transport)) {
         uint8_t target_ip[4];
         memcpy(t->voice_flow.a_ip, ev->low_ip, sizeof t->voice_flow.a_ip);
@@ -13720,13 +13860,6 @@ static void remeasure_snapped(d2k_sched *s, task *t, const uint8_t *bytes, size_
     t->researched = 0;
     t->family_fast = 0;
     t->own_first = 0;
-    /* ОБА КОНТРОЛЯ — ПРОШЛОГО ВХОДА (ревью 04.12.2026, п.8). base_second здесь
-       уже сбрасывался выше по потоку, но флаг second сам по себе — половина
-       состояния: успех старой заготовки и успех нового Initial иначе могли
-       сойтись как «два подряд», хотя один из них мерил другие байты. Вход
-       сменился — счёт начинается с нуля, и следующий ответ снова будет
-       первым. */
-    t->base_second = 0;
     t->base_asked = 0;
     t->base_blocked = 0;
     t->seed_use = 0;
@@ -14577,22 +14710,12 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
         t->state = T_PLANNING;
         return;
     }
-    /* ПРЯМОЙ КОНТРОЛЬ ОТВЕТИЛ БЕЗ ПЛАНА — ПРИВЯЗКИ НЕТ (поле 04.12.2026).
-       Базовый вопрос идёт к тому же адресу теми же байтами, только без
-       плана. Если он прошёл, то удача под планом доказывает работу сайта, а
-       не обхода, и записывать привязку нельзя: именно так в каталог попали
-       rutube.ru, dzen.ru, okcdn.ru и другие цели, которые отвечают и без
-       всякого обхода. Проверка стоит до записи и одинаково относится к
-       любому доказательству — и к рукопожатию, и к обычному ответу зонда. */
-    if (t->base_asked && !t->base_blocked) {
-        say(s, "по %s прямой контроль прошёл без плана (рукопожатие состоялось "
-               "без обхода) — цель не режется, привязку %s не ставлю",
-            t->name, plan_id);
-        trial_retire(s, t);
-        ver_close(t);
-        t->state = T_PLANNING;
-        return;
-    }
+    /* ЧИСТЫЙ ПРЯМОЙ КОНТРОЛЬ НЕ ЗАПРЕЩАЕТ ЗАПИСЬ (поле 05.12.2026,
+       rutracker.org). Раньше прошедший без плана базовый вопрос объявлял
+       цель незаблокированной и привязку не ставил. Это оказалось ложью:
+       коробка режет ОТПЕЧАТОК ПРИВЕТСТВИЯ КЛИЕНТА, а наша проба проходит.
+       Запись опирается на успех под планом и на измеренную блокировку, если
+       контроль её показал; чистый контроль — не доказательство доступности. */
     box_id_for(s, t, text, box_id, sizeof box_id);
     /* Контекст: проверку вёл СОБСТВЕННЫЙ зонд и СВОЕЙ формой приветствия
        (SCHED_PROBE_SHAPE). Записывается вместе с успехом, а не выводится
@@ -14663,7 +14786,7 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
             bd->recheck_mono_ms=now_ms?now_ms:1;s->cat->revision++;
         }
     }
-    int binding_rc=bind_confirmed(s->cat, box_id, plan_id, text,
+    int binding_rc=bind_confirmed_gated(s, t, box_id, plan_id, text,
                          t->transport == 17 ? "quic" : "tls",
                          rec_target, rec_kind,
                          t->transport, t->family, rec_shape, rec_port,
@@ -15797,6 +15920,17 @@ static void gate_restore_queue(task *t) {
  * ownership/verification, while their evidence and origin remain distinct. */
 static int gate_start_program(d2k_sched *s,task *t,const d2k_box_props *p,int reuse,const char *outgoing) {
     if(!preflight_family_enabled(t->family) || t->transport!=6 || t->ech_offer) return 0;
+    /* PREFLIGHT — ТОЛЬКО ПО ЖИВОЙ АДРЕСНОЙ ПАМЯТИ (решение 05.12.2026).
+       Симптом «тишина после приветствия» сам по себе недостаточен: нужна
+       запись, созданная клиентским наблюдением и повторённая на том же
+       адресе. Иначе известные свойства коробки (gate_reuse) или прямой
+       вердикт RESPONSE_GATE запускали бы пробу на цели, где клиент такого
+       не наблюдал. */
+    if(!preflight_addr_live(s,t)) {
+        say(s,"по %s preflight не запускаю: нет живой записи адреса %s (клиент не наблюдал тишину дважды)",
+            t->name,t->ip);
+        return 0;
+    }
     const uint8_t *hello=t->trig;size_t len=t->trig_len;
     char err[200]={0};
     /* Only the client's own ClientHello is evidence about this target: a
@@ -15884,7 +16018,7 @@ static int gate_catalog_save(d2k_sched *s,task *t,int64_t now_ms) {
     t->gate_catalog_saved=0;t->gate_catalog_had=0;memset(&t->gate_catalog_previous,0,sizeof t->gate_catalog_previous);
     d2k_cat_binding *old=gate_catalog_binding(s,t);
     if(old) {t->gate_catalog_had=1;t->gate_catalog_previous=*old;}
-    if(bind_confirmed(s->cat,t->gate_catalog_box,id,t->plans[0],"tls",t->ip,"service",6,t->family,t->trial_shape,t->port,
+    if(bind_confirmed_gated(s,t,t->gate_catalog_box,id,t->plans[0],"tls",t->ip,"service",6,t->family,t->trial_shape,t->port,
         D2K_VERBY_PROBE,record_input(t),wall_s(s,now_ms),&t->fp,&t->res.box_props,NULL))return -1;
     t->gate_catalog_saved=1;
     d2k_cat_binding *bd=gate_catalog_binding(s,t);
@@ -16050,7 +16184,29 @@ static void gate_tick(d2k_sched *s,task *t,int64_t now_ms) {
        !t->ver.peer_authenticated || t->ver.peer_auth_failed ||
        (t->ver.http_version!=1 && t->ver.http_version!=2) ||
        t->ver.local_refusal || t->ver.local_limit || t->ver.unsupported ||
-       t->ver.local_port!=ntohs(t->probe_sport_be)) {gate_failed(s,t,"нет полного HTTP-ответа на настоящем TLS-соединении");return;}
+       t->ver.local_port!=ntohs(t->probe_sport_be)) {
+        /* ПРИНАДЛЕЖНОСТЬ НЕ ПОДТВЕРДИЛАСЬ. Сертификат/identity отвергнуты —
+           адрес отвечает не тем именем: запись памяти опровергается, аренды
+           снимаются. Это не «цель не блокируется», а «адрес не тот». */
+        uint8_t server[16];
+        if(t->ver.peer_auth_failed && inet_pton(t->family==6?AF_INET6:AF_INET,t->ip,server)==1) {
+            int64_t wall=(int64_t)time(NULL);
+            d2k_pf_mem_refute(&s->pf_mem,server,t->family,t->port,t->name,
+                "сертификат/identity не подтвердили имя",wall);
+            preflight_lease_revoke_addr(s,server,t->family,t->port,t->name);
+            say(s,"по %s preflight: сертификат не подтвердил имя %s на %s — запись адреса опровергнута",
+                t->name,t->name,t->ip);
+        }
+        gate_failed(s,t,"нет полного HTTP-ответа на настоящем TLS-соединении");return;
+    }
+    /* Сертификат подтвердил, что адрес обслуживает именно это имя: запись
+       адреса получает сильнейшее доказательство принадлежности. */
+    {
+        uint8_t server[16];
+        if(inet_pton(t->family==6?AF_INET6:AF_INET,t->ip,server)==1)
+            d2k_pf_mem_confirm(&s->pf_mem,server,t->family,t->port,t->name,
+                D2K_PFM_VERIFY_CERT,(int64_t)time(NULL));
+    }
     if(!applied || !outgoing) {
         if(now_ms>=t->trial_until_ms)gate_failed(s,t,"нет handover/исходящего исполнения своего поколения на потоке verifier");
         return;
@@ -16117,54 +16273,6 @@ static int plain_trial_event(task *t,const d2k_ev *event) {
         !b->temporary || b->kind!=D2K_BIND_FLOW || b->shape!=D2K_LINK_SHAPE_RAW ||
         b->family!=t->family)return 0;
     t->ver_ok=1;
-    return 1;
-}
-
-/* ПРЯМОЙ КОНТРОЛЬ ПРОШЁЛ — И НЕ ОСТАВИЛ ИЗМЕРЕННОЙ ПРИМЕТЫ ОБРЫВА.
-   «Соединение состоялось» ещё не значит «цель не режется»: обрыв ответа после
-   рукопожатия — измеренная блокировка, и останавливать по ней поиск нельзя
-   (поле 14.10.2026, fast.com: рукопожатие проходило, а ответ обрывался на
-   16 КБ). Уже доказанный обрыв или частичный ответ сильнее ответа контроля. */
-/* «ПРЯМОЙ КОНТРОЛЬ ПРОШЁЛ» — ЭТО ЗАВЕРШЁННАЯ СЕРИЯ CLEAR, А НЕ НОЛЬ В
-   base_blocked (ревью 04.12.2026, блокер 5).
- *
- * base_blocked == 0 значит лишь «триггер не признан зарезанным на рукопожатии».
- * TCP возвращает этот ноль и при FLAKY (часть повторов прошла), и при
- * UNREACHABLE (адрес не отвечает вовсе), и при вопросе, брошенном до конца; в
- * QUIC прямой Initial может не спрашиваться совсем (direct_asked=0). Два
- * таких «успеха» закрыли бы поиск на час по цели, о которой мы не знаем
- * ничего. Поэтому засчитывается только вердикт CLEAR с полной серией: все
- * повторы прошли, ни одного провала, вопрос задан целиком (valid), а у QUIC
- * ещё и прямой зонд действительно спрашивался без ошибки транспорта. */
-static int base_control_passed_clean(const task *t, const d2k_vres *r) {
-    if (!r || r->base_blocked) { return 0; }
-    if (r->verdict != D2K_V_CLEAR) { return 0; }
-    if (t->transport == 17) {
-        /* QUIC: прямой Initial мог вообще не спрашиваться (direct_asked=0), а
-           серия — не дойти до конца. Спрашиваем ровно то, что относится к
-           прямому зонду. base.valid у QUIC-базы в этом пути не выставляется. */
-        if (!r->base.direct_asked || r->base.direct_err) { return 0; }
-        if (r->base.pass != D2K_QUIC_REPEATS || r->base.fail != 0) { return 0; }
-    } else {
-        if (!r->base.valid || r->base.repeats <= 0) { return 0; }
-        if (r->base.pass != r->base.repeats || r->base.fail != 0) { return 0; }
-    }
-    /* СТАДИЯ ДОЛЖНА СООТВЕТСТВОВАТЬ ОБРЫВУ (ревью 05.12.2026, п.8). Если
-       задача заведена поздним обрывом или остановкой на бюджете, рукопожатие
-       проходит и там, где ответ режется дальше: два чистых контроля закрыли бы
-       поиск до проверки объёма. Для таких примет нужен пройденный объёмный
-       контроль (лестница целиком, соединение живо) — пустой t->vol не годится. */
-    if (t->trigger_code && is_late_volume_suspicion(t->trigger_code) &&
-        t->vol.verdict != D2K_VOL_PASSED) { return 0; }
-    /* TX-лестница не говорит о теле ответа: без завершённого прямого RX
-       («не измерено») поздняя стадия не проверена (ревью третьего круга, п.8). */
-    if (t->trigger_code && (is_late_volume_suspicion(t->trigger_code) ||
-                            t->trigger_code == D2K_SUSPECT_QUIC_STALL) &&
-        (t->vol.rx_unmeasured || !t->vol.rx_direct_complete)) { return 0; }
-    if (t->trigger_code == D2K_SUSPECT_QUIC_STALL &&
-        t->vol.verdict != D2K_VOL_PASSED) { return 0; }
-    if (t->vol.verdict == D2K_VOL_CUT || t->vol.rx_cut) { return 0; }
-    if (t->vol.rx_partial_bytes || t->vol.rx_partial_wire_bytes) { return 0; }
     return 1;
 }
 
@@ -16829,12 +16937,12 @@ static int plain_trial_install(d2k_sched *s,task *t) {
     return 0;
 }
 
-static int plain_trial_record(d2k_sched *s,const task *t) {
+static int plain_trial_record(d2k_sched *s,task *t) {
     if (!s->cat)return -1;
     const char *box_id="plain-dns";
     char plan_id[40];uint8_t wire_id[D2K_PLAN_ID_LEN];
     plan_ident(t->plans[0],plan_id,sizeof plan_id,wire_id);
-    if (bind_confirmed(s->cat,box_id,plan_id,t->plans[0],"dns",t->ip,"service",
+    if (bind_confirmed_gated(s,t,box_id,plan_id,t->plans[0],"dns",t->ip,"service",
         t->dns_plain,t->family,D2K_CAT_SHAPE_DNS,t->port,D2K_VERBY_PROBE,D2K_INPUT_PROFILE,
         wall_s(s,s->now_ms),NULL,NULL,NULL))return -1;
     d2k_cat_box *box=box_ensure(s->cat,box_id);
@@ -16954,6 +17062,13 @@ static int doh_health_complete(d2k_sched *s,task *t) {
             if (repeated && t->ver.family==t->family && s->plain_prepare && s->plain_run && s->mark &&
                 !dns_recovery_active(s) && !t->addr_probe_identity_valid) {
                 t->plain_trial_bytes=t->ver.dns_query_bytes;
+                /* ПРЯМОЙ КОНТРОЛЬ ПРОСТОГО DNS (поле 05.12.2026). Повторный
+                   таймаут простого запроса — это измеренный прямой отказ без
+                   плана, и он же повод к пробе. Единый шлюз привязки читает
+                   именно эту пару: без неё запись DNS-сервиса была бы удачей
+                   под планом без доказательства блокировки. */
+                t->base_asked = 1;
+                t->base_blocked = 1;
                 ver_close(t);
                 t->trial_acked=t->ver_ok=t->exec_nak=0;
                 t->trial_until_ms=s->now_ms+SCHED_VERIFY_STEP_MS;
@@ -17152,6 +17267,11 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
         if (s->measure_start_seen) { s->last_measure_start_ms = now_ms; }
     }
     s->now_ms = now_ms;
+    if (s->pf_mem_path[0] && s->pf_mem.dirty &&
+        (s->pf_mem_saved_ms == 0 || now_ms - s->pf_mem_saved_ms >= 10000)) {
+        if (d2k_pf_mem_save(&s->pf_mem, s->pf_mem_path, (int64_t)time(NULL)) == 0)
+            s->pf_mem_saved_ms = now_ms;
+    }
     (void)d2k_newchain_poll(&s->newchain,s->link_fd,now_ms,newchain_log,s);
     /* Retire already running old workers before consuming their results.
        Their cleanup owns only temporary trials, never the imported binding. */
@@ -17724,8 +17844,13 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
             }
             remember_resources(s, t->vol.resources, t->vol.n_resources);
             remember_measured_path(s, t);
-            if (t->transport == 6 && !t->by_addr && t->vol.rx_direct_complete)
-                note_clean_handshake(s, t->name, 6, t->family);
+            /* НАШ ПОЛНЫЙ GET — НЕ КЛИЕНТСКОЕ СВИДЕТЕЛЬСТВО (решение 05.12.2026).
+               Прежде rx_direct_complete вызывал note_clean_handshake, и наши
+               собственные RST/REPEAT/SILENT клиента подавлялись на минуту по
+               имени и семейству — даже на другом адресе. Это тот же вывод
+               «цель не блокируется» по своей пробе, которого план не
+               допускает. Клиентское рукопожатие отмечает только ветка
+               D2K_EV_EXCHANGE с planned==NO (ниже по файлу). */
             /* ПРОГОН, ОСТАНОВЛЕННЫЙ РАДИ СНИМКА, — НЕ ВЕРДИКТ (задача 31).
                Поле 02.10.2026, i.ytimg.com: брошенный на первом зонде
                классификатор («о цели не сказано ничего») ушёл в разбор
@@ -17885,10 +18010,6 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                 t->researched = 0;
                 t->n_plans = 0;
                 t->next_plan = 0;
-                /* Вход замера сменился (байты клиента вместо заготовки):
-                   прежний прямой контроль относится к другим байтам, и
-                   двойное подтверждение начинается заново. */
-                t->base_second = 0;
                 /* ОТВЕЧЕННОЕ НЕ ПЕРЕСПРАШИВАЕТСЯ. Обрыв ответа этим прогоном
                    уже доказан парой измерений и забран выше; второй, непарный
                    замер объёма — ровно то, чем поле 12.10 стирало полученное
@@ -17916,51 +18037,19 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                полным ответом. Иначе — полный прогон как прежде; ответ базы в
                его вердикт не идёт. */
             if (t->own_first == 1) {
-                /* ДВА ПРЯМЫХ КОНТРОЛЯ ПОДРЯД — ТОЛЬКО ОНИ ОСТАНАВЛИВАЮТ ПОИСК
-                   (поле 04.12.2026). Один ответ «без плана проходит» бывает
-                   случайным: цель могла ответить на наш зонд и всё равно
-                   резаться на клиентском потоке (обрыв ответа после
-                   рукопожатия). Остановка поиска на одиночном прохождении
-                   сломала бы починку реально заблокированных сайтов, поэтому
-                   второй такой же вопрос задаётся сразу — до полного
-                   перебора, и без перерыва, чтобы оба ответа относились к
-                   одной линии. Два успеха подряд — цель не режется: поиска
-                   нет, привязки нет, отдых длиннее обычного. Любой отказ
-                   (в первом или во втором) — полный перебор как прежде. */
-                if (base_control_passed_clean(t, &r) && !t->base_second) {
-                    t->base_second = 1;
-                    t->own_first = 1;
-                    t->res_ready = 0;
-                    t->started_ms = now_ms;
-                    say(s, "по %s прямой контроль прошёл без плана (%s) — спрашиваю его "
-                           "ещё раз: одиночное прохождение бывает случайным, поиск "
-                           "остановят только два успеха подряд", t->name, r.reason);
-                    if (start_worker(s, t, JOB_CLASSIFY) != 0) { task_fail(s, t, now_ms); }
-                    moved++;
-                    continue;
-                }
-                if (base_control_passed_clean(t, &r) && t->base_second) {
-                    /* ЦЕЛЬ НЕ РЕЖЕТСЯ. Ни коробки, ни привязки: удача под
-                       планом здесь ничего не доказывала бы, а плана ещё и не
-                       было — поиск останавливается до первого кандидата.
-                       Отдых заметно длиннее обычного, чтобы следующий
-                       клиентский запрос той же цели не завёл перебор
-                       заново через десять минут. */
-                    t->base_asked = 1;
-                    t->base_blocked = 0;
-                    say(s, "по %s прямой контроль прошёл без плана дважды подряд (%s) — "
-                           "цель не режется: поиск не запускаю, привязки нет, отдых %lld мин",
-                        t->name, r.reason, (long long)(SCHED_NOT_BLOCKED_REST_MS / 60000));
-                    search_report(s, t, now_ms, "not-blocked", "direct-control",
-                                  "два прямых контроля подряд прошли без плана");
-                    /* Срок — в таблицу остывания, слот задачи свободен сразу
-                       (ревью п.7): иначе час отдыха одной цели стоил бы
-                       одного из 64 слотов очереди и замеров. */
-                    cooldown_hold(s, t, now_ms + SCHED_NOT_BLOCKED_REST_MS);
-                    task_done(s, t);
-                    moved++;
-                    continue;
-                }
+                /* ЧИСТЫЙ ПРЯМОЙ КОНТРОЛЬ НЕ ОСТАНАВЛИВАЕТ ПОИСК И НЕ СНИМАЕТ
+                   ПРИВЯЗКУ (поле 05.12.2026, rutracker.org). Наша проба
+                   проходит там, где коробка режет ОТПЕЧАТОК ПРИВЕТСТВИЯ
+                   КЛИЕНТА: «без плана прошло» не доказывает, что цель не
+                   блокируется. Раньше два таких прохода объявляли цель
+                   незаблокированной и прекращали подбор — именно так
+                   rutracker.org перестал подбираться на выпущенной сборке.
+                   Контроль остаётся измерением и годится только как
+                   «блокировка есть», когда провалился. «Не блокируется»
+                   вправе утверждать лишь клиентский поток, получивший данные
+                   после рукопожатия по прямому пути; такого источника в этом
+                   выпуске нет (выключен решением владельца 05.12.2026).
+                   Поэтому чистый ответ ведёт в обычный полный замер. */
                 t->own_first = 3;
                 t->seed = r.base;
                 /* Ответ прямого контроля запоминается на задаче: позже
@@ -17991,15 +18080,9 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     continue;
                 }
                 if (r.base_blocked) {
-                    if (t->base_second) {
-                        say(s, "по %s прямой контроль прошёл один раз, а повторный — нет "
-                               "(%s): одиночный успех случайным и остаётся — продолжаю полный замер",
-                            t->name, r.reason);
-                    } else {
-                        say(s, "по %s базовый вопрос донора: рукопожатие не проходит (%s), "
-                               "своих подтверждённых планов этой формы нет — продолжаю полный замер",
-                            t->name, r.reason);
-                    }
+                    say(s, "по %s базовый вопрос донора: рукопожатие не проходит (%s), "
+                           "своих подтверждённых планов этой формы нет — продолжаю полный замер",
+                        t->name, r.reason);
                 } else {
                     say(s, "по %s базовый вопрос донора не подтвердил блокировку рукопожатия "
                            "(%s) — свои планы не пробую, продолжаю полный замер",
@@ -18104,28 +18187,49 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                 say(s, "по %s прямой замер не подтвердил блокировку (%s: %s) — "
                        "подбор и применение обхода не запускаю",
                     t->name, verdict_name(r.verdict), r.reason);
+                int clear_client_inconclusive = 0;
                 if (r.verdict == D2K_V_CLEAR) {
-                    search_report(s, t, now_ms, "probe-direct", "direct",
-                                  "прямой замер показал чистый путь: обходить нечего");
-                    if (t->vol.rx_direct_complete) {
-                        uint8_t shape = t->transport == 17 ? D2K_LINK_SHAPE_QUIC :
-                            t->ech_offer ? D2K_LINK_SHAPE_ECH_TCP :
-                            d2k_hello_shape(t->trig, t->trig_len) == D2K_SHAPE_LEGACY ?
-                            D2K_SHAPE_LEGACY : SCHED_PROBE_SHAPE;
-                        group_record(s, t, D2K_GROUP_DIRECT_CLEAR, NULL, shape, now_ms);
+                    /* СВОЙ CLEAR — НЕ ВЕРДИКТ О ЦЕЛИ (решение 05.12.2026,
+                       вопрос A). Для клиентской задачи он не пишет
+                       «обходить нечего» и не записывает группу:
+                       rutracker.org показал, что наша проба проходит там, где
+                       режется отпечаток приветствия клиента. Но пометить
+                       измеренную привязку на перепроверку и отложить повторный
+                       поиск ограничителем он МОЖЕТ — это повод проверить
+                       позже, а не вердикт; привязку и правило не снимает.
+                       Фоновая проверка появившегося плана (plan_retry) клиента
+                       не обслуживает — ей тот же ограничитель. */
+                    if (t->plan_retry) {
+                        search_report(s, t, now_ms, "inconclusive", "none",
+                                      "наш замер чист, но о цели не говорит: «не блокируется» "
+                                      "доказывает только клиентский поток, получивший данные напрямую");
+                        forget_clear_target_bindings(s, t, now_ms);
+                        cooldown_record(s, t, 0);
+                        target_cooldown *cool = cooldown_find(s, t->name, t->transport, t->family);
+                        int64_t delay_ms = cool
+                                               ? clear_backoff_ms(cool->negative_streak)
+                                               : SCHED_CLEAR_BACKOFF_1_MS;
+                        say(s, "по %s наш замер чист — повторная фоновая проверка отложена на %lld мин; "
+                               "это ограничитель, а не вердикт о цели",
+                            t->name, (long long)((delay_ms + 59999) / 60000));
+                    } else {
+                        search_report(s, t, now_ms, "inconclusive", "none",
+                                      "наш замер чист, но о цели не говорит: «не блокируется» "
+                                      "доказывает только клиентский поток, получивший данные напрямую");
+                        forget_clear_target_bindings(s, t, now_ms);
+                        cooldown_record(s, t, 0);
+                        target_cooldown *cool = cooldown_find(s, t->name, t->transport, t->family);
+                        int64_t delay_ms = cool
+                                               ? clear_backoff_ms(cool->negative_streak)
+                                               : SCHED_CLEAR_BACKOFF_1_MS;
+                        say(s, "по %s наш замер чист — повторный поиск отложен на %lld мин; "
+                               "это временный ограничитель, а не вердикт о цели и не запись в каталоге",
+                            t->name, (long long)((delay_ms + 59999) / 60000));
+                        clear_client_inconclusive = 1;
                     }
                     if(encrypted_dns_task(t) && t->vol.rx_direct_complete) {
                         doh_target *d=dns_target_of(s,t);if(d)d->recovery=0;
                     }
-                    forget_clear_target_bindings(s, t, now_ms);
-                    cooldown_record(s, t, 0);
-                    target_cooldown *cool = cooldown_find(s, t->name, t->transport, t->family);
-                    int64_t delay_ms = cool
-                                           ? clear_backoff_ms(cool->negative_streak)
-                                           : SCHED_CLEAR_BACKOFF_1_MS;
-                    say(s, "по %s напрямую проходит — повторный поиск отложен на %lld мин; "
-                           "это временный ограничитель, а не запись в каталоге",
-                        t->name, (long long)((delay_ms + 59999) / 60000));
                 } else if (r.verdict == D2K_V_FLAKY && t->transport == 6 &&
                            r.dial_deadline) {
                     /* АДРЕС НЕ ПРИНИМАЛ СОЕДИНЕНИЙ ПОСРЕДИ ЗАМЕРА (поле 17.10.2026,
@@ -18159,7 +18263,8 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     say(s, "по %s результат неубедителен — повторный замер отложен на %lld мин",
                         t->name, (long long)(SCHED_INCOMPLETE_BACKOFF_MS / 60000));
                 }
-                task_fail(s, t, now_ms);
+                if (clear_client_inconclusive) task_close_inconclusive(s, t, now_ms);
+                else task_fail(s, t, now_ms);
                 moved++;
                 continue;
             }
