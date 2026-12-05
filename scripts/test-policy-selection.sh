@@ -11,7 +11,7 @@ task_tmp=$(mktemp -d)
 trap 'rm -rf "$task_tmp"' EXIT HUP INT TERM
 # The service initialises this path before dispatch. Start on a Keenetic fixture.
 OPENWRT_RELEASE=$task_tmp/openwrt_release
-awk '/^(policy_mark|policy_args|openwrt_selector|openwrt_mark_number|openwrt_firewall_policy)\(\)/,/^}/' files/S99d2k > "$task_tmp/functions"
+awk '/^(policy_mark|policy_mark_manual|ndmc_policies|policy_args|openwrt_selector|openwrt_mark_number|openwrt_firewall_policy)\(\)/,/^}/' files/S99d2k > "$task_tmp/functions"
 . "$task_tmp/functions"
 ndmc() { cat "$task_tmp/input"; }
 cat > "$task_tmp/input" <<'FIXTURE'

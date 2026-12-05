@@ -626,8 +626,9 @@ watch_auto_resolve() {
             LATE_WATCH=1
             LATE_WATCH_AUTO=1
         fi
-        if [ "$LATE_WATCH" = 1 ] && [ -n "${KEENETIC_POLICY:-}" ]; then
-            wp=$(policy_mark "$KEENETIC_POLICY")
+        if [ "$LATE_WATCH" = 1 ] &&
+           { [ -n "${KEENETIC_POLICY:-}" ] || [ -n "${KEENETIC_POLICY_MARK:-}" ]; }; then
+            wp=$(policy_mark "${KEENETIC_POLICY:-}")
             case "$wp" in
                 ''|*[!0-9a-fA-F]*) LATE_WATCH=0; LATE_WATCH_WHY="метка политики Keenetic не найдена" ;;
                 *) [ "$((0x$wp & 0x60000000))" = 0 ] || { LATE_WATCH=0; LATE_WATCH_WHY="метка политики использует служебные биты"; } ;;
@@ -655,8 +656,8 @@ watch_validate() {
             say "TCP_WATCH/LATE_WATCH: служебные биты пересекаются с меткой $wm"; return 1;
         }
     done
-    if [ -n "${KEENETIC_POLICY:-}" ]; then
-        wp=$(policy_mark "$KEENETIC_POLICY")
+    if [ -n "${KEENETIC_POLICY:-}" ] || [ -n "${KEENETIC_POLICY_MARK:-}" ]; then
+        wp=$(policy_mark "${KEENETIC_POLICY:-}")
         if [ -z "$wp" ] && [ -f "$OPENWRT_RELEASE" ]; then
             TCP_WATCH=0; LATE_WATCH=0
             return 0
@@ -1137,8 +1138,8 @@ record_shift_validate() {
             return 0
         fi
     done
-    if [ -n "${KEENETIC_POLICY:-}" ]; then
-        pm=$(policy_mark "$KEENETIC_POLICY")
+    if [ -n "${KEENETIC_POLICY:-}" ] || [ -n "${KEENETIC_POLICY_MARK:-}" ]; then
+        pm=$(policy_mark "${KEENETIC_POLICY:-}")
         case "$pm" in ''|*[!0-9a-fA-F]*) return 0 ;; esac
         if [ "$((0x$pm & RSH_CONN_BIT))" != 0 ]; then
             D2K_RECORD_SHIFT=0
@@ -1164,8 +1165,8 @@ preflight_validate() {
                 say "preflight: конфликт служебных меток"; return 1;
             }
     done
-    if [ -n "${KEENETIC_POLICY:-}" ]; then
-        pm=$(policy_mark "$KEENETIC_POLICY")
+    if [ -n "${KEENETIC_POLICY:-}" ] || [ -n "${KEENETIC_POLICY_MARK:-}" ]; then
+        pm=$(policy_mark "${KEENETIC_POLICY:-}")
         if [ -z "$pm" ] && [ -f "$OPENWRT_RELEASE" ]; then
             D2K_PREFLIGHT=0
             return 0 # missing selector: policy_args restricts all client traffic
@@ -2523,6 +2524,9 @@ fastnat_restore() {
 # ключом --only-mark и обслуживает только устройства с этой меткой, прочие и
 # трафик самого роутера идут ядром. Политики нет — «none»: устройств D2K не
 # трогает и говорит об этом, а не обрабатывает молча всех.
+# KEENETIC_POLICY_MARK — та же метка, вписанная вручную (hex из строки
+# «mark:» штатного CLI). Нужна там, где ndmc из окружения Entware не
+# запускается вовсе (KeeneticOS 5.01, issue 63), и главнее KEENETIC_POLICY.
 # OpenWrt PBR assigns one mark/mask to each routing table. Different LuCI
 # rules targeting the same table are deliberately one choice in the panel.
 # A native firewall MARK rule can group clients even on routers without PBR.
@@ -2589,15 +2593,63 @@ openwrt_policies() (
 openwrt_selector() {
     openwrt_policies | awk -F '\t' -v id="$1" '$1==id {print $3}'
 }
+# ndmc наследует окружение Entware, из которого запущена служба: LD_PRELOAD и
+# LD_LIBRARY_PATH указывают на его библиотеки, и ndmc не инициализируется —
+# «ndm: ndmc: system failed [0xffd0062]. Cli::Main: failed to initialize»
+# (KeeneticOS 5.01, issue 63). Тот же вызов без этих переменных отвечает
+# штатно, поэтому пустой первый ответ повторяется один раз начисто. PATH тоже
+# не доверяем: инструменты роутера лежат в /usr/sbin, а не в /opt Entware;
+# путь к ndmc берётся абсолютным, иначе очищенный PATH его не найдёт.
+ndmc_policies() {
+    local out ndmc_bin
+    out=$(ndmc -c "show ip policy" 2>/dev/null) || out=
+    case "$out" in
+        *"policy, name = "*) printf '%s\n' "$out"; return 0 ;;
+    esac
+    ndmc_bin=$(command -v ndmc) || return 0
+    env -u LD_PRELOAD -u LD_LIBRARY_PATH -u LD_LIBRARY_PATH_OPT \
+        -u PYTHONPATH -u PYTHONHOME PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+        "$ndmc_bin" -c "show ip policy" 2>/dev/null && return 0
+    # Старый busybox без `env -u`: то же самое снятие переменных в подоболочке.
+    (
+        unset LD_PRELOAD LD_LIBRARY_PATH LD_LIBRARY_PATH_OPT PYTHONPATH PYTHONHOME
+        PATH=/usr/sbin:/usr/bin:/sbin:/bin
+        export PATH
+        exec "$ndmc_bin" -c "show ip policy"
+    ) 2>/dev/null
+}
+
+# Ручная метка владельца: hex из строки «mark:» штатного CLI, '0x' снимается.
+# Не hex или длиннее 32 бит — не метка (ключ игнорируется с предупреждением).
+policy_mark_manual() {
+    local value
+    value=${KEENETIC_POLICY_MARK:-}
+    [ -n "$value" ] || return 1
+    case "$value" in 0x*|0X*) value=${value#??} ;; esac
+    case "$value" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+    [ "${#value}" -le 8 ] || return 1
+    printf '%s\n' "$value"
+}
+
 policy_mark() {
+    local mark policies
     if [ -f "$OPENWRT_RELEASE" ]; then
         selector=$(openwrt_selector "$1")
         printf '%s\n' "${selector%%/*}"
         return
     fi
+    # Ручная метка главнее ndmc: она и нужна там, где ndmc не работает.
+    if [ -n "${KEENETIC_POLICY_MARK:-}" ]; then
+        if mark=$(policy_mark_manual); then
+            echo "d2k: метка политики 0x$mark — ручная (KEENETIC_POLICY_MARK), ndmc не нужен" >&2
+            printf '%s\n' "$mark"
+            return
+        fi
+        echo "d2k: ВНИМАНИЕ: KEENETIC_POLICY_MARK='${KEENETIC_POLICY_MARK}' — не hex-метка (нужно, например, ffffaaa или 0xffffaaa); ключ игнорируется" >&2
+    fi
     command -v ndmc >/dev/null 2>&1 || return 0
-    policy_list=$(ndmc -c "show ip policy" 2>/dev/null) || return 0
-    printf '%s\n' "$policy_list" | tr -d '\033' | awk -v want="$1" '
+    policies=$(ndmc_policies) || return 0
+    printf '%s\n' "$policies" | tr -d '\033' | awk -v want="$1" '
         /policy, name = / {
             line = $0; sub(/.*policy, name = /, "", line)
             name = line; sub(/,.*/, "", name)
@@ -2623,8 +2675,8 @@ policy_mark() {
         }'
 }
 policy_args() {
-    [ -n "${KEENETIC_POLICY:-}" ] || return 0
     if [ -f "$OPENWRT_RELEASE" ]; then
+        [ -n "${KEENETIC_POLICY:-}" ] || return 0
         selector=$(openwrt_selector "$KEENETIC_POLICY")
         if [ -n "$selector" ]; then
             printf '%s\n' "--only-mark 0x$selector"
@@ -2633,15 +2685,43 @@ policy_args() {
         fi
         return
     fi
-    pm=$(policy_mark "$KEENETIC_POLICY")
+    # Метку можно задать рукой (KEENETIC_POLICY_MARK), не называя политику:
+    # тогда ndmc не нужен вовсе.
+    [ -n "${KEENETIC_POLICY:-}" ] || [ -n "${KEENETIC_POLICY_MARK:-}" ] || return 0
+    pm=$(policy_mark "${KEENETIC_POLICY:-}")
     case "$pm" in
         ''|*[!0-9a-fA-F]*)
-            echo "d2k: ВНИМАНИЕ: политика Keenetic «${KEENETIC_POLICY}» не найдена (ndmc show ip policy) — устройства не обрабатываются; проверьте KEENETIC_POLICY в $CONF" >&2
+            if [ -n "${KEENETIC_POLICY:-}" ]; then
+                echo "d2k: ВНИМАНИЕ: политика Keenetic «${KEENETIC_POLICY}» не найдена: ndmc не отдал политик (и вызов без окружения Entware не помог), KEENETIC_POLICY_MARK не задан — устройства не обрабатываются; впишите метку из строки «mark:» штатного CLI в KEENETIC_POLICY_MARK (например 0xffffaaa) или проверьте KEENETIC_POLICY в $CONF" >&2
+            else
+                echo "d2k: ВНИМАНИЕ: метку политики взять не удалось: KEENETIC_POLICY_MARK='${KEENETIC_POLICY_MARK}' — не hex-метка, ndmc политик не отдал (и без окружения Entware) — устройства не обрабатываются; впишите метку из строки «mark:» штатного CLI, например KEENETIC_POLICY_MARK=0xffffaaa, в $CONF" >&2
+            fi
             echo "--only-mark none" ;;
         *)
-            echo "d2k: только политика Keenetic «${KEENETIC_POLICY}» (метка 0x$pm); остальные устройства идут как без D2K" >&2
+            if [ -n "${KEENETIC_POLICY:-}" ]; then
+                echo "d2k: только политика Keenetic «${KEENETIC_POLICY}» (метка 0x$pm); остальные устройства идут как без D2K" >&2
+            else
+                echo "d2k: только устройства с меткой 0x$pm (ручная метка KEENETIC_POLICY_MARK); остальные идут как без D2K" >&2
+            fi
             echo "--only-mark 0x$pm/0xffffffff" ;;
     esac
+}
+
+# Одна строка статуса о политике: человек должен видеть, откуда метка и что
+# делать, если её нет (issue 63). Отдельной функцией — чтобы это проверял тест.
+policy_status_line() {
+    local pm manual
+    pm=$(policy_mark "${KEENETIC_POLICY:-}")
+    manual=$(policy_mark_manual 2>/dev/null) || manual=
+    if [ -n "$pm" ] && [ -n "$manual" ] && [ "$pm" = "$manual" ]; then
+        echo "  политика: ручная метка 0x$pm (KEENETIC_POLICY_MARK) — остальные устройства идут как без D2K"
+    elif [ -n "$pm" ]; then
+        echo "  политика: «${KEENETIC_POLICY}» (метка 0x$pm) — остальные устройства идут как без D2K"
+    elif [ -n "${KEENETIC_POLICY:-}" ]; then
+        echo "  политика: «${KEENETIC_POLICY}» НЕ НАЙДЕНА — ndmc не отдал политик (и вызов без окружения Entware не помог), KEENETIC_POLICY_MARK не задан — устройства не обрабатываются; впишите метку из «mark:» штатного CLI в KEENETIC_POLICY_MARK или проверьте KEENETIC_POLICY"
+    else
+        echo "  политика: метку взять не удалось — KEENETIC_POLICY_MARK='${KEENETIC_POLICY_MARK}' не hex, ndmc политик не отдал — устройства не обрабатываются; впишите метку из «mark:» штатного CLI, например KEENETIC_POLICY_MARK=0xffffaaa"
+    fi
 }
 
 # УСКОРЕНИЕ ПОТОКОВ fw4 (OpenWrt) — тот же случай, что ускоритель NAT выше.
@@ -3326,10 +3406,8 @@ status() {
     else
         echo "  автовосстановление: выключено — движок штатно остановлен или не запускался"
     fi
-    if [ -n "${KEENETIC_POLICY:-}" ]; then
-        pm=$(policy_mark "$KEENETIC_POLICY")
-        if [ -n "$pm" ]; then echo "  политика: «${KEENETIC_POLICY}» (метка 0x$pm) — остальные устройства идут как без D2K"
-        else echo "  политика: «${KEENETIC_POLICY}» НЕ НАЙДЕНА — устройства не обрабатываются"; fi
+    if [ -n "${KEENETIC_POLICY:-}" ] || [ -n "${KEENETIC_POLICY_MARK:-}" ]; then
+        policy_status_line
     fi
     [ ! -f "$FW_V4ONLY" ] || echo "  IPv6: не обслуживается — нет ip6tables mangle, работа только по IPv4"
     if [ "$FW_BACKEND" = iptables ] && command -v d2k_ppe_status >/dev/null 2>&1; then

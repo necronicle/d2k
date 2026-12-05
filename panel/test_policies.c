@@ -41,13 +41,13 @@ int main(void){
  put(path,"# owner\nTG_RELAY_SECRET='private fixture'\nKEENETIC_POLICY=\"Old policy\"\nMODE=apply\n");
  char selected[256];assert(policy_config_read(path,selected,sizeof selected)==0);assert(!strcmp(selected,"Old policy"));
  assert(!chmod(path,0640));
- assert(policy_config_save(path,"Policy7")==0);
+ assert(policy_config_save(path,"Policy7",NULL)==0);
  struct stat mode;assert(!stat(path,&mode));assert((mode.st_mode&0777)==0640);
  FILE*f=fopen(path,"r");assert(f);char raw[1024];size_t n=fread(raw,1,sizeof raw-1,f);raw[n]=0;fclose(f);
  assert(strstr(raw,"TG_RELAY_SECRET='private fixture'\n"));assert(strstr(raw,"MODE=apply\n"));
  assert(policy_config_read(path,selected,sizeof selected)==0&&!strcmp(selected,"Policy7"));
- assert(policy_config_save(path,"$(bad)")<0);
- assert(policy_config_save(path,"")==0);assert(policy_config_read(path,selected,sizeof selected)==0&&!selected[0]);
+ assert(policy_config_save(path,"$(bad)",NULL)<0);
+ assert(policy_config_save(path,"",NULL)==0);assert(policy_config_read(path,selected,sizeof selected)==0&&!selected[0]);
  policy_item items[64];size_t count=0;
  char list[]="policy, name = Policy7, description = Work <devices>:\n mark: 00ab\npolicy, name = Policy8:\n mark: ff\n";
  assert(policy_parse(list,items,&count)==0&&count==2);assert(!strcmp(items[0].name,"Work <devices>"));assert(!strcmp(items[0].id,"Policy7"));
@@ -83,6 +83,35 @@ int main(void){
  request(&cfg,"GET","",200,"\"apply_state\":\"done\"");
  put(ndmc,"#!/bin/sh\nexit 1\n");request(&cfg,"POST","Origin: http://localhost\r\nX-D2K-Policy: D2Ktest\r\n",503,"false");
  assert(!policy_config_read(path,selected,sizeof selected)&&!selected[0]);
+ /* Issue 63: from Entware's environment ndmc dies, without it answers. */
+ char stub[1024];
+ snprintf(stub,sizeof stub,"#!/bin/sh\n"
+  "[ -z \"$LD_LIBRARY_PATH_OPT$LD_PRELOAD\" ] || { echo 'ndm: ndmc: system failed [0xffd0062]. Cli::Main: failed to initialize' >&2; exit 1; }\n"
+  "[ \"$PATH\" = /usr/sbin:/usr/bin:/sbin:/bin ] || exit 3\n"
+  "printf '%%s\\n' 'policy, name = Policy7, description = Work:' ' mark: 00ab'\n");
+ put(ndmc,stub);assert(!chmod(ndmc,0700));
+ put(path,"MODE=apply\nKEENETIC_POLICY=''\n");
+ assert(!setenv("LD_LIBRARY_PATH_OPT","/opt/lib",1));
+ request(&cfg,"GET","",200,"Work");
+ /* ndmc unusable, the owner's mark in config: one manual entry, selectable. */
+ put(ndmc,"#!/bin/sh\nexit 1\n");
+ put(path,"MODE=apply\nKEENETIC_POLICY=''\nKEENETIC_POLICY_MARK='0xffffaaa'\n");
+ request(&cfg,"GET","",200,"\"policies\":[{\"id\":\"manual\",\"name\":\"Ручная метка 0xffffaaa\"}]");
+ request(&cfg,"GET","",200,"\"selected_id\":\"manual\"");
+ request(&cfg,"POST","Origin: http://localhost\r\nX-D2K-Policy: manual\r\n",202,"running");
+ assert(!policy_config_read_mark(path,selected,sizeof selected)&&!strcmp(selected,"ffffaaa"));
+ assert(!policy_config_read(path,selected,sizeof selected)&&!selected[0]);
+ FILE *sf=fopen(path,"r");assert(sf);char savedraw[1024];n=fread(savedraw,1,sizeof savedraw-1,sf);savedraw[n]=0;fclose(sf);
+ assert(strstr(savedraw,"KEENETIC_POLICY_MARK='ffffaaa'\n"));
+ while(action_pid){struct timespec t={.tv_nsec=10000000};nanosleep(&t,NULL);d2k_panel_control_tick();}
+ request(&cfg,"GET","",200,"\"selected_id\":\"manual\"");
+ /* A non-hex manual mark is not a mark: the honest error names it. */
+ put(path,"MODE=apply\nKEENETIC_POLICY_MARK='zzz'\n");
+ request(&cfg,"GET","",503,"не является hex-меткой");
+ /* Neither path: the panel shows ndmc's own words, not a bare refusal. */
+ put(ndmc,"#!/bin/sh\necho 'ndm: ndmc: system failed [0xffd0062]. Cli::Main: failed to initialize' >&2\nexit 1\n");
+ put(path,"MODE=apply\n");
+ request(&cfg,"GET","",503,"failed to initialize");
  assert(!setenv("PATH",saved,1));unlink(ndmc);unlink(service);
  unlink(path);rmdir(dir);puts("policy config/parser PASS");
 }
