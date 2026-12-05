@@ -213,8 +213,11 @@ static void clean_healthy_target(d2k_catalog *c, const char *name, uint8_t famil
     CHECK(tcp_calls > 0, "clean: здоровая цель не проверена своим замером");
     CHECK(binding_of(c, name, 6) == NULL,
           "clean: незаблокированная цель получила привязку");
-    CHECK(cooldown_find(s, name, 6, family) == NULL,
-          "clean: чистый свой замер записал цели отдых");
+    /* Наш чистый замер (поле 05.12.2026) может оставить только короткий
+       ограничитель по тому же концу, а не отдых-вердикт. */
+    CHECK(cooldown_find(s, name, 6, family) == NULL ||
+          cooldown_find(s, name, 6, family)->until_ms - s->now_ms <= 2 * 60 * 1000,
+          "clean: чистый свой замер поставил цели длинный отдых");
     CHECK(!said("отдых 60 мин"),
           "clean: чистый свой замер отправил здоровую цель в часовой отдых");
     clean_free(s, c, sv);
@@ -271,8 +274,9 @@ static void test_quic_clear_does_not_cancel_tcp(void) {
     CHECK(d2k_sched_active(s) == 0, "clean/quic: задача QUIC не закрылась");
 
     /* Ни один отдых не записан — и тем более не на TCP-ключ. */
-    CHECK(cooldown_find(s, "rutracker.org", 17, 6) == NULL,
-          "clean/quic: чистый QUIC-замер записал отдых QUIC");
+    CHECK(cooldown_find(s, "rutracker.org", 17, 6) == NULL ||
+          cooldown_find(s, "rutracker.org", 17, 6)->until_ms - s->now_ms <= 2 * 60 * 1000,
+          "clean/quic: чистый QUIC-замер поставил длинный отдых QUIC");
     CHECK(cooldown_find(s, "rutracker.org", 6, 6) == NULL,
           "clean/quic: вердикт QUIC записал отдых TCP того же имени");
     CHECK(!cooldown_blocks(s, "rutracker.org", 6, 6, D2K_SUSPECT_SILENT, NULL, NULL),

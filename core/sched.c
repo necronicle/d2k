@@ -274,6 +274,9 @@ static int measure_start_gap_ms(const d2k_sched *s);
 /* Отрицательное наблюдение — оперативная защита от повторного сканирования,
    а НЕ знание каталога. Повторные CLEAR увеличивают паузу до одного часа. */
 #define SCHED_CLEAR_BACKOFF_1_MS (10LL * 60 * 1000)
+/* Короткий ограничитель повтора той же проверки после нашего чистого
+   замера: не вердикт о цели и не часовой отдых (поле 05.12.2026). */
+#define SCHED_OWN_CLEAR_REST_MS (60LL * 1000)
 #define SCHED_CLEAR_BACKOFF_2_MS (30LL * 60 * 1000)
 #define SCHED_CLEAR_BACKOFF_MAX_MS (60LL * 60 * 1000)
 #define SCHED_INCOMPLETE_BACKOFF_MS (10LL * 60 * 1000)
@@ -3651,6 +3654,22 @@ static void cooldown_record(d2k_sched *s, const task *t, int kind) {
         return;
     }
     if (c->challenge && s->now_ms < c->until_ms) { return; }
+    if (kind == 0) {
+        /* НАШ ЧИСТЫЙ ЗАМЕР (поле 05.12.2026). Остаётся только коротким
+           ограничителем по ТОМУ ЖЕ концу (адрес и порт сверяет
+           cooldown_blocks): повторять проверку того же адреса через секунду
+           незачем. Вердиктом о цели это не становится, привязку не снимает
+           и часового отдыха не ставит — у клиента блокировка может быть
+           отпечатком приветствия (rutracker.org, снятые discord/whatsapp). */
+        c->challenge = 0;
+        c->denied = 0;
+        c->exhausted = 0;
+        c->late_rst_only = 0;
+        c->negative_streak = 0;
+        c->signal_code = t->trigger_code;
+        c->until_ms = s->now_ms + SCHED_OWN_CLEAR_REST_MS;
+        return;
+    }
     if (kind == 3) {
         /* Не ослаблять уже действующий общий запрет вида 2. */
         if (c->exhausted && !c->late_rst_only && s->now_ms < c->until_ms) { return; }
