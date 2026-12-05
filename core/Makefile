@@ -1512,8 +1512,8 @@ test_udp_runtime test_quic_sink test_http_runtime test_http_live: ../datapath/se
 TESTS += test_udp_runtime
 check: test-udp-runtime
 .PHONY: test-udp-runtime
-test_udp_runtime: ../datapath/test_runtime_trace.h test_udp_runtime.c udpruntime.c ../datapath/session.c $(UDP_SESSION_SRC) libd2k_udp.a quicarms.o quichello.o hello.o tls13core.o x25519.o meas.o
-	$(CC) $(CFLAGS) -o $@ test_udp_runtime.c $(UDP_SESSION_SRC) quicarms.o quichello.o hello.o tls13core.o x25519.o meas.o $(TEST_LDFLAGS)
+test_udp_runtime: ../datapath/test_runtime_trace.h test_udp_runtime.c udpruntime.c ../datapath/session.c $(UDP_SESSION_SRC) libd2k_udp.a quicarms.o quichello.o hello.o tls13core.o x25519.o meas.o net4.o
+	$(CC) $(CFLAGS) -o $@ test_udp_runtime.c $(UDP_SESSION_SRC) quicarms.o quichello.o hello.o tls13core.o x25519.o meas.o net4.o $(TEST_LDFLAGS)
 test-udp-runtime: test_udp_runtime
 	./test_udp_runtime
 TESTS += test_udp_compose_exact
