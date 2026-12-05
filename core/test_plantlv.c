@@ -1056,6 +1056,68 @@ int main(void) {
         remove(pp); remove(sp);
     }
 
+    /* --- ФРАГМЕНТАЦИЯ TCP — ПЕРВОЕ ПЛЕЧО ПЕРЕБОРА НА IPv6 -----------------
+     *
+     * Поле 05.12.2026, rutracker.org: на IPv6 коробка пересобирает TCP и
+     * решает по целой TLS-записи. Фрагмент IPv6 приходит отдельным пакетом,
+     * первый кончается до имени. Приём есть только там, где его умеет
+     * исполнитель (IPv6), и обязан быть ПЕРВЫМ: он отвечает на измеренный
+     * вердикт, а не идёт после сорока гипотез. На IPv4 его нет. */
+    {
+        char text[4096], err[200];
+        uint8_t tlv[D2K_PLAN_TLV_MAX];
+        size_t tlv_len = 0;
+        size_t a4 = d2k_fallback_arms_family(4), a6 = d2k_fallback_arms_family(6);
+        CHECK(a4 == d2k_fallback_arms(), "IPv4-перебор изменился");
+        CHECK(a6 == a4 + 1, "IPv6-перебор не добавил ровно одно плечо");
+        CHECK(d2k_fallback_plan_family(0, D2K_SHAPE_MODERN, "rutracker.org", 1492, 6, 1,
+                                       text, sizeof text) == 0,
+              "ipfrag IPv6 не первое плечо перебора");
+        CHECK(strstr(text, "d2k-plan 1 23\n") && strstr(text, "proto tcp tls\n") &&
+              strstr(text, "wire tcp-template-v1\n") &&
+              strstr(text, "input tls-sni\n") && strstr(text, "ipfrag 1\n"),
+              "план ipfrag IPv6 не тот, что измерен");
+        CHECK(d2k_plan_text_to_tlv(text, tlv, sizeof tlv, &tlv_len, err, sizeof err) == 0,
+              "план ipfrag IPv6 не переводится в TLV");
+        /* Остальные плечи IPv6 — ровно IPv4, сдвинутые на один. */
+        {
+            int same = 1;
+            for (size_t i = 1; i < a6; i++) {
+                char b[4096];
+                int r6 = d2k_fallback_plan_family(i, D2K_SHAPE_MODERN, "rutracker.org",
+                                                  1492, 6, 1, text, sizeof text);
+                int r4 = d2k_fallback_plan(i - 1, D2K_SHAPE_MODERN, "rutracker.org",
+                                           1492, b, sizeof b);
+                if (r6 != r4 || (r6 == 0 && strcmp(text, b))) { same = 0; break; }
+            }
+            CHECK(same, "плечи IPv6 разошлись с IPv4, кроме первого");
+        }
+        /* На IPv4 приёма НЕТ: датапат не собирает фрагмент TCP. */
+        {
+            int found = 0;
+            for (size_t i = 0; i < a4 && !found; i++) {
+                if (d2k_fallback_plan_family(i, D2K_SHAPE_MODERN, "rutracker.org", 1492,
+                                             4, 1, text, sizeof text) == 0 &&
+                    strstr(text, "ipfrag 1\n")) {
+                    found = 1;
+                }
+            }
+            CHECK(!found, "приём ipfrag попал в перебор IPv4");
+        }
+        /* На IPv6 БЕЗ вердикта «решает содержимое» приёма в переборе нет:
+           первым остаётся то же плечо, что на IPv4. */
+        {
+            char b[4096];
+            CHECK(d2k_fallback_plan_family(0, D2K_SHAPE_MODERN, "rutracker.org", 1492,
+                                           6, 0, text, sizeof text) == 0 &&
+                  !strstr(text, "ipfrag 1\n"),
+                  "ipfrag IPv6 попал в перебор без вердикта «решает содержимое»");
+            CHECK(d2k_fallback_plan(0, D2K_SHAPE_MODERN, "rutracker.org", 1492,
+                                    b, sizeof b) == 0 && !strcmp(text, b),
+                  "IPv6 без «решает содержимое» перестал начинаться с seqovl-1");
+        }
+    }
+
     /* --- pace: ноль и мусор отвергаются ---------------------------------
      *
      * «pace 0» запрещён нарочно: он и отсутствие строки означали бы одно и то

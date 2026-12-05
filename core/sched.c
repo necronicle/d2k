@@ -374,7 +374,7 @@ static int measure_start_gap_ms(const d2k_sched *s);
  * трафиком, а не работой человека — раньше каждый зонд шёл за его счёт. */
 #define SCHED_MAX_PROBES \
     ((int)(D2K_PROPS_QUESTIONS + SCHED_MAX_PLANS + \
-           D2K_RX_VOLUME_PLAN_VARIANTS + d2k_fallback_arms()))
+           D2K_RX_VOLUME_PLAN_VARIANTS + d2k_fallback_arms_family(6)))
 
 /* Сколько раз повторять испытание кандидата после ВРЕМЕННОГО отказа отправки.
  *
@@ -6816,10 +6816,11 @@ static size_t refill_from_fallback(d2k_sched *s, task *t) {
     }
     while (added < cap) {
         char text[sizeof t->plans[0]];
-        if (d2k_fallback_plan(t->fb_next, sh, SCHED_DECOY, s->send_cap,
-                              text, sizeof text) != 0) {
+        if (d2k_fallback_plan_family(t->fb_next, sh, SCHED_DECOY, s->send_cap,
+                                     t->family, t->res.verdict == D2K_V_OPAQUE,
+                                     text, sizeof text) != 0) {
             t->fb_next++;
-            if (t->fb_next > D2K_FALLBACK_MAX) { break; }
+            if (t->fb_next > d2k_fallback_arms_family(t->family)) { break; }
             continue;
         }
         t->fb_next++;

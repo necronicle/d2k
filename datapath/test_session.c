@@ -3036,6 +3036,75 @@ static void test_dns_flow(int permanent) {
     d2k_nat_hook = saved_nat;
 }
 
+static void test_tcp_ipfrag6_session(void) {
+    const char *text =
+        "d2k-plan 1 23\nid 0123456789abcdef0123456789abcdef\nproto tcp tls\n"
+        "wire tcp-template-v1\ninput tls-sni\nipfrag 1\n";
+    uint8_t tlv[D2K_PLAN_TLV_MAX];
+    size_t tl = 0;
+    char err[160];
+    CHECK(!d2k_plan_text_to_tlv(text, tlv, sizeof tlv, &tl, err, sizeof err),
+          "ipfrag6: план не переводится в TLV");
+    d2k_session *s = d2k_session_new(32, 32);
+    d2k_plan *p = NULL;
+    CHECK(!d2k_plan_load(tlv, tl, &p, err, sizeof err), "ipfrag6: план не грузится");
+    CHECK(!d2k_plantab_set_name_family(d2k_session_plans(s),
+        (const uint8_t *)"hetzner.com", 11, 10, p, D2K_PLAN_SHAPE_LEGACY, 0, 6),
+        "ipfrag6: привязка имени IPv6 не встала");
+    uint8_t hello[512], ip4[1024], ip6[1044] = {0}, buf[8192];
+    size_t h = build_hello(hello);
+    size_t n4 = build_pkt(ip4, 47703, 0x18, hello, h);
+    size_t n6 = n4 + 20;
+    ip6[0] = 0x60; wr16(ip6 + 4, (uint16_t)(n4 - 20));
+    ip6[6] = 6; ip6[7] = 64;
+    ip6[8] = ip6[24] = 0x20; ip6[9] = ip6[25] = 1;
+    ip6[23] = 1; ip6[39] = 2;
+    memcpy(ip6 + 40, ip4 + 20, n4 - 20);
+    d2k_result r;
+    /* 1420 — предел полезной части сегмента при MTU ppp0 1492. */
+    d2k_session_packet_mtu(s, ip6, n6, 20, 1420, buf, sizeof buf, &r);
+    if (!r.applied) {
+        fprintf(stderr, "ipfrag6: skipped=%s shape_miss=%d\n",
+                r.skipped ? r.skipped : "(null)", (int)r.shape_miss);
+    }
+    CHECK(r.applied && r.verdict == D2K_VERDICT_DROP,
+          "ipfrag6: план не взял оригинал");
+    CHECK(r.n_out >= 2, "ipfrag6: сегмент не разрезан на фрагменты");
+    size_t sni_off = (size_t)-1;
+    for (size_t i = 0; i + 11 <= h; i++) {
+        if (!memcmp(hello + i, "hetzner.com", 11)) { sni_off = i; break; }
+    }
+    CHECK(sni_off != (size_t)-1, "ipfrag6: имени нет в приветствии");
+    uint8_t seg[1024] = {0};
+    size_t first_data = 0;
+    for (unsigned i = 0; i < r.n_out; i++) {
+        const uint8_t *f = buf + r.out[i].off;
+        size_t flen = r.out[i].len;
+        size_t off = (size_t)(((size_t)f[42] << 8 | f[43]) & 0xfff8u);
+        CHECK((f[0] >> 4) == 6 && f[6] == 44 && f[7] == 64 &&
+              f[40] == 6 && f[41] == 0, "ipfrag6: это не фрагмент IPv6/TCP");
+        CHECK(flen == 40 + ((size_t)f[4] << 8) + f[5],
+              "ipfrag6: длина IPv6 не сходится с посылкой");
+        CHECK(flen <= 1492, "ipfrag6: фрагмент длиннее MTU ppp0");
+        CHECK(off + flen - 48 <= sizeof seg, "ipfrag6: смещение за сегментом");
+        memcpy(seg + off, f + 48, flen - 48);
+        if (i == 0) { first_data = flen - 48; }
+        CHECK((((size_t)f[42] << 8 | f[43]) & 1) == (i + 1 < r.n_out),
+              "ipfrag6: флаг M выставлен неверно");
+    }
+    CHECK(first_data <= 20 + sni_off, "ipfrag6: имя попало в первый фрагмент");
+    CHECK(!memcmp(seg + 20, hello, h), "ipfrag6: пересборка не дала приветствие");
+    {
+        const uint8_t *f = buf + r.out[0].off;
+        int found = 0;
+        for (size_t i = 0; i + 11 <= first_data; i++) {
+            if (!memcmp(f + 48 + i, "hetzner.com", 11)) { found = 1; }
+        }
+        CHECK(!found, "ipfrag6: имя видно в первом фрагменте");
+    }
+    d2k_session_free(s);
+}
+
 int main(void) {
     test_record_endpoint_hold();
     test_record_guard_diagnostics();
@@ -3044,6 +3113,7 @@ int main(void) {
     /* First, as test_nat_stub.h requires: the host conntrack table (Linux,
        Docker) must not decide whether the measured trial executes. */
     D2K_TEST_NAT_NO_TABLE();
+    test_tcp_ipfrag6_session();
     test_dns_flow(0);
     test_dns_flow(1);
     test_late_stream_plan();

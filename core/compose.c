@@ -1476,6 +1476,50 @@ int d2k_fallback_plan(size_t idx, d2k_shape shape, const char *decoy,
     return d2k_arm_plan(&a, shape, decoy, send_cap, buf, cap);
 }
 
+/* ПЕРВОЕ ПЛЕЧО IPv6 — ФРАГМЕНТАЦИЯ СЕГМЕНТА TCP.
+ *
+ * Поле 05.12.2026, rutracker.org: на IPv6 коробка пересобирает TCP и решает
+ * по ЦЕЛОЙ TLS-записи. SYN, SYN-ACK и первые 1348 байт ClientHello проходят,
+ * завершающий сегмент записи (223 байта) молча отбрасывается на пяти
+ * повторах; тот же адрес с чужим SNI отвечает за 0.17 с. Три готовых плана и
+ * пять приёмов TCP-уровня провалились с вердиктом «решает содержимое».
+ * Фрагмент IPv6 приходит отдельным пакетом: первый кончается ДО имени, и
+ * коробка, решающая по нему, SNI не видит, а сервер собирает сегмент и
+ * проверяет сумму по целому.
+ *
+ * Текст не несёт ни байтов, ни длины: режется ПАКЕТ, место имени берётся из
+ * разбора этого же ClientHello (input tls-sni). wire tcp-template-v1 —
+ * опции клиента: без метки времени сервер с включённой меткой отбросил бы
+ * сегмент, и провал опыта был бы приписан коробке. minexec=23 — старый
+ * исполнитель откажет, а не выпустит целую запись. */
+static int ipfrag6_plan_text(char *buf, size_t cap) {
+    static const char zero32[] = "00000000000000000000000000000000000000";
+    size_t pos = 0;
+    if (!buf || !cap) { return -1; }
+    if (append_fmt(buf, cap, &pos, "d2k-plan 1 23\n") != 0) { return -1; }
+    if (append_fmt(buf, cap, &pos, "id %.32s\n", zero32) != 0) { return -1; }
+    if (append_fmt(buf, cap, &pos, "proto tcp tls\n") != 0) { return -1; }
+    if (append_fmt(buf, cap, &pos, "wire tcp-template-v1\n") != 0) { return -1; }
+    if (append_fmt(buf, cap, &pos, "input tls-sni\n") != 0) { return -1; }
+    if (append_fmt(buf, cap, &pos, "ipfrag 1\n") != 0) { return -1; }
+    return 0;
+}
+
+size_t d2k_fallback_arms_family(uint8_t family) {
+    /* Одно добавочное плечо только там, где его умеет исполнитель. */
+    return d2k_fallback_arms() + (family == 6 ? 1u : 0u);
+}
+
+int d2k_fallback_plan_family(size_t idx, d2k_shape shape, const char *decoy,
+                             size_t send_cap, uint8_t family, int content,
+                             char *buf, size_t cap) {
+    if (family == 6 && content) {
+        if (idx == 0) { return ipfrag6_plan_text(buf, cap); }
+        idx--;
+    }
+    return d2k_fallback_plan(idx, shape, decoy, send_cap, buf, cap);
+}
+
 /* First Z2K Googlevideo TCP arm, observed with preflight on 20.11.2026. */
 int d2k_compose_gv_reference(size_t send_cap,char *buf,size_t cap) {
     unsigned seg=d2k_arm_segment(send_cap);

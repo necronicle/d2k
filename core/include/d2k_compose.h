@@ -161,6 +161,19 @@ int d2k_arm_plan_measured_cap(const d2k_arm *arm, const d2k_arm_input *input,
 int d2k_fallback_plan(size_t idx, d2k_shape shape, const char *decoy,
                       size_t send_cap,
                       char *buf, size_t cap);
+/* СЕМЕЙСТВО АДРЕСОВ МЕНЯЕТ ПЕРЕБОР. На IPv6 на вердикте «решает
+ * содержимое» первым идёт фрагментация TCP: разрез не берёт коробку,
+ * пересобирающую поток, а фрагмент с именем во втором пакете — берёт (поле
+ * 05.12.2026, rutracker.org). На IPv4 этого приёма нет: датапат не умеет
+ * собирать фрагмент TCP. d2k_fallback_arms_family(4) == d2k_fallback_arms(),
+ * а d2k_fallback_plan_family(idx,...) без content совпадает с
+ * d2k_fallback_plan. */
+size_t d2k_fallback_arms_family(uint8_t family);
+/* content — вердикт «решает содержимое» (D2K_V_OPAQUE). Только на нём
+ * фрагментация TCP идёт первой; на прочих вердиктах её в переборе нет. */
+int d2k_fallback_plan_family(size_t idx, d2k_shape shape, const char *decoy,
+                             size_t send_cap, uint8_t family, int content,
+                             char *buf, size_t cap);
 int d2k_compose_gv_reference(size_t send_cap, char *buf, size_t cap);
 
 /* Точечная лестница для подтверждённого обрыва входящего TLS identity-body.

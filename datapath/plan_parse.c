@@ -334,10 +334,37 @@ static int check_refs(d2k_plan *p, char *err, size_t errlen) {
         }
     }
 
-    if (p->ipfrag && (p->transport != 17 || p->n_splits || p->n_seqovls ||
+    if (p->ipfrag && p->transport == 17 &&
+        (p->n_splits || p->n_seqovls ||
         p->order || p->input_len || p->input_tls || p->settle_us ||
         p->segment_size || p->wire_profile || p->guards)) {
         fail(err, errlen, "ipfrag требует UDP без TCP-операций/перестановки");
+        return -1;
+    }
+    /* ФРАГМЕНТАЦИЯ TCP НА IPv6 (поле 05.12.2026, rutracker.org): коробка
+       пересобирает TCP и решает по целой TLS-записи, поэтому все приёмы
+       уровня TCP провалились. Режется сам сегмент, первый фрагмент
+       кончается ДО имени. План — отдельный: вход tls-sni (место имени
+       известно), wire tcp-template-v1 (опции клиента, иначе сервер с
+       включённой меткой времени отбросит сегмент), без разрезов,
+       фальшивок, порчи и перестановки. minexec=23: старый исполнитель
+       обязан отказать, а не выпустить целую запись. */
+    if (p->ipfrag && p->transport == 6) {
+        if (p->minexec < D2K_EXEC_TCP_IPFRAG6 || !p->input_tls ||
+            p->wire_profile != D2K_WIRE_TCP_TEMPLATE ||
+            p->n_splits || p->n_seqovls || p->n_fakes || p->n_poisons ||
+            p->order || p->input_len || p->settle_us || p->segment_size ||
+            p->guards || p->oob_enabled || p->pace_us || p->delay_us ||
+            p->udplen || p->qsplit || p->qdeny || p->preflight ||
+            p->record_boundary_offset || p->has_stream_offset || p->after_length) {
+            fail(err, errlen,
+                 "ipfrag для TCP требует minexec=23, вход tls-sni, wire "
+                 "tcp-template-v1 и план без разрезов/фальшивок/порчи");
+            return -1;
+        }
+    }
+    if (p->ipfrag && p->transport != 6 && p->transport != 17) {
+        fail(err, errlen, "ipfrag бывает только для TCP или UDP");
         return -1;
     }
     /* udplen с ipfrag не бывает и у донора: там udplen стоит после drop и на
