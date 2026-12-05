@@ -865,6 +865,87 @@ static void test_tls_reply_boundaries(void) {
     printf("TLS reply boundaries: %u new failures\n", (unsigned)fails - before);
 }
 
+/* ЛОКАЛЬНЫЙ ПОТОК НЕ ОБРАБАТЫВАЕТСЯ (поле 05.12.2026). Панель держала
+   «измеряем продолжение потока» для UDP к 172.17.0.1:41641 — адрес
+   docker-моста, по которому ходит Tailscale. Пакет такого потока не заводит
+   ни записи в таблице, ни подозрения, ни задачи: это видно по вердикту,
+   причине пропуска, пустой таблице и неизменному журналу. Публичная цель при
+   этом обязана заводиться по-прежнему — иначе исключение съело весь обход. */
+static size_t build_udp_pkt(uint8_t *o, const uint8_t src[4], const uint8_t dst[4],
+                            uint16_t sport, uint16_t dport,
+                            const uint8_t *pay, size_t paylen) {
+    size_t total = 20 + 8 + paylen;
+    memset(o, 0, 28);
+    o[0] = 0x45;
+    wr16(o + 2, (uint16_t)total);
+    o[8] = 64;
+    o[9] = 17;
+    memcpy(o + 12, src, 4);
+    memcpy(o + 16, dst, 4);
+    wr16(o + 20, sport);
+    wr16(o + 22, dport);
+    wr16(o + 24, (uint16_t)(8 + paylen));
+    if (paylen) memcpy(o + 28, pay, paylen);
+    return total;
+}
+
+static void test_local_flow_skipped(void) {
+    static const struct { uint8_t dst[4]; const char *name; } cases[] = {
+        {{172, 17, 0, 1}, "docker-мост 172.17.0.1 (Tailscale)"},
+        {{192, 168, 1, 10}, "LAN 192.168.1.10"},
+        {{10, 1, 2, 3}, "10/8"},
+        {{100, 64, 0, 5}, "CGNAT 100.64/10"},
+        {{169, 254, 1, 1}, "link-local 169.254/16"},
+    };
+    const uint8_t lan[4] = {192, 168, 1, 67};
+    static const uint8_t payload[] = "tailscale";
+    unsigned before = (unsigned)fails;
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        d2k_session *s = d2k_session_new(8, 32);
+        if (!s) exit(1);
+        uint8_t pkt[128], out[512];
+        d2k_result r;
+        size_t n = build_udp_pkt(pkt, lan, cases[k].dst, 41641, 41641,
+                                 payload, sizeof payload - 1);
+        d2k_session_packet(s, pkt, n, 1000, out, sizeof out, &r);
+        CHECK(r.verdict == D2K_VERDICT_ACCEPT, "локальный поток изменил вердикт");
+        CHECK(r.skipped && strstr(r.skipped, "локальной сети"),
+              "локальный поток не назван причиной пропуска");
+        CHECK(d2k_session_flows_udp(s) == 0, "локальный поток завёл запись UDP");
+        CHECK(d2k_session_flows_tcp(s) == 0, "локальный поток завёл запись TCP");
+        CHECK(d2k_session_suspects(s) == 0, "локальный поток дал подозрение");
+        CHECK(d2k_journal_count(d2k_session_journal(s)) == 0,
+              "локальный поток попал в журнал наблюдений");
+        CHECK(d2k_session_local_skipped(s) == 1, "пропуск локального потока не посчитан");
+        /* Обратное направление того же потока — тот же исход: запись не
+           появляется и от ответа. */
+        n = build_udp_pkt(pkt, cases[k].dst, lan, 41641, 41641, payload, 4);
+        d2k_session_packet(s, pkt, n, 1100, out, sizeof out, &r);
+        CHECK(d2k_session_flows_udp(s) == 0, "ответ локального потока завёл запись");
+        CHECK(d2k_session_local_skipped(s) == 2, "ответ локального потока не посчитан");
+        printf("локальный поток %s: %s\n", cases[k].name,
+               (unsigned)fails == before ? "PASS" : "FAIL");
+        d2k_session_free(s);
+    }
+    /* Публичная цель — по-прежнему в работе. */
+    {
+        const uint8_t wan[4] = {93, 184, 216, 34};
+        d2k_session *s = d2k_session_new(8, 32);
+        if (!s) exit(1);
+        uint8_t pkt[128], out[512];
+        d2k_result r;
+        size_t n = build_udp_pkt(pkt, lan, wan, 41641, 443, payload, sizeof payload - 1);
+        d2k_session_packet(s, pkt, n, 1000, out, sizeof out, &r);
+        CHECK(!(r.skipped && strstr(r.skipped, "локальной сети")),
+              "публичный поток отброшен как локальный");
+        CHECK(d2k_session_flows_udp(s) == 1, "публичный поток не заведён");
+        CHECK(d2k_session_local_skipped(s) == 0, "публичный поток посчитан локальным");
+        printf("публичная цель 93.184.216.34: %s\n", (unsigned)fails == before ? "PASS" : "FAIL");
+        d2k_session_free(s);
+    }
+    printf("локальные потоки: %u новых провалов\n", (unsigned)fails - before);
+}
+
 static void test_rst_diagnostics(void) {
     int peers[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, peers)) exit(1);
@@ -1407,6 +1488,7 @@ int main(int argc, char **argv) {
     test_rst_diagnostics();
     if (argc == 2 && !strcmp(argv[1], "--rst-diagnostics-only")) return fails != 0;
     test_tls_reply_boundaries();
+    test_local_flow_skipped();
     test_tcp_stall_wire();
     test_flow_fact_wire();
     test_late_observe_wire();

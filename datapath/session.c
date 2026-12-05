@@ -42,6 +42,7 @@
 #include "d2k_hold.h"
 #include "d2k_ipfrag.h"
 #include "d2k_crypto.h"
+#include "d2k_net4.h" /* core/: список локальных диапазонов — тот же, что у мозга */
 #include "plan_internal.h"
 
 /* Сколько первых пакетов потока имеет смысл разбирать в поисках приветствия.
@@ -163,6 +164,15 @@ struct d2k_session {
     uint64_t     suspects;
     uint64_t     rst_dropped;
     uint64_t     exchanges;
+    /* Пакеты потока, у которого ОБА конца в локальной сети (RFC 1918, CGNAT,
+       link-local, ULA): они не обрабатываются вовсе и в потоки не заводятся.
+       Число нужно, чтобы «правила стоят» и «правила не стоят, но датапат
+       молчит» различались в сводке. */
+    uint64_t     local_skipped;
+    /* Не чаще раза в минуту строка о таком потоке — суммарно, без разбора по
+       адресам: поток локальный целиком, пакетов в нём сотни, а два локальных
+       потока вперемешку дали бы строку на каждый пакет. */
+    uint64_t     local_note_ns;
     /* Потоки TCP с приветствием и те из них, чей ответ очередь не видела
        (d2k_session_reply_hidden). */
     uint64_t     tcp_hello_flows;
@@ -2629,6 +2639,47 @@ static void session_rst_log(d2k_session *s, uint64_t now_ns, const d2k_key *key,
                 fl->reply_hidden_told, code, verdict, (unsigned long long)journal_seq);
 }
 
+/* ОБА КОНЦА В ЛОКАЛЬНОЙ СЕТИ — ПОТОК НЕ НАШ (поле 05.12.2026). Панель держала
+   «измеряем продолжение потока» для UDP к 172.17.0.1:41641 — это адрес
+   docker-моста, по которому ходит Tailscale. Такой поток не выходит за
+   локальную сеть: обходить нечего, мерить нечего, задачу заводить не по чему.
+
+   ПОЧЕМУ «ОБА КОНЦА», А НЕ ОДИН АДРЕС НАЗНАЧЕНИЯ. В очередь попадают пакеты
+   ОБОИХ направлений: ответ сервера адресован локальному клиенту, и признак
+   «назначение локальное» верен для каждого ответа внешнего потока. Пропускать
+   по нему значило бы перестать видеть ответы вовсе — то есть сломать обход
+   целиком ради локального случая. Поэтому признак ровно тот, который просили
+   исключить: поток ЦЕЛИКОМ внутри локальной сети.
+
+   Правила (files/S99d2k) такие пакеты в очередь не пускают вовсе; здесь —
+   вторая защита: служба прежней сборки, правила не встали, пакет пришёл из
+   удержания или от собственного зонда. */
+static int local_pair(const d2k_addr *a, const d2k_addr *b) {
+    if (a->family == 6 || b->family == 6) {
+        return a->family == 6 && b->family == 6 &&
+               d2k_ip6_private(a->bytes) && d2k_ip6_private(b->bytes);
+    }
+    uint32_t x, y;
+    memcpy(&x, a->bytes, 4);
+    memcpy(&y, b->bytes, 4);
+    return d2k_ip4_private(x) && d2k_ip4_private(y);
+}
+
+/* Одна строка на адрес не чаще раза в минуту: поток локальный целиком, и без
+   этого счётчика журнал заполнился бы его пакетами. */
+static void local_flow_note(d2k_session *s, const d2k_packet_view *ip,
+                            uint64_t now_ns) {
+    if (s->local_note_ns && now_ns - s->local_note_ns < 60000000000ull) { return; }
+    s->local_note_ns = now_ns;
+    char src_text[INET6_ADDRSTRLEN] = "?", dst_text[INET6_ADDRSTRLEN] = "?";
+    int af = ip->family == 6 ? AF_INET6 : AF_INET;
+    (void)inet_ntop(af, ip->src.bytes, src_text, sizeof src_text);
+    (void)inet_ntop(af, ip->dst.bytes, dst_text, sizeof dst_text);
+    fprintf(stderr, "d2kd: поток %s -> %s целиком в локальной сети — не обрабатываю "
+            "и задачу не завожу (обход нужен только внешним целям)\n",
+            src_text, dst_text);
+}
+
 static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
                        uint64_t now_ns, uint8_t *buf, size_t bufcap,
                        d2k_result *out, int observe_only,
@@ -2658,6 +2709,14 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
            транспорте — эта проверка делится TCP и UDP честно, а не по
            TCP-инерции (ниже — наоборот, минимум под конкретный L4). */
         out->skipped = "заголовок не помещается";
+        return 0;
+    }
+    /* ЛОКАЛЬНЫЙ ПОТОК НЕ ОБРАБАТЫВАЕТСЯ — до потока, до плана, до опыта:
+       ни записи в таблице, ни подозрения, ни задачи. Причина в local_pair. */
+    if (local_pair(&ip.src, &ip.dst)) {
+        s->local_skipped++;
+        local_flow_note(s, &ip, now_ns);
+        out->skipped = "поток целиком в локальной сети";
         return 0;
     }
     /* Метка — только у пакета, ради которого её поставили: отпущенные
@@ -5630,6 +5689,10 @@ uint64_t d2k_session_refusals_udp(const d2k_session *s) {
 
 uint64_t d2k_session_hellos(const d2k_session *s) {
     return s ? s->hellos : 0;
+}
+
+uint64_t d2k_session_local_skipped(const d2k_session *s) {
+    return s ? s->local_skipped : 0;
 }
 
 uint64_t d2k_session_with_sni(const d2k_session *s) {

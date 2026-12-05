@@ -178,12 +178,28 @@ echo "$MARK_LINE" | grep -q -- '-p ' && fail "правило RETURN по мет�
 echo "$MARK_LINE" | grep -q -- '--mark 0x2f' || fail "измерительный зонд контроллера не исключён из собственного NFQUEUE"
 
 echo "== fw_up повторно (идемпотентность) =="
+COUNT_FIRST=$(iptables -t mangle -S D2K_OUT | wc -l)
 fw_up
 COUNT_OUT=$(iptables -t mangle -S D2K_OUT | wc -l)
-# -N, 2 loopback, broadcast + multicast, 2 marks, 2 DNS, TCP/UDP queue, late
-# RST/FIN, HTTP keep-alive, voice UDP. (The old 11 predates the voice and
-# late-close rules.)
-[ "$COUNT_OUT" -eq 16 ] || fail "повторный fw_up размножил правила D2K_OUT (строк: $COUNT_OUT, ждали 16 включая -N)"
+# Число строк не закрепляется числом: оно зависит от того, какие средства есть
+# в прошивке (границы записей, поздняя доставка, голос). Проверяется ровно то,
+# ради чего проверка написана, — повторная постановка не добавляет ни строки.
+[ "$COUNT_OUT" -eq "$COUNT_FIRST" ] ||
+    fail "повторный fw_up размножил правила D2K_OUT (строк: $COUNT_OUT, было $COUNT_FIRST)"
+# Локальные адреса вне очереди (поле 05.12.2026): исключения стоят в обеих
+# цепочках и снимаются штатной остановкой вместе с цепочкой.
+for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16; do
+    iptables -t mangle -C D2K_OUT -d "$cidr" -m comment --comment d2k-local-peer -j RETURN ||
+        fail "D2K_OUT: нет исключения локального адреса $cidr"
+    iptables -t mangle -C D2K_IN -s "$cidr" -m comment --comment d2k-local-peer -j RETURN ||
+        fail "D2K_IN: нет исключения локального адреса $cidr"
+done
+for cidr in fc00::/7 fe80::/10; do
+    ip6tables -t mangle -C D2K_OUT -d "$cidr" -m comment --comment d2k-local-peer -j RETURN ||
+        fail "D2K_OUT: нет исключения локального адреса $cidr"
+    ip6tables -t mangle -C D2K_IN -s "$cidr" -m comment --comment d2k-local-peer -j RETURN ||
+        fail "D2K_IN: нет исключения локального адреса $cidr"
+done
 
 echo "== пустые цепочки с сохранёнными переходами — НЕ работающий firewall =="
 iptables -t mangle -F D2K_OUT
