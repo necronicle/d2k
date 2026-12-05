@@ -572,4 +572,62 @@ static void test_plan_retry_clear_is_not_a_verdict(void) {
           "фоновая проверка остаётся ограничителем (отдых), а не вердиктом о цели");
     finish(&f);
 }
-int main(void){setenv("D2K_PREFLIGHT","1",1);d2k_sched_bind_hook=no_bind;d2k_sched_mark_hook=mark_ok;d2k_sched_ver_hook=gate_ver;d2k_sched_preflight_ver_hook=gate_ver;d2k_sched_tcp_hook=gate_classify;test_task_without_target_never_takes_a_slot();test_search_without_target_never_probes();test_queued_task_without_target_leaves_in_one_tick();test_gate_marks_owned_verifier();test_combined_gate_requires_both_executions();test_partial_gate_keeps_ordinary_trials_first();test_gate_dns_lease_ack_transaction();test_gate_catalog_commit_transaction();test_preflight_default_enabled();test_preflight_needs_live_address_record();test_preflight_memory_survives_restart();test_preflight_by_addr_uses_dns_record();test_client_clear_does_not_rest();test_plan_retry_clear_is_not_a_verdict();test_response_candidate_admitted_to_full_queue();test_direct_application_does_not_retire_gate();test_gate_live_suspect_to_classifier();test_gate_application_and_execution();test_gate_cleanup_and_refusal();test_gate_reuse_failure_remeasures();test_gate_plan_bound_by_endpoint();test_gate_success_needs_app_reply();test_gate_no_carry_no_plan();test_gate_refuses_decoy_name();test_preflight_off_no_gate_plans();test_healthy_no_gate();test_own_box_solution_checked_first();test_gate_gave_up_removes_only_own_candidate();if(fails){fprintf(stderr,"gate failures: %d\n",fails);return 1;}puts("scheduler gate: all checks passed");return 0;}
+/* ЦЕЛЬ В ЛОКАЛЬНОЙ СЕТИ — НЕ ЗАДАЧА (поле 05.12.2026). Панель держала
+   «измеряем продолжение потока» для UDP к 172.17.0.1:41641 — docker-мост с
+   Tailscale. Задача заводится однажды и живёт минутами, поэтому отказ обязан
+   стоять до её заведения, а не после. Публичная цель при этом заводится
+   по-прежнему. */
+static d2k_vres gate_quic(const char *ip, uint16_t port, const char *sni,
+                          d2k_hello trigger, d2k_hello control,
+                          uint32_t mark, d2k_quic_arm *arm) {
+    (void)ip;(void)port;(void)sni;(void)trigger;(void)control;(void)mark;(void)arm;
+    d2k_vres r={0}; r.verdict=D2K_V_INCONCLUSIVE; return r;
+}
+static void suspect_to(d2k_sched *s, const char *server) {
+    d2k_ev e={0};
+    e.kind=D2K_EV_SUSPECT; e.transport=17; e.family=4; e.code=D2K_SUSPECT_SILENT;
+    e.client_side=D2K_CLIENT_SIDE_HIGH;              /* сервер — низкий конец */
+    e.low_port=41641; e.high_port=51234;
+    inet_pton(AF_INET,server,e.low_ip);
+    inet_pton(AF_INET,"192.168.1.67",e.high_ip);
+    logbuf[0]=0;
+    d2k_sched_event(s,&e);
+}
+static void test_local_target_creates_no_task(void) {
+    static const char *local[]={"172.17.0.1","192.168.1.10","10.1.2.3",
+                                "100.64.0.5","169.254.1.1"};
+    d2k_sched_quic_fn saved_quic=d2k_sched_quic_hook;
+    d2k_sched_quic_hook=gate_quic;
+    for(size_t k=0;k<sizeof local/sizeof local[0];k++) {
+        fixture f=setup();
+        f.s->cat=&f.c; d2k_sched_set_say(f.s,logger,NULL);
+        suspect_to(f.s,local[k]);
+        CHECK(f.s->task_count==0,"задача заведена по цели в локальной сети");
+        CHECK(strstr(logbuf,"локальной сети")!=NULL,"причина отказа не названа");
+        finish(&f);
+    }
+    {   /* Направление не наблюдалось: отказ, только если локальны ОБА конца.
+           Это ровно поле 05.12.2026 — 172.17.0.1:41641 из docker-моста. */
+        fixture f=setup();
+        f.s->cat=&f.c; d2k_sched_set_say(f.s,logger,NULL);
+        d2k_ev e={0};
+        e.kind=D2K_EV_SUSPECT; e.transport=17; e.family=4; e.code=D2K_SUSPECT_SILENT;
+        e.low_port=41641; e.high_port=51234;
+        inet_pton(AF_INET,"172.17.0.1",e.low_ip);
+        inet_pton(AF_INET,"192.168.1.67",e.high_ip);
+        logbuf[0]=0; d2k_sched_event(f.s,&e);
+        CHECK(f.s->task_count==0,"задача заведена по потоку внутри локальной сети без направления");
+        CHECK(strstr(logbuf,"локальной сети")!=NULL,"причина отказа не названа без направления");
+        finish(&f);
+    }
+    {   /* Публичный адрес по-прежнему заводит задачу. */
+        fixture f=setup();
+        f.s->cat=&f.c; d2k_sched_set_say(f.s,logger,NULL);
+        suspect_to(f.s,"203.0.113.7");
+        CHECK(f.s->task_count==1,"публичная цель перестала заводить задачу");
+        CHECK(strstr(logbuf,"локальной сети")==NULL,"публичная цель названа локальной");
+        finish(&f);
+    }
+    d2k_sched_quic_hook=saved_quic;
+}
+int main(void){setenv("D2K_PREFLIGHT","1",1);d2k_sched_bind_hook=no_bind;d2k_sched_mark_hook=mark_ok;d2k_sched_ver_hook=gate_ver;d2k_sched_preflight_ver_hook=gate_ver;d2k_sched_tcp_hook=gate_classify;test_local_target_creates_no_task();test_task_without_target_never_takes_a_slot();test_search_without_target_never_probes();test_queued_task_without_target_leaves_in_one_tick();test_gate_marks_owned_verifier();test_combined_gate_requires_both_executions();test_partial_gate_keeps_ordinary_trials_first();test_gate_dns_lease_ack_transaction();test_gate_catalog_commit_transaction();test_preflight_default_enabled();test_preflight_needs_live_address_record();test_preflight_memory_survives_restart();test_preflight_by_addr_uses_dns_record();test_client_clear_does_not_rest();test_plan_retry_clear_is_not_a_verdict();test_response_candidate_admitted_to_full_queue();test_direct_application_does_not_retire_gate();test_gate_live_suspect_to_classifier();test_gate_application_and_execution();test_gate_cleanup_and_refusal();test_gate_reuse_failure_remeasures();test_gate_plan_bound_by_endpoint();test_gate_success_needs_app_reply();test_gate_no_carry_no_plan();test_gate_refuses_decoy_name();test_preflight_off_no_gate_plans();test_healthy_no_gate();test_own_box_solution_checked_first();test_gate_gave_up_removes_only_own_candidate();if(fails){fprintf(stderr,"gate failures: %d\n",fails);return 1;}puts("scheduler gate: all checks passed");return 0;}

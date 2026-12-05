@@ -144,6 +144,37 @@ ok "BusyBox integer-only sleep preserves the elapsed startup budget"
 S99_SNIPPET='D2K_PREFLIGHT=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0; fw_up && fw_installed; nft_ruleset > "$RUN/nft.rules"' s99 >/dev/null 2>&1 || fail "preflight rules install"
 cp "$TMP/run/nft.rules" "$TMP/fw/nft.rules"
 python3 "$ROOT/scripts/test-preflight-firewall.py" "$TMP/fw" || fail "preflight packet contracts"
+# (c) ЛОКАЛЬНЫЕ АДРЕСА — ДО ПЕРВОЙ ОЧЕРЕДИ (поле 05.12.2026, 172.17.0.1:41641).
+# Пакет локального потока не должен даже копироваться в юзерспейс, поэтому
+# исключение обязано стоять раньше первой NFQUEUE своей цепочки. Направление
+# у цепочек своё: в D2K_OUT внешний конец — назначение, в D2K_IN (ответы) —
+# источник. Исключить в D2K_IN назначение значило бы выкинуть ответы серверов
+# локальным клиентам, то есть весь обход.
+local_rules_check() { # <tool> <chain> <dir> <cidr>...
+    _lr_tool=$1; _lr_chain=$2; _lr_dir=$3
+    shift 3
+    _lr_text=$(rules "$_lr_tool" mangle | sed -n "/^-A $_lr_chain /p")
+    for _lr_cidr in "$@"; do
+        printf '%s\n' "$_lr_text" |
+            grep -qxF -- "-A $_lr_chain $_lr_dir $_lr_cidr -m comment --comment d2k-local-peer -j RETURN" ||
+            fail "$_lr_tool $_lr_chain: нет исключения локального адреса $_lr_cidr"
+        _lr_pos=$(printf '%s\n' "$_lr_text" | grep -n -F -- "$_lr_dir $_lr_cidr -m comment" |
+            head -n 1 | cut -d: -f1)
+        _lr_queue=$(printf '%s\n' "$_lr_text" | grep -n -F -- ' -j NFQUEUE ' | head -n 1 | cut -d: -f1)
+        [ -n "$_lr_pos" ] && [ -n "$_lr_queue" ] && [ "$_lr_pos" -lt "$_lr_queue" ] ||
+            fail "$_lr_tool $_lr_chain: исключение $_lr_cidr стоит не раньше очереди"
+    done
+}
+local_rules_check iptables D2K_OUT -d 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16
+local_rules_check iptables D2K_IN -s 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16
+local_rules_check ip6tables D2K_OUT -d fc00::/7 fe80::/10
+local_rules_check ip6tables D2K_IN -s fc00::/7 fe80::/10
+# Исключения — правила службы, а не владельца: user_rules_save сохраняет
+# правила с -m comment, и без отдельной метки они возвращались бы в цепочку
+# как чужие, по копии на каждую пересборку.
+S99_SNIPPET='user_rules_save; ! grep -q d2k-local-peer "$USER_RULES"' s99 ||
+    fail "исключения локальных адресов сохранены как правила владельца"
+ok "локальные адреса исключены до первой очереди и не сохраняются как правила владельца"
 # WAN DHCP renewal on Keenetic: NDM has already removed every IPv4
 # mangle chain while both D2K processes, IPv6 and NAT are still live.
 cat > "$TMP/bin/iptables-restore" <<'RESTORE'

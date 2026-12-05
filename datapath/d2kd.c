@@ -1383,6 +1383,12 @@ static void print_stats(const d2k_session *s, const d2k_sched *sched,
     printf("ответ невидим очереди: %" PRIu64 " из %" PRIu64
            " TCP-потоков с приветствием\n",
            d2k_session_reply_hidden(s), d2k_session_tcp_hello_flows(s));
+    /* Поле 05.12.2026: локальные потоки (RFC 1918/CGNAT/link-local/ULA) не
+       обрабатываются. Правила их в очередь не пускают; ненулевое число здесь
+       значит, что пакет дошёл до датапата другим путём (старая служба,
+       не вставшие правила, удержание) — и всё равно не обработан. */
+    printf("локальных пакетов пропущено: %" PRIu64 "\n",
+           d2k_session_local_skipped(s));
     printf("в очереди отправки %zu, отказов расписания %" PRIu64 "\n",
            d2k_sched_count(sched), d2k_sched_refusals(sched));
     printf("обрезано %" PRIu64 ", без нагрузки %" PRIu64

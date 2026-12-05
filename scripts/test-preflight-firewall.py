@@ -11,6 +11,7 @@ Rules are produced by the real S99 functions against the stateful shell double.
 This checks queue/clear/NAT semantics and mask preservation. Kernel NAT tuple
 allocation remains a field check; this interpreter cannot establish it.
 """
+import ipaddress
 import re
 import shlex
 import sys
@@ -21,6 +22,24 @@ BIT, RELEASE, RECORD = 0x08000000, 0x04000000, 0x10000000
 QUEUE_NUM = 2000
 NFT_PACKETS_MAX = (1 << 64) - 1
 NFT_PACKET_RANGE = r'ct (original|reply) packets (\d+)-(\d+)\b'
+
+def addr_match(spec, addr):
+    """CIDR или одиночный адрес из правила против адреса фикстуры."""
+    try:
+        return ipaddress.ip_address(addr) in ipaddress.ip_network(spec, strict=False)
+    except ValueError:
+        return False
+
+def ends(packet):
+    """Кто где. По умолчанию фикстура — LAN-клиент 10.0.0.2 к серверу
+    203.0.113.7:443 (TEST-NET-3), в ответе концы меняются местами. Адреса
+    важны с тех пор, как локальные исключения стали проверяемыми: ответ
+    сервера адресован локальному клиенту, и «назначение локальное» верно для
+    каждого ответа."""
+    original = packet['direction'] == 'original'
+    src = packet.get('src') or ('10.0.0.2' if original else '203.0.113.7')
+    dst = packet.get('dst') or ('203.0.113.7' if original else '10.0.0.2')
+    return src, dst
 
 def markmatch(value, expr):
     bits = expr.split('/')
@@ -41,9 +60,17 @@ def ipt(chain, packet, depth=0):
             match &= a[a.index('-p')+1] == 'tcp'
         if '--ctdir' in a:
             match &= a[a.index('--ctdir')+1].lower() == packet['direction']
-        # Фикстура: IPv4 unicast 10.0.0.2 -> 203.0.113.7:443,
-        # только ACK, без поздней доставки, DNS и DNAT.
-        if any(x in a for x in ['-s', '-d', '--dst-type', '--ctstate', '--u32', '--tcp-flags']):
+        # Адреса проверяются по-настоящему: иначе исключение локального адреса
+        # нельзя отличить от его отсутствия, а «публичный адрес по-прежнему
+        # обрабатывается» не проверяется вовсе.
+        src, dst = ends(packet)
+        if '-s' in a:
+            match &= addr_match(a[a.index('-s')+1], src)
+        if '-d' in a:
+            match &= addr_match(a[a.index('-d')+1], dst)
+        # --dst-type, --ctstate, --u32 и --tcp-flags зависят от состояния ядра
+        # (маршрут, conntrack, байты потока): фикстура их не изображает.
+        if any(x in a for x in ['--dst-type', '--ctstate', '--u32', '--tcp-flags']):
             match = False
         for ports in ['--dports', '--sports']:
             if ports in a and a[a.index(ports)+1] != '0:65535':
@@ -78,11 +105,38 @@ def nft_chain(chain):
     assert body, 'missing nft chain '+chain
     return [line.strip() for line in body[1].splitlines()]
 
+def nft_addr_match(line, src, dst):
+    """Правило nft по адресу: подходит ли оно фикстуре. None — правило не про
+    адрес (его разбирает остальной код)."""
+    m = re.fullmatch(r'(ip6?) (saddr|daddr) (\{[^}]*\}|\S+) return', line)
+    if not m:
+        return None
+    family, side, spec = m[1], m[2], m[3]
+    addr = src if side == 'saddr' else dst
+    try:
+        want_v6 = ipaddress.ip_address(addr).version == 6
+    except ValueError:
+        return False
+    if (family == 'ip6') != want_v6:
+        return False
+    for item in spec.strip('{} ').split(','):
+        if addr_match(item.strip(), addr):
+            return True
+    return False
+
 def nft(chain, packet, depth=0):
+    src, dst = ends(packet)
     for line in nft_chain(chain):
-        # The fixture never matches address exclusions, DNS, FIN/RST, UDP.
-        if not line or any(x in line for x in ['type ', 'ip saddr', 'ip daddr', 'ip6 ', 'broadcast', 'dnat', 'icmp', 'udp', 'tcp flags']):
+        # Фикстура: только ACK, без DNS, DNAT, ICMP, UDP и флагов TCP.
+        if not line or any(x in line for x in ['type ', 'broadcast', 'dnat', 'icmp', 'udp', 'tcp flags']):
             continue
+        if line.startswith('ip ') or line.startswith('ip6 '):
+            # Только правила, состоящие из одного адреса: у остальных (канал
+            # установки с портом) есть условия, которых фикстура не изображает.
+            by_addr = nft_addr_match(line, src, dst)
+            if by_addr is None or not by_addr:
+                continue
+            return 'RETURN'
         if 'th dport' in line or 'th sport' in line:
             if '{ 0-65535 }' not in line:
                 continue
@@ -200,3 +254,37 @@ for backend, run, out, incoming in backends:
     p={'mark':0x40,'ct':0x80,'direction':'original','count':late_counts[backend, out]}
     assert run(out,p)!='NFQUEUE', (backend,'ordinary late flow should not be queued',p)
     print('PASS:',backend,'TLS record activation / bidirectional full flow')
+
+# ЛОКАЛЬНЫЕ АДРЕСА НЕ ОБРАБАТЫВАЮТСЯ (поле 05.12.2026: панель держала
+# «измеряем продолжение потока» для 172.17.0.1:41641 — docker-мост с
+# Tailscale). Поток, у которого ОБА конца в локальной сети, не выходит наружу:
+# ни одна его сторона не должна попасть в очередь. Исключение стоит в каждой
+# цепочке на своём конце (D2K_OUT — назначение, D2K_IN — источник), поэтому
+# проверяются оба направления.
+#
+# Публичный адрес при этом обязан обрабатываться по-прежнему: исключение,
+# которое съело весь обход, — это не починка.
+LOCAL4 = ['172.17.0.1', '192.168.1.10', '10.1.2.3', '100.64.0.5', '169.254.1.1']
+LOCAL6 = ['fd00::1', 'fe80::1']
+PUBLIC = '203.0.113.7'
+CLIENT4, CLIENT6 = '192.168.1.50', 'fd12::50'
+for backend, run, out, incoming in backends:
+    for chain, direction in [(out, 'original'), (incoming, 'reply')]:
+        for local in LOCAL4:
+            src, dst = (CLIENT4, local) if direction == 'original' else (local, CLIENT4)
+            packet = {'mark': 0, 'ct': 0x40, 'direction': direction, 'count': 2,
+                      'src': src, 'dst': dst}
+            assert run(chain, packet) != 'NFQUEUE', (
+                backend, chain, 'локальный поток ушёл в очередь', local, direction)
+        src, dst = ((CLIENT4, PUBLIC) if direction == 'original' else (PUBLIC, CLIENT4))
+        packet = {'mark': 0, 'ct': 0x40, 'direction': direction, 'count': 2,
+                  'src': src, 'dst': dst}
+        assert run(chain, packet) == 'NFQUEUE', (
+            backend, chain, 'публичная цель перестала попадать в очередь', direction)
+    if backend == 'nft':  # IPv6-цепочка iptables — свой семейный набор, здесь только nft
+        for local in LOCAL6:
+            packet = {'mark': 0, 'ct': 0x40, 'direction': 'original', 'count': 2,
+                      'src': CLIENT6, 'dst': local}
+            assert run(out, packet) != 'NFQUEUE', (
+                backend, out, 'локальный IPv6-поток ушёл в очередь', local)
+    print('PASS:', backend, 'local4/local6 never queued, public target still queued')

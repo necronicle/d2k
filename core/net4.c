@@ -45,28 +45,42 @@ size_t d2k_ip4_text(uint32_t ip_net, char *out, size_t cap) {
     return (size_t)n;
 }
 
+int d2k_ip4_lan(uint32_t ip_net) {
+    uint8_t b[4];
+    memcpy(b, &ip_net, 4);
+    uint32_t v = (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+    return (v >> 24) == 10 ||                       /* 10/8 */
+           (v & 0xfff00000u) == 0xac100000u ||      /* 172.16/12 */
+           (v & 0xffff0000u) == 0xc0a80000u ||      /* 192.168/16 */
+           (v & 0xffff0000u) == 0xa9fe0000u ||      /* 169.254/16 */
+           (v & 0xffc00000u) == 0x64400000u;        /* 100.64/10, RFC 6598 */
+}
+
 int d2k_ip4_private(uint32_t ip_net) {
     uint8_t b[4];
     memcpy(b, &ip_net, 4);
     uint32_t v = (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
     return (v >> 24) == 127 ||                      /* 127/8 — петля */
-           (v >> 24) == 10 ||                       /* 10/8 */
-           (v & 0xfff00000u) == 0xac100000u ||      /* 172.16/12 */
-           (v & 0xffff0000u) == 0xc0a80000u ||      /* 192.168/16 */
-           (v & 0xffff0000u) == 0xa9fe0000u ||      /* 169.254/16 */
-           (v & 0xffc00000u) == 0x64400000u ||      /* 100.64/10, RFC 6598 */
+           d2k_ip4_lan(ip_net) ||
            v == 0;
+}
+
+int d2k_ip6_lan(const uint8_t ip[16]) {
+    static const uint8_t zero[16] = {0};
+    if (!ip) return 0;
+    if ((ip[0] & 0xfe) == 0xfc) return 1;                       /* fc00::/7, ULA */
+    if (ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80) return 1;      /* fe80::/10 */
+    if (memcmp(ip, zero, 10) == 0 && ip[10] == 0xff && ip[11] == 0xff) {
+        uint32_t v4; memcpy(&v4, ip + 12, 4);
+        return d2k_ip4_lan(v4);
+    }
+    return 0;
 }
 
 int d2k_ip6_private(const uint8_t ip[16]) {
     static const uint8_t zero[16] = {0};
     if (!ip) return 1;
     if (memcmp(ip, zero, 15) == 0 && ip[15] <= 1) return 1;
-    if ((ip[0] & 0xfe) == 0xfc ||
-        (ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80) || ip[0] == 0xff) return 1;
-    if (memcmp(ip, zero, 10) == 0 && ip[10] == 0xff && ip[11] == 0xff) {
-        uint32_t v4; memcpy(&v4, ip + 12, 4);
-        return d2k_ip4_private(v4);
-    }
+    if (d2k_ip6_lan(ip) || ip[0] == 0xff) return 1;
     return 0;
 }

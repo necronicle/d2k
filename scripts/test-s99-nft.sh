@@ -134,6 +134,12 @@ want 'ip6 daddr ::1 return'
 want 'meta nfproto ipv4 fib daddr type broadcast return'
 want 'ip daddr 224.0.0.0/4 return'
 want 'ip6 daddr ff00::/8 return'
+# Локальные адреса вне очереди (поле 05.12.2026, 172.17.0.1:41641). Направление
+# своё у каждой цепочки: в out внешний конец — назначение, в in_rules — источник.
+want 'ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } return'
+want 'ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } return'
+want 'ip6 daddr { fc00::/7, fe80::/10 } return'
+want 'ip6 saddr { fc00::/7, fe80::/10 } return'
 want 'meta mark 0x2d return'
 want 'meta mark 0x2f return'
 want 'meta l4proto tcp meta mark 0x32 queue num 2000 bypass'
@@ -168,6 +174,21 @@ for c in out in_rules; do
         /queue num/ && !/meta mark 0x32 queue/ && !/meta mark 0x33 queue/ && !/ct mark & 0x08000000/ { q = 1 }
         END { exit !seen }' || fail "chain $c: no 'ct status dnat return' before the first queue rule"
 done
+# Локальные адреса — тоже до первой обычной очереди: пакет локального потока
+# не должен даже копироваться в юзерспейс. Очереди preflight (метки 0x32/0x33
+# и бит соединения) считаются отдельно — им пакет нужен.
+local_before_queue() { # <chain> <pattern>
+    _lb_body=$(printf '%s\n' "$r" | sed -n "/chain $1 {/,/^	}/p")
+    _lb_rule=$(printf '%s\n' "$_lb_body" | grep -n -F -- "$2" | head -n 1 | cut -d: -f1)
+    _lb_queue=$(printf '%s\n' "$_lb_body" | grep -n 'queue num' |
+        grep -v 'meta mark 0x32' | grep -v 'meta mark 0x33' | grep -v 'ct mark & 0x08000000' |
+        head -n 1 | cut -d: -f1)
+    [ -n "$_lb_rule" ] && [ -n "$_lb_queue" ] && [ "$_lb_rule" -lt "$_lb_queue" ]
+}
+local_before_queue out 'ip daddr { 10.0.0.0/8' || fail "chain out: local IPv4 return after the first queue"
+local_before_queue in_rules 'ip saddr { 10.0.0.0/8' || fail "chain in_rules: local IPv4 return after the first queue"
+local_before_queue out 'ip6 daddr { fc00::/7' || fail "chain out: local IPv6 return after the first queue"
+local_before_queue in_rules 'ip6 saddr { fc00::/7' || fail "chain in_rules: local IPv6 return after the first queue"
 # The VPS install gate is D2K's own channel (field 14.10.2026): RETURN in
 # both chains before the first queue rule; an empty D2K_GATE removes it.
 want 'ip daddr 85.192.60.175 tcp dport 9444 return'

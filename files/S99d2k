@@ -99,6 +99,25 @@ CHAIN_LATE_OUT=D2K_LATE_OUT
 CHAIN_LATE_IN=D2K_LATE_IN
 CHAIN_RSH_ACT=D2K_RSH_ACT
 
+# ЛОКАЛЬНЫЕ АДРЕСА — НЕ НАШ ТРАФИК (поле 05.12.2026). Панель держала
+# «измеряем продолжение потока» для UDP к 172.17.0.1:41641 — это адрес
+# docker-моста, по которому ходит Tailscale. За локальным адресом нет
+# провайдерской коробки: обходить нечего, а копия пакета в юзерспейс стоит
+# процессора на каждом пакете такого потока. Поэтому исключения стоят ДО
+# первой очереди (и до очереди границ TLS-записей), а не после неё: пакет не
+# должен даже копироваться в юзерспейс.
+#
+# Направление у исключения СВОЁ у каждой цепочки, и это не симметрия ради
+# краткости: в D2K_OUT внешний конец — адрес назначения, в D2K_IN (ответы) —
+# адрес источника. Исключить локальный АДРЕС НАЗНАЧЕНИЯ в D2K_IN значило бы
+# выкинуть ответы серверов локальным клиентам, то есть весь обход.
+FW_LOCAL4='10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16'
+FW_LOCAL6='fc00::/7 fe80::/10'
+# Метка исключений. Своя, а не «без комментария»: user_rules_save сохраняет
+# правила владельца по наличию -m comment, и без отдельного имени эти строки
+# возвращались бы в цепочку как чужие — по копии на каждую пересборку.
+FW_LOCAL_COMMENT=d2k-local-peer
+
 # Значения по умолчанию; конфигурация их перекрывает.
 QUEUE_NUM=2000
 PANEL_LISTEN=127.0.0.1:8090
@@ -586,6 +605,22 @@ fw_return_local() {
     say "в прошивке нет xt_addrtype: собственные адреса роутера исключаю явным списком"
     for a in $(ip -4 addr show 2>/dev/null | awk '$1 == "inet" { sub(/\/.*/, "", $2); print $2 }' | sort -u); do
         "$1" -t "$2" -A "$3" -d "$a" -j RETURN || return 1
+    done
+}
+
+# ЛОКАЛЬНЫЕ АДРЕСА ВНЕ ОЧЕРЕДИ. $1 — утилита, $2 — -A или -C, $3 — цепочка,
+# $4 — -d (внешний конец — назначение, D2K_OUT) или -s (внешний конец —
+# источник, D2K_IN). Диапазоны — FW_LOCAL4/FW_LOCAL6, одни на обе цепочки.
+# Тот же вызов служит проверкой полноты (fw_family_installed): исключение,
+# которое не встало, — это очередь, которая снова берёт локальный поток.
+fw_return_local_peer() {
+    local _lp_list _lp_addr
+    case "$4" in -s|-d) ;; *) return 1 ;; esac
+    _lp_list=$FW_LOCAL4
+    [ "$1" != ip6tables ] || _lp_list=$FW_LOCAL6
+    for _lp_addr in $_lp_list; do
+        "$1" -t mangle "$2" "$3" "$4" "$_lp_addr" \
+            -m comment --comment "$FW_LOCAL_COMMENT" -j RETURN || return 1
     done
 }
 
@@ -1227,6 +1262,12 @@ fw_family_up() (
     for chain in "$CHAIN_OUT" "$CHAIN_IN"; do
         "$fw_tool" -t mangle -A "$chain" -m conntrack --ctstate DNAT -j RETURN || return 1
     done
+    # ЛОКАЛЬНЫЕ АДРЕСА — ДО ПЕРВОЙ ОЧЕРЕДИ (поле 05.12.2026, 172.17.0.1:41641).
+    # Здесь, а не рядом с широковещательными ниже: очередь границ TLS-записей
+    # (record_shift_rules) ставится следующей, и «до NFQUEUE» значит до неё
+    # тоже. Направление — своё у каждой цепочки (см. FW_LOCAL4 выше).
+    fw_return_local_peer "$fw_tool" -A "$CHAIN_OUT" -d || return 1
+    fw_return_local_peer "$fw_tool" -A "$CHAIN_IN" -s || return 1
     # Канал самого D2K — проводник установки на VPS (GATE_IP выше).
     if [ -n "$GATE_IP" ] && [ "$fw_tool" = iptables ]; then
         "$fw_tool" -t mangle -A "$CHAIN_OUT" -p tcp -d "$GATE_IP" --dport "$GATE_PORT" -j RETURN || return 1
@@ -1560,11 +1601,11 @@ user_rules_save() {
                _saved_rules=$("$fw_tool" -t mangle -S "$_save_chain" 2>/dev/null); then
                 printf '%s\n' "$_saved_rules" |
                     grep "^-A $_save_chain " | grep -F ' -m comment ' |
-                    grep -vE ' --comment ("?d2k-dns-route"?)( |$)' |
+                    grep -vE ' --comment ("?(d2k-dns-route|d2k-local-peer)"?)( |$)' |
                     sed "s/^/$fw_tool /" >> "$_new" || :
             elif [ -r "$USER_RULES" ]; then
                 grep "^$fw_tool -A $_save_chain " "$USER_RULES" |
-                    grep -vE ' --comment ("?d2k-dns-route"?)( |$)' >> "$_new" || :
+                    grep -vE ' --comment ("?(d2k-dns-route|d2k-local-peer)"?)( |$)' >> "$_new" || :
             fi
         done
     done
@@ -1581,7 +1622,7 @@ user_rules_restore() {
     _ok=0; _bad=0
     # Обратный порядок с вставкой в позицию 1 даёт исходный порядок сверху.
     sed '1!G;h;$!d' "$USER_RULES" | while IFS= read -r _line; do
-        case "$_line" in *' --comment d2k-dns-route '*|*' --comment "d2k-dns-route" '*) continue ;; esac
+        case "$_line" in *' --comment d2k-dns-route '*|*' --comment "d2k-dns-route" '*|*' --comment d2k-local-peer '*|*' --comment "d2k-local-peer" '*) continue ;; esac
         _tool=${_line%% *}; _rule=${_line#* }
         [ -z "$family_filter" ] || [ "$family_filter" = "$_tool" ] || continue
         case "$_tool" in iptables|ip6tables) ;; *) continue ;; esac
@@ -1729,6 +1770,8 @@ table inet $NFT_TABLE {
 		ip daddr 127.0.0.0/8 return
 		ip6 saddr ::1 return
 		ip6 daddr ::1 return
+		ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } return
+		ip6 daddr { fc00::/7, fe80::/10 } return
 		meta nfproto ipv4 fib daddr type broadcast return
 		ip daddr 224.0.0.0/4 return
 		ip6 daddr ff00::/8 return
@@ -1751,6 +1794,8 @@ $( [ "${D2K_PREFLIGHT:-0}" != 1 ] || printf '        %smeta l4proto tcp ct direc
 		ip daddr 127.0.0.0/8 return
 		ip6 saddr ::1 return
 		ip6 daddr ::1 return
+		ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } return
+		ip6 saddr { fc00::/7, fe80::/10 } return
 		meta l4proto { tcp, udp } th sport { $dns } return
 		ct status dnat return
 		$gate_in
@@ -2395,6 +2440,12 @@ fw_family_installed() (
         "$fw_tool" -t mangle -C "$chain" -s $loopback -j RETURN 2>/dev/null || return 1
         "$fw_tool" -t mangle -C "$chain" -d $loopback -j RETURN 2>/dev/null || return 1
     done
+    # Локальные адреса вне очереди (поле 05.12.2026). Проверяются тем же
+    # вызовом, которым ставятся: пропавшее исключение — это локальный поток,
+    # снова ушедший в юзерспейс, и это должно выглядеть как неполные правила,
+    # а не как «всё стоит».
+    fw_return_local_peer "$fw_tool" -C "$CHAIN_OUT" -d || return 1
+    fw_return_local_peer "$fw_tool" -C "$CHAIN_IN" -s || return 1
     if [ "$fw_tool" = iptables ]; then
         { "$fw_tool" -t mangle -C "$CHAIN_OUT" -m addrtype --dst-type BROADCAST \
               -j RETURN 2>/dev/null ||

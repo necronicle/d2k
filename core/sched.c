@@ -96,6 +96,7 @@
 #include "d2k_plantlv.h"
 #include "d2k_plan.h"
 #include "d2k_quicprobe.h"
+#include "d2k_net4.h"
 #include "d2k_sched.h"
 #include "../datapath/include/d2k_dns_family.h"
 #include "d2k_shadow_queue.h"
@@ -13112,6 +13113,64 @@ static int configured_dns_suspect(d2k_sched *s,const d2k_ev *ev,const char *name
     return 0;
 }
 
+/* ОБА КОНЦА В ЛОКАЛЬНОЙ СЕТИ — НЕ ЦЕЛЬ ПОИСКА (поле 05.12.2026). Панель
+   держала «измеряем продолжение потока» для UDP к 172.17.0.1:41641 — это
+   адрес docker-моста, по которому ходит Tailscale. За таким адресом нет
+   провайдерской коробки: поток не выходит из машины, обходить нечего, а замер
+   продолжения тратит очередь зондов и место в каталоге. Правила
+   (files/S99d2k) такие пакеты в очередь не пускают вовсе; здесь — вторая
+   защита, потому что событие могло прийти от службы прежней сборки, из
+   собственного зонда или из поздней тишины, а задача заводится однажды и
+   живёт минутами.
+
+   КАКОЙ КОНЕЦ СУДИТЬ. Цель — тот конец, который датапат назвал сервером
+   (client_side), и отказать нужно, только если в локальной сети ОНА: клиент в
+   локальной сети всегда, и отказ по нему выключил бы обход целиком.
+   Угадывать сервер по номерам портов (server_of) здесь нельзя: у голоса и игр
+   оба порта эфемерные, и догадка отказала бы настоящей цели — игровому
+   серверу на высоком UDP-порту, у которого порт клиента оказался меньше.
+   Поэтому без наблюдённого направления судится пара: отказ, только если
+   локальны ОБА конца. Наружу такой поток не выходит ни при каком направлении,
+   и догадки это не требует.
+
+   ПЕТЛЯ СЮДА НЕ ВХОДИТ (d2k_ip4_lan/d2k_ip6_lan): 127/8 и ::1 возвращаются
+   правилами раньше первой очереди и до планировщика не доходят, а модульные
+   тесты держат 127.0.0.1 заведомо мёртвым адресом сервера, чтобы не ходить
+   в интернет. */
+static int ev_end_lan(const uint8_t *ip, uint8_t family) {
+    if (family == 6) { return d2k_ip6_lan(ip); }
+    uint32_t a;
+    memcpy(&a, ip, 4);
+    return d2k_ip4_lan(a);
+}
+
+static int suspect_local_pair(const d2k_ev *ev, char *text, size_t cap) {
+    uint8_t family = ev->family ? ev->family : 4;
+    int low_lan = ev_end_lan(ev->low_ip, family);
+    int high_lan = ev_end_lan(ev->high_ip, family);
+    int local;
+    if (ev->client_side == D2K_CLIENT_SIDE_LOW) {
+        local = high_lan;          /* клиент — низкий конец, цель — высокий */
+    } else if (ev->client_side == D2K_CLIENT_SIDE_HIGH) {
+        local = low_lan;           /* клиент — высокий конец, цель — низкий */
+    } else {
+        /* Направление не наблюдалось: тогда только «оба конца локальны».
+           Догадка по номерам портов (server_of) тут не годится — у голоса и
+           игр оба порта эфемерные, и отказ по ней съел бы настоящую цель. */
+        local = low_lan && high_lan;
+    }
+    if (!local) { return 0; }
+    if (text && cap) {
+        char a[INET6_ADDRSTRLEN] = "", b[INET6_ADDRSTRLEN] = "";
+        int af = family == 6 ? AF_INET6 : AF_INET;
+        (void)inet_ntop(af, ev->low_ip, a, sizeof a);
+        (void)inet_ntop(af, ev->high_ip, b, sizeof b);
+        snprintf(text, cap, "%s:%u -> %s:%u", a, (unsigned)ev->low_port,
+                 b, (unsigned)ev->high_port);
+    }
+    return 1;
+}
+
 static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int noname) {
     /* Имя копируется СРАЗУ, а не держится указателем в кольцо имён: и потому
        что кольцо переживает вытеснение (следующее приветствие может занять
@@ -13125,6 +13184,18 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         if (n >= sizeof name) { n = sizeof name - 1; }
         memcpy(name, found, n);
         name[n] = '\0';
+    }
+    {
+        char ends[2 * INET6_ADDRSTRLEN + 16];
+        if (suspect_local_pair(ev, ends, sizeof ends)) {
+            char qk[300];
+            snprintf(qk, sizeof qk, "local-pair %s", ends);
+            say_quiet(s, qk, "поток %s целиком в локальной сети (RFC 1918, CGNAT, "
+                      "link-local или ULA) — замер не запускаю: обход нужен только "
+                      "внешним целям", ends);
+            controller_rst_log(s, ev, 0, "local-target", -1);
+            return 0;
+        }
     }
     /* Opt-in observation only; use the observed protocol, including the
        remembered greeting when a later suspicion has no shape field. */
