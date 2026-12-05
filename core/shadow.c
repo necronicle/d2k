@@ -12,7 +12,9 @@
  * напрямую»: решение владельца 05.12.2026 — это может утверждать только
  * клиентский поток. Исход остаётся в журнале формы, но очередь прямого
  * успеха не пополняется. */
+#ifndef D2K_SHADOW_DIRECT_RELEASE
 #define D2K_SHADOW_DIRECT_RELEASE 0
+#endif
 #include "d2k_shadow.h"
 #include "d2k_domain.h"
 #include "d2km_tls.h"

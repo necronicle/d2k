@@ -384,12 +384,23 @@ int main(void)
     f=fopen(log,"r");assert(f);marked=0;while(fgets(line,sizeof line,f))
         if(strstr(line,"outcome=FORM_NOT_REPRODUCED") && strstr(line,"form=not-client"))marked++;
     fclose(f);assert(marked>=1);
-    /* Only an actual DIRECT_OK task produces the shadow's own candidates. */
+    /* Only an actual DIRECT_OK task reaches the shadow's own publication point;
+       by default it stays in the form log (owner decision 05.12.2026). */
     sim.blocked_suffix=NULL;sim.reference_down=0;r.history_time=0;r.history_name[0]=0;
     assert(!d2k_shadow_snapshot_write(queue,&r,client_hello,client_len,opts,2,r.time));
     assert(!d2k_shadow_run(&r,&options,&store,&j,&net,log,&report) && report.outcome==D2KM_DIRECT_OK);
     d2k_shadow_recent measured={0};assert(!d2k_shadow_recent_load(queue,"direct",&measured,r.time));
+    /* Решение владельца 05.12.2026: собственный прямой успех теневого опыта
+       не публикуется как «цель работает напрямую» — это может утверждать
+       только клиентский поток. Собственный замер не является вердиктом о
+       цели: исход остаётся в журнале формы, а очередь direct не пополняется.
+       Публикация включается только отдельной сборкой с
+       -DD2K_SHADOW_DIRECT_RELEASE=1 (test_shadow_direct_release). */
+#if defined(D2K_SHADOW_DIRECT_RELEASE) && D2K_SHADOW_DIRECT_RELEASE
     assert(measured.count==1 && measured.entries[0].signal==1 && !strcmp(measured.entries[0].host,r.host));
+#else
+    assert(measured.count==0);
+#endif
     char direct_path[600];snprintf(direct_path,sizeof direct_path,"%s.direct",queue);unlink(direct_path);
     d2km_journal_close(&j);f=fopen(why,"r");assert(f);marked=0;
     while(fgets(line,sizeof line,f))if(strstr(line,"earlier.example.net"))marked++;

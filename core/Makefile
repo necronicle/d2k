@@ -1864,7 +1864,7 @@ san-tls12-suites:
 # Shadow observer and shared single-target task assembly.
 EXP_HDR = include/d2k_exp_task.h include/d2k_netarm.h $(wildcard ../model/include/*.h)
 SHADOW_HDR = include/d2k_shadow.h include/d2k_shadow_queue.h $(EXP_HDR)
-d2kexp d2kexp-linux-arm64 d2kshadow d2kshadow-linux-arm64 test_shadow test_shadow_parallel test_netarm: doh_h2.inc $(EXP_HDR)
+d2kexp d2kexp-linux-arm64 d2kshadow d2kshadow-linux-arm64 test_shadow test_shadow_direct_release test_shadow_parallel test_netarm: doh_h2.inc $(EXP_HDR)
 d2kshadow: $(D2KSHADOW_SRC) $(HDR) $(SHADOW_HDR)
 	$(CC) $(CFLAGS) -I../model/include -o $@ $(D2KSHADOW_SRC) -lpthread
 d2kshadow-linux-arm64: $(D2KSHADOW_SRC) $(HDR) $(SHADOW_HDR)
@@ -1878,14 +1878,20 @@ test_shadow_queue: test_shadow_queue.c shadow_queue.c include/d2k_shadow_queue.h
 	$(CC) $(CFLAGS) -o $@ test_shadow_queue.c shadow_queue.c
 test_shadow: test_shadow.c shadow.c shadow_queue.c domain.c $(D2KEXP_COMMON_SRC) ../model/sim.c $(SHADOW_HDR) $(HDR)
 	$(CC) $(CFLAGS) -I../model/include -o $@ test_shadow.c shadow.c shadow_queue.c domain.c $(D2KEXP_COMMON_SRC) ../model/sim.c -lpthread
+# Близнец test_shadow с включённой публикацией прямого успеха. Продакшн-код
+# по умолчанию публикацию не ведёт (решение владельца 05.12.2026); этот
+# бинарь закрепляет, что флаг действительно возвращает прежнее поведение.
+test_shadow_direct_release: test_shadow.c shadow.c shadow_queue.c domain.c $(D2KEXP_COMMON_SRC) ../model/sim.c $(SHADOW_HDR) $(HDR)
+	$(CC) $(CFLAGS) -DD2K_SHADOW_DIRECT_RELEASE=1 -I../model/include -o $@ test_shadow.c shadow.c shadow_queue.c domain.c $(D2KEXP_COMMON_SRC) ../model/sim.c -lpthread
 test_shadow_sched: test_shadow_sched.c sched.c test_task_slots.h $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(HDR) libd2k_udp.a
 	$(CC) $(CFLAGS) -o $@ $< $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(TEST_LDFLAGS)
-TESTS += test_shadow_queue test_shadow test_shadow_sched
+TESTS += test_shadow_queue test_shadow test_shadow_direct_release test_shadow_sched
 .PHONY: test-shadow
 check: test-shadow
-test-shadow: test_shadow_queue test_shadow test_shadow_sched test_shadow_daemon
+test-shadow: test_shadow_queue test_shadow test_shadow_direct_release test_shadow_sched test_shadow_daemon
 	./test_shadow_queue
 	./test_shadow
+	./test_shadow_direct_release
 	./test_shadow_sched
 	./test_shadow_daemon
 
