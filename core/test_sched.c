@@ -3985,7 +3985,11 @@ int main(int argc, char **argv) {
         h = ev_hello(6, 40305, "clean.googlevideo.com"); d2k_sched_event(s, &h);
         d2k_ev su = ev_suspect(6, 40305); d2k_sched_event(s, &su); settle(s);
         CHECK(d2k_group_match(c.groups, "rr-other.googlevideo.com", &key, &match), "direct clean exception preserves family");
-        CHECK(!d2k_group_match(c.groups, "clean.googlevideo.com", &key, &match), "complete direct application records bypass exception");
+        /* СВОЙ CLEAR НЕ ОБЪЯВЛЯЕТ ЦЕЛЬ НЕБЛОКИРОВАННОЙ (решение 05.12.2026):
+           исключение из области не записывается, цель остаётся под семейным
+           планом до клиентского свидетельства. */
+        CHECK(d2k_group_match(c.groups, "clean.googlevideo.com", &key, &match),
+              "own CLEAR must not record a bypass exception");
         vol_direct_complete = 0;
         h = ev_hello(6, 40306, "unfit.googlevideo.com"); d2k_sched_event(s, &h);
         d2k_ev refusal = h; refusal.kind = D2K_EV_REFUSED; refusal.code = D2K_REFUSE_TOO_LONG;
@@ -4461,7 +4465,7 @@ int main(int argc, char **argv) {
                 CHECK(tcp_last_wire == ech_len, "ECH: GREASE мерился не байтами клиента");
                 CHECK(!said("повторяю поиск"), "ECH: GREASE перезапустил готовый поиск");
                 CHECK(said("GREASE"), "ECH: GREASE не назван в журнале");
-                CHECK(said("напрямую проходит"), "ECH: GREASE-поиск не дошёл до итога");
+                CHECK(said("наш замер чист"), "ECH: GREASE-поиск не дошёл до итога");
             } else {
                 /* ПОЛЕ 04.10.2026, Chrome → Cloudflare: свидетеля нет — мерим
                    байтами самого клиента (его ECH-приветствие повтором на
@@ -4470,7 +4474,7 @@ int main(int argc, char **argv) {
                 CHECK(tcp_calls == 1 && tcp_last_wire == ech_len,
                       "ECH replay: без свидетеля база не мерилась байтами клиента");
                 CHECK(said("байтами клиента"), "ECH replay: замер повтором не назван в журнале");
-                CHECK(said("напрямую проходит"), "ECH replay: проходящий повтор не дал «обходить нечего»");
+                CHECK(said("наш замер чист"), "ECH replay: проходящий повтор не дал «обходить нечего»");
                 CHECK(!said("ПОДТВЕРЖДЕНО") && total_bindings(&empty) == 0,
                       "ECH replay: проходящий повтор завёл план");
                 /* Повтор подозрения в окне не заводит тот же опыт. */
@@ -4817,7 +4821,7 @@ int main(int argc, char **argv) {
             CHECK(quic_calls == 1, "QUIC→TCP: повтор QUIC в отдыхе запустил замер");
             tcp_release_waiters = 1;
             settle(s);
-            CHECK(tcp_calls == 1 && said("напрямую проходит"),
+            CHECK(tcp_calls == 1 && said("наш замер чист"),
                   "QUIC→TCP: TCP-поиск после GREASE не дошёл до своего итога");
             if (fails) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s);
@@ -9560,9 +9564,12 @@ recheck_test:
         CHECK(legacy && !legacy->recheck_since && ech && !ech->recheck_since,
               "recheck: TLS1.3 CLEAR touched TLS1.2/ECH bindings it did not measure");
         CHECK(quic && !quic->recheck_since, "recheck: TCP CLEAR touched the QUIC binding");
-        CHECK(sent_command_count(D2K_CMD_DEL_NAME, NULL, 0) == 1 &&
-              sent_del_name_key(nm, 6, D2K_SHAPE_MODERN, 4) == 1,
-              "recheck: CLEAR must take off the wire exactly (name, TCP, TLS1.3, IPv4)");
+        /* СВОЙ CLEAR НЕ СНИМАЕТ ПРАВИЛО С ПРОВОДА (решение 05.12.2026): он
+           только помечает привязку. Рабочий обход не рвётся из-за нашей пробы;
+           снять правило может только клиентское свидетельство. */
+        CHECK(sent_command_count(D2K_CMD_DEL_NAME, NULL, 0) == 0 &&
+              sent_del_name_key(nm, 6, D2K_SHAPE_MODERN, 4) == 0,
+              "recheck: own CLEAR must not take the rule off the wire");
         CHECK(sent_command_count(D2K_CMD_DEL_NAME_PROBE, NULL, 0) == 0,
               "recheck: CLEAR removed a trial entry it does not own");
         CHECK(c.revision > 0, "recheck: mark not flagged for persistence");
@@ -9612,8 +9619,10 @@ recheck_test:
             }
         }
 
-        /* 3. Второй независимый прямой проход (отдельный замер после
-           ограничителя) — привязка удаляется; остальное цело. */
+        /* 3. Второй такой же прямой проход НИЧЕГО НЕ УДАЛЯЕТ (решение
+           05.12.2026): привязка остаётся в каталоге и на проводе, пометка
+           повторяется. Снять привязку или правило может только клиентское
+           свидетельство, не наш зонд. */
         skip_ahead(s, 61LL * 60 * 1000);
         saidbuf[0] = '\0';
         forget_sent();
@@ -9624,20 +9633,21 @@ recheck_test:
         d2k_sched_event(s, &su);
         settle(s);
         CHECK(tcp_calls == 1, "recheck: second direct measurement did not run");
-        CHECK(binding_shape(&c, nm, 6, D2K_SHAPE_MODERN) == NULL,
-              "recheck: second independent CLEAR did not delete the binding");
+        modern = binding_shape(&c, nm, 6, D2K_SHAPE_MODERN);
+        CHECK(modern && modern->recheck_since != 0,
+              "recheck: second CLEAR deleted the binding (own probe must only mark)");
         legacy = binding_shape(&c, nm, 6, D2K_SHAPE_LEGACY);
         ech = binding_shape(&c, nm, 6, D2K_LINK_SHAPE_ECH_TCP);
         quic = binding_shape(&c, nm, 17, D2K_LINK_SHAPE_QUIC);
-        CHECK(total_bindings(&c) == 3 && legacy && !legacy->recheck_since &&
+        CHECK(total_bindings(&c) == 4 && legacy && !legacy->recheck_since &&
               ech && !ech->recheck_since && quic && !quic->recheck_since,
               "recheck: second CLEAR touched other shapes/transports");
-        CHECK(sent_command_count(D2K_CMD_DEL_NAME, NULL, 0) <= 1 &&
+        CHECK(sent_command_count(D2K_CMD_DEL_NAME, NULL, 0) == 0 &&
               sent_del_name_key(nm, 6, D2K_SHAPE_LEGACY, 4) == 0 &&
               sent_del_name_key(nm, 6, D2K_LINK_SHAPE_ECH_TCP, 4) == 0 &&
               sent_del_name_key(nm, 17, D2K_LINK_SHAPE_QUIC, 4) == 0,
-              "recheck: second CLEAR sent a delete outside its measured shape");
-        CHECK(said("второй независимый"), "recheck: deletion not reported");
+              "recheck: second CLEAR sent a delete (own probe must not remove)");
+        CHECK(said("уже ждут повторной проверки"), "recheck: repeated mark not reported");
         d2k_sched_free(s);
         d2k_catalog_free(&c);
     }
@@ -9707,9 +9717,11 @@ recheck_test:
               !binding_shape(&c, nm, 6, D2K_SHAPE_LEGACY)->recheck_since &&
               !binding_shape(&c, nm, 6, D2K_LINK_SHAPE_ECH_TCP)->recheck_since,
               "recheck/quic: unknown-shape CLEAR touched TLS bindings it did not measure");
-        CHECK(sent_command_count(D2K_CMD_DEL_NAME, NULL, 0) == 1 &&
-              sent_del_name_key(nm, 17, D2K_LINK_SHAPE_QUIC, 4) == 1,
-              "recheck/quic: QUIC CLEAR must delete exactly (name, UDP, QUIC)");
+        /* Свой CLEAR не снимает правило с провода (решение 05.12.2026):
+           QUIC-привязка только помечена, рабочий обход не тронут. */
+        CHECK(sent_command_count(D2K_CMD_DEL_NAME, NULL, 0) == 0 &&
+              sent_del_name_key(nm, 17, D2K_LINK_SHAPE_QUIC, 4) == 0,
+              "recheck/quic: own CLEAR must not take the QUIC rule off the wire");
         d2k_sched_free(s);
         d2k_catalog_free(&c);
         quic_answer = D2K_V_OPAQUE;
@@ -12300,7 +12312,7 @@ sync_report_block:
         settle(s);
         CHECK(tcp_calls == 1 && vol_calls == 1,
               "CLEAR классификатора не дополнен объёмным замером");
-        CHECK(said("напрямую проходит") && total_bindings(&cP) == 0,
+        CHECK(said("наш замер чист") && total_bindings(&cP) == 0,
               "CLEAR без обрыва объёма не остался прямым путём");
         d2k_sched_free(s); d2k_catalog_free(&cP);
         tcp_answer = D2K_V_OPAQUE;
@@ -17709,8 +17721,9 @@ measured_test:
             d2k_ev su = ev_suspect(6, 42429);
             d2k_sched_event(s, &h); d2k_sched_event(s, &su);
             settle(s);
-            CHECK(said("outcome=probe-direct path=direct") && !said("outcome=failed"),
-                  "summary: direct success was lost or reported as failure");
+            CHECK(said("outcome=inconclusive") && !said("outcome=failed") &&
+                  !said("outcome=probe-direct"),
+                  "summary: own CLEAR must be inconclusive, not a direct-success verdict or a failure");
             d2k_sched_free(s);
             const char *row = strstr(saidbuf, "итог поиска:");
             CHECK(row && !strstr(row + 1, "итог поиска:"),

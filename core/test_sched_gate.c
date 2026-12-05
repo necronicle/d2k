@@ -277,12 +277,15 @@ static void test_direct_application_does_not_retire_gate(void) {
     drain_gate(f.sv[1]);
     t->vol.rx_direct_complete=1;
     forget_clear_target_bindings(f.s,t,1300);
-    forget_clear_target_bindings(f.s,t,1300+SCHED_RECHECK_GAP_MS);
+    /* Второй такой же проход ничего не удаляет — только повторяет пометку
+       (решение 05.12.2026: свой CLEAR не снимает привязку и правило, он
+       лишь повод проверить позже). */
+    forget_clear_target_bindings(f.s,t,1300+61000);
     drain_gate(f.sv[1]);
     CHECK(box->n_binds==2,
           "собственный прямой ответ не снимает preflight-привязки");
-    CHECK(!box->binds[0].recheck_since && !box->binds[1].recheck_since,
-          "собственный прямой ответ не помечает preflight-привязки на перепроверку");
+    CHECK(box->binds[0].recheck_since!=0 && box->binds[1].recheck_since==0,
+          "собственный прямой ответ помечает на перепроверку только измеренный endpoint");
     CHECK(!command(D2K_CMD_DEL_ENDPOINT,&n),
           "собственный прямой ответ не удаляет endpoint");
     finish(&f);
@@ -430,7 +433,7 @@ static void test_client_clear_does_not_rest(void) {
     step(&f,1100);
     CHECK(f.t->state!=T_RESTING,
           "клиентский CLEAR не должен уводить цель в отдых как «не блокируется»");
-    CHECK(strstr(logbuf,"не доказывает")!=NULL,
+    CHECK(strstr(logbuf,"не вердикт о цели")!=NULL,
           "клиентский CLEAR назван неубедительным в журнале");
     finish(&f);
 }
