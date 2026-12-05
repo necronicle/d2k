@@ -1472,13 +1472,19 @@ static void direct_cooldown_is_endpoint_local(void) {
         .client_side = D2K_CLIENT_SIDE_HIGH, .planned = D2K_LINK_PLANNED_NO};
     inet_pton(AF_INET, "192.0.2.21", e.low_ip);
     inet_pton(AF_INET, "198.51.100.5", e.high_ip);
-    CHECK(cooldown_blocks(s, "summary.example", 6, 4, e.code, &e, NULL));
+    /* Поле 05.12.2026: отдых после нашего чистого замера — ограничитель
+       НАШИХ повторов, поэтому новый клиентский поток (planned=NO) он не
+       глушит; ограничение по концу проверяем на внутреннем повторе. */
+    CHECK(!cooldown_blocks(s, "summary.example", 6, 4, e.code, &e, NULL));
+    d2k_ev internal = e;
+    internal.planned = D2K_LINK_PLANNED_YES;
+    CHECK(cooldown_blocks(s, "summary.example", 6, 4, internal.code, &internal, NULL));
 
-    inet_pton(AF_INET, "192.0.2.22", e.low_ip);
-    CHECK(!cooldown_blocks(s, "summary.example", 6, 4, e.code, &e, NULL));
-    inet_pton(AF_INET, "192.0.2.21", e.low_ip);
-    e.low_port = 8443;
-    CHECK(!cooldown_blocks(s, "summary.example", 6, 4, e.code, &e, NULL));
+    inet_pton(AF_INET, "192.0.2.22", internal.low_ip);
+    CHECK(!cooldown_blocks(s, "summary.example", 6, 4, internal.code, &internal, NULL));
+    inet_pton(AF_INET, "192.0.2.21", internal.low_ip);
+    internal.low_port = 8443;
+    CHECK(!cooldown_blocks(s, "summary.example", 6, 4, internal.code, &internal, NULL));
     d2k_sched_free(s);
     d2k_catalog_free(&cat);
 }
