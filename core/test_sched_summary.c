@@ -335,6 +335,7 @@ static void tx_ladder_requires_volume_proof(int passed) {
     d2k_catalog cat = {0};
     d2k_sched *s = d2k_sched_new(&cat, -1, 0x2d);
     d2k_sched_set_say(s, collect, NULL);
+    rows[0] = '\0';
     task *t = fixture(s);
     strcpy(t->name, "spzh.eu");
     CHECK(d2k_hello_from_profile(D2K_SHAPE_MODERN, t->name, t->trig,
@@ -394,7 +395,16 @@ static void tx_ladder_requires_volume_proof(int passed) {
     if(passed) {
         fprintf(stderr, "READY CLEAR after neighbour confirm: state=%d own_first=%d plans=%zu\n", direct->state,direct->own_first,direct->n_plans);
         CHECK(direct->state != T_PLANNING);
-        CHECK(strstr(rows,"outcome=probe-direct") != NULL);
+        /* РЕШЕНИЕ 05.12.2026, ВОПРОС A: СВОЙ CLEAR — НЕ ВЕРДИКТ О ЦЕЛИ.
+           direct.example получил полный ответ (rx_direct_complete=1,
+           VOL_PASSED), но это НАШЕ соединение, а не клиентский поток.
+           Исход обязан быть inconclusive с причиной «о цели не говорит»
+           (sched.c:18251); probe-direct здесь значил бы «обходить нечего» —
+           запрещённый вердикт, снимающий/запрещающий привязку. */
+        CHECK(strstr(rows,"target=direct.example") != NULL);
+        CHECK(strstr(rows,"outcome=inconclusive path=none") != NULL);
+        CHECK(strstr(rows,"probe-direct") == NULL);
+        CHECK(strstr(rows,"наш замер чист, но о цели не говорит") != NULL);
     }
     fprintf(stderr, "TX cut + short403: budget_passed=%d net=%s searched=%d\n%s\n", passed, cat.net.name, cat.net.searched, rows);
     CHECK((cat.net.name[0] != 0) == passed);
@@ -1414,6 +1424,12 @@ static void ipv6_late_silence_checks_verified_ipv4(void) {
     }
 }
 
+/* НЕУБЕДИТЕЛЬНЫЙ ЗАМЕР — НЕ ПРЯМОЙ УСПЕХ, И ПОЛНЫЙ ТОЖЕ (решение 05.12.2026,
+   вопрос A). Прежде полный ответ (rx_direct_complete=1) давал probe-direct
+   «обходить нечего»; теперь собственный CLEAR — наше соединение, а не
+   клиентский поток, и вердиктом о цели не является. Оба случая дают
+   inconclusive: полный — через ветку CLEAR (sched.c:18251), неизмеренный —
+   через общий отказ (sched.c:18291). Различает их ПРИЧИНА, а не исход. */
 static void failed_http_is_not_a_direct_success(void) {
     for (int complete = 0; complete < 2; complete++) {
         d2k_catalog cat = {0};
@@ -1427,10 +1443,17 @@ static void failed_http_is_not_a_direct_success(void) {
         t->vol.rx_direct_complete = complete;
         t->vol.rx_unmeasured = !complete;
         d2k_sched_set_say(s, collect, NULL);
+        rows[0] = '\0';
         d2k_sched_tick(s, 1000);
-        CHECK((strstr(rows, "outcome=probe-direct") != NULL) == complete);
-        CHECK((strstr(rows, "outcome=inconclusive") != NULL) == !complete);
-        if (!complete) CHECK(strstr(rows, "объём ответа измерить не удалось"));
+        CHECK(strstr(rows, "outcome=inconclusive path=none") != NULL);
+        CHECK(strstr(rows, "probe-direct") == NULL);
+        if (!complete) {
+            CHECK(strstr(rows, "объём ответа измерить не удалось"));
+            CHECK(strstr(rows, "why=прикладная проверка не получила полного HTTP-ответа"));
+        } else {
+            CHECK(strstr(rows, "наш замер чист, но о цели не говорит"));
+            CHECK(strstr(rows, "это временный ограничитель, а не вердикт о цели"));
+        }
         d2k_sched_free(s);
         d2k_catalog_free(&cat);
     }
@@ -1667,7 +1690,11 @@ int main(void) {
     task_reset(s, t);
 
     /* Полный 2xx ответ (rx_direct_complete = 1) при позднем обрыве:
-       рукопожатие CLEAR, TX PASSED -> probe-direct. */
+       рукопожатие CLEAR, TX PASSED. По решению 05.12.2026 (вопрос A) это
+       описание СВОЕГО замера, а не вердикт о цели: полный прямой ответ
+       закрывает вопрос объёма, но «не блокируется» доказывает только
+       клиентский поток, получивший данные напрямую. Исход — inconclusive с
+       причиной «наш замер чист» (sched.c:18251); привязка не снимается. */
     t = fixture(s);
     t->state = T_ASKING; t->transport = 6; t->trigger_code = D2K_SUSPECT_RST_AFTER_APP;
     t->res_ready = 1; t->res.verdict = D2K_V_CLEAR;
@@ -1676,7 +1703,9 @@ int main(void) {
     s->sync_pending = 0;
     rows[0] = '\0';
     (void)d2k_sched_tick(s, 900);
-    CHECK(strstr(rows, "outcome=probe-direct path=direct") != NULL);
+    CHECK(strstr(rows, "outcome=inconclusive path=none") != NULL);
+    CHECK(strstr(rows, "probe-direct") == NULL);
+    CHECK(strstr(rows, "наш замер чист, но о цели не говорит") != NULL);
     task_reset(s, t);
 
     /* Машинный флаг dial_deadline (истёк срок подключения, d2k_dial_deadline_err):
