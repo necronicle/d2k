@@ -91,7 +91,7 @@ static d2k_tally arm_probe(const d2k_quic_arm_question *q,const char *sni,
         length_calls++;*sent=D2K_QUIC_REPEATS;
         return (d2k_tally){.marked=1,.pass=length_pass?3:0,.fail=length_pass?0:3};
     }
-    if(q->benign || q->split) {
+    if(q->benign || q->split || q->v2fake) {
         d2k_tally t={0};t.marked=1;*sent=D2K_QUIC_REPEATS;strategy_calls++;
         CHECK(sni && !strcmp(sni,"target.example"));
         if(strategy_mode=='U'){t.pass=1;t.fail=D2K_QUIC_REPEATS-1;}
@@ -487,7 +487,7 @@ int main(void) {
           !strcmp(arm.blob_name,"quic5"));
     CHECK(fragment_calls==0 && arm.frag_kind==0 && arm.frag_survives==D2K_PROP_UNKNOWN);
     CHECK(data_calls==1); /* первое плечо прошло; копий/TTL/фрагментов не понадобилось */
-    CHECK(strategy_calls==4 && arm.strategy==D2K_QS_LADDER); /* два вопроса, по одному повтору */
+    CHECK(strategy_calls==6 && arm.strategy==D2K_QS_LADDER); /* три вопроса, по одному повтору */
     /* Круг 1: заданное до предела повторов не задаётся снова — ни приманкой
        0x00…0 перебора, ни «мусором»/«кадрами» вопросника. */
     CHECK(junk16_asks==0 && arm.clearance_asked && arm.split_asked);
@@ -541,7 +541,7 @@ int main(void) {
        стенд пропускает фрагменты — план из ответа. */
     CHECK(arm.kind==D2K_QA_FRAG && arm.strategy==D2K_QS_FRAG && arm.frag_kind==1 &&
           arm.frag_survives==D2K_PROP_YES && !arm.incomplete);
-    CHECK(strategy_calls==2 && data_calls==1 && fragment_calls==2 && first_prefix==0);
+    CHECK(strategy_calls==3 && data_calls==1 && fragment_calls==2 && first_prefix==0);
     CHECK(r.qprops.junk_ahead==D2K_PROP_NO && r.qprops.split_crypto==D2K_PROP_NO);
     CHECK(r.qtrace[0].sent==0 && r.qtrace[1].sent==0);
     strategy_mode='U';

@@ -33,6 +33,47 @@ static const uint8_t zero_blob[16]={0};
  * настоящих перехваченных Initial, которым сервер отвечает (поле 24.10.2026,
  * h3-1024: rutracker.org, nnmclub.to, kinozal.me, lostfilm.tv). */
 static const uint8_t nofix_blob[1200]={0x80,0x00,0x00,0x00,0x01};
+
+/* ФАЛЬШИВЫЙ INITIAL ВЕРСИИ 2 (RFC 9369 §3.1) ПЕРЕД НАСТОЯЩИМ.
+ *
+ * ПОЧЕМУ ЭТО СВОБОДА ПРОТОКОЛА, А НЕ ПОДБОР. QUIC v2 — стандартная версия
+ * (RFC 9369); её длинный заголовок отличается от v1 номером версии
+ * (0x6b3343cf) и раскладкой битов типа пакета, а правило, по которому коробка
+ * решает «это Initial», — структурное: старший бит первого байта (длинный
+ * заголовок), байты 1…4 как uint32 BE — версия, длина UDP не меньше 1200
+ * (NTC.Party, ValdikSS 26.05.2022 и bolvan 27.07.2022; то же правило уже
+ * записано у nofix_blob выше). Значит датаграмма «v2 Initial» — законная
+ * форма пакета, а не выхваченный у чужой сборки успех.
+ *
+ * ЗАЧЕМ ОНА МОЖЕТ РАБОТАТЬ. Коробка, разобравшая ПЕРВЫЙ Initial как v2, не
+ * обязана применить к четвёрке то же решение, что к v1; настоящий v1 Initial
+ * уходит следом на той же четвёрке. Это ГИПОТЕЗА о поведении коробки, и она
+ * меряется вопросом стратегии (3/3 привязанного ответа + этап данных), а не
+ * принимается на веру: ответ «нет» остаётся в трассе и планом не становится.
+ *
+ * ЧЕГО ЗДЕСЬ НЕТ. quic_upgrade из zapret2 берёт DCID/SCID НАСТОЯЩЕГО Initial
+ * и пересобирает v2-копию на каждую связь. Здесь байты фиксированы, и
+ * совпадение DCID с настоящим — ОТДЕЛЬНОЕ неизмеренное свойство: удачный
+ * вопрос доказывает, что сработал именно этот префикс, а не что коробка не
+ * смотрит на DCID. Если поле покажет, что без совпадения приём не работает,
+ * его добавят отдельным вопросом, а не молчаливой подменой байт.
+ *
+ * РАЗМЕР ровно 1200: меньше — не Initial по RFC 9000 §14.1, больше — лишний
+ * байт на проводе без нового свойства. TTL не задаётся: v2-Initial сервер
+ * либо разбирает (Google), либо отвечает Version Negotiation; ни то, ни
+ * другое не заводит соединения, ради которого нужен укороченный TTL. */
+static const uint8_t v2_fake_blob[1200] = {
+    0xd0,                   /* long header (0x80|0x40) + v2 Initial type 0x10 */
+    0x6b, 0x33, 0x43, 0xcf, /* version 2, RFC 9369 §3.1 */
+    0x08,                   /* DCID length */
+    0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08, /* fixed DCID, not a capture */
+    0x00                    /* SCID length 0; rest zero-padded to 1200 */
+};
+const uint8_t *d2k_quic_v2_blob(size_t *len) {
+    if (len) *len = sizeof v2_fake_blob;
+    return v2_fake_blob;
+}
+
 static const char *names[]={"quic5","quic_google","quic_rutracker","fake_default_quic",
                            "0x00000000000000000000000000000000","quic_initial_nofix"};
 const uint8_t *d2k_quic_original_blob(size_t index, size_t *len, const char **name) {
@@ -260,15 +301,24 @@ selected:
 static int8_t strategy_ask(d2k_quic_arm_context *c, d2k_quic_arm *r,
                            const d2k_quic_arm_question *shape, const char *label,
                            int8_t *asked) {
+    /* Решающий ответ (да/нет) снимает пометку неполноты, поставленную
+       неудачной ПЕРВОЙ попыткой: вопрос всё-таки получил ответ, и статус
+       поиска не должен зависеть от того, был ли сбой отправки перед повтором.
+       UNKNOWN оставляет пометку как есть — вопрос действительно не измерен. */
+    int saved_incomplete=r->incomplete;
     for(int attempt=0;attempt<2;attempt++) {
         d2k_quic_arm_question q=*shape;
         int measured=0, retry=0;
+        /* Вопрос задан, только если ЭТА попытка оставила свой шаг и хотя бы
+           одна датаграмма ушла. Прежняя проверка смотрела на последний шаг
+           трассы: при отмене по бюджету/выдержке (шаг не добавлен) или
+           локальном отказе до send (not_measured=3, sent=0) «задан» был бы
+           чужой шаг или пустая попытка. */
+        size_t before=r->n_trace;
         int ok=ask_q(c,r,&q,label,&measured,&retry);
-        /* Дошёл до провода (адрес и бюджет были) — вопрос задан. */
-        if(r->n_trace && r->trace[r->n_trace-1].not_measured!=1 &&
-           r->trace[r->n_trace-1].not_measured!=2) *asked=1;
-        if(ok) return D2K_PROP_YES;
-        if(measured && !retry) return D2K_PROP_NO;
+        if(r->n_trace>before && r->trace[before].sent>0) *asked=1;
+        if(ok) { r->incomplete=saved_incomplete; return D2K_PROP_YES; }
+        if(measured && !retry) { r->incomplete=saved_incomplete; return D2K_PROP_NO; }
         if(!retry) break; /* адрес или бюджет кончились — повтор не на чем */
     }
     return D2K_PROP_UNKNOWN;
@@ -286,7 +336,9 @@ d2k_quic_arm d2k_quic_strategy_arms(d2k_quic_arm_context *c) {
 
     int8_t ttl_asked=0;
     int8_t ttl_answer=D2K_PROP_UNKNOWN;
+    int ttl_enabled=0;
     if(c && c->need_complete && c->budget_pk) {
+        ttl_enabled=1;
         d2k_quic_arm_question q={.copies=2,.ttl=3};
         const char *name;
         q.blob=d2k_quic_original_blob(0,&q.blob_len,&name);
@@ -348,6 +400,38 @@ d2k_quic_arm d2k_quic_strategy_arms(d2k_quic_arm_context *c) {
                     "удлинение UDP на 100 байт: фильтр 3/3 и тот же этап данных прошли");
                 return r;
             }
+            /* ФАЛЬШИВЫЙ INITIAL ВЕРСИИ 2 ПЕРЕД НАСТОЯЩИМ — независимый
+               вопрос, как длина: своя датаграмма, свой привязанный ответ.
+               Задаётся последним среди дешёвых вопросов, чтобы уже
+               проверенные приёмы не оплачивали лишний зонд, и только когда
+               они ответили «нет». Версия — поле длинного заголовка
+               (RFC 9369), то есть свобода протокола; работает ли она на
+               этой линии, решает общий фильтр 3/3 с этапом данных. */
+            d2k_quic_arm_question v2={0};
+            size_t v2len=0;
+            v2.blob=d2k_quic_v2_blob(&v2len);
+            v2.blob_len=v2len;
+            v2.copies=1;
+            v2.v2fake=1;
+            r.v2fake=strategy_ask(c,&r,&v2,
+                "фальшивый Initial версии 2 перед настоящим (RFC 9369)",
+                &r.v2fake_asked);
+            if(r.v2fake==D2K_PROP_YES) {
+                memcpy(r.bytes,v2.blob,v2len);
+                r.len=v2len;
+                snprintf(r.blob_name,sizeof r.blob_name,"quic_v2_fake");
+                r.copies=1;
+                r.kind=c->marked?D2K_QA_BLOB:D2K_QA_FLAKY;
+                r.strategy=D2K_QS_V2FAKE; r.incomplete=0;
+                snprintf(r.reason,sizeof r.reason,
+                    "фальшивый Initial версии 2 (RFC 9369) перед настоящим: "
+                    "фильтр 3/3 и этап данных прошли");
+                return r;
+            }
+            /* Оставшийся UNKNOWN — это «вопрос не получил решающего ответа»
+               (в том числе обе попытки не ушли), и он должен пережить
+               запасной перебор, а не раствориться в нём. */
+            if(r.v2fake==D2K_PROP_UNKNOWN) r.incomplete=1;
             /* Оба «нет» — вопросы IP-фрагментации задаются (круг 1); форма,
                что прошла, и есть план. Не прошла ни одна — перебор приманок
                askArms. Прежде (задача 40) он здесь не запускался: «нет» на
@@ -360,10 +444,13 @@ d2k_quic_arm d2k_quic_strategy_arms(d2k_quic_arm_context *c) {
                фальшивом Initial. */
             int both_no=r.clearance==D2K_PROP_NO && (r.split_crypto==D2K_PROP_NO || no_split);
             if(both_no) {
-                /* Definitive benign/split replies resolve their retries, but
-                   cannot resolve an unanswered independent length question. */
+                /* Definitive benign/split replies resolve their retries;
+                   completeness is computed from the FINAL answers, not from
+                   a stale first-attempt send error. V2 always runs on this
+                   path, so its UNKNOWN counts even when nothing was sent. */
                 r.incomplete=r.longer==D2K_PROP_UNKNOWN ||
-                    (ttl_asked && ttl_answer==D2K_PROP_UNKNOWN);
+                    r.v2fake==D2K_PROP_UNKNOWN ||
+                    (ttl_enabled && ttl_answer==D2K_PROP_UNKNOWN);
                 ask_frag(c,&r);
                 if(r.frag_kind) {
                     r.kind=D2K_QA_FRAG; r.strategy=D2K_QS_FRAG; r.incomplete=0;
@@ -390,6 +477,7 @@ d2k_quic_arm d2k_quic_strategy_arms(d2k_quic_arm_context *c) {
             int probes=r.probes;
             int8_t cl=r.clearance, sp=r.split_crypto, lng=r.longer;
             int8_t cla=r.clearance_asked, spa=r.split_asked, lnga=r.longer_asked;
+            int8_t v2ans=r.v2fake, v2ask=r.v2fake_asked;
             int8_t fs=r.frag_survives;
             d2k_quic_arm_step steps[D2K_QUIC_ARM_STEPS];
             memcpy(steps,r.trace,head*sizeof steps[0]);
@@ -403,6 +491,7 @@ d2k_quic_arm d2k_quic_strategy_arms(d2k_quic_arm_context *c) {
             r.clearance=cl; r.split_crypto=sp;
             r.clearance_asked=cla; r.split_asked=spa;
             r.longer=lng;r.longer_asked=lnga;
+            r.v2fake=v2ans; r.v2fake_asked=v2ask;
             if(both_no) r.frag_survives=fs;
             r.strategy=l.strategy==D2K_QS_FAKE_SPLIT ? l.strategy : D2K_QS_LADDER;
             r.incomplete=r.incomplete||strategy_incomplete||take<l.n_trace;

@@ -390,9 +390,10 @@ d2k_vres d2k_quic_classify(const char *ip, uint16_t port, const char *sni,
 size_t d2k_quic_build_pool(const char *ip, const char *sni, char pool[][D2K_QUIC_ADDR_LEN], size_t cap);
 
 /* QUIC arm result. The runtime uses d2k_quic_run -> d2k_quic_strategy_arms
- * (task 40): residual clearance and CRYPTO split questions first; the
- * original askArms ladder (intrinsic fakes, copies 6/11, TTL 3/5/8/12, then
- * exact fragment questions) runs only when those answers are unmeasurable.
+ * (task 40): residual clearance, CRYPTO split, trailing length and the
+ * QUIC v2 fake are measured questions first; the original askArms ladder
+ * (intrinsic fakes, copies 6/11, TTL 3/5/8/12, then exact fragment
+ * questions) runs only when those answers are unmeasurable or no.
  * That ladder is the ONLY arm search: the old d2k_quic_pick_arm, with its
  * separate-IP confirmation, snapshot-derived fake and 1..255 TTL sweep, had
  * no production caller and has been removed; nothing outside quicarms.c
@@ -417,7 +418,8 @@ typedef enum {
     D2K_QS_FAKE_SPLIT, /* partial fake response, then measured fake x CRYPTO split */
     D2K_QS_TTL_LIFETIME, /* limited-hop decoy changes post-handshake progress */
     D2K_QS_FRAG,       /* оба ответа «нет», IP-фрагментация (вопрос замера) прошла */
-    D2K_QS_LENGTH
+    D2K_QS_LENGTH,
+    D2K_QS_V2FAKE      /* фальшивый Initial версии 2 перед настоящим (RFC 9369) */
 } d2k_quic_strategy;
 
 /* ЧЕСТНЫЙ ЗАМЕР ПЛЕЧА (задача 39). Вопрос оригинала — «ответил ли сервер на
@@ -665,8 +667,9 @@ static inline d2k_quic_arm_data_verdict d2k_quic_arm_data_judge3(int handshake, 
  * survival + 4 fragment shapes = 19 questions. The Run budget is derived
  * from it. */
 #define D2K_QUIC_ARM_QUESTIONS_MAX 19u
-/* 19 резервных вопросов плюс до 9 опросов стратегии, включая произведение. */
-#define D2K_QUIC_ARM_STEPS 28
+/* 19 резервных вопросов плюс до 11 опросов стратегии (clearance, split,
+   length и v2 — до двух каждый, плюс произведение fake×split). */
+#define D2K_QUIC_ARM_STEPS 30
 typedef struct {
     char label[192];
     char addr[D2K_QUIC_ADDR_LEN];
@@ -720,12 +723,19 @@ typedef struct {
     int8_t            clearance;
     int8_t            split_crypto;
     int8_t            longer;
+    /* Вопрос «фальшивый Initial версии 2 (RFC 9369) перед настоящим»: одна
+       датаграмма с длинным заголовком и версией 2, без TTL. Версия — поле
+       длинного заголовка, то есть свобода протокола, а не подобранное
+       значение; работает ли приём на этой линии, решает тот же фильтр 3/3
+       с привязанным ответом и этап данных, что у остальных вопросов. */
+    int8_t            v2fake;
     /* Вопрос задан (дошёл до провода хотя бы раз) — с любым исходом.
        Заданный до предела повторов вопрос в этом поиске второй раз не
        задаётся ни перебором, ни вопросником (круг 1). */
     int8_t            clearance_asked;
     int8_t            split_asked;
     int8_t            longer_asked;
+    int8_t            v2fake_asked;
     d2k_quic_strategy strategy;
     /* ВХОД (финальное ревью core, I1): разрез CRYPTO этому клиенту
        неприменим — его ClientHello шире одной датаграммы (снимок клиента был

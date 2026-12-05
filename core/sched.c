@@ -8207,6 +8207,7 @@ static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
                               t->arm.strategy == D2K_QS_SPLIT ||
                               t->arm.strategy == D2K_QS_FRAG ||
                               t->arm.strategy == D2K_QS_LENGTH ||
+                              t->arm.strategy == D2K_QS_V2FAKE ||
                               t->arm.strategy == D2K_QS_TTL_LIFETIME ||
                               t->arm.strategy == D2K_QS_FAKE_SPLIT)) {
                 /* Задача 40: план собран из ответа вопроса, приманки не

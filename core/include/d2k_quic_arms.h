@@ -25,6 +25,11 @@ typedef struct {
        пуст. benign: blob — безобидная датаграмма вопроса «остаточное
        разрешение» (D2K_QUIC_BENIGN), а не приманка перебора. */
     int split, benign;
+    /* 1 — перед Initial уходит фальшивый Initial версии 2 (RFC 9369):
+       длинный заголовок, версия 0x6b3343cf, одна копия, без TTL. Версия —
+       поле заголовка, то есть свобода протокола, а не подобранное значение;
+       исход решает общий фильтр 3/3 с этапом данных. */
+    int v2fake;
     unsigned udplen; /* append after the intact Initial through the Plan executor */
     /* Задача 50, раунд 3: засчитывать только ответ целиком (поиск по обрыву
        после рукопожатия — сравнение с прямым запросом на том же пути). */
@@ -59,10 +64,10 @@ typedef struct {
 #define D2K_QUIC_BENIGN_LEN 16
 extern const uint8_t d2k_quic_benign[D2K_QUIC_BENIGN_LEN];
 
-/* Верхняя граница: benign/split/TTL/length — до двух опросов каждый;
+/* Верхняя граница: benign/split/TTL/length/v2 — до двух опросов каждый;
    адаптивное произведение fake×split — один опрос. Бюджет Run выводится
    из этой границы, без изменения критерия 3/3. */
-#define D2K_QUIC_STRATEGY_ASKS_MAX 9u
+#define D2K_QUIC_STRATEGY_ASKS_MAX 11u
 #define D2K_QUIC_LENGTH_INCREMENT 100u
 typedef d2k_tally (*d2k_quic_arm_probe_fn)(const d2k_quic_arm_question *, void *, int *);
 
@@ -168,6 +173,11 @@ d2k_quic_arm d2k_quic_original_arms(d2k_quic_arm_context *ctx);
  *      strategy D2K_QS_SPLIT.
  *   3. +100 байт после Initial, его содержимое неизменно. Да после того же
  *      этапа данных → kind D2K_QA_UDPLEN, strategy D2K_QS_LENGTH.
+ *   4. фальшивый Initial версии 2 (RFC 9369) перед настоящим: одна
+ *      датаграмма, версия — поле длинного заголовка. Да после того же этапа
+ *      данных → kind D2K_QA_BLOB, байты v2-приманки, copies 1,
+ *      strategy D2K_QS_V2FAKE. Это последний из дешёвых вопросов: уже
+ *      проверенные приёмы не оплачивают лишний зонд.
  * Оба решающих «нет» → вопросы IP-фрагментации; не прошла ни одна форма —
  * перебор приманок d2k_quic_original_arms без уже заданных вопросов
  * (strategy D2K_QS_LADDER; поле 04.10, rutracker.org: «нет» на оба вопроса
@@ -188,6 +198,17 @@ d2k_quic_arm d2k_quic_strategy_measure(d2k_quic_arm_context *ctx, uint16_t port,
  * (см. quicarms.c). */
 #define D2K_QUIC_BLOBS 6
 const uint8_t *d2k_quic_original_blob(size_t index, size_t *len, const char **name);
+
+/* ФАЛЬШИВЫЙ QUIC INITIAL ВЕРСИИ 2 (RFC 9369) — датаграмма вопроса «v2 перед
+ * настоящим», а не приманка перебора. Байты построены из полей протокола:
+ * длинный заголовок с фиксированным битом и типом Initial (0xd0), версия
+ * 0x6b3343cf, DCID/SCID и добивка нулями до 1200 (RFC 9000 §14.1). Не снято
+ * с чужой сборки: значение версии — константа протокола. Фиксированный DCID
+ * — идентификатор; совпадение с DCID настоящего Initial — отдельное
+ * неизмеренное свойство, и удачный вопрос доказывает только то, что сработал
+ * именно этот префикс.
+ * Возвращает 1200 байт в *len. */
+const uint8_t *d2k_quic_v2_blob(size_t *len);
 
 /* ОТВЕТИТ ЛИ СЕРВЕР НА ЭТУ ФАЛЬШИВКУ (поле 24.10.2026, h3-1024).
  *
