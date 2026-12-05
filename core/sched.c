@@ -8064,6 +8064,17 @@ static const char *probes_word(int n) {
     }
 }
 
+/* Вектор свойств не измерен ни по одному вопросу. Нужно там, где по нему
+   собирают кандидатов: на пустом каталоге compose строит план по нулям, и
+   этот план — не измерение, а общая гипотеза. */
+static int props_unmeasured(const d2k_props *p) {
+    return p->tolerates_left_overlap == D2K_P_UNKNOWN &&
+           p->tolerates_reorder == D2K_P_UNKNOWN &&
+           p->validates_checksum == D2K_P_UNKNOWN &&
+           p->parses_l7 == D2K_P_UNKNOWN &&
+           p->counts_duplicates == D2K_P_UNKNOWN;
+}
+
 /* Кандидаты из вердикта.
  *
  * Принимает ВЕСЬ результат, а не один класс блокировки: измеритель, который
@@ -8480,6 +8491,29 @@ static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
             (void)refill_from_fallback(s, t);
         }
         return;
+    }
+    /* НА IPv6 ПЕРВЫМ — ФРАГМЕНТАЦИЯ СЕГМЕНТА, ДАЖЕ КОГДА СВОЕГО ПОИСКА НЕ БЫЛО.
+       owns_search=0 значит «своего поиска не было»: сырой слой не поднялся или
+       RST не подавлен — это наша поломка, а не свойство коробки. Вопросы о
+       свойствах на пустом каталоге ответов не дают, и собранный по нулям
+       кандидат — не измерение. Фрагментация TCP-сегмента исполнителю выразима
+       и от сырого слоя не зависит, а на IPv6 это единственное измеренное плечо
+       (поле 05.12.2026, rutracker.org, minexec=23): ставим её раньше общего
+       кандидата, иначе на пустом каталоге цель тратит первый опыт на гипотезу
+       и до своего плеча доходит только после неё. */
+    if (t->n_plans == 0 && t->transport == 6 && t->family == 6 &&
+        v == D2K_V_OPAQUE && props_unmeasured(&t->props)) {
+        char text[sizeof t->plans[0]];
+        if (d2k_fallback_plan_family(0, sh, SCHED_DECOY, s->send_cap, 6, 1,
+                                     text, sizeof text) == 0) {
+            snprintf(t->plans[0], sizeof t->plans[0], "%s", text);
+            t->plan_boxes[0][0] = '\0';
+            t->net_probe_name[0][0] = '\0';
+            t->n_plans = 1;
+            t->fb_next = 1;
+            say(s, "по %s на IPv6 первым пробую фрагментацию TCP-сегмента: "
+                   "она не опирается на сырой слой", t->name);
+        }
     }
     if (t->n_plans < cap) {
         t->n_plans += d2k_compose(&t->props, sh, SCHED_DECOY, s->send_cap,
@@ -18356,6 +18390,20 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                         line = nl ? nl + 1 : NULL;
                     }
                 }
+            }
+            if (t->n_plans == 0 && t->transport == 6 && t->res.verdict == D2K_V_OPAQUE &&
+                refill_from_fallback(s, t) > 0) {
+                /* ЛОКАЛЬНАЯ НЕУДАЧА НЕ СНИМАЕТ ЦЕЛЬ. «Своего поиска не было»
+                   (owns_search=0) — наша поломка, а не свойство коробки;
+                   вопросы о свойствах на пустом каталоге ответов не дают, и
+                   раньше цель уходила в отдых, не попробовав ни одного
+                   выразимого плана. Для «решает содержимое» на TCP запасное
+                   плечо (на IPv6 первым — ipfrag) выразимо всегда: оно не
+                   опирается на сырой слой. Поле 05.12.2026, пустой каталог:
+                   rutracker.org по IPv6 — «кандидатов нет» и отдых, хотя
+                   фрагментация сегмента исполнителю доступна. */
+                say(s, "по %s кандидатов замера нет, но запасной перебор выразим — беру его",
+                    t->name);
             }
             if (t->n_plans == 0) {
                 /* Блок доказан, а кандидатов нет — тот же исход, что

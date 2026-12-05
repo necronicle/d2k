@@ -1825,6 +1825,15 @@ san-sched-gate: hello_profiles.inc tcp1620_whitelist.inc
 	$(CC) $(SANFLAGS) -o /tmp/d2k-san-sched-gate test_sched_gate.c $(sort $(filter-out sched.c,$(SCHED_TEST_SRC)) $(UDP_ENGINE_SRC)) -lpthread
 	/tmp/d2k-san-sched-gate
 
+# Пустой каталог и раздельность транспортов: TCP-поиск после вердикта QUIC,
+# первое плечо ipfrag на IPv6, привязка своим семейством.
+test_sched_clean: test_sched_clean.c test_sched.c sched.c test_task_slots.h $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(HDR)
+	$(CC) $(CFLAGS) -o $@ $< $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(TEST_LDFLAGS)
+test-clean-catalog: test_sched_clean
+	./test_sched_clean
+check: test-clean-catalog
+.PHONY: test-clean-catalog
+
 # Offline memory ownership diagnostics: real lifecycle/storage, no network.
 TESTS += test_memory_accounting test_httpsearch_memory
 .PHONY: test-memory-accounting
