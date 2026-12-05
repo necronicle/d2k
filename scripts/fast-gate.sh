@@ -58,7 +58,8 @@ done
 cd core || exit 1
 for t in test_sched_gate test_sched_summary test_sched_clean test_sched_dns \
          test_preflight_mem test_ipfrag test_plantlv test_quic_strategy test_udp_runtime \
-         test_shadow test_probe_plan test_quic_run_order test_quic_original_arms; do
+         test_shadow test_probe_plan test_quic_run_order test_quic_original_arms \
+         test_dns_service test_newchain_sched test_groups test_groups_catalog test_httpsearch; do
     [ -x "./$t" ] || { say "нет бинаря $t"; fail=1; continue; }
     if ./"$t" >/tmp/fastgate-$t.log 2>&1; then
         say "$t: ok"
