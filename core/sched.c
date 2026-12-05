@@ -274,9 +274,6 @@ static int measure_start_gap_ms(const d2k_sched *s);
 /* Отрицательное наблюдение — оперативная защита от повторного сканирования,
    а НЕ знание каталога. Повторные CLEAR увеличивают паузу до одного часа. */
 #define SCHED_CLEAR_BACKOFF_1_MS (10LL * 60 * 1000)
-/* Короткий ограничитель повтора той же проверки после нашего чистого
-   замера: не вердикт о цели и не часовой отдых (поле 05.12.2026). */
-#define SCHED_OWN_CLEAR_REST_MS (60LL * 1000)
 #define SCHED_CLEAR_BACKOFF_2_MS (30LL * 60 * 1000)
 #define SCHED_CLEAR_BACKOFF_MAX_MS (60LL * 60 * 1000)
 #define SCHED_INCOMPLETE_BACKOFF_MS (10LL * 60 * 1000)
@@ -1591,6 +1588,9 @@ typedef struct {
     int        ech_grease; /* resolved for the measured input, not a new ECH verdict */
     uint64_t   grease_input;
     int        late_rst_only; /* глушит только поздние RST/объёмные триггеры */
+    /* Отдых записан нашим чистым замером: ограничивает повторные проверки,
+       но не глушит поиск по новому клиентскому потоку (поле 05.12.2026). */
+    int        own_clean;
     /* АДРЕС ПОСЛЕДНЕГО ОПЫТА И ПОКОЛЕНИЕ ЗНАНИЯ (24.10.2026).
        Нужны проверке плана, появившегося в каталоге ПОСЛЕ того, как цель уже
        отдохнула: без адреса задачу не собрать, а без поколения одна и та же
@@ -3512,6 +3512,9 @@ static int cooldown_blocks(d2k_sched *s, const char *name, uint8_t transport,
     target_cooldown *c = cooldown_find(s, name, transport, family);
     if (!c) { return 0; }
     if (s->now_ms >= c->until_ms) { return 0; }
+    /* Наш чистый замер не вердикт о цели: новый клиентский поток ищет
+       заново, даже если ограничитель ещё не истёк (поле 05.12.2026). */
+    if (c->own_clean && event && event->planned == D2K_LINK_PLANNED_NO) { return 0; }
     /* A direct TCP result only covers the endpoint actually checked. */
     if (event && transport == 6 && !c->challenge && !c->exhausted) {
         char ip[INET6_ADDRSTRLEN] = "";
@@ -3654,22 +3657,11 @@ static void cooldown_record(d2k_sched *s, const task *t, int kind) {
         return;
     }
     if (c->challenge && s->now_ms < c->until_ms) { return; }
-    if (kind == 0) {
-        /* НАШ ЧИСТЫЙ ЗАМЕР (поле 05.12.2026). Остаётся только коротким
-           ограничителем по ТОМУ ЖЕ концу (адрес и порт сверяет
-           cooldown_blocks): повторять проверку того же адреса через секунду
-           незачем. Вердиктом о цели это не становится, привязку не снимает
-           и часового отдыха не ставит — у клиента блокировка может быть
-           отпечатком приветствия (rutracker.org, снятые discord/whatsapp). */
-        c->challenge = 0;
-        c->denied = 0;
-        c->exhausted = 0;
-        c->late_rst_only = 0;
-        c->negative_streak = 0;
-        c->signal_code = t->trigger_code;
-        c->until_ms = s->now_ms + SCHED_OWN_CLEAR_REST_MS;
-        return;
-    }
+    /* Отдых после нашего чистого замера (kind 0) нарастает как раньше
+       (10/30/60 мин) и остаётся ограничителем НАШИХ повторных проверок, но
+       помечается own_clean: поиск по НОВОМУ клиентскому потоку он не глушит
+       (cooldown_blocks). Поле 05.12.2026. */
+    c->own_clean = (kind == 0);
     if (kind == 3) {
         /* Не ослаблять уже действующий общий запрет вида 2. */
         if (c->exhausted && !c->late_rst_only && s->now_ms < c->until_ms) { return; }
