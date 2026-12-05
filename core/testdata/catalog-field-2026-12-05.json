@@ -1,0 +1,1199 @@
+{
+  "schema": 1,
+  "updated": "2026-12-05T06:15:28Z",
+  "boxes": [
+    {
+      "id": "box-e67d8c22",
+      "created": "2026-12-05T05:07:16Z",
+      "updated": "2026-12-05T06:13:47Z",
+      "fingerprint": {
+        "method": 2,
+        "signals": [
+          {
+            "kind": "silent",
+            "ttl": 0,
+            "ttl_delta": 0,
+            "tos": 0,
+            "ipid": 0,
+            "volume": 0,
+            "seen": 1
+          }
+        ]
+      },
+      "plans": [
+        {
+          "id": "plan-389a3920",
+          "proto": "quic",
+          "text": "d2k-plan 1 1\nid 00000000000000000000000000000000\nproto udp quic\npayload 1 cb0000000114875c39421e2f31d3714517aa4217e094de929df41481ecfb206dd56d65a0373d21e0bcc4204538fd0e008000047ce0c51d5ff5eca2163fca03c6987f2adc249bc34eda315eeb524eb52d75960e0a7a9a72522fac7f79b1d00b027834e1ca3f9ec4b5418a46747a2dfaa9f81a3d943c8174121a4c7d3176a47d87c38067f47c39398b804c2f8ecafa969b89103e61fc602c428c975ec816b5003dc19b25df3f72bdebf56c0fa9cd42504e0b35d217961c8e52bc0ab9051022bd34c8f53f0b10ae6980c46c29504dcc605f893636cf7d4b56d2e051a14d1233fe7d91f597a8fa26539f33f55fc93a60823373f3cd22944ffa8eac8a5e63fb77316cd45346e96c90a2a49d43e32cf0d12fa1668643cc6ed484dc0032d5ad2d12480ecf043b0aa335e9d1fa76ef3caadc156b7c1eb67204dc79f347fdafee37908f9b93c55c1eca9928ec06c0140c76cd98f850713dc1dfac7d7aaf2921dad3f01827b91482fc61b71e0b75b309c3c8337d1eebe43b92ee6b95730b5b5baa9bfdbdaeb3cf788eed246e2c4600ed1af333ca7886e81f6ab2c1b6acd8e23735ca84c3e0b3747286a7b82ca00698d7ab3c88260839a07fc15ac8aae537a05bc8540b784687bc06c704a8d7725024fd2641f55ebd4752d007ede0b5b7143cf01c0b7e0d708258d26f79cc6363cd7ed10784b94f526688efcf176ae08ed1ddf07efc5398a01fb8583ef0cc8042baa2271da8662e858ee184e509b58a07ded0087887829a0f7690fc3df55c9ffce668562526b33ee9b3658a9685a57fd5220cedf124f32361d4319913ceac629d2b23421818a0875e244540b05342d68179b0698a291fc7acb2fc14fcbe582d3c4ffc93160b8a44a337d862fbd00953556b98fffcced252278e2b917d3cb998ce185f7348abefc06bd64e370cce2e89aa4079918ca48ec509f9f468b1a0bde707d8fb141195d400d9ee36b7f880a473750e5994022cffa37ce2a2244defc0ff62439ee41727a6e0618493a63bbdd6fb1ba2b6a8374243ded3ba35961599f8f85225019741ab2b38642c466211551beb7dfb82ffb262fd0b6c281c55fd8a9746f5435a3d42ccc4173b1ae75be14457a0624a241f64cde974860770a7cd3e46ed36a044e7abd73251523541c94ecc0baf3885f362d1ef0e67d3b1b7b003552cb926e50b2dcaa9d341cfae9bac61395f5a0d0c2d55f69dc17a49575f0e62712d5009ce92eec32d0467b979d54ea027842079834056e13b273090907219c7ccfbb19038cfdbe03266d1bccb25408312be79c560ad9db223bf416cadc0e588273711fcfeb06bc2eddee87b3db6c51b8d5aa121a36f0c7f0c71118c77864c50230286d89bc8f8491b4b4a9424f0569b015b0effe6c07463b889f3bfaec257a289aa4c6fa578ceb27c9dca3ba3ac974aeaa26d95c1deed335a66bf9279f0829674567defcd750aeb6f1287478833e26f715d89303f4e4db960cd2d40e9097fcbf491107adbf59823b2b1804cf523226bc2e4cb1c8d0486a404df6e75f03a46ee72d6aea5d4dc735c708556fa4112d6b264ae7fa984fbc692efa4a21fe973dd2f396735fb306e4f98326a9ae3006efa70ce23744fd48785f91b0ac023489904c633c6153818f9c888e827bb40401b156b32c3cb8df0f0f61692720d350f7d08aac214bc950ec0d7a8df0b7219\npoison 1\nfake payload=1 poison=1 repeats=11 gap_us=0 place=before\norder forward\n",
+          "added": "2026-12-05T05:07:16Z",
+          "successes": 11,
+          "enabled": true
+        },
+        {
+          "id": "plan-02dfb78d",
+          "proto": "tls",
+          "text": "d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\ninput tls-sni\nsegment 1400\npayload-pad64 2 1 15\nseqovl payload=2 poison=0\norder forward\n",
+          "added": "2026-12-05T05:46:23Z",
+          "successes": 1,
+          "enabled": true
+        },
+        {
+          "id": "plan-1bc820bc",
+          "proto": "tls",
+          "text": "d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\nsegment 1400\nsplit payload_start +1\norder forward\npace 60000\n",
+          "added": "2026-12-05T06:02:47Z",
+          "successes": 1,
+          "enabled": true
+        }
+      ],
+      "bindings": [
+        {
+          "kind": "name",
+          "target": "i.instagram.com",
+          "plan_id": "plan-389a3920",
+          "level": 3,
+          "confirmed": "2026-12-05T05:07:16Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 17,
+          "family": 4,
+          "shape": 3,
+          "verified_by": 1,
+          "input": 2,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "api.whatsapp.net",
+          "plan_id": "plan-389a3920",
+          "level": 3,
+          "confirmed": "2026-12-05T05:13:48Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 17,
+          "family": 4,
+          "shape": 3,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "addr",
+          "target": "173.194.221.157",
+          "plan_id": "plan-389a3920",
+          "level": 3,
+          "confirmed": "2026-12-05T05:16:28Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 17,
+          "family": 4,
+          "shape": 3,
+          "verified_by": 6,
+          "input": 3
+        },
+        {
+          "kind": "name",
+          "target": "play.google.com",
+          "plan_id": "plan-389a3920",
+          "level": 3,
+          "confirmed": "2026-12-05T05:45:16Z",
+          "successes": 2,
+          "enabled": true,
+          "transport": 17,
+          "family": 6,
+          "shape": 3,
+          "verified_by": 1,
+          "input": 2,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "i.ytimg.com",
+          "plan_id": "plan-389a3920",
+          "level": 3,
+          "confirmed": "2026-12-05T05:45:24Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 17,
+          "family": 6,
+          "shape": 3,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "i.ytimg.com",
+          "plan_id": "plan-389a3920",
+          "level": 3,
+          "confirmed": "2026-12-05T05:45:28Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 17,
+          "family": 4,
+          "shape": 3,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "i.ytimg.com",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T05:46:23Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 6,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 2,
+          "budget": 1
+        },
+        {
+          "kind": "addr",
+          "target": "74.125.131.156",
+          "plan_id": "plan-389a3920",
+          "level": 3,
+          "confirmed": "2026-12-05T06:00:45Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 17,
+          "family": 4,
+          "shape": 3,
+          "verified_by": 6,
+          "input": 3
+        },
+        {
+          "kind": "addr",
+          "target": "64.233.161.154",
+          "plan_id": "plan-389a3920",
+          "level": 3,
+          "confirmed": "2026-12-05T06:01:23Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 17,
+          "family": 4,
+          "shape": 3,
+          "verified_by": 6,
+          "input": 3
+        },
+        {
+          "kind": "name",
+          "target": "a.videohead.tech",
+          "plan_id": "plan-1bc820bc",
+          "level": 3,
+          "confirmed": "2026-12-05T06:02:47Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 2,
+          "budget": 1
+        },
+        {
+          "kind": "addr",
+          "target": "162.159.130.233",
+          "plan_id": "plan-389a3920",
+          "level": 3,
+          "confirmed": "2026-12-05T06:12:18Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 17,
+          "family": 4,
+          "shape": 3,
+          "verified_by": 6,
+          "input": 3
+        },
+        {
+          "kind": "addr",
+          "target": "162.159.128.233",
+          "plan_id": "plan-389a3920",
+          "level": 3,
+          "confirmed": "2026-12-05T06:13:47Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 17,
+          "family": 4,
+          "shape": 3,
+          "verified_by": 6,
+          "input": 3
+        }
+      ],
+      "properties": [
+        {
+          "reassembles": "no",
+          "tolerates_left_overlap": "no",
+          "gate_rtt": 59,
+          "client_shape": 1,
+          "measured_utc": "2026-12-05T06:02:47Z"
+        }
+      ]
+    },
+    {
+      "id": "box-c86e70f7",
+      "created": "2026-12-05T05:07:20Z",
+      "updated": "2026-12-05T06:13:55Z",
+      "fingerprint": {
+        "method": 2,
+        "signals": [
+          {
+            "kind": "rst",
+            "ttl": 126,
+            "ttl_delta": 38,
+            "tos": 136,
+            "ipid": 54321,
+            "volume": 0,
+            "seen": 5
+          }
+        ]
+      },
+      "plans": [
+        {
+          "id": "plan-02dfb78d",
+          "proto": "tls",
+          "text": "d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\ninput tls-sni\nsegment 1400\npayload-pad64 2 1 15\nseqovl payload=2 poison=0\norder forward\n",
+          "added": "2026-12-05T05:07:20Z",
+          "successes": 16,
+          "enabled": true
+        }
+      ],
+      "bindings": [
+        {
+          "kind": "name",
+          "target": "graph.facebook.com",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T05:07:20Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 1,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "test-gateway.instagram.com",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T05:07:20Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 2
+        },
+        {
+          "kind": "name",
+          "target": "i-fallback.instagram.com",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T05:07:21Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "i.instagram.com",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T05:07:21Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "graph.instagram.com",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T05:07:22Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "edge-mqtt-fallback.facebook.com",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T05:08:37Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 5,
+          "input": 1
+        },
+        {
+          "kind": "name",
+          "target": "api.whatsapp.net",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T05:14:02Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "www.googleadservices.com",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T06:06:43Z",
+          "successes": 2,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "chickswomanopenkiss.com",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T05:38:38Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "grs.hihonorcloud.com",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T05:59:33Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "play.google.com",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T06:04:25Z",
+          "successes": 4,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "gateway.discord.gg",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T06:13:55Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 3
+        },
+        {
+          "kind": "name",
+          "target": "rutracker.org",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T06:15:28Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 1,
+          "budget": 3
+        }
+      ],
+      "properties": [
+        {
+          "tolerates_left_overlap": "no",
+          "client_shape": 1,
+          "measured_utc": "2026-12-05T05:08:37Z"
+        }
+      ]
+    },
+    {
+      "id": "box-7b3dd885",
+      "created": "2026-12-05T05:08:31Z",
+      "updated": "2026-12-05T06:13:07Z",
+      "fingerprint": {
+        "method": 2,
+        "signals": [
+          {
+            "kind": "repeat",
+            "ttl": 0,
+            "ttl_delta": 0,
+            "tos": 0,
+            "ipid": 0,
+            "volume": 0,
+            "seen": 1
+          }
+        ]
+      },
+      "plans": [
+        {
+          "id": "plan-02dfb78d",
+          "proto": "tls",
+          "text": "d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\ninput tls-sni\nsegment 1400\npayload-pad64 2 1 15\nseqovl payload=2 poison=0\norder forward\n",
+          "added": "2026-12-05T05:08:31Z",
+          "successes": 1,
+          "enabled": true
+        },
+        {
+          "id": "plan-0df173dd",
+          "proto": "tls",
+          "text": "d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\ninput tls-sni\nsegment 1400\nsplit payload_start +1\nsplit sni_middle +0\norder reverse\npace 12000\n",
+          "added": "2026-12-05T05:10:58Z",
+          "successes": 3,
+          "enabled": true
+        },
+        {
+          "id": "plan-7a9102bb",
+          "proto": "tls",
+          "text": "d2k-plan 1 4\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\ninput 1514 0 0\nsegment 1400\npayload-pad64 2 1 15\nseqovl payload=2 poison=0\norder forward\n",
+          "added": "2026-12-05T05:39:38Z",
+          "successes": 2,
+          "enabled": true
+        },
+        {
+          "id": "plan-680fbe00",
+          "proto": "tls",
+          "text": "d2k-plan 1 8\nid 00000000000000000000000000000000\nproto tcp tls\nwire tcp-template-v1\ninput tls-sni\nsegment 1400\npayload 1 160301029e0100029a03034188822d4ffd81489ee790651fba057bffa75af95b8a8f458b41f03d1bdde3f8209b23a5d2211e9fe7856cfc61803a3fbab960bab30e98276cf7382865805d40380022130113031302c02bc02fcca9cca8c02cc030c00ac009c013c014009c009d002f00350100022f00000011000f00000c68636170746368612e636f6d00170000ff01000100000a000e000c001d00170018001901000101000b00020100002300000010000e000c02683208687474702f312e310005000501000000000022000a00080403050306030203001200000033006b0069001d0020691516296dadd56888272fdeafac3c4ca4e4d8c8fb4187f4764e0efa64c4e9290017004104fe62b908c8c32ab9873784426b5ccdc9ca6238d3d9998ac42dc6d0a360b21254418e525ee3abf9c20781dcf8f26a91402fcba4ff6f24c74d77772d6fe077aa92002b00050403040303000d0018001604030503060308040805080604010501060102030201002d00020101001c00024001001b000706000100020003fe0d0119000001000321002062e883d897058abea1f2634ece93848ecfe7ddb2e48706ac1119be0e7187f1a600efd86b275ec0a75d424e8cdcf39f1c5162efff5bedc8fdee6fbb889bb1309c6642ab0f6689188b11c16de72aeb963b7f5278dbf86d04f7951aa8f064520739f0a81d0d1636b7180ec84427fef331f0de8c74f5a1d88f6f459769795e2ed4b02c0c1a6fccce90c7ddc66095f3c219de5080bfdef22563152663091fc5df32f5ea9cd2ff994e67a2e51a9485e3df36a5834b0a1cafd748c94b8a27dd587f95f26bde2b12d3ec4d69379c139b16b04552387769efaa6519bcc2934db01b7f5b41ffafba5051c3f1270925f5609009b1e5c0c74278543b23197d8e7213b4d3cd63b6c44a283d453e8bdb844f78643069e21b\npoison 1 tcpts\nfake payload=1 poison=1 repeats=8 gap_us=0 place=before tlsmod=rnd,dupsid\nsplit payload_start +2\norder forward\n",
+          "added": "2026-12-05T06:13:07Z",
+          "successes": 1,
+          "enabled": true
+        }
+      ],
+      "bindings": [
+        {
+          "kind": "name",
+          "target": "a1483.dscg2.akamai.net",
+          "plan_id": "plan-02dfb78d",
+          "level": 3,
+          "confirmed": "2026-12-05T05:08:31Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 2,
+          "budget": 2
+        },
+        {
+          "kind": "name",
+          "target": "a214.na.akamai.net",
+          "plan_id": "plan-0df173dd",
+          "level": 3,
+          "confirmed": "2026-12-05T05:10:58Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 2,
+          "budget": 2
+        },
+        {
+          "kind": "name",
+          "target": "ucarecdn.com",
+          "plan_id": "plan-0df173dd",
+          "level": 3,
+          "confirmed": "2026-12-05T05:10:59Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 2
+        },
+        {
+          "kind": "addr",
+          "target": "104.18.167.46",
+          "plan_id": "plan-7a9102bb",
+          "level": 3,
+          "confirmed": "2026-12-05T05:58:52Z",
+          "successes": 2,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 5,
+          "input": 2
+        },
+        {
+          "kind": "name",
+          "target": "a469.w7.akamai.net",
+          "plan_id": "plan-0df173dd",
+          "level": 3,
+          "confirmed": "2026-12-05T06:00:40Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 2
+        },
+        {
+          "kind": "name",
+          "target": "discord.com",
+          "plan_id": "plan-680fbe00",
+          "level": 3,
+          "confirmed": "2026-12-05T06:13:07Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 1,
+          "budget": 1
+        }
+      ],
+      "properties": [
+        {
+          "tolerates_reorder": "no",
+          "tolerates_left_overlap": "no",
+          "client_shape": 1,
+          "measured_utc": "2026-12-05T05:58:52Z"
+        }
+      ]
+    },
+    {
+      "id": "box-35ce40bc",
+      "created": "2026-12-05T05:14:15Z",
+      "updated": "2026-12-05T06:14:44Z",
+      "fingerprint": {
+        "method": 2,
+        "signals": [
+          {
+            "kind": "volume",
+            "ttl": 0,
+            "ttl_delta": 0,
+            "tos": 0,
+            "ipid": 0,
+            "volume": 20,
+            "seen": 1
+          }
+        ]
+      },
+      "plans": [
+        {
+          "id": "plan-d41d4303",
+          "proto": "tls",
+          "text": "d2k-plan 1 8\nid 00000000000000000000000000000000\nproto tcp tls\nwire tcp-template-v1\ninput tls-sni\nsegment 1400\npayload 1 160301029e0100029a03034188822d4ffd81489ee790651fba057bffa75af95b8a8f458b41f03d1bdde3f8209b23a5d2211e9fe7856cfc61803a3fbab960bab30e98276cf7382865805d40380022130113031302c02bc02fcca9cca8c02cc030c00ac009c013c014009c009d002f00350100022f00000011000f00000c68636170746368612e636f6d00170000ff01000100000a000e000c001d00170018001901000101000b00020100002300000010000e000c02683208687474702f312e310005000501000000000022000a00080403050306030203001200000033006b0069001d0020691516296dadd56888272fdeafac3c4ca4e4d8c8fb4187f4764e0efa64c4e9290017004104fe62b908c8c32ab9873784426b5ccdc9ca6238d3d9998ac42dc6d0a360b21254418e525ee3abf9c20781dcf8f26a91402fcba4ff6f24c74d77772d6fe077aa92002b00050403040303000d0018001604030503060308040805080604010501060102030201002d00020101001c00024001001b000706000100020003fe0d0119000001000321002062e883d897058abea1f2634ece93848ecfe7ddb2e48706ac1119be0e7187f1a600efd86b275ec0a75d424e8cdcf39f1c5162efff5bedc8fdee6fbb889bb1309c6642ab0f6689188b11c16de72aeb963b7f5278dbf86d04f7951aa8f064520739f0a81d0d1636b7180ec84427fef331f0de8c74f5a1d88f6f459769795e2ed4b02c0c1a6fccce90c7ddc66095f3c219de5080bfdef22563152663091fc5df32f5ea9cd2ff994e67a2e51a9485e3df36a5834b0a1cafd748c94b8a27dd587f95f26bde2b12d3ec4d69379c139b16b04552387769efaa6519bcc2934db01b7f5b41ffafba5051c3f1270925f5609009b1e5c0c74278543b23197d8e7213b4d3cd63b6c44a283d453e8bdb844f78643069e21b\npoison 1 tcpts\nfake payload=1 poison=1 repeats=8 gap_us=0 place=before tlsmod=rnd,dupsid\nsplit payload_start +1\norder forward\n",
+          "added": "2026-12-05T05:14:15Z",
+          "successes": 8,
+          "enabled": true
+        }
+      ],
+      "bindings": [
+        {
+          "kind": "name",
+          "target": "hw-sage-v1.homeway.io",
+          "plan_id": "plan-d41d4303",
+          "level": 3,
+          "confirmed": "2026-12-05T05:14:15Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 2,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "starport-v1.homeway.io",
+          "plan_id": "plan-d41d4303",
+          "level": 3,
+          "confirmed": "2026-12-05T05:14:35Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "www.youtube.com",
+          "plan_id": "plan-d41d4303",
+          "level": 3,
+          "confirmed": "2026-12-05T06:01:02Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "cm.g.doubleclick.net",
+          "plan_id": "plan-d41d4303",
+          "level": 3,
+          "confirmed": "2026-12-05T06:01:24Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "updates.discord.com",
+          "plan_id": "plan-d41d4303",
+          "level": 3,
+          "confirmed": "2026-12-05T06:12:35Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 2,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "discordstatus.com",
+          "plan_id": "plan-d41d4303",
+          "level": 3,
+          "confirmed": "2026-12-05T06:13:13Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "status.discord.com",
+          "plan_id": "plan-d41d4303",
+          "level": 3,
+          "confirmed": "2026-12-05T06:14:15Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        },
+        {
+          "kind": "name",
+          "target": "gateway.discord.gg",
+          "plan_id": "plan-d41d4303",
+          "level": 3,
+          "confirmed": "2026-12-05T06:14:44Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 3,
+          "budget": 1
+        }
+      ]
+    },
+    {
+      "id": "box-a77b28f9",
+      "created": "2026-12-05T05:31:17Z",
+      "updated": "2026-12-05T05:31:17Z",
+      "fingerprint": {
+        "method": 2,
+        "signals": [
+          {
+            "kind": "rx-volume",
+            "ttl": 0,
+            "ttl_delta": 0,
+            "tos": 0,
+            "ipid": 0,
+            "volume": 0,
+            "seen": 1
+          }
+        ]
+      },
+      "plans": [
+        {
+          "id": "plan-680fbe00",
+          "proto": "tls",
+          "text": "d2k-plan 1 8\nid 00000000000000000000000000000000\nproto tcp tls\nwire tcp-template-v1\ninput tls-sni\nsegment 1400\npayload 1 160301029e0100029a03034188822d4ffd81489ee790651fba057bffa75af95b8a8f458b41f03d1bdde3f8209b23a5d2211e9fe7856cfc61803a3fbab960bab30e98276cf7382865805d40380022130113031302c02bc02fcca9cca8c02cc030c00ac009c013c014009c009d002f00350100022f00000011000f00000c68636170746368612e636f6d00170000ff01000100000a000e000c001d00170018001901000101000b00020100002300000010000e000c02683208687474702f312e310005000501000000000022000a00080403050306030203001200000033006b0069001d0020691516296dadd56888272fdeafac3c4ca4e4d8c8fb4187f4764e0efa64c4e9290017004104fe62b908c8c32ab9873784426b5ccdc9ca6238d3d9998ac42dc6d0a360b21254418e525ee3abf9c20781dcf8f26a91402fcba4ff6f24c74d77772d6fe077aa92002b00050403040303000d0018001604030503060308040805080604010501060102030201002d00020101001c00024001001b000706000100020003fe0d0119000001000321002062e883d897058abea1f2634ece93848ecfe7ddb2e48706ac1119be0e7187f1a600efd86b275ec0a75d424e8cdcf39f1c5162efff5bedc8fdee6fbb889bb1309c6642ab0f6689188b11c16de72aeb963b7f5278dbf86d04f7951aa8f064520739f0a81d0d1636b7180ec84427fef331f0de8c74f5a1d88f6f459769795e2ed4b02c0c1a6fccce90c7ddc66095f3c219de5080bfdef22563152663091fc5df32f5ea9cd2ff994e67a2e51a9485e3df36a5834b0a1cafd748c94b8a27dd587f95f26bde2b12d3ec4d69379c139b16b04552387769efaa6519bcc2934db01b7f5b41ffafba5051c3f1270925f5609009b1e5c0c74278543b23197d8e7213b4d3cd63b6c44a283d453e8bdb844f78643069e21b\npoison 1 tcpts\nfake payload=1 poison=1 repeats=8 gap_us=0 place=before tlsmod=rnd,dupsid\nsplit payload_start +2\norder forward\n",
+          "added": "2026-12-05T05:31:17Z",
+          "successes": 1,
+          "enabled": true
+        }
+      ],
+      "bindings": [],
+      "endpoints": [
+        {
+          "kind": "service",
+          "target": "162.159.36.5",
+          "plan_id": "plan-680fbe00",
+          "level": 3,
+          "confirmed": "2026-12-05T05:31:17Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "server_port": 443,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 2,
+          "probe_path": "/dns-query",
+          "dns_authenticated": true,
+          "dns_http_version": 2,
+          "dns_port": 443,
+          "dns_name": "92z7w85d21.cloudflare-gateway.com",
+          "dns_address": "162.159.36.5",
+          "budget": 1
+        }
+      ]
+    },
+    {
+      "id": "box-0c69f347",
+      "created": "2026-12-05T05:31:17Z",
+      "updated": "2026-12-05T05:31:17Z",
+      "fingerprint": {
+        "method": 2,
+        "signals": [
+          {
+            "kind": "rx-volume-wire",
+            "ttl": 0,
+            "ttl_delta": 0,
+            "tos": 0,
+            "ipid": 0,
+            "volume": 0,
+            "seen": 1,
+            "packets": 26
+          }
+        ]
+      },
+      "plans": [
+        {
+          "id": "plan-680fbe00",
+          "proto": "tls",
+          "text": "d2k-plan 1 8\nid 00000000000000000000000000000000\nproto tcp tls\nwire tcp-template-v1\ninput tls-sni\nsegment 1400\npayload 1 160301029e0100029a03034188822d4ffd81489ee790651fba057bffa75af95b8a8f458b41f03d1bdde3f8209b23a5d2211e9fe7856cfc61803a3fbab960bab30e98276cf7382865805d40380022130113031302c02bc02fcca9cca8c02cc030c00ac009c013c014009c009d002f00350100022f00000011000f00000c68636170746368612e636f6d00170000ff01000100000a000e000c001d00170018001901000101000b00020100002300000010000e000c02683208687474702f312e310005000501000000000022000a00080403050306030203001200000033006b0069001d0020691516296dadd56888272fdeafac3c4ca4e4d8c8fb4187f4764e0efa64c4e9290017004104fe62b908c8c32ab9873784426b5ccdc9ca6238d3d9998ac42dc6d0a360b21254418e525ee3abf9c20781dcf8f26a91402fcba4ff6f24c74d77772d6fe077aa92002b00050403040303000d0018001604030503060308040805080604010501060102030201002d00020101001c00024001001b000706000100020003fe0d0119000001000321002062e883d897058abea1f2634ece93848ecfe7ddb2e48706ac1119be0e7187f1a600efd86b275ec0a75d424e8cdcf39f1c5162efff5bedc8fdee6fbb889bb1309c6642ab0f6689188b11c16de72aeb963b7f5278dbf86d04f7951aa8f064520739f0a81d0d1636b7180ec84427fef331f0de8c74f5a1d88f6f459769795e2ed4b02c0c1a6fccce90c7ddc66095f3c219de5080bfdef22563152663091fc5df32f5ea9cd2ff994e67a2e51a9485e3df36a5834b0a1cafd748c94b8a27dd587f95f26bde2b12d3ec4d69379c139b16b04552387769efaa6519bcc2934db01b7f5b41ffafba5051c3f1270925f5609009b1e5c0c74278543b23197d8e7213b4d3cd63b6c44a283d453e8bdb844f78643069e21b\npoison 1 tcpts\nfake payload=1 poison=1 repeats=8 gap_us=0 place=before tlsmod=rnd,dupsid\nsplit payload_start +2\norder forward\n",
+          "added": "2026-12-05T05:31:17Z",
+          "successes": 1,
+          "enabled": true
+        }
+      ],
+      "bindings": [],
+      "endpoints": [
+        {
+          "kind": "service",
+          "target": "162.159.36.20",
+          "plan_id": "plan-680fbe00",
+          "level": 3,
+          "confirmed": "2026-12-05T05:31:17Z",
+          "successes": 1,
+          "enabled": true,
+          "transport": 6,
+          "family": 4,
+          "server_port": 443,
+          "shape": 1,
+          "verified_by": 1,
+          "input": 2,
+          "probe_path": "/dns-query",
+          "dns_authenticated": true,
+          "dns_http_version": 2,
+          "dns_port": 443,
+          "dns_name": "92z7w85d21.cloudflare-gateway.com",
+          "dns_address": "162.159.36.20",
+          "budget": 1
+        }
+      ]
+    }
+  ],
+  "domain_groups": [],
+  "domain_observations": [
+    {
+      "name": "i.instagram.com",
+      "plan_id": "plan-389a3920",
+      "transport": 17,
+      "family": 4,
+      "shape": 3,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T05:07:16Z"
+    },
+    {
+      "name": "graph.facebook.com",
+      "plan_id": "plan-02dfb78d",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T05:07:20Z"
+    },
+    {
+      "name": "a1483.dscg2.akamai.net",
+      "plan_id": "plan-02dfb78d",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T05:08:31Z"
+    },
+    {
+      "name": "edge-mqtt-fallback.facebook.com",
+      "plan_id": "plan-02dfb78d",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T05:08:37Z"
+    },
+    {
+      "name": "a214.na.akamai.net",
+      "plan_id": "plan-0df173dd",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T05:10:58Z"
+    },
+    {
+      "name": "api.whatsapp.net",
+      "plan_id": "plan-389a3920",
+      "transport": 17,
+      "family": 4,
+      "shape": 3,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T05:13:48Z"
+    },
+    {
+      "name": "api.whatsapp.net",
+      "plan_id": "plan-02dfb78d",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T05:14:02Z"
+    },
+    {
+      "name": "hw-sage-v1.homeway.io",
+      "plan_id": "plan-d41d4303",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T05:14:15Z"
+    },
+    {
+      "name": "www.googleadservices.com",
+      "plan_id": "plan-389a3920",
+      "transport": 17,
+      "family": 4,
+      "shape": 3,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T06:00:45Z"
+    },
+    {
+      "name": "www.googleadservices.com",
+      "plan_id": "plan-02dfb78d",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T06:06:43Z"
+    },
+    {
+      "name": "play.google.com",
+      "plan_id": "plan-389a3920",
+      "transport": 17,
+      "family": 6,
+      "shape": 3,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T05:45:16Z"
+    },
+    {
+      "name": "www.google.com",
+      "plan_id": "",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 2,
+      "at": "2026-12-05T05:21:07Z"
+    },
+    {
+      "name": "chickswomanopenkiss.com",
+      "plan_id": "plan-02dfb78d",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T05:38:38Z"
+    },
+    {
+      "name": "i.ytimg.com",
+      "plan_id": "plan-389a3920",
+      "transport": 17,
+      "family": 6,
+      "shape": 3,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T05:45:24Z"
+    },
+    {
+      "name": "i.ytimg.com",
+      "plan_id": "plan-389a3920",
+      "transport": 17,
+      "family": 4,
+      "shape": 3,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T05:45:28Z"
+    },
+    {
+      "name": "i.ytimg.com",
+      "plan_id": "plan-02dfb78d",
+      "transport": 6,
+      "family": 6,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T05:46:23Z"
+    },
+    {
+      "name": "grs.hihonorcloud.com",
+      "plan_id": "plan-02dfb78d",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T05:59:33Z"
+    },
+    {
+      "name": "play.google.com",
+      "plan_id": "plan-02dfb78d",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T06:04:25Z"
+    },
+    {
+      "name": "a469.w7.akamai.net",
+      "plan_id": "plan-0df173dd",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T06:00:40Z"
+    },
+    {
+      "name": "www.youtube.com",
+      "plan_id": "plan-d41d4303",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T06:01:02Z"
+    },
+    {
+      "name": "cm.g.doubleclick.net",
+      "plan_id": "plan-389a3920",
+      "transport": 17,
+      "family": 4,
+      "shape": 3,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T06:01:23Z"
+    },
+    {
+      "name": "cm.g.doubleclick.net",
+      "plan_id": "plan-d41d4303",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T06:01:24Z"
+    },
+    {
+      "name": "a.videohead.tech",
+      "plan_id": "plan-1bc820bc",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T06:02:47Z"
+    },
+    {
+      "name": "cloudflare-ech.com",
+      "plan_id": "plan-389a3920",
+      "transport": 17,
+      "family": 4,
+      "shape": 3,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T06:12:18Z"
+    },
+    {
+      "name": "updates.discord.com",
+      "plan_id": "plan-d41d4303",
+      "transport": 6,
+      "family": 4,
+      "shape": 2,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T06:12:35Z"
+    },
+    {
+      "name": "status.discord.com",
+      "plan_id": "plan-389a3920",
+      "transport": 17,
+      "family": 4,
+      "shape": 3,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T06:13:47Z"
+    },
+    {
+      "name": "gateway.discord.gg",
+      "plan_id": "plan-d41d4303",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T06:14:44Z"
+    },
+    {
+      "name": "status.discord.com",
+      "plan_id": "plan-d41d4303",
+      "transport": 6,
+      "family": 4,
+      "shape": 1,
+      "probe_path": "/",
+      "ech_origin": "",
+      "evidence": 1,
+      "at": "2026-12-05T06:14:15Z"
+    }
+  ],
+  "domain_groups_frozen": false,
+  "domain_groups_disabled": false,
+  "network_whitelist": {
+    "name": "",
+    "searched": true,
+    "confirmed_utc": "2026-12-05T05:11:18Z"
+  }
+}

@@ -52,7 +52,7 @@ static d2k_session *setup_hello_timing(int enabled,size_t hello_len,int timed,in
 }
 static d2k_session *setup_hello(int enabled,size_t len){return setup_hello_timing(enabled,len,0,0);}
 static d2k_session *setup(int enabled){return setup_hello(enabled,3);}
-static void test_provider_ip_preflight(void){
+static void test_provider_ip_does_not_start_preflight(void){
     d2k_provider_ips ips={0};d2k_dns_answer a={.type=1,.count=1,.ttl=30};
     strcpy(a.question,"rr2---sn-4g5ednrs.googlevideo.com");
     a.addresses[0][0]=192;a.addresses[0][1]=0;a.addresses[0][2]=2;a.addresses[0][3]=1;
@@ -69,13 +69,13 @@ static void test_provider_ip_preflight(void){
     p[19]=2;CHECK(!d2k_session_preflight_packet(s,p,n,10,&o));
     p[19]=1;w16(p+22,80);CHECK(!d2k_session_preflight_packet(s,p,n,10,&o));
     w16(p+22,443);
-    CHECK(d2k_session_preflight_packet(s,p,n,10,&o));
-    CHECK(o.count==1);
+    /* Адрес из DNS-пула сам по себе больше не разрешает пробу: нужна аренда
+       контроллера с именем и сроком (решение 05.12.2026). */
+    CHECK(!d2k_session_preflight_packet(s,p,n,10,&o));
+    CHECK(!o.count && !d2k_session_preflight_calls(s));
     n=packet(p,1,0x12,900,101,0);
-    CHECK(d2k_session_preflight_packet(s,p,n,20,&o));
-    CHECK(o.count==2);
-    CHECK(o.len[1]>40 && o.len[1]-40<=536);
-    CHECK(d2k_hello_complete(o.packet[1]+40,o.len[1]-40));
+    CHECK(!d2k_session_preflight_packet(s,p,n,20,&o));
+    CHECK(!o.count && !d2k_session_preflight_calls(s));
     d2k_session_free(s);remove(path);
 }
 static void test_syn_matches_endpoint_plan(void){
@@ -577,4 +577,4 @@ static void test_combined_client_lease_and_retry(void) {
         d2k_session_free(s);
     }
 }
-int main(void){test_provider_ip_preflight();test_combined_abort_releases_without_admission();test_combined_client_lease_and_retry();test_composed_outgoing_needs_own_handover();test_unscoped_trial_leaves_syn_alone();test_owned_flow_stays_on_its_path();test_lease_syn_requires_exact_context();test_permanent_preflight_does_not_guess_syn_context();test_plan19_delayed_handover_wiring();test_cleanup_token_retry();test_tick_send_failure_releases_syn();test_cleanup_marks_reach_sender();test_failed_reset_does_not_duplicate_released_syn();test_preflight_not_payload_program();test_reset_failure_still_releases_original();test_shutdown_returns_owned_syn();test_send_failure_returns_original();test_daemon_ownership_adapter();test_events_emitted();test_session_syn_path();test_syn_matches_endpoint_plan();test_preflight_switch_off();test_original_syn_owned_and_resent();test_server_probe_packets_dropped();test_timer_drives_tick();printf("wiring: %d failures\n",fails);return !!fails;}
+int main(void){test_provider_ip_does_not_start_preflight();test_combined_abort_releases_without_admission();test_combined_client_lease_and_retry();test_composed_outgoing_needs_own_handover();test_unscoped_trial_leaves_syn_alone();test_owned_flow_stays_on_its_path();test_lease_syn_requires_exact_context();test_permanent_preflight_does_not_guess_syn_context();test_plan19_delayed_handover_wiring();test_cleanup_token_retry();test_tick_send_failure_releases_syn();test_cleanup_marks_reach_sender();test_failed_reset_does_not_duplicate_released_syn();test_preflight_not_payload_program();test_reset_failure_still_releases_original();test_shutdown_returns_owned_syn();test_send_failure_returns_original();test_daemon_ownership_adapter();test_events_emitted();test_session_syn_path();test_syn_matches_endpoint_plan();test_preflight_switch_off();test_original_syn_owned_and_resent();test_server_probe_packets_dropped();test_timer_drives_tick();printf("wiring: %d failures\n",fails);return !!fails;}

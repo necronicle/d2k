@@ -872,7 +872,7 @@ static void gate_tree_scenario(int scenario,d2k_verdict_t expected,const char *n
     d2k_opts o={0};d2k_result r;d2k_trigger t;char err[100];
     if(d2k_trigger_tls("guard.example",1,&t,err,sizeof err)) {fail("TLS fixture");return;}
     o.repeats=o.seed_repeats=1;o.seed_whole=1;o.seed_fail=1;
-    o.control_vouched=1;o.timeout_ms=20;
+    o.control_vouched=1;o.preflight_allowed=1;o.timeout_ms=20;
     snprintf(o.only,sizeof o.only,"badsum");
     tree_script=scenario;tree_gate_calls=0;
     d2k_classify_run("198.51.100.7:443",&t,&o,&r);
@@ -890,11 +890,32 @@ static void test_gate_after_poison_success_not_asked(void)
 static void test_gate_asked_when_tree_opaque(void)
 {gate_tree_scenario(3,D2K_DV_RESPONSE_GATE,__func__);}
 
+/* CLI --control-sni: оператор назвал контрольное имя и тем поручился. Это
+ * ручной эквивалент живой адресной памяти контроллера, поэтому preflight_allowed
+ * не нужен — иначе measure_response_gate молчал бы даже с --control-sni
+ * (замечание Астры). Планировщик control_vouched не ставит. */
+static void test_response_gate_vouched_without_memory(void)
+{
+    d2k_opts o={0};d2k_result r;d2k_trigger t;char err[100];
+    if(d2k_trigger_tls("guard.example",1,&t,err,sizeof err)) {fail("TLS fixture");return;}
+    o.repeats=o.seed_repeats=1;o.seed_whole=1;o.seed_fail=1;
+    o.control_vouched=1;o.preflight_allowed=0;o.timeout_ms=20;
+    snprintf(o.only,sizeof o.only,"badsum");
+    tree_script=3;tree_gate_calls=0;
+    d2k_classify_run("198.51.100.7:443",&t,&o,&r);
+    int traces=0;for(int i=0;i<r.ntrace;i++)traces+=!strcmp(r.trace[i].probe,"response-gate");
+    if(r.verdict!=D2K_DV_RESPONSE_GATE || tree_gate_calls!=1 || traces!=1)
+        fail("%s: verdict=%s calls=%d traces=%d",__func__,d2k_verdict_name(r.verdict),tree_gate_calls,traces);
+    else printf("%s: PASS\n",__func__);
+    tree_script=0;
+}
+
 int main(int argc,char **argv)
 {
     test_gate_after_split_success_not_asked();
     test_gate_after_poison_success_not_asked();
     test_gate_asked_when_tree_opaque();
+    test_response_gate_vouched_without_memory();
     test_response_gate_needs_vouched_control();
     test_healthy_target_not_probed();
     if(argc==2 && !strcmp(argv[1],"--response-gate-only")) {

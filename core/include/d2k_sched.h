@@ -206,6 +206,11 @@ typedef struct {
        следующего вопроса. NULL/0 — опровергнутых нет. */
     const char         (*refuted)[64];
     int                  n_refuted;
+    /* 1 — на этом адресе есть живая клиентская запись памяти preflight
+       (тишина до SNI, повтор на том же адресе). Только тогда измерителю
+       разрешено задавать вопрос «ответ по малому окну». 0 — preflight не
+       вызывается вовсе, даже если симптом похож. */
+    int                  preflight_allowed;
 } d2k_sched_tcp_extra;
 
 typedef d2k_vres (*d2k_sched_tcp_fn)(const char *ip, uint16_t port,
@@ -491,6 +496,9 @@ int d2k_sched_sync_step(d2k_sched *s);
  * покрывать то, что должно покрыть, и помещаться в канал. Второе число знает
  * только датапат. */
 void d2k_sched_set_send_cap(d2k_sched *s, uint32_t cap);
+/* Память адресов preflight: путь к файлу состояния (рядом с каталогом).
+   NULL/"" — без файла; стенд так и делает. */
+int d2k_sched_set_preflight_mem(d2k_sched *s, const char *path);
 /* Disabled by default. This observer appends suspicions, never installs a
  * shadow plan or waits for a queue lock. NULL disables filesystem access. */
 int d2k_sched_newchain_owned(const d2k_sched *,const char *,uint8_t,uint8_t,uint8_t);

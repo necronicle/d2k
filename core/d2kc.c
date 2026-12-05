@@ -1226,6 +1226,18 @@ int main(int argc, char **argv) {
         }
     }
 #endif
+    /* Память адресов preflight — рядом с каталогом, переживает перезапуск. */
+    {
+        char pf_path[D2K_CATALOG_PATH_MAX + 32];
+        const char *slash = strrchr(catpath, '/');
+        size_t dirlen = slash ? (size_t)(slash - catpath + 1) : 0;
+        if (dirlen < sizeof pf_path - 32) {
+            memcpy(pf_path, catpath, dirlen);
+            strcpy(pf_path + dirlen, "preflight-addresses");
+            if (d2k_sched_set_preflight_mem(s, pf_path) != 0)
+                fprintf(stderr, "d2kc: память адресов preflight не загрузилась: %s\n", pf_path);
+        }
+    }
     /* Кэш HTTPS переживает перезапуск (ревью I2): иначе первый заход после
        каждого перезапуска снова видел бы портал. Рядом с каталогом. */
     char https_buf[D2K_CATALOG_PATH_MAX + 32];

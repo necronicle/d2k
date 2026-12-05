@@ -507,6 +507,21 @@ static void learned_service_address(void) {
     d2k_sched_free(s); d2k_catalog_free(&c);
 }
 
+/* ЖИВАЯ АДРЕСНАЯ ПАМЯТЬ — УСЛОВИЕ АРЕНДЫ (решение 05.12.2026).
+ *
+ * Прежде аренда preflight выдавалась по одной паре «ответ DNS + привязка
+ * каталога»: подтверждённый план на адресе считался достаточным. Теперь аренда
+ * требует ещё и живую запись памяти адреса, созданную клиентским наблюдением
+ * тишины до SNI (два раза на том же адресе). Ответ DNS сам по себе записей не
+ * создаёт — иначе вернулась бы та же ошибка «список адресов вместо
+ * доказательства». Этот помощник и изображает уже случившееся клиентское
+ * наблюдение, чтобы проверить саму транзакцию аренды. */
+static void seed_preflight_addr(d2k_sched *s,const uint8_t *ip,const char *name) {
+    int64_t now=(int64_t)time(NULL);
+    d2k_pf_mem_observe(&s->pf_mem,ip,4,443,name,D2K_SHAPE_MODERN,now);
+    d2k_pf_mem_observe(&s->pf_mem,ip,4,443,name,D2K_SHAPE_MODERN,now);
+    d2k_pf_mem_confirm(&s->pf_mem,ip,4,443,name,D2K_PFM_VERIFY_DNS,now);
+}
 static void automatic_preflight_lease(void) {
     int control[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM,0,control));
     d2k_catalog c={0};
@@ -526,6 +541,7 @@ static void automatic_preflight_lease(void) {
     assert(inet_pton(AF_INET,"192.168.1.9",answer.client)==1);
     assert(inet_pton(AF_INET,"198.51.100.17",answer.addresses[0])==1);
 
+    seed_preflight_addr(s,answer.addresses[0],"video.example");
     d2k_sched_dns_observe_answer_path(s,&answer,1000,7);
     struct pollfd ready={.fd=control[1],.events=POLLIN};
     assert(poll(&ready,1,500)==1);
@@ -560,6 +576,7 @@ static void automatic_preflight_lease(void) {
     s=d2k_sched_new(&c,control[0],0); assert(s);
     ready.fd=control[1];
     assert(poll(&ready,1,20)==0); /* Catalog alone never replays a lease. */
+    seed_preflight_addr(s,answer.addresses[0],"video.example");
     d2k_sched_dns_observe_answer_path(s,&answer,2000,7);
     assert(poll(&ready,1,500)==1); /* A fresh DNS association reactivates it. */
     n=read(control[1],packet,sizeof packet);assert(n>80);
@@ -707,10 +724,41 @@ static void family_fallback_proof(void) {
     unlink(path);d2k_sched_free(s);d2k_catalog_free(&cat);
 }
 
+/* УТОЧНЕНИЕ ИСТОЧНИКА НЕ УХУДШАЕТ DNS-СТРОКУ (замечание Астры).
+ * Ответ DNS (source=1) — точная пара имя↔адрес для этого клиента. Наблюдение
+ * ClientHello того же потока (source=2) не должно перезаписывать её: иначе
+ * память адресов перестала бы видеть DNS-подтверждение и аренда preflight
+ * отвалилась бы, хотя DNS имя действительно подтвердил. */
+static void dns_source_survives_hello(void) {
+    d2k_catalog c={0};d2k_sched *s=d2k_sched_new(&c,-1,0);assert(s);
+    s->now_ms=1000;
+    d2k_dns_answer a={.family=4,.type=1,.count=1,.ttl=30};
+    strcpy(a.question,"video.example");
+    assert(inet_pton(AF_INET,"192.168.1.9",a.client)==1);
+    assert(inet_pton(AF_INET,"198.51.100.17",a.addresses[0])==1);
+    d2k_sched_dns_observe_answer_path(s,&a,1000,7);
+    int idx=-1;
+    for(size_t i=0;i<SCHED_SEEN;i++)
+        if(s->dns_names[i].source && !strcmp(s->dns_names[i].name,"video.example") &&
+           !memcmp(s->dns_names[i].address,a.addresses[0],4)) {idx=(int)i;break;}
+    assert(idx>=0 && s->dns_names[idx].source==1);
+    d2k_ev e={.kind=D2K_EV_HELLO,.family=4,.transport=6,
+        .client_side=D2K_CLIENT_SIDE_HIGH,.client_shape=D2K_SHAPE_MODERN,
+        .low_port=443,.high_port=50123};
+    strcpy(e.name,"video.example");
+    memcpy(e.low_ip,a.addresses[0],4);
+    assert(inet_pton(AF_INET,"192.168.1.9",e.high_ip)==1);
+    preflight_observe_named_path(s,&e,7);
+    assert(s->dns_names[idx].source==1); /* не понижена до source=2 */
+    assert(!strcmp(s->dns_names[idx].name,"video.example"));
+    d2k_sched_free(s);d2k_catalog_free(&c);
+}
+
 int main(void) {
     family_fallback_proof();
     journal_driven_dns();
     named_flow_address_history();
+    dns_source_survives_hello();
     repeat_connection();
     learned_service_address();
     automatic_preflight_lease();

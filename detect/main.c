@@ -424,6 +424,12 @@ int main(int argc, char **argv)
         if (d2k_trigger_tls(ctl_sni, 0, &opt.control, err, sizeof(err)) == 0) {
             snprintf(opt.control.name, sizeof(opt.control.name), "control:%s", ctl_sni);
             opt.control_vouched = 1;
+            /* Ручное поручительство оператора за контрольное имя — это и есть
+               разрешение на preflight для CLI. Контроллер ставит
+               preflight_allowed по живой адресной памяти; у утилиты её нет, и
+               без этой строки measure_response_gate молчал бы даже с
+               --control-sni (замечание Астры). */
+            opt.preflight_allowed = 1;
         }
     } else {
         (void)d2k_trigger_control("d2k", &opt.control, err, sizeof(err));

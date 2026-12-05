@@ -456,7 +456,8 @@ static d2k_vres sched_tcp(const char *ip, uint16_t port,
                           uint32_t gap_us, uint32_t wait_ms,
                           const volatile sig_atomic_t *stop, const d2k_base_seed *seed,
                           const d2k_box_props *known,
-                          const char (*refuted)[64], int n_refuted)
+                          const char (*refuted)[64], int n_refuted,
+                          int preflight_allowed)
 {
     d2k_vres out;
     d2k_opts opt;
@@ -470,6 +471,7 @@ static d2k_vres sched_tcp(const char *ip, uint16_t port,
     }
     const char *preflight = getenv("D2K_PREFLIGHT");
     opt.preflight_auto = !preflight || !strcmp(preflight, "1");
+    opt.preflight_allowed = preflight_allowed;
     opt.preflight_combined = opt.preflight_auto;
     opt.response_probe_name = response_probe_name;
     const char *preflight_ipv6 = getenv("D2K_PREFLIGHT_V6");
@@ -686,7 +688,8 @@ d2k_vres d2k_detect_sched_tcp(const char *ip, uint16_t port,
                      extra ? extra->response_probe_name : NULL,
                      mark, repeats, gap_us, wait_ms, stop,
                      extra ? extra->seed : NULL, extra ? extra->known : NULL,
-                     extra ? extra->refuted : NULL, extra ? extra->n_refuted : 0);
+                     extra ? extra->refuted : NULL, extra ? extra->n_refuted : 0,
+                     extra ? extra->preflight_allowed : 0);
 }
 
 /* БАЗОВЫЙ ВОПРОС ДОНОРА ОТДЕЛЬНО (задача 32 d2k, d2k_sched_tcp_base_hook).

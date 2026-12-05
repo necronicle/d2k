@@ -309,6 +309,7 @@ static void run(const scenario *s, d2k_result *res)
     opt.write_gap_ms = 2;
     opt.long_gap_ms = 10;
     opt.control_vouched = s->vouched;
+    opt.preflight_allowed = 1;
     if(g_timeout_seed) {
         opt.seed_whole=1; opt.seed_repeats=3; opt.seed_fail=3;
         snprintf(opt.seed_err,sizeof opt.seed_err,"dial tcp 127.0.0.1:443: i/o timeout");
@@ -1842,7 +1843,7 @@ static void test_gate_question_not_repeated(void) {
         d2k_opts opt = {0}; d2k_trigger tr; d2k_result r; char err[100];
         CHECK(!d2k_trigger_tls("gate.example", 1, &tr, err, sizeof err), "gate TLS fixture");
         opt.repeats = opt.seed_repeats = 1; opt.seed_whole = opt.seed_fail = 1;
-        opt.control_vouched = 1; opt.timeout_ms = 20;
+        opt.control_vouched = 1; opt.preflight_allowed = 1; opt.timeout_ms = 20;
         snprintf(opt.only, sizeof opt.only, "model-no-poison");
         if (state) opt.known = (d2k_box_props){.response_gate=D2K_PROP_YES,
             .gate_carry=state == 1 ? D2K_PROP_NO : D2K_PROP_YES,

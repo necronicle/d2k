@@ -1239,6 +1239,13 @@ static int measure_response_gate(const char *addr, const char *host, const d2k_t
                                  const d2k_opts *opt, d2k_result *res)
 {
     uint8_t gate_ip[16];
+    /* PREFLIGHT — ТОЛЬКО ПО ЖИВОЙ АДРЕСНОЙ ПАМЯТИ (решение 05.12.2026).
+       Контроллер ставит preflight_allowed лишь тогда, когда клиент дважды
+       упёрся в тишину на этом адресе. Симптом сам по себе вопрос не открывает.
+       Исключение — CLI с --control-sni: оператор назвал контрольное имя и тем
+       самым поручился (control_vouched), это ручной эквивалент живой записи.
+       Планировщик control_vouched не ставит (см. bridge_input). */
+    if (!opt->preflight_allowed && !opt->control_vouched) return 0;
     if (d2k_detect_stopped(&opt->cancel) || opt->no_raw || !d2k_raw_supported() ||
         tr->accept != D2K_ACCEPT_SERVERHELLO ||
         (inet_pton(AF_INET, host, gate_ip) != 1 &&

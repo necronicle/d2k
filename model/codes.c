@@ -8,6 +8,12 @@
 
 #include "d2km_codes.h"
 
+/* СНЯТИЕ ПРИВЯЗКИ ПО СОБСТВЕННОМУ ПРЯМОМУ ОПЫТУ В ЭТОМ ВЫПУСКЕ ВЫКЛЮЧЕНО.
+ * Решение владельца 05.12.2026: «не блокируется» доказывает только клиентский
+ * поток, получивший данные напрямую. BLOCK_GONE — наш собственный прямой
+ * опыт после деградации; он закрывает задачу, но не предписывает снятие. */
+#define D2KM_BIND_CLEANUP_RELEASE 0
+
 static const char *const signal_names[D2KM_SIGNAL_END] = {
     [D2KM_S_RST] = "S_RST",
     [D2KM_S_SYN_SILENT] = "S_SYN_SILENT",
@@ -94,7 +100,8 @@ d2km_next_step d2km_outcome_next(d2km_outcome o)
     case D2KM_BLOCK_CONFIRMED:
         return D2KM_NEXT_OWN;
     case D2KM_BLOCK_GONE:
-        return D2KM_NEXT_UNBIND_CLOSE;
+        /* Собственный прямой опыт не снимает привязку (см. флаг выше). */
+        return D2KM_BIND_CLEANUP_RELEASE ? D2KM_NEXT_UNBIND_CLOSE : D2KM_NEXT_CLOSE;
     case D2KM_NO_REFERENCE:
     case D2KM_NOT_MEASURED:
     case D2KM_FORM_NOT_REPRODUCED:

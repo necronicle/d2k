@@ -666,20 +666,18 @@ int d2k_session_preflight_packet_path(d2k_session *s, const uint8_t *bytes, size
             ip.src.bytes, v.dst.bytes, dport, path, now);
         if (lease) use = lease->plan;
     }
-    int provider_ip=!use && dport==htons(443) &&
-        d2k_provider_ips_has(&s->provider_ips,v.dst.bytes,v.dst.family,(uint64_t)time(NULL));
-    if (!provider_ip && (!use || !use->binding_temporary || !use->pf_hello || !use->pf_hello_len)) return 0;
+    /* ГОЛЫЙ SYN БОЛЬШЕ НЕ ЗАПУСКАЕТ PREFLIGHT (решение 05.12.2026).
+       Прежде адрес из DNS-пула провайдера запускал пробу сам, без аренды и
+       без имени: это была та же ошибка Z2K — список адресов вместо
+       доказательства. Теперь пробу открывает только план/аренда контроллера с
+       областью (клиент, сервер, имя, порт, форма) и сроком. */
+    if (!use || !use->binding_temporary || !use->pf_hello || !use->pf_hello_len) return 0;
     for (unsigned i = 0; i < s->preflight_context_extent; i++)
         if (!s->preflight_contexts[i].used) { context = &s->preflight_contexts[i]; break; }
     if (!context && s->preflight_context_extent < s->preflight.cap)
         context = &s->preflight_contexts[s->preflight_context_extent++];
     if (!context) return 0;
-    d2k_pf_params params = provider_ip ? (d2k_pf_params){
-        .window=1,.wscale=1,.pieces=1,.reference_hello=1,
-        .timeout_ms=4000,.resyn_delay_ms=60,.resyn_sends=6,
-        .resyn_timeout_ms=500,.hello=s->provider_probe_hello,
-        .hello_len=s->provider_probe_len,.send_cap=s->preflight_send_cap
-    } : (d2k_pf_params){ .window=use->pf_window, .wscale=use->pf_wscale,
+    d2k_pf_params params = (d2k_pf_params){ .window=use->pf_window, .wscale=use->pf_wscale,
         .pieces=use->pf_pieces, .hello_own=use->pf_hello_own, .timeout_ms=use->pf_timeout_ms,
         .reference_hello=!use->pf_hello_own && use->pf_wscale==D2K_PF_REFERENCE_WSCALE &&
                          use->pf_pieces==1,
