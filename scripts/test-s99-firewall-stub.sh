@@ -118,6 +118,9 @@ s99() {
         # Most fixtures exercise an explicitly enabled candidate. The default
         # assertion below opts out of this test-only setting.
         [ "${D2K_RECORD_FIXTURE:-1}" != 1 ] || D2K_RECORD_SHIFT=1
+        # preflight по умолчанию ВЫКЛЮЧЕН (указание владельца 06.12.2026);
+        # стенд включает его явно, потому что проверяет именно его правила.
+        [ "${D2K_PREFLIGHT_FIXTURE:-1}" != 1 ] || D2K_PREFLIGHT=1
         shift; eval "$1"' sh "$TMP" "$S99_SNIPPET"
 }
 rules() { FW_STATE="$TMP/fw" "$TMP/bin/$1" -t "$2" -S 2>/dev/null; }
@@ -364,6 +367,12 @@ S99_SNIPPET='FW_BACKEND=nft; D2K_PREFLIGHT=1; MODE=apply; LATE_WATCH=0; VOICE_LA
     [ ! -e "$RUN/nft-table" ]' s99 D2K_RECORD_FIXTURE=0 >/dev/null 2>&1 || fail "nft lifecycle or unexpected record-shift marker"
 ok "nft preflight_rules_removed_on_stop"
 [ "${TASK07_ONLY:-0}" != 1 ] || exit 0
+
+# PREFLIGHT ПО УМОЛЧАНИЮ ВЫКЛЮЧЕН (указание владельца 06.12.2026): без явного
+# включения ни правил, ни цепочки быть не должно.
+D2K_PREFLIGHT_FIXTURE=0 S99_SNIPPET='MODE=apply; rm -f "$RUN/preflight-active" "$RUN/preflight-v6-active"; [ "$D2K_PREFLIGHT" = 0 ] || exit 1; fw_up && fw_installed' \
+    s99 >/dev/null 2>&1 || fail "preflight не выключен по умолчанию"
+ok "preflight по умолчанию выключен"
 
 # A new service invocation must resolve auto modes before checking rules.
 S99_SNIPPET='MODE=apply; fw_up && fw_installed' s99 >/dev/null 2>&1 || fail "initial auto rules"

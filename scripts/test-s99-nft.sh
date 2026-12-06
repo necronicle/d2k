@@ -101,6 +101,9 @@ s99() {
         . "$1/s99funcs.sh"
         RUN=$1/run; FW_V4ONLY=$RUN/fw-ipv4-only; FW_LOCK=$1/fw.lock; PROC_DIR=$1/proc
         MODE=observe
+        # preflight по умолчанию ВЫКЛЮЧЕН (указание владельца 06.12.2026);
+        # стенд включает его явно, потому что проверяет его правила.
+        [ "${D2K_PREFLIGHT_FIXTURE:-1}" != 1 ] || D2K_PREFLIGHT=1
         eval "$3"' sh "$TMP" "$bindir" "$S99_SNIPPET"
 }
 # Without iptables: the stock OpenWrt 25.12 case.

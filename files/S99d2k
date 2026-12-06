@@ -116,7 +116,10 @@ MEASURE_MARK=0x2f
 # пакеты HTTP-потока узнаёт и заменяет d2kd (задача 51).
 HTTPUP_MARK=0x30
 # Fixed contract with d2k_preflight.h; separate from ordinary fake packets.
-D2K_PREFLIGHT=1
+# ВЫКЛЮЧЕН ПО УМОЛЧАНИЮ (указание владельца 06.12.2026): preflight нужен не
+# всем, а включённый он меняет первые пакеты потоков к известным адресам.
+# Включается командой: /opt/etc/init.d/S99d2k preflight on
+D2K_PREFLIGHT=${D2K_PREFLIGHT:-0}
 PF_MARK=0x31
 PF_RELEASE_MARK=0x32
 PF_TOKEN_MARK=0x33
@@ -3009,6 +3012,45 @@ telegram_reapply() {
     [ -x "$TG_FIREWALL" ] && "$TG_FIREWALL" heal
 }
 
+set_preflight_enabled() {
+    value=$1
+    [ -f "$CONF" ] || return 1
+    tmp=$CONF.new.$$
+    (umask 077; awk -v value="$value" '
+        /^[[:space:]]*D2K_PREFLIGHT=/ { if (!done) print "D2K_PREFLIGHT=" value; done=1; next }
+        { print }
+        END { if (!done) print "D2K_PREFLIGHT=" value }
+    ' "$CONF" > "$tmp") || { rm -f "$tmp"; return 1; }
+    chmod 0600 "$tmp" || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$CONF" || { rm -f "$tmp"; return 1; }
+}
+
+# PREFLIGHT — НЕ ДЛЯ ВСЕХ (указание владельца 06.12.2026). По умолчанию
+# выключен: он нужен не каждому, а включённый меняет первые пакеты потоков к
+# адресам из памяти. Включается и выключается одной командой, настройка
+# сохраняется в /opt/d2k/config и переживает обновление.
+preflight_cmd() {
+    case "${1:-status}" in
+        on)
+            set_preflight_enabled 1 || die "не изменить D2K_PREFLIGHT"
+            D2K_PREFLIGHT=1
+            say "preflight включён"
+            ;;
+        off)
+            set_preflight_enabled 0 || die "не изменить D2K_PREFLIGHT"
+            D2K_PREFLIGHT=0
+            say "preflight выключен"
+            ;;
+        status)
+            if [ "${D2K_PREFLIGHT:-0}" = 1 ]; then say "preflight: включён"
+            else say "preflight: выключен"; fi
+            return 0
+            ;;
+        *) die "preflight on|off|status" ;;
+    esac
+    stop && start
+}
+
 set_telegram_enabled() {
     value=$1
     [ -f "$CONF" ] || return 1
@@ -3387,6 +3429,7 @@ case "$1" in
         ;;
     telegram-enable) telegram_enable ;;
     telegram-disable) telegram_disable ;;
+    preflight) locked; preflight_cmd "${2:-status}" ;;
     telegram-restart) telegram_restart ;;
     telegram-reapply) telegram_reapply ;;
     status)  status ;;
