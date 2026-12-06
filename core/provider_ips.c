@@ -60,7 +60,13 @@ int d2k_provider_ips_observe(d2k_provider_ips *ips,const d2k_dns_answer *a,uint6
     if(!kind)kind=provider(a->name);
     int family=a->type==1?4:a->type==28?6:0;
     size_t len=address_size(family);
-    if(!kind||!len)return 0;
+    /* ПРОСТАЯ ПАМЯТЬ АДРЕСОВ (требование владельца 06.12.2026): помним
+       адреса не только провайдерских имён (googlevideo, gvt1 — Play Market),
+       но и любых других. Вид 0 — «наш обычный адрес»: он не даёт права на
+       preflight по провайдерскому правилу, но по нему видно, что адрес уже
+       наблюдался. Память нужна, чтобы по адресу узнавать цель, когда имя в
+       потоке не пришло. */
+    if(!len||!a->question[0])return 0;
     int changed=0;
     for(size_t i=0;i<a->count;i++) {
         size_t slot=ips->count;
@@ -71,6 +77,12 @@ int d2k_provider_ips_observe(d2k_provider_ips *ips,const d2k_dns_answer *a,uint6
             if(slot==D2K_PROVIDER_IPS_MAX) {
                 for(size_t j=0;j<ips->count;j++)
                     if(ips->entries[j].expires<=now) {slot=j;break;}
+            }
+            /* Провайдерские адреса не вытесняются обычными: preflight по ним
+               единственный, что даёт право зонду идти раньше DNS. */
+            if(slot==D2K_PROVIDER_IPS_MAX && !kind) {
+                for(size_t j=0;j<ips->count;j++)
+                    if(!ips->entries[j].provider) {slot=j;break;}
             }
             if(slot==D2K_PROVIDER_IPS_MAX)continue;
             if(slot==ips->count)ips->count++;
@@ -86,6 +98,20 @@ int d2k_provider_ips_observe(d2k_provider_ips *ips,const d2k_dns_answer *a,uint6
     return changed;
 }
 int d2k_provider_ips_has(const d2k_provider_ips *ips,const uint8_t *address,int family,uint64_t now) {
+    if(!ips||!address)return 0;
+    size_t len=address_size(family);
+    if(!len)return 0;
+    /* ПРОСТАЯ ПАМЯТЬ АДРЕСОВ (требование владельца 06.12.2026): помним
+       адреса любых имён и по ним же отвечаем — preflight по адресу не должен
+       ждать, пока имя придёт в потоке. Провайдерские адреса (googlevideo,
+       gvt1 — Play Market) остаются отдельным видом: их вытесняют последними. */
+    for(size_t i=0;i<ips->count;i++)
+        if(ips->entries[i].family==family && ips->entries[i].expires>now &&
+           !memcmp(ips->entries[i].address,address,len))return 1;
+    return 0;
+}
+int d2k_provider_ips_known(const d2k_provider_ips *ips,const uint8_t *address,
+                           int family,uint64_t now) {
     if(!ips||!address)return 0;
     size_t len=address_size(family);
     if(!len)return 0;
@@ -105,7 +131,7 @@ int d2k_provider_ips_load(d2k_provider_ips *ips,const char *path,uint64_t now) {
     while(ok && fgets(line,sizeof line,f)) {
         unsigned long long expires;unsigned family,kind;char address[INET6_ADDRSTRLEN],extra;
         if(sscanf(line,"%llu %u %u %45s %c",&expires,&family,&kind,address,&extra)!=4 ||
-           (family!=4&&family!=6) || (kind!=1&&kind!=2)) {ok=0;break;}
+           (family!=4&&family!=6) || kind>2) {ok=0;break;}
         if(expires<=now)continue;
         if(fresh->count==D2K_PROVIDER_IPS_MAX){ok=0;break;}
         d2k_provider_ip *e=&fresh->entries[fresh->count];

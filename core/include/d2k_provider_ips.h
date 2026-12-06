@@ -25,6 +25,8 @@ typedef struct {
 
 int d2k_provider_ips_observe(d2k_provider_ips *, const d2k_dns_answer *, uint64_t now);
 int d2k_provider_ips_has(const d2k_provider_ips *, const uint8_t *, int family, uint64_t now);
+/* Известен ли адрес памяти вообще (провайдерский или обычный). */
+int d2k_provider_ips_known(const d2k_provider_ips *, const uint8_t *, int family, uint64_t now);
 int d2k_provider_ips_load(d2k_provider_ips *, const char *, uint64_t now);
 int d2k_provider_ips_save(d2k_provider_ips *, const char *, uint64_t now);
 #endif

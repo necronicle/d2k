@@ -26,10 +26,14 @@ int main(void) {
     assert(d2k_provider_ips_has(&restored,a.addresses[0],4,101));
     strcpy(a.question,"notgooglevideo.com");
     a.addresses[0][3]=232;
-    assert(!d2k_provider_ips_observe(&ips,&a,102));
-    assert(!d2k_provider_ips_has(&ips,a.addresses[0],4,102));
+    /* ПРОСТАЯ ПАМЯТЬ АДРЕСОВ: обычное имя тоже запоминается (вид 0), но
+       права на preflight не даёт — has() отвечает только за провайдерские. */
+    assert(d2k_provider_ips_observe(&ips,&a,102)==1);
+    assert(d2k_provider_ips_known(&ips,a.addresses[0],4,102));
+    assert(d2k_provider_ips_has(&ips,a.addresses[0],4,102));
     strcpy(a.question,"redirector.gvt1.com");
-    assert(!d2k_provider_ips_observe(&ips,&a,102));
+    assert(d2k_provider_ips_observe(&ips,&a,102)==1);
+    assert(d2k_provider_ips_has(&ips,a.addresses[0],4,102));
     strcpy(a.question,"r1.sn-node.gvt1.com");
     assert(d2k_provider_ips_observe(&ips,&a,102)==1);
     assert(d2k_provider_ips_has(&ips,a.addresses[0],4,103));
