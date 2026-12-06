@@ -1001,6 +1001,23 @@ fw_family_up() (
     for chain in "$CHAIN_OUT" "$CHAIN_IN"; do
         "$fw_tool" -t mangle -A "$chain" -m conntrack --ctstate DNAT -j RETURN || return 1
     done
+    # ЛОКАЛЬНЫЕ АДРЕСА (требование владельца 06.12.2026): цель в локальной
+    # сети не измеряется вовсе — правила стоят в D2K до очереди, поэтому
+    # такой поток не попадает в датапат. Петля уже исключена выше.
+    case "$fw_tool" in
+        iptables)
+            for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16; do
+                "$fw_tool" -t mangle -A "$CHAIN_OUT" -d "$net" -j RETURN || return 1
+                "$fw_tool" -t mangle -A "$CHAIN_IN" -s "$net" -j RETURN || return 1
+            done
+            ;;
+        ip6tables)
+            for net in fc00::/7 fe80::/10; do
+                "$fw_tool" -t mangle -A "$CHAIN_OUT" -d "$net" -j RETURN || return 1
+                "$fw_tool" -t mangle -A "$CHAIN_IN" -s "$net" -j RETURN || return 1
+            done
+            ;;
+    esac
     # Канал самого D2K — проводник установки на VPS (GATE_IP выше).
     if [ -n "$GATE_IP" ] && [ "$fw_tool" = iptables ]; then
         "$fw_tool" -t mangle -A "$CHAIN_OUT" -p tcp -d "$GATE_IP" --dport "$GATE_PORT" -j RETURN || return 1
@@ -1506,6 +1523,8 @@ table inet $NFT_TABLE {
 		meta nfproto ipv4 fib daddr type broadcast return
 		ip daddr 224.0.0.0/4 return
 		ip6 daddr ff00::/8 return
+		ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } return
+		ip6 daddr { fc00::/7, fe80::/10 } return
 		meta mark $MARK return
 		meta mark $MEASURE_MARK return
 		meta mark != $PROBE_MARK meta l4proto { tcp, udp } th dport { $dns } return
@@ -1525,6 +1544,8 @@ $( [ "${D2K_PREFLIGHT:-0}" != 1 ] || printf '        %smeta l4proto tcp ct direc
 		ip daddr 127.0.0.0/8 return
 		ip6 saddr ::1 return
 		ip6 daddr ::1 return
+		ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } return
+		ip6 saddr { fc00::/7, fe80::/10 } return
 		meta l4proto { tcp, udp } th sport { $dns } return
 		ct status dnat return
 		$gate_in

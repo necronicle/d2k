@@ -11915,6 +11915,7 @@ static int configured_dns_suspect(d2k_sched *s,const d2k_ev *ev,const char *name
  * Это ХАРДКОД, и он назван хардкодом: он не доказывает отсутствие блокировки,
  * он просто запрещает замер. Так решено владельцем после того, как разбор по
  * смыслу был признан негодным к эксплуатации. */
+
 static int name_hard_excluded(const char *name) {
     if (!name || !name[0]) { return 0; }
     char low[256];
@@ -11946,28 +11947,6 @@ static int name_hard_excluded(const char *name) {
     return 0;
 }
 
-/* Локальные адреса: 10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, ::1,
- * fc00::/7, fe80::/10. Ищутся и по имени (если пришло адресом), и по адресу
- * сервера в событии. */
-static int text_is_local_addr(const char *txt) {
-    if (!txt || !txt[0]) { return 0; }
-    unsigned char b[16];
-    if (strchr(txt, ':')) {
-        if (inet_pton(AF_INET6, txt, b) != 1) { return 0; }
-        { static const unsigned char loop6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-          if (!memcmp(b, loop6, 16)) { return 1; } }                /* ::1 */
-        if ((b[0] & 0xfe) == 0xfc) { return 1; }                            /* fc00::/7 */
-        if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) { return 1; }            /* fe80::/10 */
-        return 0;
-    }
-    if (inet_pton(AF_INET, txt, b) != 1) { return 0; }
-    if (b[0] == 10) { return 1; }
-    if (b[0] == 127) { return 1; }
-    if (b[0] == 169 && b[1] == 254) { return 1; }
-    if (b[0] == 192 && b[1] == 168) { return 1; }
-    if (b[0] == 172 && (b[1] & 0xf0) == 16) { return 1; }
-    return 0;
-}
 
 static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int noname) {
     /* Имя копируется СРАЗУ, а не держится указателем в кольцо имён: и потому
@@ -11982,20 +11961,6 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         if (n >= sizeof name) { n = sizeof name - 1; }
         memcpy(name, found, n);
         name[n] = '\0';
-    }
-    /* ХАРДКОД: .ru, vk.com, Яндекс, локальные адреса в поиск не идут. */
-    if (name_hard_excluded(name)) {
-        say(s, "по %s имя в жёстком исключении (.ru / vk / Яндекс) — замер не завожу", name);
-        return 0;
-    }
-    {
-        char sip[64];
-        uint16_t sport = 0;
-        server_of(ev, sip, sizeof sip, &sport);
-        if (text_is_local_addr(name) || text_is_local_addr(sip)) {
-            say(s, "по %s локальный адрес — замер не завожу", name[0] ? name : sip);
-            return 0;
-        }
     }
     /* Opt-in observation only; use the observed protocol, including the
        remembered greeting when a later suspicion has no shape field. */
@@ -12174,6 +12139,14 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         say_quiet(s, quiet_key, "по %s (%s) замер отложен после %s ещё примерно %lld мин",
             name, stun_target ? "STUN" : ev->transport == 17 ? "QUIC" : "TCP", reason,
             (long long)((cooldown_left_ms + 59999) / 60000));
+        return 0;
+    }
+    /* ХАРДКОД (требование владельца 06.12.2026): .ru, vk.com, Яндекс и
+       локальные адреса в поиск не идут. Проверка стоит ПЕРЕД заводом задачи,
+       а не в начале разбора: диагностика (rst-trace, отдых, CLEAR) остаётся
+       видимой, а замер не начинается. */
+    if (name_hard_excluded(name)) {
+        say(s, "по %s имя в жёстком исключении (.ru / vk / Яндекс) — замер не завожу", name);
         return 0;
     }
     task *t = task_of(s, name, ev->transport, ev->family);
