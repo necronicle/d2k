@@ -368,11 +368,11 @@ S99_SNIPPET='FW_BACKEND=nft; D2K_PREFLIGHT=1; MODE=apply; LATE_WATCH=0; VOICE_LA
 ok "nft preflight_rules_removed_on_stop"
 [ "${TASK07_ONLY:-0}" != 1 ] || exit 0
 
-# PREFLIGHT ПО УМОЛЧАНИЮ ВЫКЛЮЧЕН (указание владельца 06.12.2026): без явного
-# включения ни правил, ни цепочки быть не должно.
-D2K_PREFLIGHT_FIXTURE=0 S99_SNIPPET='MODE=apply; rm -f "$RUN/preflight-active" "$RUN/preflight-v6-active"; [ "$D2K_PREFLIGHT" = 0 ] || exit 1; fw_up && fw_installed' \
-    s99 >/dev/null 2>&1 || fail "preflight не выключен по умолчанию"
-ok "preflight по умолчанию выключен"
+# PREFLIGHT ВКЛЮЧЁН ПО УМОЛЧАНИЮ (указание владельца 06.12.2026): без всякой
+# настройки правила и цепочка ставятся, а командой off снимаются.
+D2K_PREFLIGHT_FIXTURE=0 S99_SNIPPET='MODE=apply; [ "$D2K_PREFLIGHT" = 1 ] || exit 1; fw_up && fw_installed' \
+    s99 >/dev/null 2>&1 || fail "preflight не включён по умолчанию"
+ok "preflight по умолчанию включён"
 
 # A new service invocation must resolve auto modes before checking rules.
 S99_SNIPPET='MODE=apply; fw_up && fw_installed' s99 >/dev/null 2>&1 || fail "initial auto rules"

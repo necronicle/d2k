@@ -116,10 +116,9 @@ MEASURE_MARK=0x2f
 # пакеты HTTP-потока узнаёт и заменяет d2kd (задача 51).
 HTTPUP_MARK=0x30
 # Fixed contract with d2k_preflight.h; separate from ordinary fake packets.
-# ВЫКЛЮЧЕН ПО УМОЛЧАНИЮ (указание владельца 06.12.2026): preflight нужен не
-# всем, а включённый он меняет первые пакеты потоков к известным адресам.
-# Включается командой: /opt/etc/init.d/S99d2k preflight on
-D2K_PREFLIGHT=${D2K_PREFLIGHT:-0}
+# ВКЛЮЧЁН ПО УМОЛЧАНИЮ (указание владельца 06.12.2026): работает штатно,
+# отключается командой: /opt/etc/init.d/S99d2k preflight off
+D2K_PREFLIGHT=${D2K_PREFLIGHT:-1}
 PF_MARK=0x31
 PF_RELEASE_MARK=0x32
 PF_TOKEN_MARK=0x33
@@ -3025,10 +3024,9 @@ set_preflight_enabled() {
     mv -f "$tmp" "$CONF" || { rm -f "$tmp"; return 1; }
 }
 
-# PREFLIGHT — НЕ ДЛЯ ВСЕХ (указание владельца 06.12.2026). По умолчанию
-# выключен: он нужен не каждому, а включённый меняет первые пакеты потоков к
-# адресам из памяти. Включается и выключается одной командой, настройка
-# сохраняется в /opt/d2k/config и переживает обновление.
+# PREFLIGHT (указание владельца 06.12.2026). Включён по умолчанию; кто не
+# хочет — выключает одной командой. Настройка сохраняется в /opt/d2k/config
+# и переживает обновление.
 preflight_cmd() {
     case "${1:-status}" in
         on)
