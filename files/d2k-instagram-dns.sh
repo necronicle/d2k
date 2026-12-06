@@ -20,7 +20,7 @@ TGBIN=${TGBIN:-d2ktg}
 META_RANGES=${D2K_META_RANGES:-$DIR/files/meta-ranges.txt}
 MANIFEST=${D2K_INSTAGRAM_MANIFEST:-$DIR/state/instagram-ip-hosts.tsv}
 LOG=${D2K_INSTAGRAM_LOG:-$DIR/log/instagram-dns.log}
-RELAY_URL=${D2K_RELAY_URL:-https://109.120.146.246.nip.io:9443/resolve}
+RELAY_URL=${D2K_RELAY_URL:-https://85.192.60.175.nip.io:9443/resolve}
 # The only list: d2ktg --check-instagram-ip and the VPS allowlist carry the
 # same names (scripts/test-instagram-dns.sh compares them).
 HOSTS='instagram.com www.instagram.com graph.instagram.com api.instagram.com i.instagram.com instagram.c10r.instagram.com static.cdninstagram.com scontent.cdninstagram.com static.xx.fbcdn.net scontent.xx.fbcdn.net web.whatsapp.com www.whatsapp.com scontent.whatsapp.net graph.whatsapp.com v.whatsapp.com static.whatsapp.net mmg.whatsapp.net pps.whatsapp.net'

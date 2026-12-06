@@ -161,7 +161,7 @@ exec /bin/cp "$@"
     assert(!migrated.includes(oldIP), 'saved project defaults must migrate');
     assert.equal(fs.statSync(migrationConfig).mode & 0o777, 0o600);
     assert(fs.readFileSync(path.join(tmp, 'calls.migration-mode'), 'utf8').trim().split('\n').every(mode => mode === '-rw-------'), 'staged config is private before rename');
-    assert.match(migrated, /TG_RELAY_URL=wss:\/\/109\.120\.146\.246\.nip\.io\/ws/);
+    assert.match(migrated, /TG_RELAY_URL=wss:\/\/85\.192\.60\.175\.nip\.io\/ws/);
     assert.match(migrated, /TG_ENROLL_PORT=9443/);
     assert.match(migrated, /TG_ENABLED=0/);
     assert.equal(fs.readFileSync(identityPath, 'utf8'), 'existing-private-identity');
