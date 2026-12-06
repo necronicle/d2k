@@ -616,7 +616,7 @@ static void reply(SSL *ssl,int code) {
     if(n>0&&(size_t)n<sizeof(response))ssl_write_all(ssl,response,(size_t)n);
 }
 
-#define PRIMARY_TLS_NAME "85.192.60.175.nip.io"
+#define PRIMARY_TLS_NAME "109.120.146.246.nip.io"
 #define LEGACY_TLS_NAME "213.176.74.63.nip.io"
 #define PRIMARY_CERT "/var/lib/z2k-relay/acme/" PRIMARY_TLS_NAME
 #define LEGACY_CERT "/var/lib/z2k-relay/acme/" LEGACY_TLS_NAME

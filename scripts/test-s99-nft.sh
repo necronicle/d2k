@@ -173,11 +173,11 @@ for c in out in_rules; do
 done
 # The VPS install gate is D2K's own channel (field 14.10.2026): RETURN in
 # both chains before the first queue rule; an empty D2K_GATE removes it.
-want 'ip daddr 85.192.60.175 tcp dport 9444 return'
-want 'ip saddr 85.192.60.175 tcp sport 9444 return'
+want 'ip daddr 109.120.146.246 tcp dport 9444 return'
+want 'ip saddr 109.120.146.246 tcp sport 9444 return'
 for c in out in_rules; do
     printf '%s\n' "$r" | sed -n "/chain $c {/,/^	}/p" | awk '
-        /85\.192\.60\.175 tcp [ds]port 9444 return/ { if (!q) seen = 1 }
+        /109\.120\.146\.246 tcp [ds]port 9444 return/ { if (!q) seen = 1 }
         /queue num/ && !/meta mark 0x32 queue/ && !/meta mark 0x33 queue/ && !/ct mark & 0x08000000/ { q = 1 }
         END { exit !seen }' || fail "chain $c: no gate return before the first queue rule"
 done

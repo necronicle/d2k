@@ -61,7 +61,7 @@ OPENWRT_APK=${D2K_OPENWRT_APK:-/usr/bin/apk}
 #     через тот же сервис: apk и opkg сами сверяют подписи индексов и
 #     пакетов, открытый отрезок их не подменит.
 # D2K_GATE= (пусто) — без проводника, только напрямую.
-GATE=${D2K_GATE-http://85.192.60.175:9444}
+GATE=${D2K_GATE-http://109.120.146.246:9444}
 # Где лежат источники пакетов OpenWrt (тесты подставляют свои).
 OPENWRT_APK_ETC=${D2K_OPENWRT_APK_ETC:-/etc/apk}
 OPENWRT_OPKG_ETC=${D2K_OPENWRT_OPKG_ETC:-/etc}
@@ -870,9 +870,9 @@ function endpoint(line, key, old, new, value) {
     return line
 }
 {
-    line = endpoint($0, "TG_RELAY_URL", "wss://213.176.74.63.nip.io/ws", "wss://85.192.60.175.nip.io/ws")
-    line = endpoint(line, "D2K_GATE", "http://213.176.74.63:9444", "http://85.192.60.175:9444")
-    print endpoint(line, "D2K_RELAY_URL", "https://213.176.74.63.nip.io:9443/resolve", "https://85.192.60.175.nip.io:9443/resolve")
+    line = endpoint($0, "TG_RELAY_URL", "wss://213.176.74.63.nip.io/ws", "wss://109.120.146.246.nip.io/ws")
+    line = endpoint(line, "D2K_GATE", "http://213.176.74.63:9444", "http://109.120.146.246:9444")
+    print endpoint(line, "D2K_RELAY_URL", "https://213.176.74.63.nip.io:9443/resolve", "https://109.120.146.246.nip.io:9443/resolve")
 }' "$DIR/config" > "$TMP/config.endpoint" || die "не обновить адрес VPS"
 # A private sibling keeps credentials private before and after atomic rename.
 install_atomic "$TMP/config.endpoint" "$DIR/config" 0600
@@ -882,10 +882,10 @@ TMP=
 # enable/disable choice or custom relay. No fleet credential is installed.
 TG_INSTALL_URL=$(sed -n 's/^TG_RELAY_URL=//p' "$DIR/config" | tail -n 1)
 if [ -z "$TG_INSTALL_URL" ]; then
-    printf '\nTG_RELAY_URL=wss://85.192.60.175.nip.io/ws\n' >> "$DIR/config"
-    TG_INSTALL_URL=wss://85.192.60.175.nip.io/ws
+    printf '\nTG_RELAY_URL=wss://109.120.146.246.nip.io/ws\n' >> "$DIR/config"
+    TG_INSTALL_URL=wss://109.120.146.246.nip.io/ws
 fi
-if [ "$TG_INSTALL_URL" = wss://85.192.60.175.nip.io/ws ] &&
+if [ "$TG_INSTALL_URL" = wss://109.120.146.246.nip.io/ws ] &&
    ! grep -q '^TG_ENROLL_PORT=' "$DIR/config"; then
     printf 'TG_ENROLL_PORT=9443\n' >> "$DIR/config"
 fi
