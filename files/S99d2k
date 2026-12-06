@@ -2363,6 +2363,16 @@ openwrt_selector() {
     openwrt_policies | awk -F '\t' -v id="$1" '$1==id {print $3}'
 }
 policy_mark() {
+    # ISSUE #63: KeeneticOS 5.01 — ndmc из окружения Entware не инициализируется
+    # ("system failed [0xcffd0062]", "Cli::Main: failed to initialize"), и метка
+    # политики этим путём не добывается. Тогда метку задают вручную в
+    # /opt/d2k/config: KEENETIC_POLICY_MARK=ffffaaa (можно с 0x).
+    if [ -n "${KEENETIC_POLICY_MARK:-}" ]; then
+        pm=${KEENETIC_POLICY_MARK#0x}; pm=${pm#0X}
+        case "$pm" in ''|*[!0-9a-fA-F]*) return 0 ;; esac
+        printf '%s\n' "$pm"
+        return
+    fi
     if [ -f "$OPENWRT_RELEASE" ]; then
         selector=$(openwrt_selector "$1")
         printf '%s\n' "${selector%%/*}"

@@ -54,3 +54,14 @@ KEENETIC_POLICY=route.pbr_wan
 KEENETIC_POLICY=route.removed
 [ "$(policy_args)" = '--only-mark none' ]
 printf '%s\n' 'OpenWrt: native group and routing-table masks preserved; missing selection serves no clients'
+
+# ISSUE #63: KeeneticOS 5.01 — ndmc из Entware не инициализируется, метку
+# задают вручную в /opt/d2k/config. Значение принимается с 0x и без.
+KEENETIC_POLICY_MARK=0xffffaaa
+[ "$(policy_mark Policy0)" = ffffaaa ] || { echo 'manual policy mark with 0x was not used' >&2; exit 1; }
+KEENETIC_POLICY_MARK=ffffaaa
+[ "$(policy_mark Policy0)" = ffffaaa ] || { echo 'manual policy mark without 0x was not used' >&2; exit 1; }
+KEENETIC_POLICY_MARK=zzz
+[ -z "$(policy_mark Policy0)" ] || { echo 'invalid manual policy mark was accepted' >&2; exit 1; }
+unset KEENETIC_POLICY_MARK
+printf '%s\n' 'manual policy mark (issue #63): ok'
