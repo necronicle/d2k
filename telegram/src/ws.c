@@ -7,6 +7,7 @@
  */
 
 #include "tg_ws.h"
+#include "tg_tls.h"
 
 #include <limits.h>
 #include <openssl/evp.h>
@@ -165,26 +166,26 @@ int tg_ws_upgrade(SSL *ssl, const char *host_header, const char *path) {
         ++used;
         if (used >= 4 && memcmp(response + used - 4, "\r\n\r\n", 4) == 0) break;
     }
-    if (used == sizeof(response)-1) return -1;
+    if (used == sizeof(response)-1) return TG_SECURITY_ERROR;
     response[used] = '\0';
     if (strncmp(response, "HTTP/1.1 101 ", 13) != 0 && strncmp(response, "HTTP/1.0 101 ", 13) != 0)
-        return -1;
+        return TG_SECURITY_ERROR;
     char upgrade[64], connection[128], accept[64];
     if (get_header(response, "Upgrade", upgrade, sizeof(upgrade)) != 0 ||
         strcasecmp(upgrade, "websocket") != 0 ||
         get_header(response, "Connection", connection, sizeof(connection)) != 0 ||
         !header_has_token(connection, "upgrade") ||
         get_header(response, "Sec-WebSocket-Accept", accept, sizeof(accept)) != 0)
-        return -1;
+        return TG_SECURITY_ERROR;
     char source[128];
     n = snprintf(source, sizeof(source), "%s%s", key, guid);
     if (n <= 0 || (size_t)n >= sizeof(source) ||
         EVP_Digest(source, (size_t)n, digest, &digest_len, EVP_sha1(), NULL) != 1 ||
-        digest_len != sizeof(digest)) return -1;
+        digest_len != sizeof(digest)) return TG_SECURITY_ERROR;
     n = EVP_EncodeBlock((unsigned char *)expected, digest, sizeof(digest));
-    if (n != 28) return -1;
+    if (n != 28) return TG_SECURITY_ERROR;
     expected[28] = '\0';
-    return strcmp(accept, expected) == 0 ? 0 : -1;
+    return strcmp(accept, expected) == 0 ? 0 : TG_SECURITY_ERROR;
 }
 
 static int write_frame(SSL *ssl, uint8_t opcode, const uint8_t *payload, size_t len) {
@@ -209,8 +210,9 @@ int tg_ws_read_binary_prefix(SSL *ssl, uint8_t *dst, size_t cap, size_t *payload
         size_t n;
         if (ssl_read_all(ssl, header, 2) != 0) return -1;
         size_t hlen = server_header_size(header);
-        if (!hlen || ssl_read_all(ssl, header + 2, hlen - 2) != 0 ||
-            server_payload_size(header, hlen, &n) != 0) return -1;
+        if (!hlen) return TG_SECURITY_ERROR;
+        if (ssl_read_all(ssl, header + 2, hlen - 2) != 0) return TG_NETWORK_ERROR;
+        if (server_payload_size(header, hlen, &n) != 0) return TG_SECURITY_ERROR;
         uint8_t opcode = header[0] & 15;
         if (opcode == TG_WS_BINARY) {
             size_t kept = n < cap ? n : cap;

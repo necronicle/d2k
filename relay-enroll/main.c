@@ -9,6 +9,7 @@
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #endif
+#define _GNU_SOURCE /* SO_PEERCRED on Linux */
 #define _DEFAULT_SOURCE /* MAP_ANONYMOUS on glibc */
 #define _POSIX_C_SOURCE 200809L
 #include "tg_identity.h"
@@ -19,6 +20,8 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
+#include <pwd.h>
+#include <sys/un.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <openssl/ssl.h>
@@ -168,12 +171,23 @@ static int conn_admit(shared_limits *limits,uint32_t ip) {
         conn_slot *c=&limits->conns[i];
         if(!c->used){if(free_slot<0)free_slot=i;continue;}
         if(c->route!=ROUTE_REGISTER&&c->route!=ROUTE_RESOLVE)pending++;
-        if(c->ip==ip)same++;
+        if(ip&&c->ip==ip)same++;
     }
     if(free_slot>=0&&pending<POOL_PENDING&&same<CONN_PER_IP){
         conn_slot *c=&limits->conns[free_slot];c->used=1;c->pid=0;c->ip=ip;c->route=ROUTE_NONE;
     }else free_slot=-1;
     limits_unlock(limits,&old);return free_slot;
+}
+/* Proxy clients first reserve a global pending slot, then atomically claim
+   their real address before TLS. Both listeners count against the same cap. */
+static int claim_proxy_ip(shared_limits *limits,int slot,uint32_t ip) {
+    unsigned same=0;
+    sigset_t old;limits_lock(limits,&old);
+    for(int i=0;i<MAX_CHILDREN;i++)
+        if(limits->conns[i].used&&limits->conns[i].ip==ip)same++;
+    if(same<CONN_PER_IP)limits->conns[slot].ip=ip;
+    limits_unlock(limits,&old);
+    return same<CONN_PER_IP;
 }
 static void conn_set_pid(shared_limits *limits,int slot,pid_t pid) {
     if(slot<0||slot>=MAX_CHILDREN)return;
@@ -640,6 +654,60 @@ static int project_sni(SSL *ssl,int *alert,void *legacy_certificate) {
     return SSL_TLSEXT_ERR_OK;
 }
 
+/* nginx emits one PROXY v1 line followed immediately by the TLS record.
+   Consume exactly the line. Only a verified Unix peer uses this parser. */
+static int proxy_port(const char *s) {
+    size_t n=strlen(s);
+    if(!n||n>5||strspn(s,"0123456789")!=n)return 0;
+    return strtoul(s,NULL,10)<=65535;
+}
+
+static int proxy_source(int fd,struct in_addr *source) {
+    char line[108];
+    for(size_t i=0;i<sizeof(line)-1;i++){
+        if(read(fd,line+i,1)!=1||line[i]=='\0')return 0;
+        if(i<1||line[i]!='\n'||line[i-1]!='\r')continue;
+        line[i-1]='\0';
+        char *fields[6],*start=line;
+        for(unsigned j=0;j<6;j++){
+            fields[j]=start;
+            char *space=strchr(start,' ');
+            if(j==5){if(space)return 0;break;}
+            if(!space)return 0;
+            *space='\0';start=space+1;
+        }
+        struct in_addr dest;
+        return strcmp(fields[0],"PROXY")==0&&strcmp(fields[1],"TCP4")==0&&
+               inet_pton(AF_INET,fields[2],source)==1&&source->s_addr!=0&&
+               inet_pton(AF_INET,fields[3],&dest)==1&&proxy_port(fields[4])&&proxy_port(fields[5]);
+    }
+    return 0;
+}
+
+static int trusted_proxy(int fd,uid_t expected) {
+#if defined(__linux__)
+    struct ucred cred;
+    socklen_t size=sizeof(cred);
+    return getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&cred,&size)==0&&size==sizeof(cred)&&cred.uid==expected;
+#else
+    uid_t uid;gid_t gid;
+    return getpeereid(fd,&uid,&gid)==0&&uid==expected;
+#endif
+}
+
+static int open_proxy_listener(const char *path) {
+    struct sockaddr_un local={.sun_family=AF_UNIX};
+    if(strlen(path)>=sizeof(local.sun_path)){errno=ENAMETOOLONG;return -1;}
+    strcpy(local.sun_path,path);
+    int fd=socket(AF_UNIX,SOCK_STREAM,0);
+    if(fd<0)return -1;
+    if(bind(fd,(struct sockaddr *)&local,sizeof(local))!=0){close(fd);return -1;}
+    /* The protected runtime directory owns the pathname. Connecting workers
+       authenticate by kernel credentials, independent of filesystem groups. */
+    if(chmod(path,0666)!=0||listen(fd,32)!=0){close(fd);unlink(path);return -1;}
+    return fd;
+}
+
 static void serve_client(int fd,const char *peer,uint32_t peer_ip,shared_limits *limits,int slot,
                          const char *certificate,const char *key,const char *secret,uint16_t upstream_port) {
     /* A short wall-clock limit for the handshake and headers bounds idle and
@@ -648,6 +716,14 @@ static void serve_client(int fd,const char *peer,uint32_t peer_ip,shared_limits 
     struct timeval timeout={.tv_sec=(time_t)header_deadline_seconds,.tv_usec=0};
     (void)setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
     (void)setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
+    char proxy_ip[INET_ADDRSTRLEN];
+    int proxied=peer==NULL;
+    if(proxied){
+        struct in_addr source;
+        if(!proxy_source(fd,&source)||!claim_proxy_ip(limits,slot,source.s_addr)||
+           !inet_ntop(AF_INET,&source,proxy_ip,sizeof(proxy_ip))){close(fd);return;}
+        peer=proxy_ip;peer_ip=source.s_addr;
+    }
     SSL_CTX *ctx=SSL_CTX_new(TLS_server_method());SSL *ssl=NULL;
     if(!ctx||SSL_CTX_set_min_proto_version(ctx,TLS1_2_VERSION)!=1||
        SSL_CTX_use_certificate_chain_file(ctx,certificate)!=1||
@@ -665,6 +741,7 @@ static void serve_client(int fd,const char *peer,uint32_t peer_ip,shared_limits 
     if(strlen(headers)!=used){reply(ssl,400);goto done;}
     int route=ROUTE_NONE;
     int code=parse_headers(headers,&length,&route);
+    if(proxied&&route==ROUTE_RESOLVE){reply(ssl,404);goto done;}
     /* The route's own budget starts now; DNS and the body fit inside it. */
     alarm(REQUEST_ALARM_SECONDS);
     time_t deadline=monotonic_seconds()+RESOLVE_DEADLINE_SECONDS;
@@ -696,9 +773,12 @@ static void child_exited(int signal_number){(void)signal_number;}
 
 int main(int argc,char **argv) {
     const char *certificate=PRIMARY_CERT,*key=NULL,*bootstrap=NULL;
+    const char *proxy_path=NULL,*proxy_user=NULL;uid_t proxy_uid=0;
     uint16_t port=9443,upstream=8080;
     for(int i=1;i<argc;i++){
         if(strcmp(argv[i],"--certificate")==0&&i+1<argc)certificate=argv[++i];
+        else if(strcmp(argv[i],"--proxy-socket")==0&&i+1<argc)proxy_path=argv[++i];
+        else if(strcmp(argv[i],"--proxy-user")==0&&i+1<argc)proxy_user=argv[++i];
         else if(strcmp(argv[i],"--key")==0&&i+1<argc)key=argv[++i];
         else if(strcmp(argv[i],"--bootstrap-file")==0&&i+1<argc)bootstrap=argv[++i];
         else if((strcmp(argv[i],"--port")==0||strcmp(argv[i],"--upstream-port")==0)&&i+1<argc){
@@ -706,6 +786,12 @@ int main(int argc,char **argv) {
             unsigned long value=strtoul(argv[++i],&end,10);if(!value||value>65535||*end)return 2;
             if(is_up)upstream=(uint16_t)value;else port=(uint16_t)value;
         }else return 2;
+    }
+    if((proxy_path==NULL)!=(proxy_user==NULL))return 2;
+    if(proxy_user){
+        struct passwd *pw=getpwnam(proxy_user);
+        if(!pw){fputs("unknown proxy user\n",stderr);return 2;}
+        proxy_uid=pw->pw_uid;
     }
     if(!bootstrap){fputs("bootstrap credential path required\n",stderr);return 2;}
     if(!key)key=certificate;
@@ -737,20 +823,34 @@ int main(int argc,char **argv) {
     if(!limits){close(listener);fputs("cannot allocate rate limits\n",stderr);return 1;}
     answer_cache=answer_cache_create();
     if(!answer_cache)fputs("no shared /resolve cache; every request asks DNS\n",stderr);
+    struct pollfd listeners[2]={{.fd=listener,.events=POLLIN},{.fd=-1,.events=POLLIN}};
+    if(proxy_path&&(listeners[1].fd=open_proxy_listener(proxy_path))<0){perror("proxy listener");return 1;}
     while(!stopping){
+        int ready=poll(listeners,2,-1);
+        if(ready<0&&errno!=EINTR)break;
         pid_t done;while((done=waitpid(-1,NULL,WNOHANG))>0)conn_release_pid(limits,done);
-        struct sockaddr_in peer;socklen_t peer_len=sizeof(peer);
-        int fd=accept(listener,(struct sockaddr *)&peer,&peer_len);
-        if(fd<0){if(errno==EINTR)continue;break;}
-        char ip[INET_ADDRSTRLEN];if(!inet_ntop(AF_INET,&peer.sin_addr,ip,sizeof(ip))){close(fd);continue;}
-        /* Per-address and handshake-phase caps are applied before TLS. */
-        int slot=conn_admit(limits,peer.sin_addr.s_addr);
-        if(slot<0){close(fd);continue;}
-        pid_t pid=fork();
-        if(pid==0){close(listener);(void)signal(SIGTERM,SIG_DFL);(void)signal(SIGINT,SIG_DFL);
-            serve_client(fd,ip,peer.sin_addr.s_addr,limits,slot,certificate,key,secret,upstream);OPENSSL_cleanse(secret,sizeof(secret));_exit(0);}
-        close(fd);
-        if(pid>0)conn_set_pid(limits,slot,pid);else conn_release_slot(limits,slot);
+        if(ready<0)continue;
+        for(unsigned i=0;i<2;i++){
+            if(!(listeners[i].revents&POLLIN))continue;
+            struct sockaddr_in peer={0};socklen_t peer_len=sizeof(peer);
+            int fd=accept(listeners[i].fd,i?NULL:(struct sockaddr *)&peer,i?NULL:&peer_len);
+            if(fd<0)continue;
+            char ip[INET_ADDRSTRLEN];
+            if((i&&!trusted_proxy(fd,proxy_uid))||
+               (!i&&!inet_ntop(AF_INET,&peer.sin_addr,ip,sizeof(ip)))){close(fd);continue;}
+            int slot=conn_admit(limits,peer.sin_addr.s_addr);
+            if(slot<0){close(fd);continue;}
+            pid_t pid=fork();
+            if(pid==0){
+                close(listener);if(listeners[1].fd>=0)close(listeners[1].fd);
+                (void)signal(SIGTERM,SIG_DFL);(void)signal(SIGINT,SIG_DFL);
+                serve_client(fd,i?NULL:ip,peer.sin_addr.s_addr,limits,slot,certificate,key,secret,upstream);
+                OPENSSL_cleanse(secret,sizeof(secret));_exit(0);
+            }
+            close(fd);
+            if(pid>0)conn_set_pid(limits,slot,pid);else conn_release_slot(limits,slot);
+        }
     }
+    if(proxy_path){close(listeners[1].fd);unlink(proxy_path);}
     close(listener);OPENSSL_cleanse(secret,sizeof(secret));return 0;
 }

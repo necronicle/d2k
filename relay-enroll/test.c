@@ -180,9 +180,10 @@ static void make_cert(void) {
     EVP_PKEY *key=EVP_EC_gen("P-256");assert(key);X509 *x=X509_new();assert(x);
     assert(X509_set_version(x,2)==1&&ASN1_INTEGER_set(X509_get_serialNumber(x),1)==1);
     assert(X509_gmtime_adj(X509_getm_notBefore(x),0)&&X509_gmtime_adj(X509_getm_notAfter(x),3600));
-    assert(X509_set_pubkey(x,key)==1);X509_NAME *name=X509_get_subject_name(x);
+    assert(X509_set_pubkey(x,key)==1);X509_NAME *name=X509_NAME_new();assert(name);
     assert(X509_NAME_add_entry_by_txt(name,"CN",MBSTRING_ASC,(const unsigned char *)"localhost",-1,-1,0)==1);
-    assert(X509_set_issuer_name(x,name)==1&&X509_sign(x,key,EVP_sha256())>0);
+    assert(X509_set_subject_name(x,name)==1&&X509_set_issuer_name(x,name)==1&&X509_sign(x,key,EVP_sha256())>0);
+    X509_NAME_free(name);
     FILE *f=fdopen(fd,"w");assert(f);
     assert(PEM_write_X509(f,x)==1&&PEM_write_PrivateKey(f,key,NULL,NULL,0,NULL,NULL)==1);
     fclose(f);X509_free(x);EVP_PKEY_free(key);

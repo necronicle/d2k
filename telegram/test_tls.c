@@ -369,10 +369,22 @@ static void test_sni_and_certificate_validation(void) {
     assert(pthread_create(&thread, NULL, serve_one, &args) == 0);
     client_ctx = tg_tls_client_context(cert_path);
     assert(client_ctx != NULL);
-    ssl = tg_tls_connect_fd(client_ctx, connect_loopback(args.listener), "wrong.test");
-    assert(ssl == NULL);
+    int wrong_fd=connect_loopback(args.listener);
+    assert(tg_tls_handshake(client_ctx,wrong_fd,"wrong.test","wrong.test",TG_TLS_DEFAULT,&ssl)==TG_SECURITY_ERROR);
+    assert(ssl==NULL);close(wrong_fd);
     SSL_CTX_free(client_ctx);
     pthread_join(thread, NULL); close(args.listener);
+    for(enum tg_tls_mode mode=TG_TLS_SHORT13;mode<=TG_TLS_12;mode++) {
+        args.listener=listen_loopback();
+        assert(pthread_create(&thread,NULL,serve_one,&args)==0);
+        client_ctx=tg_tls_client_context(cert_path);assert(client_ctx);
+        int fd=connect_loopback(args.listener);
+        assert(tg_tls_handshake(client_ctx,fd,"relay.test","relay.test",mode,&ssl)==0);
+        assert(SSL_version(ssl)==(mode==TG_TLS_SHORT13?TLS1_3_VERSION:TLS1_2_VERSION));
+        SSL_free(ssl);close(fd);SSL_CTX_free(client_ctx);
+        pthread_join(thread,NULL);close(args.listener);
+        assert(!strcmp(args.sni,"relay.test"));
+    }
     unlink(key_path); unlink(cert_path); rmdir(dir);
 }
 

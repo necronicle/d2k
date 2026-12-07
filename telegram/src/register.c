@@ -33,10 +33,10 @@ static int read_response_headers(SSL *ssl, char *buf, size_t cap, int *status) {
         ++used;
         if(used>=4 && memcmp(buf+used-4,"\r\n\r\n",4)==0)break;
     }
-    if(used==cap-1)return -1;
+    if(used==cap-1)return TG_SECURITY_ERROR;
     buf[used]='\0';
     int code=0;
-    if(sscanf(buf,"HTTP/1.%*1[01] %3d",&code)!=1 || code<100 || code>599)return -1;
+    if(sscanf(buf,"HTTP/1.%*1[01] %3d",&code)!=1 || code<100 || code>599)return TG_SECURITY_ERROR;
     *status=code;
     return 0;
 }
@@ -53,24 +53,40 @@ static void reg_note(const char *fmt, ...) {
 
 int tg_enroll_identity(const char *hostname,uint16_t port,const char *connect_ip,
                        const char *ca_bundle,const tg_identity *identity) {
-    uint8_t proof[TG_ENROLL_SIZE];char request[768],response[16385];
-    SSL_CTX *ctx=NULL;SSL *ssl=NULL;int fd=-1,status=0,result=-1;
-    if(!hostname||strchr(hostname,'\r')||strchr(hostname,'\n')||!port||
-       tg_enroll_proof(identity,proof)!=0){reg_note("ввод в строй: неверные аргументы");return -1;}
+    uint8_t proof[TG_ENROLL_SIZE];
+    if(tg_enroll_proof(identity,proof)!=0){reg_note("invalid enrollment identity");return TG_SECURITY_ERROR;}
+    SSL_CTX *ctx=tg_tls_client_context(ca_bundle);
+    if(!ctx){reg_note("cannot load trust roots");return TG_SECURITY_ERROR;}
+    int result=tg_enroll_attempt(hostname,port,connect_ip,ctx,TG_TLS_DEFAULT,proof);
+    SSL_CTX_free(ctx);
+    return result;
+}
+
+int tg_enroll_attempt(const char *hostname,uint16_t port,const char *connect_ip,
+                      SSL_CTX *ctx,enum tg_tls_mode mode,const uint8_t proof[TG_ENROLL_SIZE]) {
+    char request[768],response[16385];
+    SSL *ssl=NULL;int fd=-1,status=0,result=TG_NETWORK_ERROR;
+    if(!hostname||strpbrk(hostname,"\r\n")||!port||!ctx||!proof)return TG_SECURITY_ERROR;
     int n=snprintf(request,sizeof(request),
         "POST /register HTTP/1.1\r\nHost: %s:%u\r\nContent-Type: application/octet-stream\r\n"
         "Content-Length: %u\r\nConnection: close\r\n\r\n",hostname,(unsigned)port,TG_ENROLL_SIZE);
     if(n<=0||(size_t)n>=sizeof(request)){reg_note("ввод в строй: запрос не собрался");return -1;}
     fd=tg_tcp_connect_ipv4(connect_ip&&connect_ip[0]?connect_ip:hostname,port,10000);
     if(fd<0){reg_note("ввод в строй: нет связи с %s:%u",connect_ip&&connect_ip[0]?connect_ip:hostname,(unsigned)port);goto done;}
-    ctx=tg_tls_client_context(ca_bundle);if(!ctx){reg_note("ввод в строй: доверенные корни не читаются");goto done;}
-    ssl=tg_tls_connect_fd(ctx,fd,hostname);if(!ssl){reg_note("ввод в строй: TLS с %s не поднялся",hostname);goto done;}
-    if(write_all(ssl,(const uint8_t *)request,(size_t)n)!=0||write_all(ssl,proof,sizeof(proof))!=0||
-       read_response_headers(ssl,response,sizeof(response),&status)!=0){reg_note("ввод в строй: обмен прерван");goto done;}
-    result=status==200?0:status==409?TG_REGISTER_ID_CONFLICT:-1;
-    if(result==-1)reg_note("ввод в строй: сервер ответил %d",status);
+    result=tg_tls_handshake(ctx,fd,hostname,hostname,mode,&ssl);if(result!=0){reg_note("ввод в строй: TLS с %s не поднялся",hostname);goto done;}
+    result=TG_NETWORK_ERROR;
+    if(write_all(ssl,(const uint8_t *)request,(size_t)n)!=0||write_all(ssl,proof,TG_ENROLL_SIZE)!=0){
+        reg_note("ввод в строй: передача запроса прервана");goto done;
+    }
+    result=read_response_headers(ssl,response,sizeof(response),&status);
+    if(result!=0){
+        reg_note(result==TG_SECURITY_ERROR?"ввод в строй: некорректный HTTP-ответ":"ввод в строй: чтение ответа прервано");
+        goto done;
+    }
+    result=status==200?0:status==409?TG_REGISTER_ID_CONFLICT:TG_SECURITY_ERROR;
+    if(result!=0)reg_note("ввод в строй: сервер ответил %d",status);
 done:
-    SSL_free(ssl);SSL_CTX_free(ctx);if(fd>=0)close(fd);return result;
+    SSL_free(ssl);if(fd>=0)close(fd);return result;
 }
 
 int tg_register_identity(const char *hostname, uint16_t port,

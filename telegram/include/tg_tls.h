@@ -11,6 +11,11 @@
 
 #include <openssl/ssl.h>
 
+enum tg_tls_mode { TG_TLS_DEFAULT, TG_TLS_SHORT13, TG_TLS_12, TG_TLS_QUIC };
+#define TG_NETWORK_ERROR (-1)
+#define TG_SECURITY_ERROR (-3)
+int tg_tls_handshake(SSL_CTX *ctx, int fd, const char *host, const char *sni,
+                     enum tg_tls_mode mode, SSL **result);
 SSL_CTX *tg_tls_client_context(const char *ca_bundle);
 /* The fd must already be connected to the chosen direct or resolved IP.
  * hostname is still used for SNI and certificate verification. */

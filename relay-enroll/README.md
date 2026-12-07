@@ -4,7 +4,7 @@ Both the router runtime and this separate VPS enrollment service are C. The
 service enables public self-service installation without
 shipping the fleet bootstrap credential in source, artifacts or router config.
 
-`POST https://109.120.146.246.nip.io:9443/register` accepts exactly 120 bytes:
+`POST https://109.120.146.246.nip.io/register` accepts exactly 120 bytes:
 installation ID (16), Ed25519 public key (32), big-endian work nonce (8), and
 Ed25519 signature (64). The signed message is `d2k-enroll-v1\0` followed by the
 first 56 bytes. Its SHA-256 must start with 18 zero bits. Proofs bind work and
@@ -89,3 +89,31 @@ is the end-to-end acceptance of C proof → HTTPS enrollment → relay authentic
 После появления нового PEM пересоберите `make -C relay-enroll`, замените
 `/usr/local/bin/d2k-enroll` и перезапустите `d2k-enroll.service`.
 Bootstrap-ключ и база регистраций при смене адреса не меняются.
+
+
+### Existing VPS upgrade to TCP 443
+
+Build the Linux enrollment binary and copy it with `upgrade-443.sh` to the
+VPS. With the existing service healthy, run the following as root, using a new
+absolute backup directory.
+
+```sh
+sh upgrade-443.sh /root/staging/d2k-enroll /root/d2k-enroll-before-443
+```
+
+The existing IPv4 frontends accept the enrollment SNI
+`109.120.146.246.nip.io`. Two entries in the existing nginx stream maps send
+only that SNI to `unix:/run/d2k-enroll/nginx.sock`. The enrollment service
+checks the connecting worker's kernel UID against `www-data` before reading
+the PROXY v1 TCP4 line. TLS then uses the same proof, upstream and rate and
+connection limits as direct registration on 9443. The 443 path also supports
+`GET /health`; the resolver continues to use 9443.
+
+The script takes a private snapshot, checks for idle enrollment workers,
+restarts the enrollment service, validates nginx configuration, gracefully
+reloads nginx, and checks HTTPS health on both ports. A failed upgrade triggers
+rollback. To restore the saved service binary, systemd override and nginx maps:
+
+```sh
+sh upgrade-443.sh --rollback /root/d2k-enroll-before-443
+```

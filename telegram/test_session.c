@@ -58,7 +58,7 @@ static void test_v2_success_clock_and_signature(void) {
     assert(tg_session_authenticate_v2(&io,&id,"build-test",900,&state)==TG_SESSION_V2_OK);
     fprintf(stderr,"auth receive capacity: ACK=%zu INFO=%zu bytes\n",f.read_cap[0],f.read_cap[1]);
     assert(f.read_cap[0]<=TG_MUX_HEADER_LEN+TG_HELLO_ACK_FIXED_LEN+UINT8_MAX);
-    assert(f.read_cap[1]<=TG_MUX_HEADER_LEN+TG_INFO_FIXED_LEN);
+    assert(f.read_cap[1]<=128);
     assert(state.clock_offset==100 && state.window==0 && f.send_count==2);
     tg_frame hello,auth; assert(tg_mux_decode(f.sent[0],f.sent_len[0],&hello)==0);
     assert(hello.stream_id==0 && hello.type==TG_MUX_HELLO && hello.payload[0]==2);
@@ -117,6 +117,17 @@ static void test_protocol_fallback_only(void) {
     assert(tg_identity_load_or_mint(path,&id)==0);
     assert(tg_session_authenticate_v2(&io,&id,"b",1000,&state)==TG_SESSION_ERROR);
     assert(f.send_count==2);
+    static const char unknown[]="установка не зарегистрирована";
+    uint8_t reason[5+sizeof(unknown)]={TG_INFO_GOODBYE,0,0,0,8};
+    memcpy(reason+5,unknown,sizeof(unknown)-1);
+    memset(&f,0,sizeof(f)); fake_add_frame(&f,TG_MUX_HELLO_ACK,ack,n);
+    fake_add_frame(&f,TG_MUX_INFO,reason,sizeof(reason)-1);
+    assert(tg_session_authenticate_v2(&io,&id,"b",1000,&state)==TG_SESSION_UNKNOWN_ID);
+    /* A revoked identity must not trigger enrollment, even with the same text. */
+    reason[4]=10;
+    memset(&f,0,sizeof(f)); fake_add_frame(&f,TG_MUX_HELLO_ACK,ack,n);
+    fake_add_frame(&f,TG_MUX_INFO,reason,sizeof(reason)-1);
+    assert(tg_session_authenticate_v2(&io,&id,"b",1000,&state)==TG_SESSION_ERROR);
     tg_identity_cleanup(&id); unlink(path);
 }
 

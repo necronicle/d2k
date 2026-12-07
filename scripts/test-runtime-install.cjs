@@ -168,6 +168,13 @@ exec /bin/cp "$@"
     run('install');
     assert.equal(fs.readFileSync(migrationConfig, 'utf8'), migrated, 'migration is idempotent');
   }
+  for (const quote of ["'", '"']) {
+    fs.writeFileSync(migrationConfig, `TG_ENABLED=0\nTG_RELAY_URL=${quote}wss://85.192.60.175.nip.io/ws${quote}\nTG_ENROLL_PORT=9443\n`);
+    run('install');
+    const migrated = fs.readFileSync(migrationConfig, 'utf8');
+    assert.match(migrated, /^TG_RELAY_IP=109\.120\.146\.246$/m);
+    assert.equal(fs.readFileSync(identityPath, 'utf8'), 'existing-private-identity');
+  }
   const customConfig = `PANEL_LISTEN=192.168.1.1:8090\nTG_ENABLED=0\nTG_RELAY_URL=wss://${oldIP}.nip.io/custom\nTG_ENROLL_PORT=9555\nD2K_GATE=\nD2K_RELAY_URL=https://custom.example/resolve\nTG_RELAY_SECRET=preserved\n`;
   fs.writeFileSync(migrationConfig, customConfig);
   run('install');

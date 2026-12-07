@@ -11,6 +11,7 @@
 
 #include <arpa/inet.h>
 #include <openssl/x509v3.h>
+#include <openssl/err.h>
 #include <string.h>
 
 SSL_CTX *tg_tls_client_context(const char *ca_bundle) {
@@ -33,23 +34,59 @@ SSL *tg_tls_connect_fd(SSL_CTX *ctx, int fd, const char *hostname) {
 }
 
 SSL *tg_tls_connect_fd_sni(SSL_CTX *ctx, int fd, const char *hostname, const char *sni) {
+    SSL *ssl=NULL;
+    (void)tg_tls_handshake(ctx,fd,hostname,sni,TG_TLS_DEFAULT,&ssl);
+    return ssl;
+}
+
+int tg_tls_handshake(SSL_CTX *ctx,int fd,const char *hostname,const char *sni,
+                     enum tg_tls_mode mode,SSL **result) {
     struct in_addr v4;
     struct in6_addr v6;
     int is_ip, ok;
     SSL *ssl;
     X509_VERIFY_PARAM *param;
-    if (!ctx || fd < 0 || !hostname || !*hostname || !sni || !*sni) return NULL;
+    *result=NULL;
+    if (!ctx || fd < 0 || !hostname || !*hostname || !sni || !*sni) return TG_SECURITY_ERROR;
     is_ip = inet_pton(AF_INET, hostname, &v4) == 1 ||
             inet_pton(AF_INET6, hostname, &v6) == 1;
     ssl = SSL_new(ctx);
-    if (!ssl) return NULL;
+    if (!ssl) return TG_SECURITY_ERROR;
+    if ((mode==TG_TLS_SHORT13 || mode==TG_TLS_QUIC) &&
+        !(SSL_set_min_proto_version(ssl,TLS1_3_VERSION) &&
+          SSL_set_max_proto_version(ssl,TLS1_3_VERSION) &&
+          SSL_set1_groups_list(ssl,"X25519:P-256"))) {
+        SSL_free(ssl); return TG_SECURITY_ERROR;
+    }
+    if (mode==TG_TLS_12 && !SSL_set_max_proto_version(ssl,TLS1_2_VERSION)) {
+        SSL_free(ssl); return TG_SECURITY_ERROR;
+    }
     param = SSL_get0_param(ssl);
     ok = param && (is_ip ? X509_VERIFY_PARAM_set1_ip_asc(param, hostname) == 1
                          : X509_VERIFY_PARAM_set1_host(param, hostname, 0) == 1);
     if (ok && !is_ip) ok = SSL_set_tlsext_host_name(ssl, sni) == 1;
     if (ok) ok = SSL_set_fd(ssl, fd) == 1;
-    if (ok) ok = SSL_connect(ssl) == 1;
-    if (ok) ok = SSL_get_verify_result(ssl) == X509_V_OK;
-    if (!ok) { SSL_free(ssl); return NULL; }
-    return ssl;
+    if (!ok) { SSL_free(ssl); return TG_SECURITY_ERROR; }
+    ERR_clear_error();
+    int connected=SSL_connect(ssl);
+    if (SSL_get_verify_result(ssl)!=X509_V_OK) { SSL_free(ssl); return TG_SECURITY_ERROR; }
+    if (connected!=1) {
+        unsigned long error=ERR_peek_last_error();
+        SSL_free(ssl);
+        if(ERR_GET_LIB(error)==ERR_LIB_SSL) {
+            switch(ERR_GET_REASON(error)) {
+            case SSL_R_SSLV3_ALERT_BAD_CERTIFICATE:
+            case SSL_R_SSLV3_ALERT_CERTIFICATE_EXPIRED:
+            case SSL_R_SSLV3_ALERT_CERTIFICATE_REVOKED:
+            case SSL_R_SSLV3_ALERT_CERTIFICATE_UNKNOWN:
+            case SSL_R_TLSV13_ALERT_CERTIFICATE_REQUIRED:
+            case SSL_R_TLSV1_ALERT_ACCESS_DENIED:
+            case SSL_R_TLSV1_ALERT_UNKNOWN_CA:
+                return TG_SECURITY_ERROR;
+            }
+        }
+        return TG_NETWORK_ERROR;
+    }
+    *result=ssl;
+    return 0;
 }

@@ -14,6 +14,7 @@
 #include "tg_config.h"
 #include "tg_identity.h"
 #include "tg_net.h"
+#include "tg_quic.h"
 #include "tg_register.h"
 #include "tg_enroll.h"
 #include "tg_session.h"
@@ -86,18 +87,42 @@ static int session_send(void *opaque,const uint8_t *data,size_t len) {
     session_transport *t=opaque;return tg_ws_write_binary(t->ssl,data,len);
 }
 static int session_read(void *opaque,uint8_t *dst,size_t cap,size_t *len) {
-    session_transport *t=opaque;int rc=tg_ws_read_binary_prefix(t->ssl,dst,cap,len);return rc==0?0:-1;
+    session_transport *t=opaque;return tg_ws_read_binary_prefix(t->ssl,dst,cap,len);
 }
 
-static int establish_ws(SSL_CTX *ctx,const tg_relay_url *url,SSL **out_ssl,int *out_fd) {
-    /* Адрес подключения может отличаться от имени: узел переехал, а имя в
-       сертификате осталось прежним (TG_RELAY_IP в конфигурации). */
-    const char *where=(url->connect_ip[0])?url->connect_ip:url->host;
-    int fd=tg_tcp_connect_ipv4(where,url->port,10000);if(fd<0)return -1;
-    SSL *ssl=tg_tls_connect_fd(ctx,fd,url->host);
-    if(!ssl){close(fd);return -1;}
-    char host_header[320];int n=snprintf(host_header,sizeof(host_header),"%s:%u",url->host,(unsigned)url->port);
-    if(n<=0||(size_t)n>=sizeof(host_header)||tg_ws_upgrade(ssl,host_header,url->path)!=0){SSL_free(ssl);close(fd);return -1;}
+static const char *const official_ips[]={"109.120.146.246","85.192.60.175"};
+static const char official_ws_name[]="85.192.60.175.nip.io";
+static const char official_enroll_name[]="109.120.146.246.nip.io";
+
+static const char *const mode_names[]={"TLS","short TLS 1.3","TLS 1.2","QUIC"};
+static void log_route(const char *ip,enum tg_tls_mode mode,const char *stage) {
+    char message[400];
+    snprintf(message,sizeof(message),"relay %s (%s): %s",ip,mode_names[mode],stage);
+    log_msg(message);
+}
+
+static int is_official(const tg_config *cfg,const tg_relay_url *url) {
+    return !cfg->relay_secret[0] && (cfg->enroll_port==443 || cfg->enroll_port==9443) && url->port==443 && !strcmp(url->host,official_ws_name) &&
+           (!url->connect_ip[0] || !strcmp(url->connect_ip,official_ips[0]));
+}
+
+static int establish_ws(SSL_CTX *ctx,const tg_relay_url *url,const char *ip,
+                        enum tg_tls_mode mode,const char *ca_bundle,unsigned timeout_ms,SSL **out_ssl,int *out_fd) {
+    int fd;
+    if(mode==TG_TLS_QUIC) {
+        fd=tg_quic_connect(ip,url->port,url->host,ca_bundle);
+        if(fd==-2){log_route(ip,mode,"outer certificate verification failed");return TG_SECURITY_ERROR;}
+    } else fd=tg_tcp_connect_ipv4(ip,url->port,timeout_ms);
+    if(fd<0){log_route(ip,mode,"connection failed");return TG_NETWORK_ERROR;}
+    SSL *ssl=NULL;
+    int result=tg_tls_handshake(ctx,fd,url->host,url->host,mode,&ssl);
+    if(result==0) {
+        char host_header[320];
+        snprintf(host_header,sizeof(host_header),"%s:%u",url->host,(unsigned)url->port);
+        result=tg_ws_upgrade(ssl,host_header,url->path);
+        if(result!=0)log_route(ip,mode,result==TG_NETWORK_ERROR?"WSS upgrade interrupted":"WSS upgrade rejected");
+    } else log_route(ip,mode,result==TG_SECURITY_ERROR?"TLS verification failed":"TLS handshake failed");
+    if(result!=0){SSL_free(ssl);close(fd);return result;}
     *out_ssl=ssl;*out_fd=fd;return 0;
 }
 
@@ -105,23 +130,24 @@ static void close_ws(SSL **ssl,int *fd) {
     if(*ssl){SSL_free(*ssl);*ssl=NULL;}if(*fd>=0){close(*fd);*fd=-1;}
 }
 
-static int register_identity(const tg_config *cfg,const tg_relay_url *url,tg_identity *identity) {
-    /* Имя остаётся в Host и в SNI, а TCP идёт по адресу переезда (TG_RELAY_IP).
-       Раньше регистрация шла по имени, то есть на прежний узел: он жив, но
-       новой личности не знает и отвечает отказом — туннель не поднимался. */
+static int register_identity(const tg_config *cfg,const tg_relay_url *url,const tg_identity *identity,SSL_CTX *ctx,int *selected) {
     const char *where=url->connect_ip[0]?url->connect_ip:url->host;
-    if(!cfg->relay_secret[0])return tg_enroll_identity(url->host,cfg->enroll_port,where,cfg->ca_bundle,identity);
-    return tg_register_identity(url->host,url->port,where,cfg->ca_bundle,cfg->relay_secret,identity);
-}
-
-static int ensure_registered(const tg_config *cfg,const tg_relay_url *url,tg_identity *identity) {
-    int rc=register_identity(cfg,url,identity);
-    if(rc!=TG_REGISTER_ID_CONFLICT)return rc;
-    log_msg("relay reports an identity conflict; rotating the local installation identity");
-    tg_identity_cleanup(identity);
-    if(unlink(cfg->identity_path)!=0&&errno!=ENOENT)return -1;
-    if(tg_identity_load_or_mint(cfg->identity_path,identity)!=0)return -1;
-    return register_identity(cfg,url,identity);
+    if(cfg->relay_secret[0])
+        return tg_register_identity(url->host,url->port,where,cfg->ca_bundle,cfg->relay_secret,identity);
+    if(!is_official(cfg,url))
+        return tg_enroll_identity(url->host,cfg->enroll_port,where,cfg->ca_bundle,identity);
+    uint8_t proof[TG_ENROLL_SIZE];
+    if(tg_enroll_proof(identity,proof)!=0)return TG_SECURITY_ERROR;
+    for(size_t i=0;i<2&&!stop_requested;i++) {
+        for(enum tg_tls_mode mode=TG_TLS_DEFAULT;mode<=TG_TLS_12&&!stop_requested;mode++) {
+            int rc=tg_enroll_attempt(official_enroll_name,443,official_ips[i],ctx,mode,proof);
+            if(rc==0)*selected=(int)i*4+mode;
+            else log_route(official_ips[i],mode,tg_register_last_error());
+            if(rc!=TG_NETWORK_ERROR)return rc;
+        }
+    }
+    if(stop_requested)return TG_NETWORK_ERROR;
+    return tg_enroll_attempt(url->host,9443,official_ips[0],ctx,TG_TLS_DEFAULT,proof);
 }
 
 static void interruptible_wait(uint32_t delay_ms) {
@@ -143,6 +169,7 @@ static int run_daemon(const char *config_path) {
     if(tg_relay_url_parse(cfg.relay_url,&url)!=0){log_msg("TG_RELAY_URL must be a valid wss://host[:port]/ws URL");(void)write_status(cfg.status_path,"error\n");goto done;}
     snprintf(url.connect_ip,sizeof url.connect_ip,"%s",cfg.relay_connect_ip);
     ctx=tg_tls_client_context(cfg.ca_bundle);if(!ctx){log_msg("cannot load Telegram relay trust bundle");(void)write_status(cfg.status_path,"error\n");goto done;}
+    int fresh_identity=access(cfg.identity_path,F_OK)!=0 && errno==ENOENT;
     if(tg_identity_load_or_mint(cfg.identity_path,&identity)!=0){log_msg("cannot load or create the per-install relay identity");(void)write_status(cfg.status_path,"error\n");goto done;}
     listener=create_listener(cfg.listen_port);if(listener<0){log_msg("cannot bind the Telegram redirect listener");(void)write_status(cfg.status_path,"error\n");goto done;}
     struct sigaction sa;memset(&sa,0,sizeof(sa));sa.sa_handler=on_signal;sigemptyset(&sa.sa_mask);
@@ -161,48 +188,94 @@ static int run_daemon(const char *config_path) {
     int restore_rc=pthread_sigmask(SIG_SETMASK,&original_mask,NULL);
     if(restore_rc!=0){log_msg("cannot restore main signal mask");goto done;}
     if(create_rc!=0){log_msg("cannot start local health observer");goto done;}
-    unsigned failures=0,fast_deaths=0;int healthy=0,identity_registered=0;
+    unsigned failures=0;
+    int healthy=0,eligible=is_official(&cfg,&url),route_count=eligible?8:1;
+    int need_registration=fresh_identity || !eligible;
+    int cursor=0,tried=0,preferred=-1;
+    time_t preferred_until=0;
     while(!stop_requested) {
         atomic_store(&external_available,0);
         (void)write_status(cfg.status_path,"connecting\n");
-        if(!identity_registered) {
-            int registered=ensure_registered(&cfg,&url,&identity);
-            if(registered!=0){char why[220];snprintf(why,sizeof why,"relay identity registration failed (%s); will retry",tg_register_last_error());log_msg(why);failures++;
-                interruptible_wait(tg_reconnect_delay_ms(failures,0,healthy,random_unit()));continue;}
-            identity_registered=1;
+        if(need_registration) {
+            int selected=-1;
+            int registered=register_identity(&cfg,&url,&identity,ctx,&selected);
+            if(registered==TG_REGISTER_ID_CONFLICT && !eligible) {
+                log_msg("custom relay reported an identity conflict");
+                if(tg_identity_replace_conflict(cfg.identity_path,&identity)==0)
+                    registered=register_identity(&cfg,&url,&identity,ctx,&selected);
+            }
+            if(registered!=0) {
+                char why[220];
+                snprintf(why,sizeof why,"relay identity registration failed (%s)",tg_register_last_error());
+                log_msg(why);
+                interruptible_wait(tg_reconnect_delay_ms(++failures,0,0,random_unit()));
+                continue;
+            }
+            need_registration=0;
+            if(selected>=0){cursor=selected;preferred=selected;preferred_until=time(NULL)+300;}
         }
-        SSL *ssl=NULL;int relay_fd=-1;int protocol_v2=1;uint32_t window=TG_DEFAULT_WINDOW;
-        if(establish_ws(ctx,&url,&ssl,&relay_fd)!=0){log_msg("verified relay WSS connection failed; will retry");failures++;
-            interruptible_wait(tg_reconnect_delay_ms(failures,0,healthy,random_unit()));continue;}
-        session_transport transport={.ssl=ssl};tg_session_io io={.ctx=&transport,.send_binary=session_send,.read_binary_prefix=session_read};
-        tg_session_state session={0};time_t began=time(NULL);
-        int auth=tg_session_authenticate_v2(&io,&identity,TG_BUILD,(int64_t)began,&session);
-        if(auth==TG_SESSION_FALLBACK_V1) {
+        int route=cursor;
+        const char *ip=eligible?official_ips[route/4]:(url.connect_ip[0]?url.connect_ip:url.host);
+        enum tg_tls_mode mode=(enum tg_tls_mode)(route%4);
+        SSL *ssl=NULL;int relay_fd=-1,protocol_v2=1;
+        uint32_t window=TG_DEFAULT_WINDOW;
+        tg_session_state session={0};
+        int result=establish_ws(ctx,&url,ip,mode,cfg.ca_bundle,eligible?5000:10000,&ssl,&relay_fd);
+        time_t began=time(NULL);
+        if(result==0) {
+            session_transport transport={.ssl=ssl};
+            tg_session_io io={.ctx=&transport,.send_binary=session_send,.read_binary_prefix=session_read};
+            int auth=tg_session_authenticate_v2(&io,&identity,TG_BUILD,(int64_t)began,&session);
+            if(auth==TG_SESSION_FALLBACK_V1) {
+                close_ws(&ssl,&relay_fd);
+                result=establish_ws(ctx,&url,ip,mode,cfg.ca_bundle,eligible?5000:10000,&ssl,&relay_fd);
+                if(result==0) {
+                    transport.ssl=ssl;protocol_v2=0;window=0;
+                    if(tg_session_authenticate_v1(&io,&identity,(int64_t)time(NULL))!=0){log_route(ip,mode,"mux v1 authentication interrupted");result=TG_NETWORK_ERROR;}
+                }
+            } else if(auth==TG_SESSION_UNKNOWN_ID) {
+                close_ws(&ssl,&relay_fd);
+                need_registration=1;
+                if(failures++)interruptible_wait(tg_reconnect_delay_ms(failures,0,0,random_unit()));
+                continue;
+            } else if(auth!=TG_SESSION_V2_OK) {
+                log_route(ip,mode,auth==TG_SESSION_IO_ERROR?"mux authentication interrupted":"mux authentication refused");
+                result=auth==TG_SESSION_IO_ERROR?TG_NETWORK_ERROR:TG_SECURITY_ERROR;
+            } else if(session.window)window=session.window;
+        }
+        if(result!=0) {
             close_ws(&ssl,&relay_fd);
-            if(establish_ws(ctx,&url,&ssl,&relay_fd)!=0){log_msg("could not reconnect for the explicit v1 protocol fallback");failures++;
-                interruptible_wait(tg_reconnect_delay_ms(failures,0,healthy,random_unit()));continue;}
-            transport.ssl=ssl;protocol_v2=0;
-            if(tg_session_authenticate_v1(&io,&identity,(int64_t)time(NULL))!=0){log_msg("v1 identity authentication failed");close_ws(&ssl,&relay_fd);failures++;
-                interruptible_wait(tg_reconnect_delay_ms(failures,0,healthy,random_unit()));continue;}
-            window=0;
-        } else if(auth!=TG_SESSION_V2_OK) {
-            log_msg("relay authentication failed; no protocol fallback is attempted");close_ws(&ssl,&relay_fd);failures++;fast_deaths++;
-            if(tg_reconnect_needs_reregister(fast_deaths)){int rer=ensure_registered(&cfg,&url,&identity);fast_deaths=0;identity_registered=rer==0;if(rer!=0)log_msg("identity re-registration after repeated fast failures failed");}
-            interruptible_wait(tg_reconnect_delay_ms(failures,session.retry_after,healthy,random_unit()));continue;
-        } else if(session.window)window=session.window;
+            if(result==TG_NETWORK_ERROR) {
+                cursor=(route+1)%route_count;
+                if(++tried<route_count)continue;
+                cursor=preferred>=0 && time(NULL)<preferred_until?preferred:0;
+            }
+            tried=0;
+            interruptible_wait(tg_reconnect_delay_ms(++failures,session.retry_after,0,random_unit()));
+            continue;
+        }
+        tried=0;
+        if(route!=preferred || began>=preferred_until){preferred=route;preferred_until=began+300;}
+        if(eligible)log_route(ip,mode,"authenticated");
         atomic_store(&external_available,1);
         (void)write_status(cfg.status_path,"connected\n");log_msg(protocol_v2?"relay session authenticated (mux v2)":"relay session authenticated (mux v1)");
         tg_tunnel_config tunnel={.relay_ssl=ssl,.listener_fd=listener,.listen_port=cfg.listen_port,
             .protocol_v2=protocol_v2,.window=window,.stop=&stop_requested};
         int tunnel_rc=tg_tunnel_run(&tunnel);atomic_store(&external_available,0);close_ws(&ssl,&relay_fd);
         time_t lifetime=time(NULL)-began;
-        if(lifetime>=60){healthy=1;failures=0;fast_deaths=0;}
-        else {healthy=0;failures++;fast_deaths++;}
-        if(tg_reconnect_needs_reregister(fast_deaths)){int rer=ensure_registered(&cfg,&url,&identity);fast_deaths=0;identity_registered=rer==0;if(rer!=0)log_msg("identity re-registration after repeated fast session deaths failed");}
+        healthy=lifetime>=60;
+        if(healthy)failures=0;
+        else failures++;
+        if(tunnel_rc==TG_TUNNEL_DENIED || tunnel_rc>0)cursor=route;
+        else if(healthy)cursor=time(NULL)<preferred_until?preferred:0;
+        else {
+            preferred=-1;
+            cursor=(route+1)%route_count;
+        }
         if(!stop_requested){
             if(tunnel_rc<0) { log_msg("relay session ended; reconnecting"); }
             (void)write_status(cfg.status_path,"connecting\n");
-            interruptible_wait(tg_reconnect_delay_ms(failures,0,healthy,random_unit()));
+            interruptible_wait(tg_reconnect_delay_ms(failures,tunnel_rc>0?(uint32_t)tunnel_rc:0,healthy,random_unit()));
         }
     }
     (void)write_status(cfg.status_path,"stopped\n");rc=0;

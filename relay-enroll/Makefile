@@ -17,8 +17,9 @@ $(OUT)/d2k-enroll: main.c $(SOURCES)
 	mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -I../telegram/include $(OPENSSL_CFLAGS) -o $@ main.c $(SOURCES) $(OPENSSL_LIBS)
 
-test: $(OUT)/test-enroll-server
+test: $(OUT)/test-enroll-server $(OUT)/d2k-enroll
 	$(OUT)/test-enroll-server
+	python3 test-proxy.py $(OUT)/d2k-enroll
 $(OUT)/test-enroll-server: test.c main.c $(SOURCES) ../telegram/src/enroll.c
 	mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -I../telegram/include $(OPENSSL_CFLAGS) -o $@ test.c $(SOURCES) ../telegram/src/enroll.c $(OPENSSL_LIBS)

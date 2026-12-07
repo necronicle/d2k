@@ -19,6 +19,7 @@ typedef struct {
 } tg_identity;
 
 int tg_identity_load_or_mint(const char *path, tg_identity *out);
+int tg_identity_replace_conflict(const char *path,tg_identity *identity);
 void tg_identity_cleanup(tg_identity *identity);
 int tg_identity_public_key(const tg_identity *identity, uint8_t out[32]);
 int tg_identity_sign(const tg_identity *identity, const uint8_t *message,

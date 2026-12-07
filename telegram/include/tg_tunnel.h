@@ -22,6 +22,7 @@ typedef struct {
 
 /* Runs one relay session and services redirected local TCP connections until
  * stop is set or the relay session is lost. The caller owns SSL/listener_fd. */
+#define TG_TUNNEL_DENIED (-2)
 int tg_tunnel_run(const tg_tunnel_config *config);
 
 #endif

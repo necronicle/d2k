@@ -126,17 +126,10 @@ static int load_identity(const char *path, tg_identity *out) {
     return 0;
 }
 
-int tg_identity_load_or_mint(const char *path, tg_identity *out) {
+static int mint_identity(const char *path,tg_identity *out) {
     uint8_t raw[ID_FILE_LEN];
-    EVP_PKEY_CTX *ctx = NULL;
-    size_t priv_len = 32, pub_len = 32;
-    if (!path || !out || strlen(path) > 4000) return -1;
-    memset(out, 0, sizeof(*out));
-    /* Only an absent file permits minting. Invalid or unreadable existing
-     * credentials must survive so an operator can repair or restore them. */
-    int loaded = load_identity(path, out);
-    if (loaded == 0) return 0;
-    if (loaded != 1) return -1;
+    EVP_PKEY_CTX *ctx=NULL;
+    size_t priv_len=32,pub_len=32;
     memset(raw, 0, sizeof(raw));
     memcpy(raw, id_magic, sizeof(id_magic));
     if (RAND_bytes(raw + 8, 16) != 1) return -1;
@@ -157,6 +150,22 @@ fail:
     EVP_PKEY_free(out->private_key); out->private_key = NULL;
     OPENSSL_cleanse(raw, sizeof(raw));
     return -1;
+}
+
+int tg_identity_load_or_mint(const char *path,tg_identity *out) {
+    if(!path || !out || strlen(path)>4000)return -1;
+    memset(out,0,sizeof(*out));
+    int loaded=load_identity(path,out);
+    return loaded==1?mint_identity(path,out):loaded;
+}
+
+/* The existing identity remains intact until its replacement has been saved. */
+int tg_identity_replace_conflict(const char *path,tg_identity *identity) {
+    tg_identity replacement={0};
+    if(mint_identity(path,&replacement)!=0)return -1;
+    tg_identity_cleanup(identity);
+    *identity=replacement;
+    return 0;
 }
 
 void tg_identity_cleanup(tg_identity *identity) {

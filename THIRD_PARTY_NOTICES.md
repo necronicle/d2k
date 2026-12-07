@@ -27,6 +27,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## Telegram relay interoperability
+
+The D2K C client uses the Z2K relay protocol. The reference for transport selection and the QUIC stream protocol is [Z2K p-88.26](https://github.com/necronicle/z2k/tree/81d65f72/mtproxy-client), in `relay_transport.go` and `internal/relayquic/stream.go`.
+
 ## OpenSSL
 
 The D2K controller and optional Telegram tunnel runtime statically link OpenSSL 3.5.8 from

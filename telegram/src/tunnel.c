@@ -258,6 +258,7 @@ int tg_tunnel_run(const tg_tunnel_config *cfg) {
         if(relay.retry_after){result=(int)relay.retry_after;break;}
     }
     if(pump.failed)result=-1;
+    if(pump.protocol_error)result=TG_TUNNEL_DENIED;
     tg_stream_table_destroy(&streams);tg_ws_pump_destroy(&pump);
     return result;
 }

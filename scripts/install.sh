@@ -871,6 +871,7 @@ function endpoint(line, key, old, new, value) {
 }
 {
     line = endpoint($0, "TG_RELAY_URL", "wss://213.176.74.63.nip.io/ws", "wss://85.192.60.175.nip.io/ws")
+    line = endpoint(line, "TG_RELAY_URL", "wss://85.192.60.175.nip.io/ws", "wss://85.192.60.175.nip.io/ws")
     line = endpoint(line, "D2K_GATE", "http://213.176.74.63:9444", "http://109.120.146.246:9444")
     line = endpoint(line, "D2K_RELAY_URL", "https://213.176.74.63.nip.io:9443/resolve", "https://109.120.146.246.nip.io:9443/resolve")
     print endpoint(line, "D2K_RELAY_URL", "https://85.192.60.175.nip.io:9443/resolve", "https://109.120.146.246.nip.io:9443/resolve")

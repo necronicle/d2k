@@ -71,7 +71,7 @@ SIZE_CFLAGS='-ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables
 UNUSED_FEATURES='no-dsa no-cms no-ct no-ocsp no-srp no-comp no-engine no-dynamic-engine
     no-dtls no-ssl3 no-idea no-rc2 no-rc4 no-rc5 no-des no-bf no-cast no-camellia no-aria
     no-seed no-sm2 no-sm3 no-sm4 no-gost no-md4 no-mdc2 no-whirlpool no-ts no-rfc3779
-    no-cmp no-quic no-nextprotoneg no-srtp no-sctp no-ocb no-siphash no-scrypt'
+    no-cmp no-nextprotoneg no-srtp no-sctp no-ocb no-siphash no-scrypt'
 
 ASM_FLAGS=no-asm
 case "$ARCH" in arm64|amd64) ASM_FLAGS= ;; esac
@@ -104,7 +104,7 @@ file "$ROOT/build/telegram/openssl-link-smoke-$ARCH"
 # newly added module.
 # shellcheck disable=SC2086
 "$ZIG" cc -target "$TARGET" $TARGET_FLAGS -static -O2 -std=c11 \
-    -Wall -Wextra -Werror -pedantic -Wl,-S $SIZE_CFLAGS -Wl,--gc-sections \
+    -Wall -Wextra -Werror -pedantic -DD2K_REQUIRE_QUIC -Wl,-S $SIZE_CFLAGS -Wl,--gc-sections \
     -DD2K_RELEASE_ID="\"${RELEASE_ID:-dev}\"" \
     -I"$ROOT/telegram/include" -I"$PREFIX/include" \
     -o "$OUT/d2ktg-linux-$ARCH" "$ROOT"/telegram/src/*.c \

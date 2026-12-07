@@ -44,14 +44,17 @@ int tg_session_authenticate_v2(const tg_session_io *io,const tg_identity *id,
     tg_frame frame;
     tg_hello_ack ack;
     uint8_t ack_message[TG_MUX_HEADER_LEN + TG_HELLO_ACK_FIXED_LEN + UINT8_MAX];
-    uint8_t info_prefix[TG_MUX_HEADER_LEN + TG_INFO_FIXED_LEN];
+    static const char unknown[]="установка не зарегистрирована";
+    uint8_t info_prefix[TG_MUX_HEADER_LEN + TG_INFO_FIXED_LEN + sizeof(unknown)-1];
     size_t message_len;
     if(!io||!io->send_binary||!io->read_binary_prefix||!id||!id->private_key||!state||
        tg_hello_encode(hello,sizeof(hello),build,0,&hello_len)!=0 ||
        decode_id(id->install_id_hex,id_bytes)!=0)return TG_SESSION_ERROR;
     memset(state,0,sizeof(*state));
-    if(send_mux(io,TG_MUX_HELLO,hello,hello_len)!=0)return TG_SESSION_ERROR;
-    if (io->read_binary_prefix(io->ctx,ack_message,sizeof(ack_message),&message_len)!=0 ||
+    if(send_mux(io,TG_MUX_HELLO,hello,hello_len)!=0)return TG_SESSION_IO_ERROR;
+    int read_rc=io->read_binary_prefix(io->ctx,ack_message,sizeof(ack_message),&message_len);
+    if(read_rc!=0)return read_rc==-1?TG_SESSION_IO_ERROR:TG_SESSION_ERROR;
+    if (
         message_len>sizeof(ack_message) || tg_mux_decode(ack_message,message_len,&frame)!=0 ||
         frame.stream_id!=0 || frame.type!=TG_MUX_HELLO_ACK ||
         tg_hello_ack_decode(frame.payload,frame.payload_len,&ack)!=0)
@@ -63,17 +66,20 @@ int tg_session_authenticate_v2(const tg_session_io *io,const tg_identity *id,
     memcpy(signed_data,id_bytes,16); put_u64(signed_data+16,(uint64_t)corrected);
     memcpy(signed_data+24,ack.nonce,16);
     if(tg_identity_sign(id,signed_data,sizeof(signed_data),signature)!=0 ||
-       tg_auth_v2_encode(auth_payload,id_bytes,(uint64_t)corrected,ack.nonce,signature)!=0 ||
-       send_mux(io,TG_MUX_AUTHID,auth_payload,sizeof(auth_payload))!=0) return TG_SESSION_ERROR;
-    /* INFO can carry arbitrary trailing text. Authentication only consumes kind and arg. */
-    if (io->read_binary_prefix(io->ctx,info_prefix,sizeof(info_prefix),&message_len)!=0 ||
-        message_len<sizeof(info_prefix) || message_len>TG_WS_MAX_MESSAGE ||
-        tg_mux_decode(info_prefix,sizeof(info_prefix),&frame)!=0 ||
+       tg_auth_v2_encode(auth_payload,id_bytes,(uint64_t)corrected,ack.nonce,signature)!=0) return TG_SESSION_ERROR;
+    if(send_mux(io,TG_MUX_AUTHID,auth_payload,sizeof(auth_payload))!=0)return TG_SESSION_IO_ERROR;
+    /* Keep only enough text to distinguish an unregistered ID from other auth failures. */
+    read_rc=io->read_binary_prefix(io->ctx,info_prefix,sizeof(info_prefix),&message_len);
+    if(read_rc!=0)return read_rc==-1?TG_SESSION_IO_ERROR:TG_SESSION_ERROR;
+    if (message_len<TG_MUX_HEADER_LEN + TG_INFO_FIXED_LEN || message_len>TG_WS_MAX_MESSAGE ||
+        tg_mux_decode(info_prefix,message_len<sizeof(info_prefix)?message_len:sizeof(info_prefix),&frame)!=0 ||
         frame.stream_id!=0 || frame.type!=TG_MUX_INFO)
         return TG_SESSION_ERROR;
     uint8_t kind; uint32_t arg; const uint8_t *text; size_t text_len;
     if(tg_info_decode(frame.payload,frame.payload_len,&kind,&arg,&text,&text_len)!=0)
         return TG_SESSION_ERROR;
+    if(kind==TG_INFO_GOODBYE && arg==8 && message_len==sizeof(info_prefix) &&
+       text_len==sizeof(unknown)-1 && memcmp(text,unknown,text_len)==0)return TG_SESSION_UNKNOWN_ID;
     if(kind==TG_INFO_AUTH_OK)return TG_SESSION_V2_OK;
     if(kind==TG_INFO_GOODBYE && arg==TG_REASON_PROTOCOL)return TG_SESSION_FALLBACK_V1;
     if(kind==1)state->retry_after=arg>TG_MAX_RETRY_AFTER_SEC?TG_MAX_RETRY_AFTER_SEC:arg;
