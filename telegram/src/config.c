@@ -70,7 +70,7 @@ int tg_relay_url_parse(const char *url,tg_relay_url *out) {
 
 int tg_config_read(const char *path,tg_config *out) {
     enum { K_ENABLED=1u<<0,K_URL=1u<<1,K_SECRET=1u<<2,K_IDENTITY=1u<<3,
-           K_CA=1u<<4,K_STATUS=1u<<5,K_PORT=1u<<6,K_STATE=1u<<7,K_ENROLL=1u<<8 };
+           K_CA=1u<<4,K_STATUS=1u<<5,K_PORT=1u<<6,K_STATE=1u<<7,K_ENROLL=1u<<8,K_RELAY_IP=1u<<9 };
     FILE *f;char line[2048],state_dir[512]="/opt/d2k/state";unsigned seen=0;int rc=-1;
     int have_identity=0,have_status=0;
     if(!path||!out)return -1;
@@ -94,6 +94,7 @@ int tg_config_read(const char *path,tg_config *out) {
         else if(strcmp(key,"TG_STATUS")==0){bit=K_STATUS;dst=out->status_path;cap=sizeof(out->status_path);}
         else if(strcmp(key,"TG_PORT")==0)bit=K_PORT;
         else if(strcmp(key,"TG_ENROLL_PORT")==0)bit=K_ENROLL;
+        else if(strcmp(key,"TG_RELAY_IP")==0){bit=K_RELAY_IP;dst=out->relay_connect_ip;cap=sizeof(out->relay_connect_ip);}
         else if(strcmp(key,"STATE_DIR")==0){bit=K_STATE;dst=state_dir;cap=sizeof(state_dir);}
         if(!bit)continue;
         if (seen & bit) { goto done; }

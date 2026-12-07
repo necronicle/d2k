@@ -15,6 +15,7 @@
 typedef struct {
     int enabled;
     char relay_url[512];
+    char relay_connect_ip[64];
     char relay_secret[512];
     char identity_path[512];
     char ca_bundle[512];
@@ -26,6 +27,7 @@ typedef struct {
 typedef struct {
     char host[256];
     char path[128];
+    char connect_ip[64];   /* TG_RELAY_IP: адрес подключения при прежнем имени */
     uint16_t port;
 } tg_relay_url;
 

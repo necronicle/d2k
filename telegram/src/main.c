@@ -90,7 +90,10 @@ static int session_read(void *opaque,uint8_t *dst,size_t cap,size_t *len) {
 }
 
 static int establish_ws(SSL_CTX *ctx,const tg_relay_url *url,SSL **out_ssl,int *out_fd) {
-    int fd=tg_tcp_connect_ipv4(url->host,url->port,10000);if(fd<0)return -1;
+    /* Адрес подключения может отличаться от имени: узел переехал, а имя в
+       сертификате осталось прежним (TG_RELAY_IP в конфигурации). */
+    const char *where=(url->connect_ip[0])?url->connect_ip:url->host;
+    int fd=tg_tcp_connect_ipv4(where,url->port,10000);if(fd<0)return -1;
     SSL *ssl=tg_tls_connect_fd(ctx,fd,url->host);
     if(!ssl){close(fd);return -1;}
     char host_header[320];int n=snprintf(host_header,sizeof(host_header),"%s:%u",url->host,(unsigned)url->port);
@@ -134,6 +137,7 @@ static int run_daemon(const char *config_path) {
         (void)write_status(cfg.status_path,"not_configured\n");tg_config_clean(&cfg);return 0;
     }
     if(tg_relay_url_parse(cfg.relay_url,&url)!=0){log_msg("TG_RELAY_URL must be a valid wss://host[:port]/ws URL");(void)write_status(cfg.status_path,"error\n");goto done;}
+    snprintf(url.connect_ip,sizeof url.connect_ip,"%s",cfg.relay_connect_ip);
     ctx=tg_tls_client_context(cfg.ca_bundle);if(!ctx){log_msg("cannot load Telegram relay trust bundle");(void)write_status(cfg.status_path,"error\n");goto done;}
     if(tg_identity_load_or_mint(cfg.identity_path,&identity)!=0){log_msg("cannot load or create the per-install relay identity");(void)write_status(cfg.status_path,"error\n");goto done;}
     listener=create_listener(cfg.listen_port);if(listener<0){log_msg("cannot bind the Telegram redirect listener");(void)write_status(cfg.status_path,"error\n");goto done;}

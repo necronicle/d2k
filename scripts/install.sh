@@ -890,6 +890,12 @@ if [ "$TG_INSTALL_URL" = wss://85.192.60.175.nip.io/ws ] &&
    ! grep -q '^TG_ENROLL_PORT=' "$DIR/config"; then
     printf 'TG_ENROLL_PORT=9443\n' >> "$DIR/config"
 fi
+# Узел переехал: имя в сертификате прежнее, адрес подключения — новый.
+# Ставим отдельно от TG_ENROLL_PORT, чтобы ключ появился и у уже обновлённых.
+if [ "$TG_INSTALL_URL" = wss://85.192.60.175.nip.io/ws ] &&
+   ! grep -q '^TG_RELAY_IP=' "$DIR/config"; then
+    printf 'TG_RELAY_IP=109.120.146.246\n' >> "$DIR/config"
+fi
 # Instagram/WhatsApp DNS pins come from d2k's own C resolver on the VPS.
 # Checking 18 names can wait on silent edges, so the installer does not run it.
 # A success younger than a day is kept: a release must not send the whole
