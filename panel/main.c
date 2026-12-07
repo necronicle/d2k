@@ -83,6 +83,9 @@ static int known_key(const char *key) {
         "CONNBYTES", "VOICE_PORTS", "VOICE_CONNBYTES", "TG_ENABLED",
         "TG_RELAY_URL", "TG_RELAY_SECRET", "TG_IDENTITY", "TG_CA_BUNDLE",
         "TG_STATUS", "TG_PORT", "TG_ENROLL_PORT",
+        /* Адрес подключения к релею: имя в сертификате прежнее, узел переехал.
+           Читает d2ktg; панели значение не нужно, но ключ законный. */
+        "TG_RELAY_IP",
         /* Читает files/S99d2k (разгрузка PPE на Keenetic); панели значение
            не нужно, но ключ законный и пишется установщиком. */
         "D2K_PPE_DEOFFLOAD", "KEENETIC_POLICY",
