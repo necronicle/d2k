@@ -102,11 +102,14 @@ int d2k_provider_ips_has(const d2k_provider_ips *ips,const uint8_t *address,int 
     size_t len=address_size(family);
     if(!len)return 0;
     /* ПРОСТАЯ ПАМЯТЬ АДРЕСОВ (требование владельца 06.12.2026): помним
-       адреса любых имён и по ним же отвечаем — preflight по адресу не должен
-       ждать, пока имя придёт в потоке. Провайдерские адреса (googlevideo,
-       gvt1 — Play Market) остаются отдельным видом: их вытесняют последними. */
+       адреса любых имён, но право на preflight по адресу дают только
+       провайдерские (googlevideo, gvt1 — Play Market, вид != 0). Обычный адрес
+       (вид 0) «известен» (d2k_provider_ips_known), но has() на него отвечает 0:
+       иначе каждый SYN на любой адрес из DNS удерживался бы на пробу (~340 мс
+       к каждому новому соединению по 443, замер 08.12.2026). */
     for(size_t i=0;i<ips->count;i++)
-        if(ips->entries[i].family==family && ips->entries[i].expires>now &&
+        if(ips->entries[i].provider && ips->entries[i].family==family &&
+           ips->entries[i].expires>now &&
            !memcmp(ips->entries[i].address,address,len))return 1;
     return 0;
 }

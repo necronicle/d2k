@@ -30,10 +30,13 @@ int main(void) {
        права на preflight не даёт — has() отвечает только за провайдерские. */
     assert(d2k_provider_ips_observe(&ips,&a,102)==1);
     assert(d2k_provider_ips_known(&ips,a.addresses[0],4,102));
-    assert(d2k_provider_ips_has(&ips,a.addresses[0],4,102));
+    assert(!d2k_provider_ips_has(&ips,a.addresses[0],4,102));
+    /* redirector.gvt1.com — не rr-кэш-узел (cache_cluster), т.е. вид 0: адрес
+       известен, но права на preflight нет. */
     strcpy(a.question,"redirector.gvt1.com");
     assert(d2k_provider_ips_observe(&ips,&a,102)==1);
-    assert(d2k_provider_ips_has(&ips,a.addresses[0],4,102));
+    assert(d2k_provider_ips_known(&ips,a.addresses[0],4,102));
+    assert(!d2k_provider_ips_has(&ips,a.addresses[0],4,102));
     strcpy(a.question,"r1.sn-node.gvt1.com");
     assert(d2k_provider_ips_observe(&ips,&a,102)==1);
     assert(d2k_provider_ips_has(&ips,a.addresses[0],4,103));
