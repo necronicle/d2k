@@ -16,6 +16,7 @@
 
 /* connect_ip may be an IPv4 literal to bypass broken DNS while hostname is
  * retained for TLS SNI, certificate checks and the HTTP Host header. */
+const char *tg_register_last_error(void);
 int tg_register_identity(const char *hostname, uint16_t port,
                          const char *connect_ip, const char *ca_bundle,
                          const char *secret, const tg_identity *identity);

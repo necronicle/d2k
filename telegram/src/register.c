@@ -10,6 +10,7 @@
 #include "tg_register.h"
 #include "tg_tls.h"
 #include "tg_identity.h"
+#include <stdarg.h>
 #include "tg_net.h"
 #include "tg_enroll.h"
 
@@ -40,22 +41,34 @@ static int read_response_headers(SSL *ssl, char *buf, size_t cap, int *status) {
     return 0;
 }
 
-int tg_enroll_identity(const char *hostname,uint16_t port,const char *ca_bundle,
-                       const tg_identity *identity) {
+/* Причина последней неудачи регистрации: без неё в журнале остаётся только
+   «registration failed», и по диагностике нельзя отличить недоступный порт,
+   отказ TLS и ответ сервера. */
+static char reg_error[160];
+const char *tg_register_last_error(void) { return reg_error; }
+static void reg_note(const char *fmt, ...) {
+    va_list ap; memset(reg_error,0,sizeof reg_error);
+    va_start(ap,fmt); vsnprintf(reg_error,sizeof reg_error,fmt,ap); va_end(ap);
+}
+
+int tg_enroll_identity(const char *hostname,uint16_t port,const char *connect_ip,
+                       const char *ca_bundle,const tg_identity *identity) {
     uint8_t proof[TG_ENROLL_SIZE];char request[768],response[16385];
     SSL_CTX *ctx=NULL;SSL *ssl=NULL;int fd=-1,status=0,result=-1;
     if(!hostname||strchr(hostname,'\r')||strchr(hostname,'\n')||!port||
-       tg_enroll_proof(identity,proof)!=0)return -1;
+       tg_enroll_proof(identity,proof)!=0){reg_note("ввод в строй: неверные аргументы");return -1;}
     int n=snprintf(request,sizeof(request),
         "POST /register HTTP/1.1\r\nHost: %s:%u\r\nContent-Type: application/octet-stream\r\n"
         "Content-Length: %u\r\nConnection: close\r\n\r\n",hostname,(unsigned)port,TG_ENROLL_SIZE);
-    if(n<=0||(size_t)n>=sizeof(request))return -1;
-    fd=tg_tcp_connect_ipv4(hostname,port,10000);if(fd<0)goto done;
-    ctx=tg_tls_client_context(ca_bundle);if(!ctx)goto done;
-    ssl=tg_tls_connect_fd(ctx,fd,hostname);if(!ssl)goto done;
+    if(n<=0||(size_t)n>=sizeof(request)){reg_note("ввод в строй: запрос не собрался");return -1;}
+    fd=tg_tcp_connect_ipv4(connect_ip&&connect_ip[0]?connect_ip:hostname,port,10000);
+    if(fd<0){reg_note("ввод в строй: нет связи с %s:%u",connect_ip&&connect_ip[0]?connect_ip:hostname,(unsigned)port);goto done;}
+    ctx=tg_tls_client_context(ca_bundle);if(!ctx){reg_note("ввод в строй: доверенные корни не читаются");goto done;}
+    ssl=tg_tls_connect_fd(ctx,fd,hostname);if(!ssl){reg_note("ввод в строй: TLS с %s не поднялся",hostname);goto done;}
     if(write_all(ssl,(const uint8_t *)request,(size_t)n)!=0||write_all(ssl,proof,sizeof(proof))!=0||
-       read_response_headers(ssl,response,sizeof(response),&status)!=0)goto done;
+       read_response_headers(ssl,response,sizeof(response),&status)!=0){reg_note("ввод в строй: обмен прерван");goto done;}
     result=status==200?0:status==409?TG_REGISTER_ID_CONFLICT:-1;
+    if(result==-1)reg_note("ввод в строй: сервер ответил %d",status);
 done:
     SSL_free(ssl);SSL_CTX_free(ctx);if(fd>=0)close(fd);return result;
 }
@@ -83,13 +96,15 @@ int tg_register_identity(const char *hostname, uint16_t port,
         "POST /register HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n"
         "X-Z2K-Auth: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
         host_header,auth,body_len,body);
-    if(req_len<=0 || (size_t)req_len>=sizeof(request))return -1;
-    fd=tg_tcp_connect_ipv4(connect_ip ? connect_ip : hostname,port,10000); if(fd<0)goto done;
-    ctx=tg_tls_client_context(ca_bundle); if(!ctx)goto done;
-    ssl=tg_tls_connect_fd(ctx,fd,hostname); if(!ssl)goto done;
+    if(req_len<=0 || (size_t)req_len>=sizeof(request)){reg_note("регистрация: запрос не собрался");return -1;}
+    fd=tg_tcp_connect_ipv4(connect_ip ? connect_ip : hostname,port,10000);
+    if(fd<0){reg_note("регистрация: нет связи с %s:%u",connect_ip?connect_ip:hostname,(unsigned)port);goto done;}
+    ctx=tg_tls_client_context(ca_bundle); if(!ctx){reg_note("регистрация: доверенные корни не читаются");goto done;}
+    ssl=tg_tls_connect_fd(ctx,fd,hostname); if(!ssl){reg_note("регистрация: TLS с %s не поднялся",hostname);goto done;}
     if(write_all(ssl,(const uint8_t *)request,(size_t)req_len)!=0 ||
-       read_response_headers(ssl,response,sizeof(response),&status)!=0)goto done;
+       read_response_headers(ssl,response,sizeof(response),&status)!=0){reg_note("регистрация: обмен прерван");goto done;}
     result=status==200 ? 0 : status==409 ? TG_REGISTER_ID_CONFLICT : -1;
+    if(result==-1)reg_note("регистрация: сервер ответил %d",status);
 done:
     SSL_free(ssl); SSL_CTX_free(ctx); if(fd>=0)close(fd);
     OPENSSL_cleanse(auth,sizeof(auth));

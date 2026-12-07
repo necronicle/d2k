@@ -106,8 +106,12 @@ static void close_ws(SSL **ssl,int *fd) {
 }
 
 static int register_identity(const tg_config *cfg,const tg_relay_url *url,tg_identity *identity) {
-    if(!cfg->relay_secret[0])return tg_enroll_identity(url->host,cfg->enroll_port,cfg->ca_bundle,identity);
-    return tg_register_identity(url->host,url->port,url->host,cfg->ca_bundle,cfg->relay_secret,identity);
+    /* Имя остаётся в Host и в SNI, а TCP идёт по адресу переезда (TG_RELAY_IP).
+       Раньше регистрация шла по имени, то есть на прежний узел: он жив, но
+       новой личности не знает и отвечает отказом — туннель не поднимался. */
+    const char *where=url->connect_ip[0]?url->connect_ip:url->host;
+    if(!cfg->relay_secret[0])return tg_enroll_identity(url->host,cfg->enroll_port,where,cfg->ca_bundle,identity);
+    return tg_register_identity(url->host,url->port,where,cfg->ca_bundle,cfg->relay_secret,identity);
 }
 
 static int ensure_registered(const tg_config *cfg,const tg_relay_url *url,tg_identity *identity) {
@@ -163,7 +167,7 @@ static int run_daemon(const char *config_path) {
         (void)write_status(cfg.status_path,"connecting\n");
         if(!identity_registered) {
             int registered=ensure_registered(&cfg,&url,&identity);
-            if(registered!=0){log_msg("relay identity registration failed; will retry");failures++;
+            if(registered!=0){char why[220];snprintf(why,sizeof why,"relay identity registration failed (%s); will retry",tg_register_last_error());log_msg(why);failures++;
                 interruptible_wait(tg_reconnect_delay_ms(failures,0,healthy,random_unit()));continue;}
             identity_registered=1;
         }
