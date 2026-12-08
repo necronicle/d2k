@@ -135,6 +135,109 @@ static void close_ws(SSL **ssl,int *fd) {
     if(*ssl){SSL_free(*ssl);*ssl=NULL;}if(*fd>=0){close(*fd);*fd=-1;}
 }
 
+/* Both sessions use the already registered identity. The primary remains the
+ * owner of the transparent listener and handles new flows during reconnects. */
+typedef struct {
+    SSL_CTX *ctx;
+    const tg_relay_url *url;
+    const tg_identity *identity;
+    const char *ip, *ca;
+    enum tg_tls_mode mode;
+    tg_tunnel_config tunnel;
+    pthread_mutex_t lock;
+    int queue;
+    atomic_int cancel;
+    uint32_t addresses[128];
+    size_t count;
+    time_t reload_at, expires;
+} general_lane;
+
+static const char *general_map_path;
+
+static int general_destination(general_lane *lane,const uint8_t ip[4]) {
+    time_t now=time(NULL);
+    if(now>=lane->reload_at) {
+        lane->reload_at=now+5;
+        FILE *file=fopen(general_map_path,"r");
+        if(file) {
+            long long expiry=0;
+            char addr[32];
+            uint32_t addresses[128];
+            size_t count=0;
+            if(fscanf(file,"%lld",&expiry)==1 && expiry>now && expiry-now<=86400) {
+                while(count<128 && fscanf(file,"%31s",addr)==1 &&
+                      inet_pton(AF_INET,addr,&addresses[count])==1) count++;
+                if(count && feof(file) && !ferror(file)) {
+                    memcpy(lane->addresses,addresses,count*sizeof(*addresses));
+                    lane->count=count;
+                    lane->expires=(time_t)expiry;
+                }
+            }
+            fclose(file);
+        }
+    }
+    if(now>=lane->expires) return !memcmp(ip,(uint8_t[]){149,154,167,50},4);
+    for(size_t i=0;i<lane->count;i++) if(!memcmp(ip,&lane->addresses[i],4)) return 1;
+    return 0;
+}
+
+static int offer_general_client(void *ctx,int fd,const uint8_t ip[4],uint16_t port) {
+    general_lane *lane=ctx;
+    if(port!=443 || !general_destination(lane,ip)) return 0;
+    pthread_mutex_lock(&lane->lock);
+    int sent=lane->queue>=0 && send(lane->queue,&fd,sizeof(fd),MSG_DONTWAIT)==sizeof(fd);
+    pthread_mutex_unlock(&lane->lock);
+    return sent;
+}
+
+static int take_general_client(int queue) {
+    int fd;
+    ssize_t n;
+    do { n=recv(queue,&fd,sizeof(fd),MSG_DONTWAIT); } while(n<0 && errno==EINTR);
+    if(n==(ssize_t)sizeof(fd)) return fd;
+    if(n>=0) errno=EAGAIN;
+    return -1;
+}
+
+static void *serve_general_lane(void *arg) {
+    general_lane *lane=arg;
+    while(!atomic_load(&lane->cancel)) {
+        SSL *ssl=NULL;
+        int relay=-1;
+        int rc=establish_ws(lane->ctx,lane->url,lane->ip,lane->mode,lane->ca,5000,&ssl,&relay);
+        if(rc==0) {
+            session_transport transport={.ssl=ssl};
+            tg_session_io io={.ctx=&transport,.send_binary=session_send,.read_binary_prefix=session_read};
+            tg_session_state session={0};
+            rc=tg_session_authenticate_v2(&io,lane->identity,TG_BUILD,time(NULL),&session);
+            int pair[2];
+            if(rc==TG_SESSION_V2_OK && socketpair(AF_UNIX,SOCK_DGRAM,0,pair)==0) {
+                lane->tunnel.listener_fd=pair[1];
+                lane->tunnel.relay_ssl=ssl;
+                lane->tunnel.window=session.window?session.window:TG_DEFAULT_WINDOW;
+                pthread_mutex_lock(&lane->lock);
+                lane->queue=pair[0];
+                pthread_mutex_unlock(&lane->lock);
+                log_msg("general Telegram relay session authenticated");
+                (void)tg_tunnel_run(&lane->tunnel);
+                pthread_mutex_lock(&lane->lock);
+                lane->queue=-1;
+                pthread_mutex_unlock(&lane->lock);
+                /* These descriptors were transferred between threads, not duplicated. */
+                int fd;
+                while((fd=take_general_client(pair[1]))>=0) close(fd);
+                close(pair[0]);close(pair[1]);
+            }
+        }
+        close_ws(&ssl,&relay);
+        for(int i=0;i<50 && !atomic_load(&lane->cancel);i++) {
+            struct timespec pause={.tv_nsec=100000000};
+            nanosleep(&pause,NULL);
+        }
+    }
+    return NULL;
+}
+
 static int register_identity(const tg_config *cfg,const tg_relay_url *url,const tg_identity *identity,SSL_CTX *ctx,int *selected) {
     const char *where=url->connect_ip[0]?url->connect_ip:url->host;
     if(cfg->relay_secret[0])
@@ -266,7 +369,26 @@ static int run_daemon(const char *config_path) {
         (void)write_status(cfg.status_path,"connected\n");log_msg(protocol_v2?"relay session authenticated (mux v2)":"relay session authenticated (mux v1)");
         tg_tunnel_config tunnel={.relay_ssl=ssl,.listener_fd=listener,.listen_port=cfg.listen_port,
             .protocol_v2=protocol_v2,.window=window,.stop=&stop_requested};
-        int tunnel_rc=tg_tunnel_run(&tunnel);atomic_store(&external_available,0);close_ws(&ssl,&relay_fd);
+        general_lane lane={.ctx=ctx,.url=&url,.identity=&identity,.ip=ip,.ca=cfg.ca_bundle,
+            .mode=mode,.tunnel=tunnel,.queue=-1};
+        pthread_t worker;
+        int started=0;
+        if(general_map_path && eligible && protocol_v2 && mode!=TG_TLS_QUIC &&
+           pthread_mutex_init(&lane.lock,NULL)==0) {
+            atomic_init(&lane.cancel,0);
+            lane.tunnel.cancel=&lane.cancel;
+            lane.tunnel.take_client=take_general_client;
+            started=pthread_create(&worker,NULL,serve_general_lane,&lane)==0;
+            if(started) { tunnel.offer_client=offer_general_client;tunnel.lane_ctx=&lane; }
+            else pthread_mutex_destroy(&lane.lock);
+        }
+        int tunnel_rc=tg_tunnel_run(&tunnel);
+        if(started) {
+            atomic_store(&lane.cancel,1);
+            pthread_join(worker,NULL);
+            pthread_mutex_destroy(&lane.lock);
+        }
+        atomic_store(&external_available,0);close_ws(&ssl,&relay_fd);
         time_t lifetime=time(NULL)-began;
         healthy=lifetime>=60;
         if(healthy)failures=0;
@@ -359,6 +481,7 @@ static int offline_self_check(void) {
 int main(int argc,char **argv) {
     int offline = d2k_runtime_offline(argc, argv, "d2ktg", offline_self_check);
     if (offline >= 0) return offline;
+    general_map_path=getenv("D2K_TG_GENERAL_MAP");
     const char *config="/opt/d2k/config",*log_path=NULL;
     if(argc==2&&strcmp(argv[1],"--version")==0){puts(TG_BUILD " features=per-install-enrollment,instagram-ip-probe,meta-hosts-v3 release=" D2K_RELEASE_ID);return 0;}
     if(argc==5&&strcmp(argv[1],"--check-instagram-ip")==0)return check_instagram_ip(argv[2],argv[3],argv[4]);

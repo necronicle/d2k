@@ -2987,7 +2987,7 @@ telegram_start() {
     fi
     stop_pidfile "$TG_PID" || return 1
     set -- --health-file "$RUNTIME_DIR/d2ktg.health"
-    spawn_daemon -S -b -m -p "$TG_PID" -x "$TGBIN" -- \
+    D2K_TG_GENERAL_MAP="$RUNTIME_DIR/tg-general.map" spawn_daemon -S -b -m -p "$TG_PID" -x "$TGBIN" -- \
         --config "$CONF" "$@" --log "$LOG/telegram.log" || { write_telegram_status error; return 1; }
     i=0
     while [ $i -lt 20 ]; do

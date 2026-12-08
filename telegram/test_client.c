@@ -14,12 +14,14 @@
 #include "src/main.c"
 #undef main
 #include <assert.h>
+#include <poll.h>
 
-enum scenario { FRESH, PERSISTED, UNKNOWN, DENIED, CERTIFICATE, SHORT_SESSION, LEGACY_PORT, CUSTOM };
+enum scenario { FRESH, PERSISTED, UNKNOWN, DENIED, CERTIFICATE, SHORT_SESSION, LEGACY_PORT, CUSTOM, DUAL };
 static enum scenario scenario;
 static char fixture_dir[]="/tmp/d2ktg-client-XXXXXX";
 static char install_id[33];
-static unsigned connections,registrations,auth_calls,tunnels;
+static unsigned connections,registrations,auth_calls;
+static atomic_uint tunnels;
 
 int fixture_config(const char *unused,tg_config *cfg) {
     (void)unused;
@@ -107,6 +109,34 @@ int fixture_auth(const tg_session_io *io,const tg_identity *identity,const char 
 int fixture_tunnel(const tg_tunnel_config *cfg) {
     assert(cfg->protocol_v2);
     tunnels++;
+    if(scenario==DUAL) {
+        if(cfg->take_client) {
+            struct pollfd pending={.fd=cfg->listener_fd,.events=POLLIN};
+            assert(poll(&pending,1,3000)==1);
+            int client=cfg->take_client(pending.fd);
+            assert(client>=0 && write(client,"g",1)==1);
+            close(client);
+            while(!atomic_load(cfg->cancel)) {
+                struct timespec pause={.tv_nsec=1000000};nanosleep(&pause,NULL);
+            }
+        } else {
+            int pair[2];
+            assert(socketpair(AF_UNIX,SOCK_STREAM,0,pair)==0);
+            uint8_t target[4]={149,154,167,50};
+            int sent=0;
+            for(int i=0;i<300 && !sent;i++) {
+                sent=cfg->offer_client(cfg->lane_ctx,pair[0],target,443);
+                if(!sent){struct timespec pause={.tv_nsec=10000000};nanosleep(&pause,NULL);}
+            }
+            assert(sent);
+            struct pollfd pending={.fd=pair[1],.events=POLLIN};
+            char reply=0;
+            assert(poll(&pending,1,3000)==1 && read(pair[1],&reply,1)==1 && reply=='g');
+            close(pair[1]);
+            stop_requested=1;
+        }
+        return 0;
+    }
     if(scenario!=SHORT_SESSION || tunnels==2)stop_requested=1;
     return -1;
 }
@@ -123,11 +153,52 @@ static void run(enum scenario selected,unsigned dial,unsigned enroll,unsigned au
     assert(connections==dial && registrations==enroll && auth_calls==auth && tunnels==live);
 }
 
+static void test_general_handoff(void) {
+    char map[512];
+    snprintf(map,sizeof(map),"%s/general.map",fixture_dir);
+    general_map_path=map;
+    general_lane lane={.lock=PTHREAD_MUTEX_INITIALIZER,.queue=-1};
+    uint8_t ordinary[4]={149,154,167,41},media[4]={149,154,162,123};
+    uint8_t fallback[4]={149,154,167,50};
+    assert(general_destination(&lane,fallback));
+    assert(!general_destination(&lane,ordinary));
+    FILE *out=fopen(map,"w");assert(out);
+    fprintf(out,"%lld\n149.154.167.41\n",(long long)time(NULL)+600);
+    assert(fclose(out)==0);
+    lane.reload_at=0;
+    assert(general_destination(&lane,ordinary));
+    assert(!general_destination(&lane,media));
+    int client[2],queue[2];
+    assert(socketpair(AF_UNIX,SOCK_STREAM,0,client)==0);
+    assert(socketpair(AF_UNIX,SOCK_DGRAM,0,queue)==0);
+    assert(!offer_general_client(&lane,client[0],ordinary,443));
+    lane.queue=queue[0];
+    assert(!offer_general_client(&lane,client[0],media,443));
+    assert(!offer_general_client(&lane,client[0],ordinary,80));
+    assert(offer_general_client(&lane,client[0],ordinary,443));
+    int accepted=take_general_client(queue[1]);
+    assert(accepted==client[0]);
+    assert(write(accepted,"x",1)==1);
+    char byte=0;assert(read(client[1],&byte,1)==1 && byte=='x');
+    assert(take_general_client(queue[1])<0 && (errno==EAGAIN || errno==EWOULDBLOCK));
+    lane.expires=time(NULL)-1;
+    assert(!general_destination(&lane,ordinary));
+    assert(general_destination(&lane,fallback));
+    close(accepted);close(client[1]);close(queue[0]);close(queue[1]);
+    pthread_mutex_destroy(&lane.lock);
+    assert(unlink(map)==0);
+    general_map_path=NULL;
+}
+
 int main(void) {
     char path[512],observer[512];assert(mkdtemp(fixture_dir));
     snprintf(observer,sizeof(observer),"%s/health",fixture_dir);health_path=observer;
+    test_general_handoff();
     run(FRESH,1,2,1,1);
     run(PERSISTED,1,0,1,1);
+    general_map_path="/nonexistent/general.map";
+    run(DUAL,2,0,2,2);
+    general_map_path=NULL;
     run(UNKNOWN,2,1,2,1);
     run(DENIED,1,0,1,0);
     run(CERTIFICATE,1,0,0,0);

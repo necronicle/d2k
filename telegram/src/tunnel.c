@@ -113,9 +113,9 @@ static int send_connect(tg_stream *s,tg_stream_table *table,tg_ws_pump *pump) {
 
 static void accept_clients(const tg_tunnel_config *cfg,tg_stream_table *table,tg_ws_pump *pump) {
     for(;;) {
-        int fd=accept(cfg->listener_fd,NULL,NULL);
+        int fd=cfg->take_client ? cfg->take_client(cfg->listener_fd) : accept(cfg->listener_fd,NULL,NULL);
         if(fd<0){if(errno==EINTR)continue;if(errno==EAGAIN||errno==EWOULDBLOCK)return;return;}
-        if(tg_stream_table_count(table)>=table->capacity || set_nonblocking(fd)!=0) { close(fd);continue; }
+        if(set_nonblocking(fd)!=0) { close(fd);continue; }
         int one=1;(void)setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&one,sizeof(one));
         (void)setsockopt(fd,SOL_SOCKET,SO_KEEPALIVE,&one,sizeof(one));
 #ifdef TCP_KEEPIDLE
@@ -129,6 +129,7 @@ static void accept_clients(const tg_tunnel_config *cfg,tg_stream_table *table,tg
                                   :tg_listener_get_original_dst(fd,&port,ip);
         uint16_t ports[]={cfg->listen_port};
         if(dst_rc!=0 || tg_listener_is_self_dial(ip,port,ports,1)) { close(fd);continue; }
+        if(cfg->offer_client && cfg->offer_client(cfg->lane_ctx,fd,ip,port)) continue;
         tg_stream *s=tg_stream_open(table);if(!s){close(fd);continue;}
         s->fd=fd;memcpy(s->target_ipv4,ip,4);s->target_port=port;s->connect_deadline_ms=monotonic_ms()+10000u;s->last_activity_ms=monotonic_ms();
         int rc=send_connect(s,table,pump);
@@ -212,7 +213,7 @@ int tg_tunnel_run(const tg_tunnel_config *cfg) {
     relay=(relay_ctx){.config=cfg,.streams=&streams,.pump=&pump};
     uint64_t last_rx=monotonic_ms(),last_ping=last_rx;
     int result=0;
-    while(!*cfg->stop&&!pump.failed&&!pump.closed) {
+    while(!*cfg->stop && !(cfg->cancel && atomic_load(cfg->cancel)) && !pump.failed && !pump.closed) {
         uint64_t loop_now=monotonic_ms();
         for(size_t i=0;i<streams.capacity;i++) {
             tg_stream *s=streams.items[i];if(!s||!s->connected)continue;

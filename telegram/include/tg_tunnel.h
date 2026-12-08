@@ -11,12 +11,18 @@
 
 #include "tg_ws.h"
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 
 typedef int (*tg_original_dst_fn)(int fd,uint8_t ipv4[4],uint16_t *port,void *ctx);
 typedef struct {
     SSL *relay_ssl; int listener_fd; uint16_t listen_port;
     int protocol_v2; uint32_t window; volatile sig_atomic_t *stop;
+    /* A second relay consumes accepted sockets from an internal datagram queue. */
+    int (*take_client)(int queue);
+    int (*offer_client)(void *ctx,int fd,const uint8_t ip[4],uint16_t port);
+    void *lane_ctx;
+    atomic_int *cancel;
     tg_original_dst_fn resolve_dst; void *resolve_dst_ctx;
 } tg_tunnel_config;
 

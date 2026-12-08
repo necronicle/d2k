@@ -1,0 +1,50 @@
+name: Telegram DC map
+on:
+  schedule:
+    - cron: '13,33,53 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: telegram-dc-map
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      map: ${{ steps.map.outputs.data }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: map
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tg"
+          "$RUNNER_TEMP/tg/bin/pip" install 'Telethon==1.40.0'
+          "$RUNNER_TEMP/tg/bin/python" scripts/telegram-dc-map.py > "$RUNNER_TEMP/general.map"
+          echo "data=$(base64 -w0 "$RUNNER_TEMP/general.map")" >> "$GITHUB_OUTPUT"
+  publish:
+    needs: fetch
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: telegram-dc-map
+      - env:
+          MAP: ${{ needs.fetch.outputs.map }}
+        run: |
+          printf %s "$MAP" | base64 -d > general.map
+          if ! git diff --quiet -- general.map; then
+            git config user.name github-actions
+            git config user.email github-actions@users.noreply.github.com
+            git add general.map
+            git commit -m 'Refresh Telegram DC map'
+            git push origin HEAD:telegram-dc-map
+          fi
