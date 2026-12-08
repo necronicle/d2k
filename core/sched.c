@@ -11947,6 +11947,98 @@ static int name_hard_excluded(const char *name) {
     return 0;
 }
 
+/* Совпадает ли имя с суффиксом из списка (разделители — пробел, запятая,
+   перевод строки; ведущая точка необязательна). Граница — метка DNS, регистр
+   не важен: «avito.st» совпадает с img.avito.st и с avito.st, но не с
+   notavito.st. */
+static int name_in_suffix_list(const char *name, const char *list) {
+    size_t name_len = strlen(name);
+    const char *p = list;
+    while (p && *p) {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\n') p++;
+        const char *start = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != ',' && *p != '\n') p++;
+        size_t n = (size_t)(p - start);
+        if (n && *start == '.') { start++; n--; }
+        if (!n) continue;
+        if (name_len == n && strncasecmp(name, start, n) == 0) return 1;
+        if (name_len > n && name[name_len - n - 1] == '.' &&
+            strncasecmp(name + name_len - n, start, n) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Файловый список суффиксов владельца (skip-domains.txt / keep-domains.txt):
+   по одному суффиксу на строку (можно несколько через пробел или запятую),
+   «#» — комментарий до конца строки. Путь берётся из переменной окружения,
+   которую выставляет служба. Файл перечитывается, когда у него сменились
+   mtime, размер или inode, и всегда, пока ему меньше двух секунд (правка в ту
+   же секунду с тем же размером иначе осталась бы незамеченной): перезапуск
+   службы не нужен. Нет пути, нет файла, пусто, больше 256 КБ или ошибка
+   чтения — пустой список, поведение прежнее. */
+#define SUFFIX_FILE_MAX (256u * 1024u)
+typedef struct {
+    char path[PATH_MAX];
+    time_t mtime;
+    off_t size;
+    ino_t ino;
+    char *text;
+} suffix_file;
+static suffix_file skip_file, keep_file;
+
+static const char *suffix_file_text(suffix_file *f, const char *env_name) {
+    const char *path = getenv(env_name);
+    struct stat st;
+    if (!path || !path[0] || stat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || (size_t)st.st_size > SUFFIX_FILE_MAX) {
+        free(f->text);
+        f->text = NULL;
+        f->path[0] = '\0';
+        return NULL;
+    }
+    if (f->text && strncmp(f->path, path, sizeof f->path - 1) == 0 &&
+        f->mtime == st.st_mtime && f->size == st.st_size && f->ino == st.st_ino &&
+        time(NULL) - st.st_mtime >= 2) {
+        return f->text;
+    }
+    FILE *fp = fopen(path, "r");
+    char *buf = fp ? malloc((size_t)st.st_size + 1) : NULL;
+    size_t n = buf ? fread(buf, 1, (size_t)st.st_size, fp) : 0;
+    if (fp) fclose(fp);
+    if (!buf || n == 0) {
+        free(buf);
+        free(f->text);
+        f->text = NULL;
+        f->path[0] = '\0';
+        return NULL;
+    }
+    buf[n] = '\0';
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] != '#') continue;
+        while (i < n && buf[i] != '\n') buf[i++] = ' ';
+    }
+    free(f->text);
+    f->text = buf;
+    snprintf(f->path, sizeof f->path, "%s", path);
+    f->mtime = st.st_mtime;
+    f->size = st.st_size;
+    f->ino = st.st_ino;
+    return f->text;
+}
+
+/* Не искать обход для имени: встроенный хардкод (name_hard_excluded) плюс
+   файл D2K_SKIP_FILE владельца (российские CDN вне .ru: avito.st,
+   ozonusercontent.com). Файл D2K_KEEP_FILE — исключения: имя из него
+   подбирается как обычное, даже если оно под хардкодом или в skip-файле
+   (заблокированный сайт в российской зоне). Без файлов поведение прежнее. */
+static int name_search_excluded(const char *name) {
+    const char *keep = suffix_file_text(&keep_file, "D2K_KEEP_FILE");
+    if (keep && name_in_suffix_list(name, keep)) return 0;
+    if (name_hard_excluded(name)) return 1;
+    const char *skip = suffix_file_text(&skip_file, "D2K_SKIP_FILE");
+    return skip && name_in_suffix_list(name, skip);
+}
+
 
 static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int noname) {
     /* Имя копируется СРАЗУ, а не держится указателем в кольцо имён: и потому
@@ -12145,8 +12237,8 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
        локальные адреса в поиск не идут. Проверка стоит ПЕРЕД заводом задачи,
        а не в начале разбора: диагностика (rst-trace, отдых, CLEAR) остаётся
        видимой, а замер не начинается. */
-    if (name_hard_excluded(name)) {
-        say(s, "по %s имя в жёстком исключении (.ru / vk / Яндекс) — замер не завожу", name);
+    if (name_search_excluded(name)) {
+        say(s, "по %s имя в исключении (.ru / vk / Яндекс / skip-domains.txt) — замер не завожу", name);
         return 0;
     }
     task *t = task_of(s, name, ev->transport, ev->family);

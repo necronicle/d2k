@@ -90,6 +90,10 @@ static int known_key(const char *key) {
            не нужно, но ключ законный и пишется установщиком. */
         "D2K_PPE_DEOFFLOAD", "KEENETIC_POLICY", "D2K_PREFLIGHT",
         "AUTOUPDATE",
+        /* Пути к спискам владельца для подбора обхода (читает контроллер,
+           core/sched.c): по умолчанию skip-domains.txt и keep-domains.txt рядом
+           с config. Панели значение не нужно, но ключи законные. */
+        "D2K_SKIP_FILE", "D2K_KEEP_FILE",
         "SHADOW", "EXP_CONTROL", "NEWCHAIN", "SYNTHESIS_ONLY", "SYNTHESIS_HTTPS"
     };
     for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {

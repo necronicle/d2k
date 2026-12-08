@@ -57,6 +57,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -3229,6 +3230,16 @@ static void test_voice_watch(int fd, int answered) {
     d2k_catalog_free(&cU);
 }
 
+/* Список суффиксов в файл для проверок skip/keep: tokens == NULL — файла нет.
+   Файл содержит комментарии, чтобы заодно проверить их разбор. */
+static void write_list(const char *path, const char *tokens) {
+    if (!tokens) { unlink(path); return; }
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "# список владельца (комментарий avito.ru yandex.net)\n%s # хвост youtube.com\n", tokens);
+    fclose(f);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--rst-diagnostics-only")) return test_rst_diagnostics();
     if (test_rst_diagnostics()) return 1;
@@ -3278,6 +3289,7 @@ int main(int argc, char **argv) {
     int rx_only = partial_only || (argc == 2 && strcmp(argv[1], "--rx-volume-only") == 0);
     int rst_only = argc == 2 && strcmp(argv[1], "--rst-only") == 0;
     int admission_only = argc == 2 && strcmp(argv[1], "--admission-only") == 0;
+    int skip_domains_only = argc == 2 && strcmp(argv[1], "--skip-domains-only") == 0;
     int question_only = argc == 2 && strcmp(argv[1], "--question-only") == 0;
     int shape_only = argc == 2 && strcmp(argv[1], "--shape-only") == 0;
     int groups_only = argc == 2 && strcmp(argv[1], "--groups-only") == 0;
@@ -3292,7 +3304,7 @@ int main(int argc, char **argv) {
     int ech_only = argc == 2 && strcmp(argv[1], "--ech-only") == 0;
     int measure_only = argc == 2 && strcmp(argv[1], "--measure-only") == 0; /* этап 23: оркестрация замера */
     int record_only = argc == 2 && strcmp(argv[1], "--record-candidate-only") == 0;
-    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !lifecycle_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
+    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !skip_domains_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !lifecycle_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
         fprintf(stderr, "usage: test_sched [--voice-only|--rst-only|--admission-only|--question-only|--retire-only|--recheck-only|--lifecycle-only|--own-first-only|--measured-only|--ech-only|--addr-only|--measure-only]\n");
         return 2;
     }
@@ -3938,7 +3950,7 @@ int main(int argc, char **argv) {
         d2k_catalog_free(&empty);
     }
     if (voice_only) { goto voice_only_run; }
-    if (admission_only) { goto admission_only_run; }
+    if (admission_only || skip_domains_only) { goto admission_only_run; }
 
     /* ECH OFFER: GREASE ОТДЕЛЬНО ОТ НАСТОЯЩЕГО (задача 41).
      *
@@ -6726,6 +6738,139 @@ admission_only_run:
             d2k_sched_free(s);
             d2k_catalog_free(&empty);
         }
+    }
+
+    /* --- списки владельца: файлы skip-domains.txt / keep-domains.txt -------
+       Встроенный хардкод (.ru, vk, Яндекс) остаётся. SKIP добавляет к нему
+       свои суффиксы (российские CDN вне .ru: avito.st, ozonusercontent.com).
+       KEEP сильнее и хардкода, и SKIP: заблокированный сайт в российской зоне
+       подбирается как обычный. Без списков поведение прежнее. Граница
+       суффикса — метка DNS: «notavito.st» не «avito.st». */
+    {
+        static const struct {
+            const char *skip, *keep, *name;
+            int excluded;
+        } cases[] = {
+            /* без списков — как раньше */
+            { NULL,        NULL,            "avito.ru",              1 },
+            { NULL,        NULL,            "youtube.com",           0 },
+            { NULL,        NULL,            "img.avito.st",          0 },
+            { "",          "",              "img.avito.st",          0 },
+            /* SKIP расширяет хардкод */
+            { "avito.st",  NULL,            "img.avito.st",          1 },
+            { "avito.st",  NULL,            "b00.img.avito.st",      1 },
+            { "avito.st",  NULL,            "AVITO.ST",              1 },
+            { "avito.st",  NULL,            "notavito.st",           0 },
+            { "avito.st",  NULL,            "avito.st.evil.com",     0 },
+            { "avito.st,ozonusercontent.com", NULL, "cdn1.ozonusercontent.com", 1 },
+            { ".avito.st", NULL,            "img.avito.st",          1 },
+            { "a.example b.example", NULL,  "x.b.example",           1 },
+            { "avito.st",  NULL,            "youtube.com",           0 },
+            /* KEEP снимает хардкод */
+            { NULL,        "seasonvar.ru",  "seasonvar.ru",          0 },
+            { NULL,        "seasonvar.ru",  "www.seasonvar.ru",      0 },
+            { NULL,        "seasonvar.ru",  "notseasonvar.ru",       1 },
+            { NULL,        "seasonvar.ru",  "avito.ru",              1 },
+            { NULL,        "mail.yandex.ru","mail.yandex.ru",        0 },
+            { NULL,        "mail.yandex.ru","yandex.ru",             1 },
+            { NULL,        "fastpic.ru ru-board.com", "forum.ru-board.com", 0 },
+            { NULL,        "vk.com",        "vk.com",                0 },
+            /* KEEP сильнее SKIP */
+            { "ozonusercontent.com", "ozonusercontent.com", "cdn1.ozonusercontent.com", 0 },
+            { "ru su",     "seasonvar.ru",  "seasonvar.ru",          0 },
+        };
+        char list_dir[] = "/tmp/d2k-skip-XXXXXX";
+        CHECK(mkdtemp(list_dir) != NULL, "не создался каталог для списков");
+        char skip_path[128], keep_path[128];
+        snprintf(skip_path, sizeof skip_path, "%s/skip-domains.txt", list_dir);
+        snprintf(keep_path, sizeof keep_path, "%s/keep-domains.txt", list_dir);
+        setenv("D2K_SKIP_FILE", skip_path, 1);
+        setenv("D2K_KEEP_FILE", keep_path, 1);
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            write_list(skip_path, cases[i].skip);
+            write_list(keep_path, cases[i].keep);
+            d2k_catalog empty = {0};
+            d2k_sched *s = d2k_sched_new(&empty, sv[0], 0x2d);
+            d2k_sched_set_say(s, collect_say, NULL);
+            saidbuf[0] = '\0';
+            uint16_t port = (uint16_t)(40700 + i);
+            tcp_calls = quic_calls = 0;
+            d2k_ev h = ev_hello(6, port, cases[i].name);
+            d2k_sched_event(s, &h);
+            d2k_ev su = ev_suspect(6, port);
+            int rc = d2k_sched_event(s, &su);
+            char msg[160];
+            snprintf(msg, sizeof msg, "[%s | skip=%s | keep=%s]",
+                     cases[i].name, cases[i].skip ? cases[i].skip : "-",
+                     cases[i].keep ? cases[i].keep : "-");
+            if (cases[i].excluded) {
+                CHECK(rc == 0, "домен из списка пропуска попал в очередь замеров");
+                settle(s);
+                CHECK(tcp_calls == 0 && quic_calls == 0,
+                      "домен из списка пропуска запустил сетевое измерение");
+            } else {
+                if (rc != 1) printf("  случай: %s rc=%d said=[%.600s]\n", msg, rc, saidbuf);
+                CHECK(rc == 1, "домен вне списка пропуска исключён ошибочно");
+                settle(s);
+                if (tcp_calls != 1) printf("  случай: %s tcp_calls=%d\n", msg, tcp_calls);
+                CHECK(tcp_calls == 1, "домен вне списка пропуска перестал измеряться");
+            }
+            d2k_sched_free(s);
+            d2k_catalog_free(&empty);
+        }
+        /* Перечитывание по mtime: файл со старым mtime читается один раз,
+           смена mtime и содержимого подхватывается без перезапуска. */
+        {
+            struct { const char *content; time_t age; int excluded; } steps[] = {
+                { "avito.st\n", 100, 1 },
+                { "bvito.st\n",  50, 0 },
+                { "avito.st\n",  20, 1 },
+            };
+            for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+                write_list(keep_path, NULL);
+                FILE *f = fopen(skip_path, "w");
+                if (f) { fputs(steps[i].content, f); fclose(f); }
+                struct timeval tv[2];
+                tv[0].tv_sec = tv[1].tv_sec = time(NULL) - steps[i].age;
+                tv[0].tv_usec = tv[1].tv_usec = 0;
+                utimes(skip_path, tv);
+                d2k_catalog empty = {0};
+                d2k_sched *s = d2k_sched_new(&empty, sv[0], 0x2d);
+                uint16_t port = (uint16_t)(40900 + i);
+                tcp_calls = quic_calls = 0;
+                d2k_ev h = ev_hello(6, port, "img.avito.st");
+                d2k_sched_event(s, &h);
+                d2k_ev su = ev_suspect(6, port);
+                int rc = d2k_sched_event(s, &su);
+                CHECK(rc == (steps[i].excluded ? 0 : 1),
+                      "перечитывание skip-файла по mtime не сработало");
+                settle(s);
+                d2k_sched_free(s);
+                d2k_catalog_free(&empty);
+            }
+        }
+        /* Переменные окружения не заданы — списков нет, поведение прежнее. */
+        unsetenv("D2K_SKIP_FILE");
+        unsetenv("D2K_KEEP_FILE");
+        {
+            d2k_catalog empty = {0};
+            d2k_sched *s = d2k_sched_new(&empty, sv[0], 0x2d);
+            tcp_calls = quic_calls = 0;
+            d2k_ev h = ev_hello(6, 40990, "img.avito.st");
+            d2k_sched_event(s, &h);
+            d2k_ev su = ev_suspect(6, 40990);
+            CHECK(d2k_sched_event(s, &su) == 1, "без путей к спискам имя исключено");
+            settle(s);
+            d2k_sched_free(s);
+            d2k_catalog_free(&empty);
+        }
+        unlink(skip_path); unlink(keep_path); rmdir(list_dir);
+    }
+    if (skip_domains_only) {
+        close(sv[0]); close(sv[1]);
+        if (fails) { printf("ПРОВАЛОВ: %d\n", fails); return 1; }
+        printf("skip domains: all checks passed\n");
+        return 0;
     }
 
     /* --- имя с чистым рукопожатием без плана не идёт в замер по RST ------
