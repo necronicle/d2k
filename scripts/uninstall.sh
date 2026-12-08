@@ -67,7 +67,11 @@ fi
 
 if [ -x "$INIT" ]; then
     say "останавливаю"
-    if [ "${D2K_MANAGED_INTERNAL:-}" = 1 ]; then "$INIT" --managed stop 0 || exit 1; else "$INIT" stop; fi || say "остановка вернула ошибку — продолжаю удаление"
+    if [ "${D2K_MANAGED_INTERNAL:-}" = 1 ]; then
+        "$INIT" --managed stop 0
+    else
+        "$INIT" stop
+    fi || { say "не удалось остановить службу; файлы установки сохранены"; exit 1; }
 fi
 
 # Defense in depth when init has already been removed: stop only the owned

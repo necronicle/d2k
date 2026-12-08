@@ -3457,7 +3457,12 @@ case "$1" in
     reapply) locked; reapply "${2:-}" ;;
     clear-found) locked; clear_found ;;
     ppe-ensure) ppe_ensure ;;
-    dns-ensure) if running "$DP_PID" && fw_installed; then dns_excl_sync; fi ;;
+    dns-ensure)
+        # A watchdog child can outlive the watchdog. Serialize its runtime
+        # writes with stop and check the datapath after taking the lock.
+        engine_lock 0 || exit 0
+        if running "$DP_PID" && fw_installed; then dns_excl_sync; fi
+        ;;
     dns-family-sync) if running "$DP_PID"; then dns_family_sync; fi ;;
     ppe-remove) d2k_ppe_remove ;;
     ppe-status)

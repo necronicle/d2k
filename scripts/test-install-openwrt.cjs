@@ -334,6 +334,12 @@ echo "/dev/root 100692 18544 $avail 19% /"`));
   assert.match(ipt.stdout + ipt.stderr, /нет iptables/, 'explicit iptables backend must require iptables');
   fs.writeFileSync(config, configText);
 
+  // An unsuccessful stop must leave the installation available for a retry.
+  put(path.join(tmp, 'opt/etc/init.d/S99d2k'), sh('exit 1'));
+  assert.notEqual(run('uninstall').status, 0);
+  assert(fs.existsSync(path.join(tmp, 'opt/sbin/d2kd')));
+  assert(fs.existsSync(config));
+
   // 8. Uninstall removes the three nft tables even without init.
   reset();
   fs.rmSync(path.join(tmp, 'opt/etc/init.d/S99d2k'));

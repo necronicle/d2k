@@ -443,7 +443,7 @@ echo "== 6. удаление =="
 # Simulate the explicitly D2K-owned rollback snapshots left by earlier router
 # development installs. A full uninstall must remove these, not only runtime.
 touch /opt/sbin/d2kc.before-d2k-lab /opt/sbin/d2kc.pre-goal-lab /opt/sbin/d2kc.pre-sched-lab
-sh scripts/uninstall.sh >/dev/null
+sh scripts/uninstall.sh
 [ -e /opt/sbin/d2kd ] && fail "после удаления остался d2kd"
 [ -e /opt/sbin/d2ktg ] && fail "после удаления остался C-туннель Telegram"
 [ -e /opt/sbin/d2kc ] && fail "после удаления остался d2kc"
