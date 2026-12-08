@@ -33,16 +33,36 @@ uint64_t d2k_cpuquota_own_ms(void) {
         return 0;
     }
     p++;
+    /* Разбор без strtok_r: на musl с -std=c99 он не объявлен, а расширения
+       вроде _POSIX_C_SOURCE тянуть ради двух чисел незачем. */
     unsigned long long utime = 0, stime = 0;
     int idx = 0;
-    char *save = NULL;
-    for (char *tok = strtok_r(p, " \t\n", &save); tok; tok = strtok_r(NULL, " \t\n", &save), idx++) {
+    char *cur = p;
+    while (*cur) {
+        while (*cur == ' ' || *cur == '\t' || *cur == '\n') {
+            cur++;
+        }
+        if (!*cur) {
+            break;
+        }
+        char *tok = cur;
+        while (*cur && *cur != ' ' && *cur != '\t' && *cur != '\n') {
+            cur++;
+        }
+        char stop = *cur;
+        *cur = '\0';
         if (idx == STAT_AFTER_COMM_UTIME) {
             utime = strtoull(tok, NULL, 10);
         } else if (idx == STAT_AFTER_COMM_STIME) {
             stime = strtoull(tok, NULL, 10);
+            *cur = stop;
             break;
         }
+        idx++;
+        if (!stop) {
+            break;
+        }
+        cur++;
     }
     /* USER_HZ на целевых системах — 100 тактов в секунду: 1 такт = 10 мс. */
     return (uint64_t)(utime + stime) * 10u;
