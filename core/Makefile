@@ -54,6 +54,9 @@ MIPS_LE_ZIG ?= -target mipsel-linux-musleabi -mcpu=mips32+soft_float
 
 SRC     = ../synthesis/verification.c stun.c net4.c voice.c voice_discovery.c meas.c verdict.c crypto.c quicsnap.c quicsnap_reseal.c verify_quic_replay.c quicwire.c tls13core.c quicconn.c h3.c quic.c quicprobe.c quicarms.c ipfrag.c props.c hello.c catalog.c match.c compose.c measured.c link.c plantlv.c x25519.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c volume.c sched.c stunprobe.c stuntrial.c quichello.c verify.c
 SRC += ../datapath/dns_family.c
+cpuquota.o: cpuquota.c include/d2k_cpuquota.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
 dns_family.o: ../datapath/dns_family.c ../datapath/include/d2k_dns_family.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 HDR     = include/d2k_meas.h include/d2k_verdict.h include/d2k_crypto.h include/d2k_quic.h \
@@ -1247,7 +1250,7 @@ test-sched-modes: test_sched sched.o stunprobe.o stuntrial.o quichello.o plantlv
 # умолчание verify_default зовёт d2k_verify_probe). Тест зонд подменяет, но
 # умолчание всё равно линкуется: крючок — точка подмены, а не условная сборка.
 HTTP_SYNTH_OBJ = ../synthesis/http_props.o ../synthesis/http_compose.o
-SCHED_TEST_OBJ = dns_family.o dns_upstreams.o shadow_queue.o $(NEWCHAIN_OBJ) boxprops.o ../synthesis/verification.o $(HTTP_SYNTH_OBJ) httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o \
+SCHED_TEST_OBJ = dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) boxprops.o ../synthesis/verification.o $(HTTP_SYNTH_OBJ) httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o \
     quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o \
     hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o \
     x25519.o verify.o tls12.o p256.o quicconn.o h3.o
@@ -1413,10 +1416,10 @@ DETECT_OBJ = ../detect/bridge.o ../detect/classify.o ../detect/poison.o \
 $(DETECT_OBJ): FORCE
 	$(MAKE) -C $(dir $@) $(notdir $@)
 
-d2kc: d2kc.c $(DOH_TLS_SRC) $(DOH_TLS_HDR) dns_family.o dns_upstreams.o shadow_queue.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o udpplan.o udpruntime.o \
+d2kc: d2kc.c $(DOH_TLS_SRC) $(DOH_TLS_HDR) dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o udpplan.o udpruntime.o \
       hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o verify.o tls12.o p256.o quicconn.o h3.o \
       $(DETECT_OBJ) $(HDR) $(D2KC_CT_SRC) ../datapath/wire_udp.c
-	$(CC) $(CFLAGS) $(OPENSSL_CFLAGS) -DD2K_TRUSTED_DOH -o $@ $< $(DOH_TLS_SRC) dns_family.o dns_upstreams.o shadow_queue.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o \
+	$(CC) $(CFLAGS) $(OPENSSL_CFLAGS) -DD2K_TRUSTED_DOH -o $@ $< $(DOH_TLS_SRC) dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o \
 		voice.o voice_discovery.o stun.o udpplan.o udpruntime.o hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o verify.o tls12.o p256.o quicconn.o h3.o \
 		$(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c ../datapath/wire_udp.c \
 		$(D2KC_CT_SRC) $(OPENSSL_LIBS) $(TEST_LDFLAGS)

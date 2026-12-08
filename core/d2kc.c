@@ -47,6 +47,7 @@
 #include <sys/wait.h>
 
 #include "d2k_contract.h"
+#include "d2k_cpuquota.h"
 #include "d2k_sched.h"
 #include "d2k_contract_file.h"
 #include "dns_journal.inc"
@@ -994,6 +995,17 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--version") == 0) { printf("d2kc release=%s wire=%u\n", D2K_RELEASE_ID, D2K_RUNTIME_WIRE); return 0; }
     int offline = d2k_runtime_offline(argc, argv, "d2kc", offline_self_check);
     if (offline >= 0) return offline;
+    /* СВОЯ ДОЛЯ ЯДРА. 500 — половина одного ядра; 0 выключает квоту.
+       Значение читается окружением и флагом, чтобы на слабом роутере долю
+       можно было снизить без пересборки. */
+    unsigned cpu_quota_permille = 500;
+    {
+        const char *env = getenv("D2K_CPU_QUOTA");
+        if (env && *env) {
+            long v = strtol(env, NULL, 10);
+            if (v >= 0 && v <= 1000) cpu_quota_permille = (unsigned)v;
+        }
+    }
     const char *health_path = "/tmp/d2k/d2kc.health";
     const char *sock = NULL;
     const char *catpath = "/opt/d2k/catalog.json";
@@ -1015,6 +1027,10 @@ int main(int argc, char **argv) {
         if(!strcmp(f,"--synthesis-only")) {synthesis_only=1;}
         else if(!strcmp(f,"--synthesis-https")) {synthesis_https=1;}
         else if(!strcmp(f,"--synthesis-record")) {synthesis_record=1;}
+        else if (strcmp(f, "--cpu-quota") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v >= 0 && v <= 1000) cpu_quota_permille = (unsigned)v;
+        }
         else if (strcmp(f, "--health-file") == 0 && i + 1 < argc) { health_path = argv[++i]; }
         else if (strcmp(f, "--control") == 0 && i + 1 < argc) { sock = argv[++i]; }
         else if (strcmp(f, "--newchain-store") == 0 && i + 1 < argc) { newchain_store = argv[++i]; }
@@ -1429,6 +1445,23 @@ int main(int argc, char **argv) {
                порция обязана идти сразу за чтением событий. */
             wait = 0;
         }
+        /* СВОЯ ДОЛЯ ЯДРА. Свой расход читаем у ядра, а не оцениваем: если за
+           окно съели больше квоты, добавляем паузу к ожиданию событий. Очередь
+           и работа не режутся — замедляется только темп, с которым движок
+           тратит процессор. */
+        static d2k_cpuquota quota;
+        static int quota_ready;
+        if (!quota_ready) {
+            d2k_cpuquota_init(&quota, cpu_quota_permille);
+            quota_ready = 1;
+            if (cpu_quota_permille)
+                fprintf(stderr, "d2kc: квота процессора %u/1000 ядра\n", cpu_quota_permille);
+            else
+                fprintf(stderr, "d2kc: квота процессора выключена\n");
+        }
+        int brake = d2k_cpuquota_brake_ms(&quota, d2k_cpuquota_own_ms(), t);
+        if (brake > wait) wait = brake;
+
         int pr = poll(pfd, 5, wait);
         if (pr < 0 && errno != EINTR) {
             poll_error=errno;
