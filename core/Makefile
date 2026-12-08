@@ -52,7 +52,7 @@ MIPS_CC    ?= mips-unknown-linux-gnu-gcc
 MIPS_BE_ZIG ?= -target mips-linux-musleabi -mcpu=mips32+soft_float
 MIPS_LE_ZIG ?= -target mipsel-linux-musleabi -mcpu=mips32+soft_float
 
-SRC     = ../synthesis/verification.c stun.c net4.c voice.c voice_discovery.c meas.c verdict.c crypto.c quicsnap.c quicsnap_reseal.c verify_quic_replay.c quicwire.c tls13core.c quicconn.c h3.c quic.c quicprobe.c quicarms.c ipfrag.c props.c hello.c catalog.c match.c compose.c measured.c link.c plantlv.c x25519.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c volume.c sched.c stunprobe.c stuntrial.c quichello.c verify.c
+SRC     = ../synthesis/verification.c stun.c net4.c voice.c voice_discovery.c meas.c verdict.c crypto.c quicsnap.c quicsnap_reseal.c verify_quic_replay.c quicwire.c tls13core.c quicconn.c h3.c quic.c quicprobe.c quicarms.c ipfrag.c props.c hello.c catalog.c match.c compose.c measured.c link.c plantlv.c x25519.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c volume.c sched.c cpuquota.c stunprobe.c stuntrial.c quichello.c verify.c
 SRC += ../datapath/dns_family.c
 cpuquota.o: cpuquota.c include/d2k_cpuquota.h
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -194,8 +194,8 @@ test-http-compare-failure: test_http_compare_failure
 TESTS += test_httpsprobe
 check: test-httpsprobe
 .PHONY: test-httpsprobe
-test_httpsprobe: test_httpsprobe.c httpsprobe.c hello.o tls13.o suite.o mlkem.o keccak.o tls12.o p256.o tls13core.o x25519.o crypto.o include/d2k_httpsprobe.h
-	$(CC) $(CFLAGS) -o $@ test_httpsprobe.c httpsprobe.c hello.o tls13.o suite.o mlkem.o keccak.o tls12.o p256.o tls13core.o x25519.o crypto.o $(TEST_LDFLAGS)
+test_httpsprobe: test_httpsprobe.c httpsprobe.c cpuquota.c hello.o tls13.o suite.o mlkem.o keccak.o tls12.o p256.o tls13core.o x25519.o crypto.o include/d2k_httpsprobe.h
+	$(CC) $(CFLAGS) -o $@ test_httpsprobe.c httpsprobe.c cpuquota.c hello.o tls13.o suite.o mlkem.o keccak.o tls12.o p256.o tls13core.o x25519.o crypto.o $(TEST_LDFLAGS)
 test-httpsprobe: test_httpsprobe
 	./test_httpsprobe
 
@@ -212,8 +212,8 @@ httpsearch_mips_pipe.o: httpsearch.c include/d2k_httpsearch.h include/d2k_httpup
 	$(CC) $(CFLAGS) -Dpipe=d2k_test_mips_pipe -c httpsearch.c -o $@
 httpsprobe_mips_pipe.o: httpsprobe.c include/d2k_httpsprobe.h $(HDR)
 	$(CC) $(CFLAGS) -Dpipe=d2k_test_mips_pipe -c httpsprobe.c -o $@
-test_mips_pipe: test_mips_pipe.c httpsearch_mips_pipe.o httpsprobe_mips_pipe.o httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) include/d2k_httpsearch.h include/d2k_httpsprobe.h
-	$(CC) $(CFLAGS) -o $@ test_mips_pipe.c httpsearch_mips_pipe.o httpsprobe_mips_pipe.o httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) $(TEST_LDFLAGS)
+test_mips_pipe: test_mips_pipe.c httpsearch_mips_pipe.o httpsprobe_mips_pipe.o cpuquota.c httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) include/d2k_httpsearch.h include/d2k_httpsprobe.h
+	$(CC) $(CFLAGS) -o $@ test_mips_pipe.c httpsearch_mips_pipe.o httpsprobe_mips_pipe.o cpuquota.c httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) $(TEST_LDFLAGS)
 test-mips-pipe: test_mips_pipe
 	./test_mips_pipe
 
@@ -235,7 +235,7 @@ cross-mips-pipe: hello_profiles.inc
 			$(ZIG) cc $$triple $(CFLAGS) -Dpipe=d2k_test_mips_pipe -c httpsprobe.c -o "$$pipe_dir/httpsprobe.o"; \
 			$(ZIG) cc $$triple $(CFLAGS) -o "$$pipe_dir/test_mips_pipe" test_mips_pipe.c \
 				"$$pipe_dir/httpsearch.o" "$$pipe_dir/httpsprobe.o" httpup_logic.c plantlv.c \
-				quic.c quicwire.c crypto.c ../datapath/plan_parse.c ../datapath/plan_apply.c \
+				cpuquota.c quic.c quicwire.c crypto.c ../datapath/plan_parse.c ../datapath/plan_apply.c \
 				../datapath/wire.c ../synthesis/http_compose.c ../synthesis/http_props.c $(HTTP_READ_SRC) -lpthread; \
 		done; \
 		echo "test_mips_pipe: оба порядка байт mips линкуются"
@@ -823,7 +823,7 @@ san-mips-pipe:
 		$(CC) $(SANFLAGS) -Dpipe=d2k_test_mips_pipe -c httpsearch.c -o "$$mips_dir/httpsearch.o"; \
 		$(CC) $(SANFLAGS) -Dpipe=d2k_test_mips_pipe -c httpsprobe.c -o "$$mips_dir/httpsprobe.o"; \
 		$(CC) $(SANFLAGS) -o "$$mips_dir/test" test_mips_pipe.c "$$mips_dir/httpsearch.o" \
-			"$$mips_dir/httpsprobe.o" httpup_logic.c plantlv.c quic.c quicwire.c crypto.c \
+			"$$mips_dir/httpsprobe.o" httpup_logic.c plantlv.c cpuquota.c quic.c quicwire.c crypto.c \
 			../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c \
 			../synthesis/http_compose.c ../synthesis/http_props.c $(HTTP_READ_SRC) -lpthread; \
 		"$$mips_dir/test"
