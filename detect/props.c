@@ -572,20 +572,6 @@ static const d2k_known_prop *known_answer(const d2k_opts *opt, const char *label
     return NULL;
 }
 
-/* Длина перекрытия «до конца имени». Правило одно на замер и на план:
- * приставка встаёт на D2K_OVERLAP_PREFIX_SHIFT байт раньше нагрузки, поэтому
- * её длина — конец имени плюс этот сдвиг. Поле 08.12.2026: имя в приветствии
- * клиента начинается с 137-го байта, значит для имён Instagram в 32 знака
- * выходит 171, в 34 — 173; чужое 172 лежит между ними и получено тем же
- * правилом, а не подбором. */
-size_t d2k_overlap_to_name_end(int sni_off, int sni_len)
-{
-    if (sni_off <= 0 || sni_len <= 1) {
-        return 0;
-    }
-    return (size_t)sni_off + (size_t)sni_len + D2K_OVERLAP_PREFIX_SHIFT;
-}
-
 int d2k_run_properties_family(const uint8_t *ip4, uint8_t family, uint16_t port,
                        const d2k_trigger *tr, const d2k_opts *opt,
                        d2k_result *res, d2k_poison *hit, int64_t limit_ms)
@@ -675,10 +661,7 @@ int d2k_run_properties_family(const uint8_t *ip4, uint8_t family, uint16_t port,
                 (size_t)(tr->sni_off + tr->sni_len) >= tr->len) {
                 continue;
             }
-            p.seqovl = d2k_overlap_to_name_end(tr->sni_off, tr->sni_len);
-            if (!p.seqovl) {
-                continue;
-            }
+            p.seqovl = tr->sni_off + tr->sni_len;
         }
         if (pp[i].set == SET_WHITE_TS) {
             /* Приманка — ECH-ПРИВЕТСТВИЕ (opt->white), не имя контроля: имя

@@ -1816,19 +1816,6 @@ static void test_hop_checkpoint_scope(void) {
 }
 
 
-static void test_overlap_length_follows_name_end(void) {
-    /* Длина перекрытия считается по измеренному положению имени: конец имени
-       плюс сдвиг приставки. Поле 08.12.2026: имя начинается с 137-го байта,
-       Instagram в 32 знака даёт 171, в 34 — 173, чужое 172 — то же правило
-       для 33 знаков. */
-    CHECK(d2k_overlap_to_name_end(137, 32) == 171, "overlap: 32-значное имя");
-    CHECK(d2k_overlap_to_name_end(137, 33) == 172, "overlap: 33-значное имя");
-    CHECK(d2k_overlap_to_name_end(137, 34) == 173, "overlap: 34-значное имя");
-    CHECK(d2k_overlap_to_name_end(0, 10) == 0, "overlap: имя не измерено — не задавать");
-    CHECK(d2k_overlap_to_name_end(137, 1) == 0, "overlap: пустое имя — не задавать");
-    CHECK(d2k_overlap_to_name_end(-1, 10) == 0, "overlap: отрицательное смещение");
-}
-
 static void test_gate_question_not_repeated(void) {
     d2k_box_props known = {0}; d2k_preflight_meas m; int verdict = -99;
     CHECK(!d2k_preflight_known(&known, &m, &verdict), "unknown gate skipped measurement");
@@ -1898,7 +1885,6 @@ int main(void)
 
 {
     test_gate_question_not_repeated();
-    test_overlap_length_follows_name_end();
     if (getenv("GATE_ONLY")) return fails ? 1 : 0;
     test_socket_fragmented_reply();
     if (getenv("PREFIX_ONLY")) return fails ? 1 : 0;
