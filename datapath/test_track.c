@@ -13,8 +13,10 @@
  * Именно там живут ошибки, которые на роутере выглядят как «поток перестал
  * отслеживаться сам собой».
  */
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include "d2k_track.h"
 #include "d2k_addr.h"
@@ -46,6 +48,31 @@ static void count_expired(void *ctx, const d2k_flow *f) {
     if (f->saw_hello) {
         expired_with_hello++;
     }
+}
+
+/* ЯЧЕЙКА TCP-ТАБЛИЦЫ ВЫРОВНЕНА ПО UNION. Запись TCP — d2k_reply_binding
+ * (108 байт на 32-битных сборках), а читается через указатель на
+ * d2k_flow_protocol_storage: шаг обязан быть кратным выравниванию union, иначе
+ * каждый нечётный слот стоит на 4 байта от границы и обращение к нему —
+ * неопределённое поведение (ревью 08.12.2026). Тест проверяет адреса, а не
+ * размеры, — на 64-битной сборке дефект не виден по числам и виден по адресам
+ * только при нечётном шаге. */
+static void test_tcp_storage_alignment(void) {
+    enum { count = 8 };
+    const size_t align = offsetof(struct { char c; d2k_flow_protocol_storage m; }, m);
+    d2k_table *table = d2k_track_new_tcp(16);
+    CHECK(table != NULL, "tcp table allocated");
+    if (!table) return;
+    for (unsigned i = 0; i < count; ++i) {
+        d2k_key k = mk((uint16_t)(31000 + i));
+        d2k_flow *flow = d2k_track_get(table, &k, 1);
+        CHECK(flow != NULL, "tcp flow admitted");
+        if (!flow) continue;
+        CHECK(flow->storage != NULL, "storage present");
+        CHECK(((uintptr_t)flow->storage % align) == 0,
+              "ЯЧЕЙКА TCP-ТАБЛИЦЫ ВЫРОВНЕНА ПО UNION");
+    }
+    d2k_track_free(table);
 }
 
 static void test_external_reply_index(void) {
@@ -82,6 +109,7 @@ static void test_external_reply_index(void) {
 }
 
 int main(void) {
+    test_tcp_storage_alignment();
     test_external_reply_index();
     CHECK(sizeof(((d2k_flow *)0)->quic_assembly) <= sizeof(void *),
           "unused QUIC assembly must not occupy every flow slot");

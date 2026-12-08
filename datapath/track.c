@@ -18,6 +18,7 @@
  * после чистки. Чинить это подкруткой порога значило бы лечить следствие;
  * сдвиг назад сохраняет цепочку пробирования и не оставляет мусора вовсе.
  */
+#include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -137,6 +138,15 @@ static size_t key_hash(const d2k_key *k) {
     return h;
 }
 
+/* ВЫРАВНИВАНИЕ ЯЧЕЙКИ. Запись TCP — это d2k_reply_binding: на 32-битных
+ * сборках (arm, mipsel) 108 байт, а не кратное восьми. Читается она через
+ * указатель на d2k_flow_protocol_storage, поэтому шаг между ячейками обязан
+ * быть кратным выравниванию union: иначе каждый нечётный слот стоит на 4 байта
+ * от требуемой границы, и обращение к нему — неопределённое поведение
+ * (замечание ревью 08.12.2026). C99, поэтому выравнивание берём у struct-
+ * зонда, а не у _Alignof. */
+#define D2K_ALIGN_OF(type) offsetof(struct { char c; type member; }, member)
+
 /* ЯЧЕЙКА STORAGE ПО НОМЕРУ. Таблица TCP заводит записи размером с
  * d2k_reply_binding, а не с весь union: QUIC-сборка и слоты STUN нужны только
  * UDP-потокам. Раньше обе таблицы (TCP и UDP) резервировали по 3184 байта на
@@ -146,10 +156,16 @@ static d2k_flow_protocol_storage *storage_at(const d2k_table *t, size_t i) {
     return (d2k_flow_protocol_storage *)((uint8_t *)t->storage + i * t->storage_bytes);
 }
 
-static d2k_table *track_new_sized(size_t capacity, size_t storage_bytes) {
-    if (capacity == 0 || storage_bytes == 0) {
+static d2k_table *track_new_sized(size_t capacity, size_t bytes) {
+    size_t align = D2K_ALIGN_OF(d2k_flow_protocol_storage);
+    if (align == 0) {
+        align = 1;
+    }
+    if (bytes == 0) {
         return NULL;
     }
+    /* Шаг округляется вверх до выравнивания union: 108 → 112 на 32-битных. */
+    size_t storage_bytes = ((bytes + align - 1) / align) * align;
     if (capacity == 0) {
         return NULL;
     }
