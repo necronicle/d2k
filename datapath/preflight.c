@@ -127,8 +127,8 @@ static int active(const d2k_pf_flow *f) {
 static d2k_pf_flow *find(const d2k_pf_table *t, const d2k_hold_info *v, int server) {
     if (t && t->flows)
         for (unsigned i = 0; i < t->extent; i++) {
-            d2k_pf_flow *f = &t->flows[i];
-            if (f->used && d2k_key_equal(&f->key, &v->key) &&
+            d2k_pf_flow *f = t->flows[i];
+            if (f && f->used && d2k_key_equal(&f->key, &v->key) &&
                 (v->src_low != f->client_low) == server)
                 return f;
         }
@@ -148,6 +148,11 @@ int d2k_pf_table_init(d2k_pf_table *t, unsigned cap) {
 }
 void d2k_pf_table_free(d2k_pf_table *t) {
     if (t) {
+        if (t->flows) {
+            for (unsigned i = 0; i < t->extent; i++) {
+                free(t->flows[i]);
+            }
+        }
         free(t->flows);
         memset(t, 0, sizeof *t);
     }
@@ -352,13 +357,20 @@ d2k_pf_verdict d2k_pf_client_syn(d2k_pf_table *t, const d2k_pkt *pkt, const d2k_
         return PF_ACT_PASS;
     if (!f)
         for (unsigned i = 0; i < t->extent; i++) {
-            if (!t->flows[i].used || !active(&t->flows[i])) {
-                f = &t->flows[i];
+            if (t->flows[i] && (!t->flows[i]->used || !active(t->flows[i]))) {
+                f = t->flows[i];
                 break;
             }
         }
-    if (!f && t->extent < t->cap)
-        f = &t->flows[t->extent++];
+    if (!f && t->extent < t->cap) {
+        /* Запись выделяется на впуске потока: держится единицы одновременно. */
+        f = calloc(1, sizeof *f);
+        if (!f) {
+            t->full_passes++;
+            return PF_ACT_PASS;
+        }
+        t->flows[t->extent++] = f;
+    }
     if (!f) {
         t->full_passes++;
         return PF_ACT_PASS;
@@ -519,7 +531,8 @@ void d2k_pf_tick(d2k_pf_table *t, uint64_t now, d2k_pf_out *o) {
     if (!t || !t->flows)
         return;
     for (unsigned i = 0; i < t->extent; i++) {
-        d2k_pf_flow *f = &t->flows[i];
+        d2k_pf_flow *f = t->flows[i];
+        if (!f) continue;
         if (f->used && f->cleanup_pending) {
             if(now>=f->cleanup_due) {
                 if(o->count==D2K_PF_OUT_MAX) break;
@@ -555,7 +568,8 @@ uint64_t d2k_pf_next_ns(const d2k_pf_table *t) {
     uint64_t n = 0;
     if (t && t->flows)
         for (unsigned i = 0; i < t->extent; i++) {
-            const d2k_pf_flow *f = &t->flows[i];
+            const d2k_pf_flow *f = t->flows[i];
+            if (!f) continue;
             if (f->used && active(f)) {
                 uint64_t due=f->cleanup_pending ? f->cleanup_due :
                     f->send_due && f->send_due<flow_deadline(f) ? f->send_due : flow_deadline(f);

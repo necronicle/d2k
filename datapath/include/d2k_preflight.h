@@ -41,7 +41,14 @@ typedef struct d2k_pf_out {
 } d2k_pf_out;
 typedef struct d2k_pf_flow d2k_pf_flow;
 typedef struct {
-    d2k_pf_flow *flows;
+    /* ЗАПИСИ УДЕРЖАНИЯ — ПО ТРЕБОВАНИЮ, А НЕ НА ВСЮ ЁМКОСТЬ. Раньше здесь был
+     * массив из cap записей по ~4.2 КБ (orig[120] + hello[4096] на каждую):
+     * при cap 2048 это 8.2 МБ резидентной памяти, занятых сразу и навсегда, а
+     * держится одновременно единицы. Теперь массив — указатели (16 КБ на
+     * 2048), а запись выделяется при впуске потока и освобождается по
+     * завершении. Покрытие не меняется: отказ возможен только по нехватке
+     * памяти, и он честный — PF_ACT_PASS, без вытеснения чужого удержания. */
+    d2k_pf_flow **flows;
     unsigned cap;
     unsigned extent; /* Slots ever admitted, including retained terminal entries. */
     uint64_t full_passes;
