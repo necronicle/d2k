@@ -348,6 +348,29 @@ static int measure_start_gap_ms(const d2k_sched *s);
  * рабочий план — поиска целиком и цели без обхода (поле 17.09, discord.com). */
 #define SCHED_BARE_RETRIES 1
 
+/* СЛЕПОЙ ЗОНД НЕ ОПРОВЕРГАЕТ ПЛАН — ЕГО СУДИТ КЛИЕНТСКИЙ ПОТОК
+ * (решение владельца 08.12.2026; поле, rutracker.org по IPv6).
+ *
+ * Зонд подтверждения уходит с меткой замеров, и план к нему не применяется
+ * ни в одном семействе: «зонд не дошёл до приложения» там значит «коробка
+ * срезала наш зонд», а не «план не работает». Поле 08.12.2026: по IPv6
+ * коробка отвечает SYN-ACK и сразу FIN — ни одного байта, — и план другого
+ * семейства, который по IPv4 держит цель, выбрасывался как опровергнутый.
+ * Поэтому при СЛЕПОМ зонде план ставится этой цели на это семейство, и его
+ * судит ответ сервера на настоящем клиентском потоке под ним.
+ *
+ * Два — это не «на всякий случай»: первая попытка может не увидеть клиента
+ * вовсе (человек ещё не повторил запрос), вторая — увидеть его, но без
+ * ответа; дальше план, который не работает, держал бы у человека сломанную
+ * страницу. «Мерить всё клиентом» запрещено (ТЗ: рабочий прямой трафик не
+ * запускает подбор): сюда попадают только цели со слепым зондом. */
+#define SCHED_BLIND_BIND_TRIES 2
+/* Сколько ждём ответа сервера на клиентском потоке под таким планом.
+ * Число не своё: это тот же срок, в который разбирается поздняя тишина
+ * потока (SCHED_LATE_OBS_S) — за него повтор TCP успевает состояться, а
+ * человек — повторить запрос. */
+#define SCHED_BLIND_CLIENT_WAIT_MS ((int64_t)SCHED_LATE_OBS_S * 1000)
+
 /* ПОВТОР ПРОВЕРКИ КАНДИДАТА ИЗ ЗАМЕРА (поле 14.10.2026, fost.club с роутера).
  * Вечером провайдер ведёт часть соединений к одному адресу по маршруту, где
  * коробка снимает сегмент с именем (TTL SYN-ACK 53–54), остальные проходят
@@ -751,6 +774,13 @@ typedef enum {
     T_TRIAL_SETTLE,  /* план записан в сокет; ждём, пока датапат его примет */
     T_VERIFY,        /* кандидат стоит, наш зонд идёт к цели в потоке */
     T_VERIFY_WAIT,   /* зонд вернулся успехом, ждём применения плана к ЕГО потоку */
+    /* СЛЕПОЙ ЗОНД: план поставлен цели на это семейство, и его судит
+       КЛИЕНТСКИЙ поток (решение владельца 08.12.2026). Собственный зонд не
+       получил ни байта — это «опыта не было», а не «план не работает»
+       (метка замеров уводит пакеты зонда мимо плана). Ждём ответ сервера на
+       потоке настоящего клиента под этим планом; не пришёл за срок —
+       привязка снимается, поиск продолжается прежним путём. */
+    T_CLIENT_WAIT,
     /* Подтверждено; смотрим на ЖИВОЙ трафик. Прежде это состояние означало
        «ждём, пока пользователь откроет цель» — того ожидания больше нет
        (см. шапку файла). Теперь оно означает другое: план подтверждён и
@@ -1194,6 +1224,20 @@ typedef struct {
     unsigned   rx_phase; /* 0 identity candidate, 1 repeat, 2 gzip control */
     int        rx_bootstrap_only; /* measure an already confirmed target plan */
     int        family_reuse; /* 1 baseline pending, 2 isolated trial, 3 exhausted */
+    /* СЛЕПОЙ ЗОНД НА ДРУГОЕ СЕМЕЙСТВО (решение владельца 08.12.2026).
+
+       Собственный зонд не получил ни байта, и это не опровержение плана.
+       План ставится цели на это семейство привязкой с successes = 0 и level 3
+       (право стоять на проводе, но не подтверждение), а решает ответ сервера
+       на КЛИЕНТСКОМ потоке под ним. blind_* помнят, что именно поставлено —
+       чтобы подтвердить/снять ИМЕННО эту привязку и не задеть чужую.
+       blind_bind_tries переживает один срок ожидания: не больше
+       SCHED_BLIND_BIND_TRIES таких постановок на поиск. */
+    char       blind_plan_id[40];
+    char       blind_box_id[40];
+    uint8_t    blind_shape;
+    uint8_t    blind_bind_tries;
+    int64_t    blind_until_ms;
     int        group_block_proven;
     int        family_fast; /* 1 own-family verifier queue, 2 exhausted */
     int        skip_volume_once; /* resume classifier with existing baseline */
@@ -8235,6 +8279,7 @@ static const char *task_phase(const task *t) {
     case T_VERIFY_WAIT:   return t->next_plan <= t->n_known
                                      ? "проверяем готовое узнанной коробки"
                                      : "проверяем выведенный план";
+    case T_CLIENT_WAIT:   return "план слепого зонда, судим клиентский поток";
     case T_DOH_HEALTH:    return "проверка работоспособности DoH";
     case T_DNS_PLAIN_TRIAL:return "изолированная проба обычного DNS";
     case T_WATCHING:      return "подтверждено, смотрим живой трафик";
@@ -8598,6 +8643,7 @@ size_t d2k_sched_active(const d2k_sched *s) {
         if (st == T_GATE_INSTALL || st == T_GATE_VERIFY || st == T_GATE_COMMIT ||
             st == T_QUEUED || st == T_SHAPE_WAIT || st == T_ASKING || st == T_PLANNING ||
             st == T_VERIFY || st == T_VERIFY_WAIT || st == T_WATCHING ||
+            st == T_CLIENT_WAIT ||
             st == T_STUN_MEASURE || st == T_STUN_ACK ||
             st == T_STUN_PROBE || st == T_STUN_PROOF || st == T_STUN_CLIENT ||
             st == T_VOICE_INSTALL) { n++; }
@@ -10203,6 +10249,178 @@ new_box:
             snprintf(box_id, cap, "box-%08x", (unsigned)(h & 0xFFFFFFFFu));
         }
     }
+}
+
+/* ПЛАН, ПОСТАВЛЕННЫЙ ЦЕЛИ ПО СЛЕПОМУ ЗОНДУ (решение владельца 08.12.2026).
+
+   Привязка заводится с successes = 0 и verified_by = 0: level 3 здесь — ПРАВО
+   СТОЯТЬ НА ПРОВОДЕ (ниже шлюз прохода не пускает, см. name_binding_installable),
+   а не подтверждение. Подтверждение — ответ сервера на клиентском потоке под
+   этим планом (blind_client_confirm), снятие — срок без ответа (blind_bind_drop).
+
+   Текст кладётся в запись коробки, а счётчик успехов плана не трогается:
+   успех — доказательство, которого здесь ещё нет.
+
+   0 — привязка заведена и план отправлен на провод (или отправку сделает
+   проход каталога, о чём сказано вслух); 1 — не вышло. */
+static int blind_bind_install(d2k_sched *s, task *t, const char *text, const char *plan_id,
+                              uint8_t shape, int64_t now_ms) {
+    if (!text || !text[0] || !plan_id[0] || !t->name[0] || !s->cat) return 1;
+    char box_id[40];
+    box_id_for(s, t, text, box_id, sizeof box_id);
+    d2k_cat_box *b = box_ensure(s->cat, box_id);
+    if (!b) return 1;
+    if (!plan_by_id(b, plan_id)) {
+        d2k_cat_plan *np = realloc(b->plans, (b->n_plans + 1) * sizeof *np);
+        if (!np) return 1;
+        b->plans = np;
+        b->cap_plans = b->n_plans + 1;
+        d2k_cat_plan *p = &b->plans[b->n_plans];
+        memset(p, 0, sizeof *p);
+        snprintf(p->id, sizeof p->id, "%s", plan_id);
+        snprintf(p->proto, sizeof p->proto, "tls");
+        p->text = strdup(text);
+        if (!p->text) return 1;
+        p->added = wall_s(s, now_ms);
+        p->successes = 0;
+        p->enabled = 1;
+        b->n_plans++;
+    }
+    d2k_cat_binding *bd = NULL;
+    for (size_t i = 0; i < b->n_binds; i++) {
+        d2k_cat_binding *c = &b->binds[i];
+        if (strcmp(c->kind, "name") || strcmp(c->target, t->name) || c->server_port ||
+            (c->transport ? c->transport : 6) != 6 ||
+            (c->family ? c->family : 4) != t->family) continue;
+        bd = c;
+        break;
+    }
+    if (bd && bd->successes > 0) return 1; /* уже подтверждена — не трогаем */
+    if (!bd) {
+        d2k_cat_binding *nb = realloc(b->binds, (b->n_binds + 1) * sizeof *nb);
+        if (!nb) return 1;
+        b->binds = nb;
+        b->cap_binds = b->n_binds + 1;
+        bd = &b->binds[b->n_binds++];
+        memset(bd, 0, sizeof *bd);
+        snprintf(bd->kind, sizeof bd->kind, "name");
+        snprintf(bd->target, sizeof bd->target, "%s", t->name);
+        bd->transport = 6;
+        bd->family = t->family;
+        bd->enabled = 1;
+        bd->level = 3;
+    }
+    snprintf(bd->plan_id, sizeof bd->plan_id, "%s", plan_id);
+    if (shape) { bd->shape = shape; }
+    bd->successes = 0;
+    bd->verified_by = 0;
+    bd->input = 0;
+    bd->confirmed = 0;
+    b->updated = wall_s(s, now_ms);
+    s->cat->revision++;
+    snprintf(t->blind_box_id, sizeof t->blind_box_id, "%s", box_id);
+    snprintf(t->blind_plan_id, sizeof t->blind_plan_id, "%s", plan_id);
+    t->blind_shape = shape;
+    if (!name_binding_installable(s, bd)) {
+        s->sync_pending = 1;
+        return 0;
+    }
+    if (name_binding_install(s, b, bd, 0) != 0) {
+        say(s, "по %s план слепого зонда сразу не установился; поставит проход каталога",
+            t->name);
+        s->sync_pending = 1;
+    }
+    return 0;
+}
+
+/* Снятие плана слепого зонда: только СВОЮ неподтверждённую привязку.
+   Подтверждённую (successes > 0 или verified_by) не трогаем — она уже чужое
+   доказательство, и «нет ответа за срок» его не отменяет. */
+static void blind_bind_drop(d2k_sched *s, task *t) {
+    if (!t->blind_plan_id[0] || !t->blind_box_id[0] || !s->cat) return;
+    char err[200];
+    for (size_t bi = 0; bi < s->cat->n_boxes; bi++) {
+        d2k_cat_box *b = &s->cat->boxes[bi];
+        if (strcmp(b->id, t->blind_box_id)) continue;
+        for (size_t j = 0; j < b->n_binds; j++) {
+            d2k_cat_binding *bd = &b->binds[j];
+            if (strcmp(bd->kind, "name") || strcmp(bd->target, t->name) ||
+                strcmp(bd->plan_id, t->blind_plan_id) ||
+                (bd->family ? bd->family : 4) != t->family) continue;
+            if (bd->successes > 0 || bd->verified_by) return;
+            uint8_t wire_shape = bd->shape ? bd->shape : (uint8_t)D2K_LINK_SHAPE_GRANDFATHER;
+            if (d2k_link_del_name_family(s->link_fd, bd->target, 6, wire_shape,
+                                         t->family, err, sizeof err) != 0) {
+                say(s, "по %s план слепого зонда не удалось снять с провода: %s",
+                    t->name, err);
+            }
+            memmove(bd, bd + 1, (b->n_binds - j - 1) * sizeof *bd);
+            b->n_binds--;
+            b->updated = wall_s(s, s->now_ms);
+            s->cat->revision++;
+            s->sync_pending = 1;
+            return;
+        }
+        return;
+    }
+}
+
+/* Ответ сервера пришёл НА КЛИЕНТСКОМ ПОТОКЕ под планом слепого зонда: путь
+   по этому семейству доказан клиентом. Приложение не измерено — доказано
+   ровно то, что поток клиента под нашим планом получил ответ сервера; так и
+   говорится вслух, и так записывается источник (D2K_VERBY_CLIENT). */
+static void blind_client_confirm(d2k_sched *s, task *t, int64_t now_ms) {
+    int rc = bind_confirmed(s->cat, t->blind_box_id, t->blind_plan_id, NULL, "tls",
+                            t->name, "name", 6, t->family, t->blind_shape, 0,
+                            D2K_VERBY_CLIENT, D2K_INPUT_CLIENT,
+                            wall_s(s, now_ms), NULL, NULL, NULL);
+    if (rc) {
+        say(s, "по %s ответ клиентского потока пришёл, но привязку плана не удалось сохранить",
+            t->name);
+    }
+    {   /* обе строки лежат в одной задаче: gcc считает это перекрытием
+           restrict-аргументов snprintf — копия через локальный буфер */
+        char box[sizeof t->box_id];
+        snprintf(box, sizeof box, "%s", t->blind_box_id);
+        memcpy(t->box_id, box, sizeof box);
+    }
+    t->state = T_WATCHING;
+    s->confirms++;
+    s->sync_pending = 1;
+    unknown_resolve(s, t->name, 6, t->family, t->port);
+    say(s, "по %s слепой зонд не получил ни байта, а клиентский поток под планом %s "
+           "получил ответ сервера — путь по IPv%u подтверждён клиентом "
+           "(приложение этим не измерено)",
+        t->name, t->blind_plan_id, (unsigned)t->family);
+}
+
+/* Поток — к ЦЕЛИ слепого зонда? Признак один из двух: имя потока (по памяти
+   приветствий, recall) или адрес сервера, по которому цель мерилась. Одного
+   plan_id мало: это хэш ТЕКСТА плана, и один и тот же текст у двух целей даёт
+   один идентификатор. */
+static int blind_flow_is_target(const task *t, const d2k_ev *ev, const char *name) {
+    if (name && name[0] && !strcmp(name, t->name)) return 1;
+    if (!t->ip[0]) return 0;
+    char ip[INET6_ADDRSTRLEN];
+    int af = t->family == 6 ? AF_INET6 : AF_INET;
+    if (inet_ntop(af, ev->low_ip, ip, sizeof ip) && !strcmp(ip, t->ip)) return 1;
+    if (inet_ntop(af, ev->high_ip, ip, sizeof ip) && !strcmp(ip, t->ip)) return 1;
+    return 0;
+}
+
+/* План клиентского потока — ТОТ САМЫЙ, что поставлен слепым зондом. Сверять с
+   ver_plan_id нельзя: это идентификатор ПОПЫТКИ (случайный на каждый пробный
+   план, install_next), а постоянная установка маркирует проводную копию
+   идентификатором каталога (name_binding_install, REC_ID). */
+static int blind_plan_is_ours(const task *t, const d2k_ev *ev) {
+    if (!t->blind_plan_id[0]) return 0;
+    uint8_t want[D2K_PLAN_ID_LEN] = {0};
+    size_t n = strlen(t->blind_plan_id);
+    if (n > sizeof want) n = sizeof want;
+    memcpy(want, t->blind_plan_id, n);
+    uint8_t present = 0;
+    for (size_t i = 0; i < sizeof want; i++) present |= ev->plan_id[i];
+    return present && memcmp(ev->plan_id, want, sizeof want) == 0;
 }
 
 /* --- ГОЛОС: замеряется перенесённым C voice/STUN-инструментом ------------
@@ -14627,6 +14845,26 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
     int raw_path_proven = ev->code == D2K_RAW_PROOF_ECHO ||
                           ev->code == D2K_RAW_PROOF_PROGRESS;
     if (ev->planned == D2K_LINK_PLANNED_YES) plan_obs_note(s, ev, recall(s, ev), 1);
+    /* СЛЕПОЙ ЗОНД: СУДИМ КЛИЕНТСКИЙ ПОТОК (решение владельца 08.12.2026).
+       План стоит на проводе этой цели на это семейство, и ответ сервера на
+       потоке КЛИЕНТА под ним — доказательство ПУТИ. Внешняя запись 23 значит,
+       что датапат разобрал запись сервера, а не посчитал байты заголовков;
+       по IPv6 счётчики conntrack этого не показывают вовсе. Настоящего
+       приложения ответ не доказывает — так он и записывается (VERBY_CLIENT). */
+    if (ev->transport == 6 && ev->planned == D2K_LINK_PLANNED_YES &&
+        d2k_ev_outer_appdata(ev)) {
+        const char *nm = recall(s, ev);
+        for (size_t i = 0; i < s->task_count; i++) {
+            task *t = s->tasks[i];
+            if (t->state != T_CLIENT_WAIT) continue;
+            if ((ev->family ? ev->family : 4) != t->family) continue;
+            if (!blind_plan_is_ours(t, ev)) continue;
+            if (ev_matches_flow(ev, &t->ver_flow)) continue; /* это наш зонд */
+            if (!blind_flow_is_target(t, ev, nm)) continue;
+            blind_client_confirm(s, t, s->now_ms);
+            return;
+        }
+    }
     /* Обмен с ответом сервера на потоке без плана — имя работает само.
        Запоминаем по имени (recall по ключу потока): по нему гасится замер
        на рукопожатии (поле 15.10.2026, медиа VK). Только TCP и только с
@@ -17674,6 +17912,30 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
             }
         }
 
+        if (t->state == T_CLIENT_WAIT) {
+            /* Ответ клиентского потока пришёл — задача уже подтвердила привязку
+               (on_exchange). Здесь — только срок: план, который за окно не дал
+               ответа ни одному клиенту, снимается, и поиск идёт прежним путём
+               (полный замер донора). Это «не подтвердилось клиентом», а не
+               «зонд опроверг»: собственного ответа у зонда не было вовсе. */
+            if (now_ms >= t->blind_until_ms) {
+                say(s, "по %s клиентский поток за %lld с под планом %s ответа не дал — "
+                       "снимаю план слепого зонда, продолжаю исходный поиск",
+                    t->name, (long long)(SCHED_BLIND_CLIENT_WAIT_MS / 1000),
+                    t->blind_plan_id);
+                blind_bind_drop(s, t);
+                t->family_reuse = 3;
+                t->skip_volume_once = 1;
+                t->exec_refused = t->exec_probed = 0;
+                t->n_plans = t->n_known = t->next_plan = 0;
+                t->box_id[0] = '\0';
+                t->state = T_ASKING;
+                if (start_worker(s, t, JOB_CLASSIFY) != 0) task_fail(s, t, now_ms);
+                moved++;
+            }
+            continue;
+        }
+
         if (t->state == T_TRIAL_SETTLE) {
             if (t->trial_acked || now_ms >= t->trial_until_ms) {
                 t->trial_acked = 0;
@@ -17796,6 +18058,41 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                        донора, а не отказ и не запасной список (поле
                        14.10.2026, www.bbc.com). */
                     int other_family = t->family_reuse == 2;
+                    /* СЛЕПОЙ ЗОНД НЕ ОПРОВЕРГАЕТ ПЛАН (решение владельца
+                       08.12.2026). Пакеты зонда уходят с меткой замеров, и
+                       план к ним не применяется ни в одном семействе: «зонд
+                       не дошёл» здесь значит «коробка срезала зонд», а не
+                       «план не работает» (поле: rutracker.org по IPv6 —
+                       SYN-ACK и сразу FIN, ни байта; по IPv4 тот же план
+                       держит цель). Поэтому при слепом зонде план другого
+                       семейства ставится ЭТОЙ цели на ЭТО семейство и его
+                       судит ответ сервера на клиентском потоке под ним.
+                       Только для слепого зонда: «мерить всё клиентом»
+                       запрещено (ТЗ), и цели с измеренным ответом сюда не
+                       попадают. */
+                    int blind = other_family &&
+                        t->ver.level <= D2K_VER_TRANSPORT &&
+                        t->blind_bind_tries < SCHED_BLIND_BIND_TRIES;
+                    if (blind && t->next_plan > 0 && t->next_plan <= t->n_plans) {
+                        char plan_id[40];
+                        uint8_t wire_id[D2K_PLAN_ID_LEN];
+                        plan_ident(t->plans[t->next_plan - 1], plan_id, sizeof plan_id, wire_id);
+                        if (blind_bind_install(s, t, t->plans[t->next_plan - 1], plan_id,
+                                               t->trial_shape, now_ms) == 0) {
+                            trial_retire(s, t);
+                            t->blind_bind_tries++;
+                            t->rx_bootstrap_only = 0;
+                            t->exec_refused = t->exec_probed = 0;
+                            t->state = T_CLIENT_WAIT;
+                            t->blind_until_ms = now_ms + SCHED_BLIND_CLIENT_WAIT_MS;
+                            say(s, "по %s зонд не получил ни байта (%s) — это не "
+                                   "опровержение плана: ставлю его этой цели на IPv%u "
+                                   "и сужу по клиентскому потоку (попытка %u из %d)",
+                                t->name, t->ver.reason, (unsigned)t->family,
+                                (unsigned)t->blind_bind_tries, SCHED_BLIND_BIND_TRIES);
+                            moved++; continue;
+                        }
+                    }
                     trial_retire(s, t);
                     if (other_family) t->family_reuse = 3;
                     t->rx_bootstrap_only = 0;

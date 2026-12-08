@@ -12528,7 +12528,7 @@ rx_volume_tests:
     /* IPv4 success is only a candidate for IPv6. A failed native baseline
        checks it on an isolated native socket; own APPLIED and complete
        identity are required. Failure resumes the original classifier once. */
-    for (int outcome = 0; outcome < 4; outcome++) {
+    for (int outcome = 0; outcome < 5; outcome++) {
         d2k_catalog c = {0};
         c.boxes = calloc(1, sizeof *c.boxes);
         CHECK(c.boxes != NULL, "family reuse fixture allocation");
@@ -12558,7 +12558,8 @@ rx_volume_tests:
         vol_answer = outcome == 3 ? D2K_VOL_PASSED : D2K_VOL_UNREACHABLE;
         vol_rx_tls_unavailable = outcome != 3; vol_rx_cut = 0;
         tcp_answer = outcome == 3 ? D2K_V_CLEAR : D2K_V_INCONCLUSIVE;
-        ver_answer = outcome == 1 ? D2K_VER_HANDSHAKE : D2K_VER_APPLICATION;
+        ver_answer = outcome == 1 ? D2K_VER_HANDSHAKE :
+                     outcome == 4 ? D2K_VER_TRANSPORT : D2K_VER_APPLICATION;
         ver_answer_port = 40311; ver_fail_first = 0;
         d2k_sched_rx_ver_hook = stub_family_identity;
         d2k_ev h = ev_hello(6, 40311, "family-reuse.test"), sh;
@@ -12582,8 +12583,49 @@ rx_volume_tests:
                 if (outcome == 2) ap.plan_id[0] ^= 1;
                 d2k_sched_event(s, &ap);
             }
-            if ((outcome == 0 && total_bindings(&c) == 2) ||
+            if ((outcome == 4 && sent_command_count(D2K_CMD_SET_NAME, NULL, 0) > 0) ||
+                (outcome == 0 && total_bindings(&c) == 2) ||
                 (outcome != 0 && tcp_calls)) break;
+        }
+        if (outcome == 4) {
+            CHECK(tcp_calls == 0 && sent_command_count(D2K_CMD_SET_NAME, NULL, 0) > 0,
+                  "blind IPv6 verifier refuted the other-family plan without trying the client");
+            CHECK(total_bindings(&c) == 2,
+                  "blind IPv6 plan was not bound to the target pending client evidence");
+            d2k_cat_binding *pending = NULL;
+            for (size_t bi = 0; bi < c.n_boxes; bi++)
+                for (size_t k = 0; k < c.boxes[bi].n_binds; k++)
+                    if (c.boxes[bi].binds[k].family == 6) pending = &c.boxes[bi].binds[k];
+            /* level 3 — право стоять на проводе (ниже шлюз прохода не пускает),
+               а подтверждение — successes/verified_by: их ещё нет. */
+            CHECK(pending && pending->successes == 0 && pending->verified_by == 0,
+                  "blind IPv6 trial masquerades as confirmed before a client reply");
+            /* КЛИЕНТСКИЙ ПОТОК СУДИТ ПЛАН: ответ сервера под ним подтверждает
+               привязку клиентом, а не зондом. */
+            if (pending) {
+                char plan_copy[40];
+                snprintf(plan_copy, sizeof plan_copy, "%s", pending->plan_id);
+                d2k_ev x = ev_exchange(6, 40444, 1);
+                x.family = 6; x.planned = D2K_LINK_PLANNED_YES;
+                x.low_port = 443; x.high_port = 40444;
+                memcpy(x.low_ip, h.low_ip, 16); memcpy(x.high_ip, h.high_ip, 16);
+                last_plan_identity(x.plan_id, x.trial_id);
+                d2k_sched_event(s, &x);
+                d2k_cat_binding *done = NULL;
+                for (size_t bi = 0; bi < c.n_boxes; bi++)
+                    for (size_t k = 0; k < c.boxes[bi].n_binds; k++)
+                        if (!strcmp(c.boxes[bi].binds[k].plan_id, plan_copy) &&
+                            c.boxes[bi].binds[k].family == 6) done = &c.boxes[bi].binds[k];
+                CHECK(done && done->successes == 1 &&
+                      done->verified_by == D2K_VERBY_CLIENT,
+                      "client reply under the blind plan did not confirm it as client evidence");
+                tick_once(s);
+                CHECK(!said("ответа не дал"), "confirmed blind plan was dropped on the deadline");
+            }
+            d2k_sched_free(s); d2k_catalog_free(&c);
+            d2k_sched_rx_ver_hook = stub_ver;
+            vol_rx_tls_unavailable = 0; vol_answer = D2K_VOL_PASSED;
+            continue;
         }
         CHECK(vol_calls == 1, "family retry repeats baseline unnecessarily");
         if (total_bindings(&c) != (outcome == 0 ? 2u : 1u) ||
