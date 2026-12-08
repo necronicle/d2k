@@ -97,6 +97,7 @@ struct d2k_table {
     uint8_t flow_epoch[16];
     d2k_flow *slots;
     d2k_flow_protocol_storage *storage;
+    size_t    storage_bytes; /* размер одной записи storage (см. d2k_track_new_tcp) */
     uint8_t  *state;
     size_t    cap;  /* степень двойки */
     size_t    used;
@@ -136,7 +137,19 @@ static size_t key_hash(const d2k_key *k) {
     return h;
 }
 
-d2k_table *d2k_track_new(size_t capacity) {
+/* ЯЧЕЙКА STORAGE ПО НОМЕРУ. Таблица TCP заводит записи размером с
+ * d2k_reply_binding, а не с весь union: QUIC-сборка и слоты STUN нужны только
+ * UDP-потокам. Раньше обе таблицы (TCP и UDP) резервировали по 3184 байта на
+ * поток — 6.4 МБ каждая при 2048, — а TCP пользуется только боковым
+ * указателем ответа. */
+static d2k_flow_protocol_storage *storage_at(const d2k_table *t, size_t i) {
+    return (d2k_flow_protocol_storage *)((uint8_t *)t->storage + i * t->storage_bytes);
+}
+
+static d2k_table *track_new_sized(size_t capacity, size_t storage_bytes) {
+    if (capacity == 0 || storage_bytes == 0) {
+        return NULL;
+    }
     if (capacity == 0) {
         return NULL;
     }
@@ -153,12 +166,21 @@ d2k_table *d2k_track_new(size_t capacity) {
     t->cap = round_pow2(capacity);
     t->slots = calloc(t->cap, sizeof *t->slots);
     t->state = calloc(t->cap, sizeof *t->state);
-    t->storage = calloc(t->cap, sizeof *t->storage);
+    t->storage_bytes = storage_bytes;
+    t->storage = calloc(t->cap, storage_bytes);
     if (!t->slots || !t->state || !t->storage) {
         d2k_track_free(t);
         return NULL;
     }
     return t;
+}
+
+d2k_table *d2k_track_new(size_t capacity) {
+    return track_new_sized(capacity, sizeof(d2k_flow_protocol_storage));
+}
+
+d2k_table *d2k_track_new_tcp(size_t capacity) {
+    return track_new_sized(capacity, sizeof(d2k_reply_binding));
 }
 
 void d2k_track_free(d2k_table *t) {
@@ -291,7 +313,7 @@ d2k_flow *d2k_track_get(d2k_table *t, const d2k_key *k, uint64_t now_ns) {
         t->used++;
         d2k_flow_protocol_storage *storage = t->slots[s].storage;
         memset(&t->slots[s], 0, sizeof t->slots[s]);
-        t->slots[s].storage = storage ? storage : &t->storage[s];
+        t->slots[s].storage = storage ? storage : storage_at(t, s);
         t->slots[s].key = *k;
         memcpy(t->slots[s].flow_epoch, t->flow_epoch, sizeof t->flow_epoch);
         t->slots[s].incarnation = fresh_incarnation();

@@ -492,6 +492,10 @@ typedef struct d2k_table d2k_table;
 
 /* capacity округляется вверх до степени двойки. */
 d2k_table *d2k_track_new(size_t capacity);
+/* Таблица TCP-потоков: запись на поток размером с боковой указатель ответа, а
+ * не со весь union протокольного состояния. QUIC-сборка и слоты STUN нужны
+ * только UDP-таблицам, которые по-прежнему берут d2k_track_new. */
+d2k_table *d2k_track_new_tcp(size_t capacity);
 void       d2k_track_free(d2k_table *t);
 
 /* Находит поток или заводит новый. NULL означает, что таблица полна — это

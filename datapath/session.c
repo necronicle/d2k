@@ -385,7 +385,7 @@ d2k_session *d2k_session_new(size_t capacity, size_t journal) {
     s->hook = D2K_HOOK_UNKNOWN;
     s->stall_budget[0] = D2K_TCP_STALL_FIELD_BUDGET;
     s->n_stall_budget = 1;
-    s->flows = d2k_track_new(capacity);
+    s->flows = d2k_track_new_tcp(capacity);
     /* Тот же capacity, что у TCP-таблицы: это не новое число, а
        унаследованное — оператор уже выбрал бюджет числа потоков одним
        параметром (--flows), заводить второй знак специально под UDP было бы
