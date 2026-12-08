@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <openssl/rand.h>
 #include <signal.h>
 #include <pthread.h>
@@ -114,6 +115,10 @@ static int establish_ws(SSL_CTX *ctx,const tg_relay_url *url,const char *ip,
         if(fd==-2){log_route(ip,mode,"outer certificate verification failed");return TG_SECURITY_ERROR;}
     } else fd=tg_tcp_connect_ipv4(ip,url->port,timeout_ms);
     if(fd<0){log_route(ip,mode,"connection failed");return TG_NETWORK_ERROR;}
+    if(mode!=TG_TLS_QUIC) {
+        const int enabled=1;
+        (void)setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&enabled,sizeof(enabled));
+    }
     SSL *ssl=NULL;
     int result=tg_tls_handshake(ctx,fd,url->host,url->host,mode,&ssl);
     if(result==0) {

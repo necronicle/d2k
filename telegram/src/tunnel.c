@@ -31,9 +31,16 @@ enum { INFO_RETRY_AFTER=1,INFO_GOODBYE=4 };
 
 typedef struct { const tg_tunnel_config *config; tg_stream_table *streams; tg_ws_pump *pump; uint32_t retry_after; } relay_ctx;
 
+
 static uint64_t monotonic_ms(void) {
     struct timespec ts;if(clock_gettime(CLOCK_MONOTONIC,&ts)!=0)return 0;
     return (uint64_t)ts.tv_sec*1000u+(uint64_t)ts.tv_nsec/1000000u;
+}
+
+/* Mux v1/v2 have no directional FIN. Give an outstanding response time
+ * to arrive, and extend the grace period while bytes are still flowing. */
+static uint64_t stream_idle_limit_ms(const tg_stream *s) {
+    return s->local_eof ? 2000u : TG_STREAM_IDLE_TIMEOUT_MS;
 }
 
 static int queue_mux(tg_ws_pump *pump,uint16_t id,uint8_t type,const uint8_t *payload,size_t len) {
@@ -143,14 +150,16 @@ static void send_window_if_due(const tg_tunnel_config *cfg,tg_ws_pump *pump,tg_s
     uint32_t credit=0;
     if(tg_stream_local_write_complete(s,written,&credit)!=0||!credit)return;
     uint8_t payload[4];(void)tg_window_encode(payload,credit);
-    (void)queue_mux(pump,s->id,MUX_WINDOW,payload,sizeof(payload));
+    if (queue_mux(pump,s->id,MUX_WINDOW,payload,sizeof(payload)) == 0) {
+        s->recv_ack_pending -= credit;
+    }
 }
 
 static void service_local_fd(const tg_tunnel_config *cfg,tg_stream_table *table,
                              tg_ws_pump *pump,tg_stream *s,short revents) {
     if(!s||s->fd<0)return;
     if(revents&(POLLERR|POLLNVAL)){close_local_stream(table,s,1,pump);return;}
-    if((revents&POLLOUT) && (s->local_pending_len || s->to_local.bytes)) {
+    if((revents&(POLLOUT|POLLHUP)) && (s->local_pending_len || s->to_local.bytes)) {
         if(!s->local_pending_len) {
             size_t n=0;if(tg_stream_pop_local(s,s->local_pending,sizeof(s->local_pending),&n)!=0){close_local_stream(table,s,1,pump);return;}
             s->local_pending_len=n;s->local_pending_offset=0;
@@ -178,13 +187,16 @@ static void service_local_fd(const tg_tunnel_config *cfg,tg_stream_table *table,
                 if(tg_stream_send_data(s,data,(size_t)n)!=0 || queue_mux(pump,s->id,MUX_DATA,data,(size_t)n)!=0) {
                     close_local_stream(table,s,1,pump);return;
                 }
-            } else if(n==0){tg_stream_local_eof(s);close_local_stream(table,s,1,pump);return;}
+            } else if(n==0){
+                tg_stream_local_eof(s);
+                s->last_activity_ms=monotonic_ms();
+            }
             else if(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR){close_local_stream(table,s,1,pump);return;}
         }
     }
-    if(revents&POLLHUP) {
+    if((revents&POLLHUP)&&!s->local_eof) {
         uint8_t data[1];ssize_t n=recv(s->fd,data,sizeof(data),MSG_PEEK);
-        if(n==0){close_local_stream(table,s,1,pump);return;}
+        if(n==0){tg_stream_local_eof(s);s->last_activity_ms=monotonic_ms();}
     }
     if(s->remote_closed&&tg_stream_ready_to_close(s)&&s->local_pending_len==0)tg_stream_remove(table,s);
 }
@@ -204,7 +216,8 @@ int tg_tunnel_run(const tg_tunnel_config *cfg) {
         uint64_t loop_now=monotonic_ms();
         for(size_t i=0;i<streams.capacity;i++) {
             tg_stream *s=streams.items[i];if(!s||!s->connected)continue;
-            if(loop_now>=s->last_activity_ms&&loop_now-s->last_activity_ms>=TG_STREAM_IDLE_TIMEOUT_MS) {
+            if(loop_now>=s->last_activity_ms&&loop_now-s->last_activity_ms>=stream_idle_limit_ms(s)) {
+                if(s->local_eof){close_local_stream(&streams,s,1,&pump);continue;}
                 time_t wall=time(NULL);struct tm tmv;char stamp[32]="unknown-time";
                 if(localtime_r(&wall,&tmv))strftime(stamp,sizeof(stamp),"%Y-%m-%d %H:%M:%S",&tmv);
                 fprintf(stderr,"%s d2ktg: stream=%u closed reason=idle idle_ms=%llu queued=%zu pending=%zu\n",
@@ -212,6 +225,10 @@ int tg_tunnel_run(const tg_tunnel_config *cfg) {
                     s->to_local.bytes,s->local_pending_len-s->local_pending_offset);
                 fflush(stderr);
                 close_local_stream(&streams,s,1,&pump);
+            } else if (s->recv_ack_pending && !s->remote_closed) {
+                /* Retry before polling, including peers waiting for credit
+                 * with no more data available on either socket. */
+                send_window_if_due(cfg,&pump,s,0);
             }
         }
         struct pollfd fds[TG_STREAM_MAX+2];tg_stream *map[TG_STREAM_MAX];nfds_t count=2;
@@ -242,8 +259,9 @@ int tg_tunnel_run(const tg_tunnel_config *cfg) {
                 uint64_t left=s->connect_deadline_ms-now;if(left<(uint64_t)timeout)timeout=(int)left;
             } else if(s&&s->connected&&now>=s->last_activity_ms) {
                 uint64_t idle=now-s->last_activity_ms;
-                if(idle<TG_STREAM_IDLE_TIMEOUT_MS&&TG_STREAM_IDLE_TIMEOUT_MS-idle<(uint64_t)timeout)
-                    timeout=(int)(TG_STREAM_IDLE_TIMEOUT_MS-idle);
+                uint64_t limit=stream_idle_limit_ms(s);
+                if(idle<limit&&limit-idle<(uint64_t)timeout)
+                    timeout=(int)(limit-idle);
             }
         }
         int ready=poll(fds,count,timeout);

@@ -108,7 +108,7 @@ int tg_stream_local_write_complete(tg_stream *s,uint32_t written,uint32_t *credi
     uint32_t threshold=s->window/2;if(threshold==0&&s->window)threshold=1;
     if(threshold&&s->recv_ack_pending>=threshold){
         if(s->recv_ack_pending>UINT32_MAX)return -1;
-        *credit=(uint32_t)s->recv_ack_pending;s->recv_ack_pending=0;
+        *credit=(uint32_t)s->recv_ack_pending;
     }
     return 0;
 }

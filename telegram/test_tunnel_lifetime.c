@@ -43,6 +43,18 @@ static void test_close(short events, int queue_full, int pending) {
     }
     tg_tunnel_config cfg = {0};
     service_local_fd(&cfg, &table, &pump, s, events);
+    if (!queue_full) {
+        assert(tg_stream_find(&table, id) == s && s->local_eof);
+        /* The peer can still read after shutdown(SHUT_WR). */
+        if (pending) {
+            service_local_fd(&cfg, &table, &pump, s, POLLOUT);
+            char data[2];
+            assert(recv(sockets[1], data, 2, MSG_WAITALL) == 2);
+            assert(memcmp(data, "pq", 2) == 0);
+        }
+        assert(tg_stream_remote_close(s) == 0);
+        service_local_fd(&cfg, &table, &pump, s, 0);
+    }
     assert(tg_stream_find(&table, id) == NULL);
     assert(tg_stream_table_count(&table) == 1);
     assert(tg_stream_find(&table, other_id) == other);
@@ -74,7 +86,34 @@ static void test_remote_close_drains_pending(void) {
     tg_stream_table_destroy(&table); close(sockets[1]);
 }
 
+/* A full transmit queue must not consume receive credit. Once space is
+ * available the relay needs a WINDOW even if no more LAN bytes arrive. */
+static void test_window_after_backpressure(void) {
+    tg_stream_table table;
+    tg_stream_table_init(&table, 1, 64, 8);
+    tg_stream *stream = tg_stream_open(&table);
+    assert(stream);
+    tg_tunnel_config cfg = {.protocol_v2 = 1};
+    tg_ws_pump pump = {0};
+    uint8_t payload[16384] = {0};
+    while (tg_ws_pump_queue_binary(&pump, payload, sizeof payload) == 0) {}
+    while (tg_ws_pump_queue_binary(&pump, payload, 1) == 0) {}
+
+    stream->recv_unacked = 8;
+    send_window_if_due(&cfg, &pump, stream, 8);
+    assert(stream->recv_ack_pending == 8);
+    tg_ws_pump_destroy(&pump);
+    send_window_if_due(&cfg, &pump, stream, 0);
+    assert(stream->recv_ack_pending == 0 && pump.tx_bytes > 0);
+    size_t queued = pump.tx_bytes;
+    send_window_if_due(&cfg, &pump, stream, 0);
+    assert(pump.tx_bytes == queued);
+    tg_ws_pump_destroy(&pump);
+    tg_stream_table_destroy(&table);
+}
+
 int main(void) {
+    test_window_after_backpressure();
     test_close(POLLHUP, 0, 1);
     test_close(POLLIN | POLLHUP, 1, 1);
     test_close(POLLIN, 1, 0);

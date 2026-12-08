@@ -123,6 +123,13 @@ static void *serve_fake_tunnel(void *opaque) {
     assert(send(echo,f.payload,f.payload_len,0)==(ssize_t)f.payload_len);
     uint8_t echoed[512];ssize_t n=recv(echo,echoed,sizeof(echoed),0);assert(n==(ssize_t)f.payload_len);
     assert(ws_write_server_mux(ssl,sid,2,echoed,(size_t)n)==0);
+    /* The configured receive window is exhausted. Only the matching WINDOW
+     * allows the relay to deliver the last byte. */
+    assert(ws_read_client_mux(ssl,raw,sizeof(raw),&raw_len)==0 && tg_mux_decode(raw,raw_len,&f)==0);
+    uint32_t returned=0;
+    assert(f.stream_id==sid && f.type==9 &&
+           tg_window_decode(f.payload,f.payload_len,&returned)==0 && returned==(uint32_t)n);
+    assert(ws_write_server_mux(ssl,sid,2,(const uint8_t *)"!",1)==0);
     assert(ws_read_client_mux(ssl,raw,sizeof(raw),&raw_len)==0&&tg_mux_decode(raw,raw_len,&f)==0&&f.stream_id==sid&&f.type==3);
     close(echo);assert(ws_write_server_mux(ssl,sid,3,NULL,0)==0);atomic_store(&a->close_seen,1);
     (void)ws_read_client_mux(ssl,raw,sizeof(raw),&raw_len);
@@ -550,16 +557,17 @@ static void test_tunnel_local_echo_through_fake_relay(void) {
     int flags=fcntl(local_listener,F_GETFL,0);assert(flags>=0&&fcntl(local_listener,F_SETFL,flags|O_NONBLOCK)==0);
     volatile sig_atomic_t stop=0;original_dst_args original={{203,0,113,7},ntohs(echo_addr.sin_port)};
     tg_tunnel_config tunnel={.relay_ssl=ssl,.listener_fd=local_listener,.listen_port=ntohs(local_addr.sin_port),
-        .protocol_v2=1,.window=65536,.stop=&stop,.resolve_dst=resolve_test_dst,.resolve_dst_ctx=&original};
+        .protocol_v2=1,.window=8,.stop=&stop,.resolve_dst=resolve_test_dst,.resolve_dst_ctx=&original};
     tunnel_runner runner={.cfg=&tunnel};
     pthread_t tunnel_thread;assert(pthread_create(&tunnel_thread,NULL,run_tunnel_thread,&runner)==0);
     int client=connect_loopback(local_listener);assert(send(client,"telegram",8,0)==8);
+    assert(shutdown(client,SHUT_WR)==0);
     char answer[16];size_t answer_len=0;
-    while(answer_len<8) {
+    while(answer_len<9) {
         struct pollfd wait={.fd=client,.events=POLLIN};assert(poll(&wait,1,5000)>0);
-        ssize_t n=recv(client,answer+answer_len,8-answer_len,0);assert(n>0);answer_len+=(size_t)n;
+        ssize_t n=recv(client,answer+answer_len,9-answer_len,0);assert(n>0);answer_len+=(size_t)n;
     }
-    assert(memcmp(answer,"telegram",8)==0);
+    assert(memcmp(answer,"telegram!",9)==0);
     close(client);
     for(unsigned i=0;i<500&&!atomic_load(&relay.close_seen);i++)(void)poll(NULL,0,10);
     assert(atomic_load(&relay.close_seen));stop=1;shutdown(local_listener,SHUT_RDWR);pthread_join(tunnel_thread,NULL);
