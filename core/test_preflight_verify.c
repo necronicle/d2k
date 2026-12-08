@@ -81,19 +81,13 @@ int main(void) {
         r=d2k_verify_family_page_on(-1,"192.0.2.8",443,"video.example",1000,0,0);
         assert(r.unsupported && !r.peer_authenticated);
     }
-    {
-        const uint8_t h2[]={0,0,5,1,5,0,0,0,1,0x08,3,'5','2','2'};
-        memcpy(response,h2,sizeof h2);response_len=sizeof h2;response_pos=0;http_kind=2;
-        d2k_ver_result r=d2k_verify_preflight_on(-1,"192.0.2.8",443,"video.example",1000,0,0);
-        assert(r.status==522 && r.level==D2K_VER_HANDSHAKE && strstr(r.reason,"522"));
-    }
     tls_status=D2K_DOH_TLS_AUTH;
     d2k_ver_result r=d2k_verify_preflight_on(-1,"192.0.2.8",443,"video.example",1000,0,1);
     assert(r.peer_auth_failed && !r.peer_authenticated && r.level==D2K_VER_TRANSPORT);
     d2k_verify_doh_set_tls(NULL);
     r=d2k_verify_preflight_on(-1,"192.0.2.8",443,"video.example",1000,0,0);
     assert(r.unsupported && !r.peer_authenticated && r.fd==-1);
-    assert(opens==8 && releases==7);
+    assert(opens==7 && releases==6);
     puts("authenticated preflight verifier: TLS12/13, HTTP1/2, auth failure and unsupported PASS");
     return 0;
 }

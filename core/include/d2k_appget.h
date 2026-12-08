@@ -23,8 +23,7 @@ typedef enum {
     D2K_APP_CUT,            /* поток оборвался до конца ответа */
     D2K_APP_TIMEOUT,        /* ответ не закончился к сроку */
     D2K_APP_MALFORMED,      /* ответ нарушает грамматику HTTP */
-    D2K_APP_LOCAL,          /* наш предел или ошибка записи: не ответ сети */
-    D2K_APP_ORIGIN_TIMEOUT  /* HTTP 522 */
+    D2K_APP_LOCAL           /* наш предел или ошибка записи: не ответ сети */
 } d2k_app_state;
 
 typedef struct {

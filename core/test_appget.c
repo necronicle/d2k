@@ -69,10 +69,6 @@ static void test_response_end(void)
     d2k_tls tls = {"h2", h2, sizeof h2, 0};
     d2k_app_get(&tls, "a.example", "/", 1000, &r);
     CHECK(r.status == 200 && r.state == D2K_APP_COMPLETE);
-    const uint8_t timeout[] = {0,0,5,1,5,0,0,0,1,0x08,3,'5','2','2'};
-    tls = (d2k_tls){"h2", timeout, sizeof timeout, 0};
-    d2k_app_get(&tls, "a.example", "/", 1000, &r);
-    CHECK(r.status == 522 && r.state == D2K_APP_ORIGIN_TIMEOUT);
     h2[4] = 0;
     h2[14] = 5;
     tls = (d2k_tls){"h2", h2, sizeof h2, 0};

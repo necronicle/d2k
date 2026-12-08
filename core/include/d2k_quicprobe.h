@@ -463,7 +463,6 @@ static inline d2k_quic_arm_data_verdict d2k_quic_arm_data_judge(int handshake, i
                                                                 uint64_t app_bytes,
                                                                 int complete) {
     if (!handshake) return D2K_QAD_NO_HANDSHAKE;
-    if (status == 522) return D2K_QAD_NOT_RUN;
     if (status <= 0 || status == 451) return D2K_QAD_CUT;
     if (complete || app_bytes >= D2K_QUIC_ARM_DATA_BYTES) return D2K_QAD_PASS;
     return D2K_QAD_CUT;
@@ -651,7 +650,6 @@ static inline d2k_quic_arm_data_verdict d2k_quic_arm_data_judge3(int handshake, 
         uint64_t app_bytes, int complete, int stalled, int need_complete,
         int headers_too_long, int budget_ok) {
     if (!handshake) return D2K_QAD_NO_HANDSHAKE;
-    if (status == 522) return D2K_QAD_NOT_RUN;
     if (status == 451) return D2K_QAD_CUT;
     if (status > 0 && complete) return D2K_QAD_PASS;
     if (status > 0 && budget_ok && !stalled) return D2K_QAD_PASS;
