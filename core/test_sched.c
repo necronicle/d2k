@@ -12572,6 +12572,9 @@ rx_volume_tests:
         d2k_ev su = h; su.kind = D2K_EV_SUSPECT; su.code = D2K_SUSPECT_REPEAT;
         d2k_sched_event(s, &su);
         size_t installed = 0;
+        /* 1 (рукопожатие без прикладного ответа) и 4 (обрыв на рукопожатии) —
+           оба слепые: прикладного ответа зонд не получил ни байта. */
+        int blind_case = (outcome == 1 || outcome == 4);
         for (int i = 0; i < 2000; i++) {
             tick_once(s);
             size_t n = sent_command_count(D2K_CMD_SET_NAME_PROBE, NULL, 0);
@@ -12583,11 +12586,11 @@ rx_volume_tests:
                 if (outcome == 2) ap.plan_id[0] ^= 1;
                 d2k_sched_event(s, &ap);
             }
-            if ((outcome == 4 && sent_command_count(D2K_CMD_SET_NAME, NULL, 0) > 0) ||
+            if ((blind_case && sent_command_count(D2K_CMD_SET_NAME, NULL, 0) > 0) ||
                 (outcome == 0 && total_bindings(&c) == 2) ||
-                (outcome != 0 && tcp_calls)) break;
+                (!blind_case && outcome != 0 && tcp_calls)) break;
         }
-        if (outcome == 4) {
+        if (blind_case) {
             CHECK(tcp_calls == 0 && sent_command_count(D2K_CMD_SET_NAME, NULL, 0) > 0,
                   "blind IPv6 verifier refuted the other-family plan without trying the client");
             CHECK(total_bindings(&c) == 2,
