@@ -51,7 +51,8 @@ async function main() {
   // «Непонятные ключи — эта сборка их не читает» for every user).
   const shipped = fs.readFileSync(path.join(__dirname, '../files/config'), 'utf8');
   fs.writeFileSync(configPath, shipped +
-    `MODE=apply\nPANEL_LISTEN=0.0.0.0:${port}\nSTATE_DIR=${stateDir}\nQUEUE_NUM=4321\nFUTURE_OPTION=preserve-me\n`);
+    `MODE=apply\nPANEL_LISTEN=0.0.0.0:${port}\nSTATE_DIR=${stateDir}\nQUEUE_NUM=4321\n` +
+    'AUTOUPDATE=0\nD2K_PREFLIGHT=0\nFUTURE_OPTION=preserve-me\n');
   const child = spawn(exe, [
     'serve', '--config', configPath,
     '--live', '/tmp/d2k-panel-no-live-file',
