@@ -2664,7 +2664,7 @@ spawn_datapath() {
     if [ "$dpmode" = apply ] && [ "${D2K_RECORD_SHIFT:-0}" = 1 ]; then
         set -- "$@" --record-shift-bit "$RSH_CONN_BIT"
     fi
-    [ "${D2K_PREFLIGHT:-0}" != 1 ] || set -- "$@" --preflight --provider-ips "$STATE_DIR/provider-ips"
+    [ "${D2K_PREFLIGHT:-0}" != 1 ] || set -- "$@" --preflight --provider-ips "$RUNTIME_DIR/provider-ips"
     [ "${D2K_PREFLIGHT_V6:-0}" != 1 ] || set -- "$@" --preflight-ipv6
     [ "${TCP_WATCH:-0}" != 1 ] || set -- "$@" --watch-release-bit 0x20000000
     [ "${LATE_WATCH:-0}" != 1 ] || set -- "$@" --late-watch-mark 0x40000000 --late-rules
@@ -2720,6 +2720,7 @@ spawn_controller() {
     elif [ "$MODE" = apply ] && [ "${D2K_RECORD_SHIFT:-0}" = 1 ]; then
         set -- --synthesis-record
     fi
+    [ "${D2K_PREFLIGHT:-0}" != 1 ] || set -- "$@" --provider-ips "$RUNTIME_DIR/provider-ips"
     if [ "${SHADOW:-0}" = 1 ] && [ "${EXP_CONTROL:-0}" = 1 ]; then
         set -- "$@" --shadow-queue "$RUNTIME_DIR/shadow.queue"
     fi
@@ -2919,7 +2920,7 @@ start() {
     telegram_start || say "Telegram tunnel не поднят; D2K продолжает работу независимо"
     start_panel
     if [ -x "$DNS_SCHEDULER" ] && ! running "$DNS_SCHED_PID"; then
-        spawn_daemon -S -b -m -p "$DNS_SCHED_PID" -x "$DNS_SCHEDULER" -- run \
+        D2K_THUMBNAIL_MODE="$MODE" spawn_daemon -S -b -m -p "$DNS_SCHED_PID" -x "$DNS_SCHEDULER" -- run \
             || say "планировщик Instagram DNS не запустился — повторы вручную"
     fi
     if [ -x "$UPDATER" ] && ! running "$UPD_PID"; then

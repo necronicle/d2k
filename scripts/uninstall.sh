@@ -50,6 +50,13 @@ if [ -f "$DNS_SCHED_PID" ]; then
         n=$((n + 1))
     done
 fi
+if [ -f "$DIR/state/thumbnail-dns.owner" ]; then
+    "$SBIN/d2kfetch" --thumbnail-dns remove "$DIR/state" || {
+        say "не удалось снять свою DNS-запись превью YouTube; повторите удаление позже"
+        exit 1
+    }
+    rm -f "$DIR/state/thumbnail-dns.owner" "$DIR/state/thumbnail-dns.owner.new"
+fi
 if [ -x "$DIR/d2k-instagram-dns.sh" ]; then
     say "снимаю свои DNS-записи Instagram/WhatsApp"
     "$DIR/d2k-instagram-dns.sh" remove || {
@@ -235,7 +242,7 @@ cleanup_runtime() (
     done
     [ -d "$runtime" ] || return 0
     rm -f "$runtime/live.json" "$runtime/d2kd.health" "$runtime/d2kc.health" \
-        "$runtime/d2kpanel.health" "$runtime/d2ktg.health" \
+        "$runtime/d2kpanel.health" "$runtime/d2ktg.health" "$runtime/provider-ips" \
         "$runtime/shadow.queue" "$runtime/shadow.queue.seen" \
         "$runtime/shadow.queue.seen.new" "$runtime/shadow.queue.consumer"
     if [ "$runtime" = /tmp/d2k-diagnostics ]; then

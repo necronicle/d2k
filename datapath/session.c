@@ -418,6 +418,7 @@ void d2k_session_free(d2k_session *s) {
     if (!s) {
         return;
     }
+    d2k_provider_ips_free(&s->provider_ips);
     d2k_pf_table_free(&s->preflight);
     d2k_pf_lease_free(&s->preflight_leases);
     free(s->preflight_contexts);

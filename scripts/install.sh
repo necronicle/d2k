@@ -930,6 +930,14 @@ if ! "$INIT" status | grep -q "датапат: работает"; then
     die "служба запустилась и умерла — смотрите $DIR/log/d2kd.log"
 fi
 
+# The previous release wrote the broad DNS cache beside catalog.json.
+# Drop only our versioned legacy file after the new engine passed startup.
+old_pool="$DIR/state/provider-ips"
+if [ -f "$old_pool" ] && [ ! -L "$old_pool" ] &&
+   [ "$(head -n 1 "$old_pool")" = 'd2k-provider-ips 1' ]; then
+    rm -f "$old_pool"
+fi
+
 "$INIT" status
 if grep -q '^TG_ENABLED=1$' "$DIR/config"; then
     tg_wait=0

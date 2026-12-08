@@ -424,7 +424,7 @@ volume.o: volume.c $(HDR)
 # длина приветствия браузерные, обращение непомеченное, поэтому датапат
 # применяет к нему тот же план. Нужен полю вместо curl, чьё короткое
 # приветствие под браузерный план не подходит.
-D2KFETCH_OBJ = dns_upstreams.o domain.o verify.o verify_quic_replay.o quicconn.o quicwire.o h3.o \
+D2KFETCH_OBJ = thumbnail_dns.o dns_message.o dns_upstreams.o domain.o verify.o verify_quic_replay.o quicconn.o quicwire.o h3.o \
 	compose.o measured.o hello.o meas.o link.o tls13.o suite.o mlkem.o keccak.o tls13core.o tls12.o \
 	p256.o x25519.o crypto.o quic.o quicsnap.o quicsnap_reseal.o quicprobe.o \
 	quicarms.o quichello.o volume.o ipfrag.o net4.o props.o
@@ -443,6 +443,7 @@ fetch-release: hello_profiles.inc tcp1620_whitelist.inc
 .PHONY: test-field-report
 check: test-field-report
 test-field-report: d2kfetch
+	python3 ../scripts/test-thumbnail-dns.py ./d2kfetch
 	python3 ../scripts/field19/test-router-round.py
 	python3 ../scripts/field19/test-d2kfetch-cli.py
 
@@ -1964,7 +1965,7 @@ TESTS += test_provider_ips
 .PHONY: test-provider-ips
 test-provider-ips: test_provider_ips
 	./test_provider_ips
-test_provider_ips: test_provider_ips.c provider_ips.c include/d2k_provider_ips.h
+test_provider_ips: test_provider_ips.c provider_ips.c google_prefixes.inc include/d2k_provider_ips.h
 	$(CC) $(CFLAGS) -o $@ test_provider_ips.c provider_ips.c
 check: test-provider-ips
 .PHONY: test-dns-capture

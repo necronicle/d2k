@@ -292,7 +292,7 @@ core_ipfrag.o: $(CORE_DIR)/ipfrag.c $(COREHDR)
 # (задача 51): датапат видит запрос и ответ разными пакетами.
 core_httpup_logic.o: $(CORE_DIR)/httpup_logic.c $(COREHDR)
 	$(CC) $(CFLAGS) -c -o $@ $<
-core_provider_ips.o: $(CORE_DIR)/provider_ips.c $(CORE_DIR)/include/d2k_provider_ips.h
+core_provider_ips.o: $(CORE_DIR)/provider_ips.c $(CORE_DIR)/google_prefixes.inc $(CORE_DIR)/include/d2k_provider_ips.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # Вставка провайдера в открытый HTTP (задача 51).

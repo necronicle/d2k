@@ -6,48 +6,53 @@
  * retain the copyright notice and the full MIT license text.
  */
 
+#define _POSIX_C_SOURCE 200809L
+#include <arpa/inet.h>
+#include <stdlib.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include "d2k_provider_ips.h"
 
+static int observe(d2k_provider_ips *ips, const char *q, const char *owner, const char *ip) {
+    d2k_dns_answer a={.count=1};
+    int af=strchr(ip, ':') ? AF_INET6 : AF_INET;
+    a.type=af==AF_INET?1:28;
+    strcpy(a.question,q); strcpy(a.name,owner);
+    assert(inet_pton(af,ip,a.addresses[0])==1);
+    return d2k_provider_ips_observe(ips,&a,100);
+}
 int main(void) {
     d2k_provider_ips ips={0}, restored={0};
-    d2k_dns_answer a={.type=1,.count=1,.ttl=30};
-    strcpy(a.question,"rr2---sn-4g5ednrs.googlevideo.com");
-    a.addresses[0][0]=173;a.addresses[0][1]=194;a.addresses[0][2]=6;a.addresses[0][3]=231;
-    assert(d2k_provider_ips_observe(&ips,&a,100)==1);
-    assert(d2k_provider_ips_has(&ips,a.addresses[0],4,101));
-    assert(!d2k_provider_ips_has(&ips,a.addresses[0],4,3701));
-    const char *path="/tmp/d2k-provider-ips-test.txt";
+    const char *cache="RR2---SN-4G5EDNRS.GOOGLEVIDEO.COM.";
+    const char *play="r1.sn-node.gvt1.com";
+    const char *yt="rr2---sn-example.c.youtube.com";
+    const char *edge="173.194.6.231", *local="192.0.2.1";
+    uint8_t addr[16]={0}; assert(inet_pton(AF_INET,edge,addr)==1);
+    assert(!observe(&ips,"other.example",cache,edge));
+    assert(!observe(&ips,"redirector.gvt1.com",play,edge));
+    assert(!observe(&ips,yt,yt,edge));
+    assert(!observe(&ips,cache,cache,local));
+    assert(!observe(&ips,"manifest.googlevideo.com","","127.0.0.1"));
+    assert(observe(&ips,play,play,edge));
+    assert(!observe(&ips,"ordinary.example","",edge));
+    assert(!observe(&ips,yt,yt,edge));
+    assert(!observe(&ips,cache,cache,edge));
+    assert(d2k_provider_ips_has(&ips,addr,4,999999));
+    assert(observe(&ips,cache,cache,"2a00:1450::1"));
+    assert(!observe(&ips,cache,cache,"::ffff:173.194.6.231"));
+    assert(observe(&ips,"manifest.googlevideo.com","",local));
+    assert(observe(&ips,yt,yt,local)); /* ISP cache withdraws an existing IP */
+    assert(ips.count==2);
+    char path[]="/tmp/d2k-ips-test-XXXXXX"; int fd=mkstemp(path);assert(fd>=0);close(fd);
     assert(!d2k_provider_ips_save(&ips,path,100));
-    assert(!d2k_provider_ips_load(&restored,path,101));
-    assert(d2k_provider_ips_has(&restored,a.addresses[0],4,101));
-    strcpy(a.question,"notgooglevideo.com");
-    a.addresses[0][3]=232;
-    /* ПРОСТАЯ ПАМЯТЬ АДРЕСОВ: обычное имя тоже запоминается (вид 0), но
-       права на preflight не даёт — has() отвечает только за провайдерские. */
-    assert(d2k_provider_ips_observe(&ips,&a,102)==1);
-    assert(d2k_provider_ips_known(&ips,a.addresses[0],4,102));
-    assert(d2k_provider_ips_has(&ips,a.addresses[0],4,102));
-    strcpy(a.question,"redirector.gvt1.com");
-    assert(d2k_provider_ips_observe(&ips,&a,102)==1);
-    assert(d2k_provider_ips_has(&ips,a.addresses[0],4,102));
-    strcpy(a.question,"r1.sn-node.gvt1.com");
-    assert(d2k_provider_ips_observe(&ips,&a,102)==1);
-    assert(d2k_provider_ips_has(&ips,a.addresses[0],4,103));
-    a.type=28;memset(a.addresses[0],0,16);a.addresses[0][0]=0x20;a.addresses[0][1]=0x01;
-    assert(d2k_provider_ips_observe(&ips,&a,103)==1);
-    assert(d2k_provider_ips_has(&ips,a.addresses[0],6,104));
-    assert(!d2k_provider_ips_save(&ips,path,104));
-    assert(!d2k_provider_ips_load(&restored,path,105));
-    assert(d2k_provider_ips_has(&restored,a.addresses[0],6,105));
-    FILE *corrupt=fopen(path,"w");assert(corrupt);
-    assert(fputs("bad snapshot\n",corrupt)>=0);assert(!fclose(corrupt));
-    assert(d2k_provider_ips_load(&restored,path,106));
-    assert(d2k_provider_ips_has(&restored,a.addresses[0],6,106));
-    remove(path);
-    puts("provider ips ok");
+    assert(!d2k_provider_ips_load(&restored,path,999999));
+    assert(restored.count==2 && d2k_provider_ips_has(&restored,addr,4,999999));
+    FILE *f=fopen(path,"w");assert(f);fputs("d2k-provider-ips 1\n99999999 4 0 192.0.2.22\n",f);fclose(f);
+    assert(d2k_provider_ips_load(&restored,path,100)<0 && restored.count==2);
+    d2k_provider_ips_free(&ips);d2k_provider_ips_free(&restored);
+    unlink(path);
+    puts("provider DNS admission, shared IP, direct caches, persistence and legacy rejection: OK");
     return 0;
 }

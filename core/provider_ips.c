@@ -48,105 +48,124 @@ static int cache_cluster(const char *name,const char *domain) {
              (name[i]>='0'&&name[i]<='9') || name[i]=='-'))return 0;
     return 1;
 }
-static int provider(const char *name) {
-    if(suffix(name,"googlevideo.com") || cache_cluster(name,"c.youtube.com"))return 1;
-    if(cache_cluster(name,"gvt1.com"))return 2;
+/* Admission follows the DNS question. A CNAME in an unrelated answer is
+ * never an authorization to intercept a SYN to its address. */
+static int google_address(const uint8_t *ip,int family) {
+    static const struct { uint8_t family,bits,net[16]; } prefixes[]={
+#include "google_prefixes.inc"
+    };
+    for(size_t i=0;i<sizeof prefixes/sizeof prefixes[0];i++) {
+        unsigned bytes=prefixes[i].bits/8, bits=prefixes[i].bits%8;
+        if(prefixes[i].family==family && !memcmp(ip,prefixes[i].net,bytes) &&
+           (!bits || ((ip[bytes]^prefixes[i].net[bytes])>>(8-bits))==0))return 1;
+    }
     return 0;
 }
-static size_t address_size(int family) {return family==4?4u:family==6?16u:0u;}
+static int unicast(const d2k_provider_ip *ip) {
+    const uint8_t *a=ip->address;
+    static const uint8_t zero[16]={0}, loop[16]={[15]=1};
+    if(ip->family==4)
+        return memcmp(a,zero,4) && a[0]!=127 && (a[0]&240)!=224 &&
+            !(a[0]==169 && a[1]==254) && memcmp(a,"\xff\xff\xff\xff",4);
+    return memcmp(a,zero,16) && memcmp(a,loop,16) && a[0]!=255 &&
+        !(a[0]==0xfe && (a[1]&0xc0)==0x80);
+}
+static d2k_provider_ip key(const uint8_t *addr,int family) {
+    static const uint8_t mapped[12]={[10]=255,[11]=255};
+    d2k_provider_ip ip={0};
+    if(family==6 && !memcmp(addr,mapped,12)){family=4;addr+=12;}
+    ip.family=(uint8_t)family;
+    memcpy(ip.address,addr,family==4?4:16);
+    return ip;
+}
+static size_t position(const d2k_provider_ips *ips,const d2k_provider_ip *ip,int *found) {
+    size_t lo=0,hi=ips->count;
+    while(lo<hi) {
+        size_t mid=lo+(hi-lo)/2;
+        int cmp=memcmp(&ips->entries[mid],ip,sizeof *ip);
+        if(cmp<0)lo=mid+1; else hi=mid;
+    }
+    *found=lo<ips->count && !memcmp(&ips->entries[lo],ip,sizeof *ip);
+    return lo;
+}
+static int update(d2k_provider_ips *ips,const d2k_provider_ip *ip,int add) {
+    int found;
+    size_t pos=position(ips,ip,&found);
+    if(found==add)return 0;
+    if(add && ips->count==ips->cap) {
+        if(ips->cap>SIZE_MAX/2/sizeof *ip)return -1;
+        size_t cap=ips->cap?ips->cap*2:32;
+        void *entries=realloc(ips->entries,cap*sizeof *ip);
+        if(!entries)return -1;
+        ips->entries=entries;ips->cap=cap;
+    }
+    if(add) {
+        memmove(ips->entries+pos+1,ips->entries+pos,(ips->count-pos)*sizeof *ip);
+        ips->entries[pos]=*ip;ips->count++;
+    } else {
+        ips->count--;
+        memmove(ips->entries+pos,ips->entries+pos+1,(ips->count-pos)*sizeof *ip);
+    }
+    ips->dirty=1;
+    return 1;
+}
 int d2k_provider_ips_observe(d2k_provider_ips *ips,const d2k_dns_answer *a,uint64_t now) {
-    if(!ips||!a||!a->count||a->count>D2K_DNS_ANSWER_MAX_ADDR||!a->ttl)return 0;
-    int kind=provider(a->question);
-    if(!kind)kind=provider(a->name);
-    int family=a->type==1?4:a->type==28?6:0;
-    size_t len=address_size(family);
-    /* ПРОСТАЯ ПАМЯТЬ АДРЕСОВ (требование владельца 06.12.2026): помним
-       адреса не только провайдерских имён (googlevideo, gvt1 — Play Market),
-       но и любых других. Вид 0 — «наш обычный адрес»: он не даёт права на
-       preflight по провайдерскому правилу, но по нему видно, что адрес уже
-       наблюдался. Память нужна, чтобы по адресу узнавать цель, когда имя в
-       потоке не пришло. */
-    if(!len||!a->question[0])return 0;
+    (void)now;
+    if(!ips||!a||a->count>D2K_DNS_ANSWER_MAX_ADDR||(a->type!=1&&a->type!=28))return 0;
+    int yt=cache_cluster(a->question,"c.youtube.com");
+    int cache=yt || cache_cluster(a->question,"gvt1.com") || cache_cluster(a->question,"googlevideo.com");
+    if(!cache && !suffix(a->question,"googlevideo.com"))return 0;
     int changed=0;
     for(size_t i=0;i<a->count;i++) {
-        size_t slot=ips->count;
-        for(size_t j=0;j<ips->count;j++)
-            if(ips->entries[j].family==family &&
-               !memcmp(ips->entries[j].address,a->addresses[i],len)) {slot=j;break;}
-        if(slot==ips->count) {
-            if(slot==D2K_PROVIDER_IPS_MAX) {
-                for(size_t j=0;j<ips->count;j++)
-                    if(ips->entries[j].expires<=now) {slot=j;break;}
-            }
-            /* Провайдерские адреса не вытесняются обычными: preflight по ним
-               единственный, что даёт право зонду идти раньше DNS. */
-            if(slot==D2K_PROVIDER_IPS_MAX && !kind) {
-                for(size_t j=0;j<ips->count;j++)
-                    if(!ips->entries[j].provider) {slot=j;break;}
-            }
-            if(slot==D2K_PROVIDER_IPS_MAX)continue;
-            if(slot==ips->count)ips->count++;
-        }
-        d2k_provider_ip *e=&ips->entries[slot];
-        memset(e,0,sizeof *e);
-        memcpy(e->address,a->addresses[i],len);
-        e->family=(uint8_t)family;e->provider=(uint8_t)kind;
-        e->expires=now>UINT64_MAX-3600?UINT64_MAX:now+3600;
-        changed=1;
+        d2k_provider_ip ip=key(a->addresses[i],a->type==1?4:6);
+        if(!unicast(&ip))continue;
+        int direct=cache && !google_address(ip.address,ip.family);
+        if(yt && !direct)continue;
+        int result=update(ips,&ip,!direct);
+        if(result<0)return -1;
+        changed |= result;
     }
-    if(changed)ips->dirty=1;
     return changed;
 }
 int d2k_provider_ips_has(const d2k_provider_ips *ips,const uint8_t *address,int family,uint64_t now) {
-    if(!ips||!address)return 0;
-    size_t len=address_size(family);
-    if(!len)return 0;
-    /* ПРОСТАЯ ПАМЯТЬ АДРЕСОВ (требование владельца 06.12.2026): помним
-       адреса любых имён и по ним же отвечаем — preflight по адресу не должен
-       ждать, пока имя придёт в потоке. Провайдерские адреса (googlevideo,
-       gvt1 — Play Market) остаются отдельным видом: их вытесняют последними. */
-    for(size_t i=0;i<ips->count;i++)
-        if(ips->entries[i].family==family && ips->entries[i].expires>now &&
-           !memcmp(ips->entries[i].address,address,len))return 1;
-    return 0;
+    (void)now;
+    if(!ips||!address||(family!=4&&family!=6))return 0;
+    d2k_provider_ip ip=key(address,family);
+    int found;
+    (void)position(ips,&ip,&found);
+    return found;
 }
-int d2k_provider_ips_known(const d2k_provider_ips *ips,const uint8_t *address,
-                           int family,uint64_t now) {
-    if(!ips||!address)return 0;
-    size_t len=address_size(family);
-    if(!len)return 0;
-    for(size_t i=0;i<ips->count;i++)
-        if(ips->entries[i].family==family && ips->entries[i].expires>now &&
-           !memcmp(ips->entries[i].address,address,len))return 1;
-    return 0;
+void d2k_provider_ips_free(d2k_provider_ips *ips) {
+    free(ips->entries);
+    memset(ips,0,sizeof *ips);
 }
 int d2k_provider_ips_load(d2k_provider_ips *ips,const char *path,uint64_t now) {
+    (void)now;
     if(!ips||!path)return -1;
     FILE *f=fopen(path,"r");
     if(!f)return -1;
-    d2k_provider_ips *fresh=calloc(1,sizeof *fresh);
-    if(!fresh){fclose(f);return -1;}
-    char line[256];
-    int ok=fgets(line,sizeof line,f) && !strcmp(line,"d2k-provider-ips 1\n");
+    d2k_provider_ips fresh={0};
+    char line[128];
+    int ok=fgets(line,sizeof line,f) && !strcmp(line,"d2k-provider-ips 2\n");
     while(ok && fgets(line,sizeof line,f)) {
-        unsigned long long expires;unsigned family,kind;char address[INET6_ADDRSTRLEN],extra;
-        if(sscanf(line,"%llu %u %u %45s %c",&expires,&family,&kind,address,&extra)!=4 ||
-           (family!=4&&family!=6) || kind>2) {ok=0;break;}
-        if(expires<=now)continue;
-        if(fresh->count==D2K_PROVIDER_IPS_MAX){ok=0;break;}
-        d2k_provider_ip *e=&fresh->entries[fresh->count];
-        if(inet_pton(family==4?AF_INET:AF_INET6,address,e->address)!=1){ok=0;break;}
-        e->expires=expires;e->family=family;e->provider=kind;
-        fresh->count++;
+        size_t n=strcspn(line,"\n");
+        if(line[n]!='\n'){ok=0;break;}
+        line[n]=0;
+        uint8_t addr[16];
+        int family=strchr(line,':')?6:4;
+        if(inet_pton(family==4?AF_INET:AF_INET6,line,addr)!=1){ok=0;break;}
+        d2k_provider_ip ip=key(addr,family);
+        if(!unicast(&ip)||update(&fresh,&ip,1)<0)ok=0;
     }
     if(ferror(f))ok=0;
     fclose(f);
-    if(ok)*ips=*fresh;
-    free(fresh);
+    if(ok){d2k_provider_ips_free(ips);fresh.dirty=0;*ips=fresh;}
+    else d2k_provider_ips_free(&fresh);
     return ok?0:-1;
 }
 int d2k_provider_ips_save(d2k_provider_ips *ips,const char *path,uint64_t now) {
     if(!ips||!path)return -1;
+    (void)now;
     size_t n=strlen(path);
     char *tmp=malloc(n+12);
     if(!tmp)return -1;
@@ -155,13 +174,12 @@ int d2k_provider_ips_save(d2k_provider_ips *ips,const char *path,uint64_t now) {
     if(fd<0){free(tmp);return -1;}
     FILE *f=fdopen(fd,"w");
     if(!f){close(fd);unlink(tmp);free(tmp);return -1;}
-    int ok=fputs("d2k-provider-ips 1\n",f)>=0;
+    int ok=fputs("d2k-provider-ips 2\n",f)>=0;
     for(size_t i=0;ok&&i<ips->count;i++) {
         const d2k_provider_ip *e=&ips->entries[i];
-        if(e->expires<=now)continue;
         char address[INET6_ADDRSTRLEN];
         if(!inet_ntop(e->family==4?AF_INET:AF_INET6,e->address,address,sizeof address) ||
-           fprintf(f,"%llu %u %u %s\n",(unsigned long long)e->expires,e->family,e->provider,address)<0)ok=0;
+           fprintf(f,"%s\n",address)<0)ok=0;
     }
     if(ok && fflush(f))ok=0;
     if(ok && fsync(fd))ok=0;

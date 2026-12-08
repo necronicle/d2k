@@ -162,7 +162,11 @@ static int snapshot_wire(const char *name, long wait_ms, size_t *out_wire) {
     return rc;
 }
 
+int d2k_thumbnail_dns(const char *action, const char *state);
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--thumbnail-dns"))
+        return d2k_thumbnail_dns(argv[2], argv[3]);
     const char *name = NULL, *ip = NULL, *path = "/";
     uint16_t port = 443;
     size_t wire = 0;

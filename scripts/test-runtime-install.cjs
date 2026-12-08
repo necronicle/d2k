@@ -187,9 +187,12 @@ exec /bin/cp "$@"
   // /resolve); an older or time-less mark is cleared, so the scheduler
   // refreshes right away.
   const dnsSuccess = path.join(tmp, 'opt/d2k/state/instagram-dns-last-success');
+  const oldPool = path.join(tmp, 'opt/d2k/state/provider-ips');
+  fs.writeFileSync(oldPool, 'd2k-provider-ips 1\n9999999999 4 0 192.0.2.1\n');
   const nowSec = Math.floor(Date.now() / 1000);
   fs.writeFileSync(dnsSuccess, `2026-10-02\n${nowSec - 3600}\n`);
   run('install');
+  assert(!fs.existsSync(oldPool), "upgrade discarded the old unfiltered IP pool");
   assert(fs.existsSync(dnsSuccess), 'upgrade must keep a DNS success mark younger than 24 h');
   fs.writeFileSync(dnsSuccess, `2026-10-01\n${nowSec - 90000}\n`);
   run('install');

@@ -54,3 +54,8 @@ disabling certificate-chain or hostname verification.
   their original copyright headers. Copyright GreenSock; distributed under the GreenSock
   standard "no charge" license, https://gsap.com/standard-license. The panel loads it
   from the router itself; without it the panel works without transitions.
+
+
+### Google network prefixes used by preflight
+
+`core/google_prefixes.inc` contains Google's public `goog.json` network data (snapshot token 1794384546015). D2K uses the same snapshot as Z2K p-88.30. The DNS admission and IP publication behavior in `z2k-detect/internal/gvsub` was used as a reference for the C implementation. [Google data source](https://www.gstatic.com/ipranges/goog.json) · [Z2K reference revision](https://github.com/necronicle/z2k/tree/ea554c1e3c9d3450498f74bb4edccee888f95862/z2k-detect/internal/gvsub)

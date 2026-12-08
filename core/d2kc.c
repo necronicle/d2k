@@ -55,7 +55,7 @@
 #include "d2k_dns_capture.h"
 #include "d2k_provider_ips.h"
 static d2k_provider_ips provider_ips;
-static char provider_ips_path[D2K_CATALOG_PATH_MAX + 32];
+static const char *provider_ips_path;
 #endif
 #include "../synthesis/provider.h"
 #include "../synthesis/application_search.h"
@@ -533,7 +533,7 @@ static int64_t now_ms(void) {
 #ifdef D2K_TRUSTED_DOH
 static void observe_dns_answer(void *context,const d2k_dns_answer *answer) {
     d2k_sched_dns_observe_answer(context,answer,now_ms());
-    (void)d2k_provider_ips_observe(&provider_ips,answer,(uint64_t)time(NULL));
+    if(provider_ips_path)(void)d2k_provider_ips_observe(&provider_ips,answer,(uint64_t)time(NULL));
 }
 static void observe_dns_question(void *context,const char *name,uint16_t type) {
     d2k_sched_dns_observe_question(context,name,type,now_ms());
@@ -1019,6 +1019,9 @@ int main(int argc, char **argv) {
         else if (strcmp(f, "--control") == 0 && i + 1 < argc) { sock = argv[++i]; }
         else if (strcmp(f, "--newchain-store") == 0 && i + 1 < argc) { newchain_store = argv[++i]; }
         else if (strcmp(f, "--shadow-queue") == 0 && i + 1 < argc) { shadow_queue = argv[++i]; }
+#ifdef D2K_TRUSTED_DOH
+        else if (!strcmp(f,"--provider-ips") && i+1<argc) provider_ips_path=argv[++i];
+#endif
         else if (strcmp(f,"--dns-upstreams")==0 && i+1<argc) {dns_configuration=argv[++i];}
         else if (strcmp(f,"--dns-addresses")==0 && i+1<argc) {dns_addresses=argv[++i];}
         else if (strcmp(f,"--dns-routes")==0 && i+1<argc) {dns_routes=argv[++i];}
@@ -1204,15 +1207,8 @@ int main(int argc, char **argv) {
                         "будет идти клиенту как есть\n");
     }
 #ifdef D2K_TRUSTED_DOH
-    {
-        const char *slash=strrchr(catpath,'/');
-        size_t dirlen=slash?(size_t)(slash-catpath+1):0;
-        if(dirlen<sizeof provider_ips_path-20) {
-            memcpy(provider_ips_path,catpath,dirlen);
-            strcpy(provider_ips_path+dirlen,"provider-ips");
-            (void)d2k_provider_ips_load(&provider_ips,provider_ips_path,(uint64_t)time(NULL));
-        }
-    }
+    if(provider_ips_path && d2k_provider_ips_load(&provider_ips,provider_ips_path,0))
+        provider_ips.dirty=1; /* Publish an empty boot-local set, never import the old DNS cache. */
 #endif
     /* Кэш HTTPS переживает перезапуск (ревью I2): иначе первый заход после
        каждого перезапуска снова видел бы портал. Рядом с каталогом. */
@@ -1394,7 +1390,7 @@ int main(int argc, char **argv) {
         int64_t dns_now=now_ms();
 #ifdef D2K_TRUSTED_DOH
         d2k_dns_capture_drain_full(dns_capture,dns_now,observe_dns_question,observe_dns_answer,s);
-        if(provider_ips.dirty && provider_ips_path[0] && dns_now-last_ip_save>=100) {
+        if(provider_ips.dirty && provider_ips_path && dns_now-last_ip_save>=100) {
             if(d2k_provider_ips_save(&provider_ips,provider_ips_path,(uint64_t)time(NULL)))
                 fprintf(stderr,"d2kc: provider IP registry save failed\n");
             last_ip_save=dns_now;
@@ -1657,9 +1653,10 @@ int main(int argc, char **argv) {
     d2k_httpsearch_free(g_hs);
 #ifdef D2K_TRUSTED_DOH
     d2k_dns_capture_free(dns_capture);
-    if(provider_ips.dirty && provider_ips_path[0] &&
+    if(provider_ips.dirty && provider_ips_path &&
        d2k_provider_ips_save(&provider_ips,provider_ips_path,(uint64_t)time(NULL)))
         fprintf(stderr,"d2kc: provider IP registry save failed on shutdown\n");
+    d2k_provider_ips_free(&provider_ips);
 #endif
     d2k_sched_free(s);
     d2k_diag_free(diagnostics);diagnostics=NULL;

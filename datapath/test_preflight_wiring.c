@@ -54,7 +54,7 @@ static d2k_session *setup_hello(int enabled,size_t len){return setup_hello_timin
 static d2k_session *setup(int enabled){return setup_hello(enabled,3);}
 static void test_provider_ip_preflight(void){
     d2k_provider_ips ips={0};d2k_dns_answer a={.type=1,.count=1,.ttl=30};
-    strcpy(a.question,"rr2---sn-4g5ednrs.googlevideo.com");
+    strcpy(a.question,"manifest.googlevideo.com");
     a.addresses[0][0]=192;a.addresses[0][1]=0;a.addresses[0][2]=2;a.addresses[0][3]=1;
     uint64_t now=(uint64_t)time(NULL);
     CHECK(d2k_provider_ips_observe(&ips,&a,now));
@@ -76,7 +76,7 @@ static void test_provider_ip_preflight(void){
     CHECK(o.count==2);
     CHECK(o.len[1]>40 && o.len[1]-40<=536);
     CHECK(d2k_hello_complete(o.packet[1]+40,o.len[1]-40));
-    d2k_session_free(s);remove(path);
+    d2k_session_free(s);d2k_provider_ips_free(&ips);remove(path);
 }
 static void test_syn_matches_endpoint_plan(void){
     d2k_session *s=setup(1);uint8_t p[256];size_t n=packet(p,0,2,100,0,0);d2k_pf_out o;

@@ -150,10 +150,33 @@ tick() {
     fi
 }
 
+# Independent interval: a successful daily Meta refresh must not suppress
+# preview checks. Keep the timer in RAM and run the probe off the engine loop.
+thumbnail_due=0
+thumbnail_tick() {
+    command -v ndmc >/dev/null 2>&1 || return 0
+    fetch=${D2K_RELEASE_ROOT:+$D2K_RELEASE_ROOT/d2kfetch}
+    fetch=${fetch:-${DIR%/*}/sbin/d2kfetch}
+    [ -x "$fetch" ] || return 0
+    now=$(date +%s) || return 0
+    [ "$now" -lt "$thumbnail_due" ] && [ "$thumbnail_due" -le $((now + 900)) ] && return 0
+    thumbnail_due=$((now + 900))
+    action=refresh
+    if [ "${D2K_THUMBNAIL_MODE:-apply}" != apply ]; then
+        [ -f "$DIR/state/thumbnail-dns.owner" ] || return 0
+        action=remove
+    fi
+    "$fetch" --thumbnail-dns "$action" "$DIR/state" &
+    child_pid=$!
+    wait "$child_pid" || log 'не удалось завершить проверку DNS превью YouTube'
+    child_pid=
+}
+
 case "${1:-run}" in
     tick) tick ;;
     run)
         while :; do
+            thumbnail_tick
             tick
             # Пауза — фоновым sleep и wait: trap на TERM срабатывает сразу, а
             # не после foreground-команды. Иначе остановка службы ждёт до
