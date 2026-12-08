@@ -328,6 +328,10 @@ static void test_judge(void) {
           "полный поток без заголовков HTTP/3 — не прошло (как у проверки плана)");
     CHECK(d2k_quic_arm_data_judge(1, 0, D2K_QUIC_ARM_DATA_BYTES, 0) == D2K_QAD_CUT,
           "порог данных без заголовков — не прошло");
+    CHECK(d2k_quic_arm_data_judge(1, 522, 100000, 1) == D2K_QAD_NOT_RUN,
+          "complete HTTP 522 cannot prove access");
+    CHECK(d2k_quic_arm_data_judge3(1, 522, 100000, 1, 0, 0, 0, 1) == D2K_QAD_NOT_RUN,
+          "HTTP 522 cannot confirm a QUIC candidate");
     CHECK(d2k_quic_arm_data_judge(1, 451, 3000, 1) == D2K_QAD_CUT,
           "HTTP 451 — отказ, не успех плеча");
     /* Задача 44: заголовки длиннее нашего буфера — не измеренный обрыв. */

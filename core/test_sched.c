@@ -584,6 +584,7 @@ static int ver_budget_seq[8];
 static int ver_budget_n;
 static unsigned ver_budget_seen[8];
 static int ver_budget_status = 200;
+static int ver_first_origin_timeout;
 static int ver_fail_after; /* обращения после этого номера — без приложения (0 — нет) */
 static unsigned ver_good_split; /* stage-3 matrix: only this sent program reaches application */
 static int sent_first_split_index(unsigned wanted_offset);
@@ -647,6 +648,11 @@ static d2k_ver_result stub_ver(int use_fd, const char *ip, uint16_t port, uint8_
         r.budget_packets = r.budget == D2K_BUDGET_PASSED ? 2 * b : r.budget == D2K_BUDGET_CUT ? b : 9;
         r.budget_requests = r.budget == D2K_BUDGET_NOT_APPLICABLE ? 1 : 6;
         snprintf(r.budget_note, sizeof r.budget_note, "подменённый бюджет %d", r.budget);
+    }
+    if (ver_first_origin_timeout && ver_calls == 1) {
+        r.status = 522;
+        r.level = D2K_VER_HANDSHAKE;
+        r.budget = D2K_BUDGET_NOT_APPLICABLE;
     }
     /* Тот же местный конец, что в ключах событий этого теста (ev_hello). */
     memcpy(r.local_ip4, ver_local_ip4, sizeof r.local_ip4);
@@ -19363,13 +19369,14 @@ own_first_test:
            (p2) После частичного нашёлся проходящий бюджет — берётся он.
            (p3) Оборванный бюджетом замеренный приём не отправляет цель на
            отдых: дальше идут запасные кандидаты оригинала. */
-        for (int variant = 0; variant < 2; variant++) {
+        for (int variant = 0; variant < 3; variant++) {
             d2k_catalog c = {0};
             tcp_owns_search = 1; tcp_found_arm = 0; tcp_answer = D2K_V_PREFIX;
             ver_answer = D2K_VER_APPLICATION; ver_fail_first = 0;
             ver_app_after_tcp_search = 0; base_blocked_answer = 1;
             ver_budget_n = 2; ver_budget_seq[0] = D2K_BUDGET_CUT;
-            ver_budget_seq[1] = D2K_BUDGET_PASSED; ver_budget_status = 404;
+            ver_budget_seq[1] = D2K_BUDGET_PASSED; ver_budget_status = variant == 2 ? 200 : 404;
+            ver_first_origin_timeout = variant == 2;
             ver_fail_after = variant == 0 ? 1 : 0;
             d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
             saidbuf[0] = '\0';
@@ -19386,7 +19393,7 @@ own_first_test:
                 d2k_ev ap = ev_applied(6, port); d2k_sched_event(s, &ap);
                 spin(s, 2);
             }
-            CHECK(ver_calls >= 2 && said("запасного перебора"),
+            CHECK(ver_calls >= 2 && (variant == 2 ? said("HTTP 522") : said("запасного перебора")),
                   "partial: оборванный бюджетом замеренный приём кончил поиск (не пошли запасные)");
             const d2k_cat_binding *bd = binding_of(&c, name, 6);
             if (variant == 0) {
@@ -19403,6 +19410,7 @@ own_first_test:
             }
             if (fails || getenv("T55_SHOW")) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s); d2k_catalog_free(&c);
+            ver_first_origin_timeout = 0;
             ver_budget_n = 0; ver_budget_status = 200; ver_fail_after = 0;
             tcp_owns_search = 0; tcp_answer = D2K_V_OPAQUE;
         }

@@ -351,6 +351,8 @@ void d2k_app_get_observed(d2k_tls *t,const char *host,const char *path,int deadl
     int64_t end = now_ms() + (deadline_ms > 0 ? deadline_ms : 10000);
     if (strcmp(d2k_tls_alpn(t), "h2") == 0) get_h2(t,host,path,end,observer,context,r);
     else get_h1(t,host,path,end,observer,context,r);
+    if (r->status == 522)
+        fail(r, D2K_APP_ORIGIN_TIMEOUT, "HTTP 522: тайм-аут связи с сервером сайта");
 }
 void d2k_app_get(d2k_tls *t,const char *host,const char *path,int deadline_ms,
     d2k_app_result *r) {

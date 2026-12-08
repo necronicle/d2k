@@ -382,6 +382,11 @@ static void probe_run(const d2k_hs_job *job, d2k_hs_result *r, char *capture, si
         snprintf(r->status,sizeof r->status,"HTTP/1.1 %d",response.status);
         const char *line=reader.head+fstart,*eol=fend?memchr(line,'\r',reader.used-fstart):NULL;
         if(eol){size_t n=(size_t)(eol-line);if(n>=sizeof r->status)n=sizeof r->status-1;memcpy(r->status,line,n);r->status[n]=0;}
+        if(response.status==522) {
+            r->answer=D2K_HS_NONE;
+            snprintf(r->why,sizeof r->why,"HTTP 522: origin connection timed out");
+            return;
+        }
         if(r->answer!=D2K_HS_REAL)return;
         if(!response.complete) {
             /* Заголовки настоящего ответа пришли, тело — нет: обрыв, не мусор. */

@@ -254,6 +254,8 @@ static void test_keepalive_portal(void) {
 #ifdef D2K_HS_KEEPALIVE_PROOF
     CHECK(r.complete_responses==1,"portal is not a second complete success");
 #endif
+    r=keepalive_local(complete,"HTTP/1.1 522 Timeout\r\nContent-Length: 0\r\n\r\n");
+    CHECK(r.answer==D2K_HS_NONE && r.complete_responses==1,"522 on a repeat cannot confirm the connection");
     r=keepalive_local(complete,complete);
 #ifdef D2K_HS_KEEPALIVE_PROOF
     CHECK(r.answer==D2K_HS_REAL&&r.complete_responses==2,"two framed keepalive replies confirm the connection");

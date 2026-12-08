@@ -1743,7 +1743,7 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
             else if (head_len >= D2K_VERIFY_HEADER_LIMIT) { head_full = 1; break; }
         }
         d2k_qc_app_progress(c, &bytes, &complete);
-        if (status == 451) break; /* Explicit refusal belongs to this response. */
+        if (status == 451 || status == 522) break; /* Explicit refusal belongs to this response. */
         if (bytes > last) { last = bytes; progress_at = qp_now_ms(); }
         if (closed) break;
     }
@@ -1778,7 +1778,9 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
     snprintf(alive, sizeof alive, "%s", closed ? "закрыл связь"
                                       : ack_seen ? "жив, наши пакеты доходят"
                                                  : "наши пакеты до него не доходят");
-    if (repeat && req_failed) {
+    if (status == 522) {
+        snprintf(d.reason, sizeof d.reason, "HTTP 522: тайм-аут связи с сервером сайта");
+    } else if (repeat && req_failed) {
         d.verdict = D2K_QAD_NOT_RUN;
         snprintf(d.reason, sizeof d.reason,
                  "%u-й запрос HTTP/3 не ушёл (связь перенесла %llu датаграмм из нужных %u): %.80s"

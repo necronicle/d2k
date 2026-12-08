@@ -17240,6 +17240,19 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                 moved++;
                 continue;
             }
+            if (t->ver.status == 522) {
+                say(s, "по %s план %zu получил HTTP 522 — беру следующего кандидата",
+                    t->name, t->next_plan);
+                if (t->transport == 6 && t->search_owned && t->own_first != 2 &&
+                    t->next_plan > t->n_known) {
+                    t->owned_fallback = 1;
+                }
+                trial_retire(s, t);
+                ver_close(t);
+                t->state = T_PLANNING;
+                moved++;
+                continue;
+            }
             if (t->transport == 6 && t->ver.body_complete &&
                 t->ver.status >= 200 && t->ver.status < 300 &&
                 t->ver.http_outcome != D2K_HTTP_BLOCKED && t->ver.http_outcome != D2K_HTTP_LEGAL_DENIAL)

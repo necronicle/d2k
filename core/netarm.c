@@ -330,6 +330,7 @@ static int run(void *ctx, const d2km_arm_spec *a, d2km_observation *obs, d2km_re
                 case D2K_APP_COMPLETE: *res = R(D2KM_R_APP_OK, 0); break;
                 case D2K_APP_CUT:
                 case D2K_APP_TIMEOUT: *res = R(D2KM_R_CUT, (int64_t)(ar.body_bytes / 1024)); break;
+                case D2K_APP_ORIGIN_TIMEOUT: *res = R(D2KM_R_NO_SERVICE, 522); break;
                 case D2K_APP_MALFORMED: *res = R(D2KM_R_REPLY, 0); break;
                 default: *res = R(D2KM_R_LOCAL_FAIL, 0); break;
                 }

@@ -971,6 +971,12 @@ typedef struct {
     void *ctx;
 } budget_io;
 
+static void origin_timeout(d2k_ver_result *r) {
+    r->status = 522;
+    r->level = D2K_VER_HANDSHAKE;
+    snprintf(r->reason, sizeof r->reason, "HTTP 522: тайм-аут связи с сервером сайта");
+}
+
 static void budget_say(d2k_ver_result *r, int outcome, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
 static void budget_say(d2k_ver_result *r, int outcome, const char *fmt, ...) {
@@ -1046,6 +1052,11 @@ static void budget_tcp(read_fn rd, write_fn wr, void *sess, const budget_io *io,
             code = read_status_rd(read_eof, &er, deadline_ms, &chal, &got, &expected, &complete,
                                   &a, &b, &c, &enc, NULL, 0, NULL, NULL, &hr, &ll, &cc,
                                   NULL, err, sizeof err, NULL);
+        }
+        if (code == 522) {
+            origin_timeout(r);
+            budget_say(r, D2K_BUDGET_NOT_APPLICABLE, "HTTP 522 на повторном запросе");
+            return;
         }
         if (wrote != 0 || !code || !complete) {
             long now = io->packets(io->ctx);
@@ -1378,6 +1389,10 @@ static void request_page_budget(read_fn rd, write_fn wr, void *sess,
         r->status = code;
         r->http_outcome = http_reply.outcome;
         snprintf(r->http_evidence, sizeof r->http_evidence, "%s", http_reply.evidence);
+        if (code == 522) {
+            origin_timeout(r);
+            return;
+        }
         if (r->cloudflare_challenge) {
             r->level = D2K_VER_CHALLENGE;
             snprintf(r->reason, sizeof r->reason,
@@ -2180,6 +2195,11 @@ static void budget_quic(const quic_budget_io *io, int deadline_ms, unsigned budg
                            r->budget_packets, need, err);
                 return;
             }
+            if (status == 522) {
+                origin_timeout(r);
+                budget_say(r, D2K_BUDGET_NOT_APPLICABLE, "HTTP 522 на повторном запросе");
+                return;
+            }
             if (!status && got) {
                 /* Байты пришли, а кадр HEADERS не разобран — не молчание. */
                 budget_say(r, D2K_BUDGET_NOT_APPLICABLE, "ответ HTTP/3 на %u-й запрос не разобран "
@@ -2411,7 +2431,9 @@ static d2k_ver_result verify_quic_response(int full_response, int use_fd, const 
        D2K_QUIC_ARM_DATA_BYTES данных ответа. Поток, вставший без полного
        ответа ниже порога, — обрыв.
        Чтение продолжается в том же сроке; лишние байты не храним. */
-    if (r.status != 0 && r.level != D2K_VER_DENIED) {
+    if (r.status == 522) {
+        origin_timeout(&r);
+    } else if (r.status != 0 && r.level != D2K_VER_DENIED) {
         uint64_t bytes = 0;
         int complete = 0;
         quic_read_response(c, until, full_response, &closed, &bytes, &complete, err, sizeof err);
@@ -2852,6 +2874,8 @@ static d2k_ver_result verify_authenticated_page_on(int fd,const char *ip,uint16_
                 dh2_get(&io,1,authority,"/",&r,err,sizeof err)) {
                 r.level=D2K_VER_HANDSHAKE;r.body_complete=0;
                 snprintf(r.reason,sizeof r.reason,"preflight HTTP/2 exchange incomplete: %.100s",err);
+            } else if (r.status==522) {
+                origin_timeout(&r);
             } else {
                 r.level=D2K_VER_APPLICATION;
                 snprintf(r.reason,sizeof r.reason,"authenticated preflight HTTP/2 response complete");
