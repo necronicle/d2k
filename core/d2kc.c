@@ -1449,18 +1449,18 @@ int main(int argc, char **argv) {
            окно съели больше квоты, добавляем паузу к ожиданию событий. Очередь
            и работа не режутся — замедляется только темп, с которым движок
            тратит процессор. */
-        static d2k_cpuquota quota;
         static int quota_ready;
         if (!quota_ready) {
-            d2k_cpuquota_init(&quota, cpu_quota_permille);
+            d2k_cpuquota_set_global(cpu_quota_permille);
             quota_ready = 1;
             if (cpu_quota_permille)
                 fprintf(stderr, "d2kc: квота процессора %u/1000 ядра\n", cpu_quota_permille);
             else
                 fprintf(stderr, "d2kc: квота процессора выключена\n");
         }
-        int brake = d2k_cpuquota_brake_ms(&quota, d2k_cpuquota_own_ms(), t);
-        if (brake > wait) wait = brake;
+        /* Главный круг тоже часть процесса: перед ожиданием событий спрашиваем
+           общую квоту, ту же, что спрашивают рабочие потоки. */
+        d2k_cpuquota_gate();
 
         int pr = poll(pfd, 5, wait);
         if (pr < 0 && errno != EINTR) {

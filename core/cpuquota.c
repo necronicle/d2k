@@ -5,11 +5,17 @@
  * When copying or porting substantial portions of this code,
  * retain the copyright notice and the full MIT license text.
  */
+/* clock_gettime и nanosleep в C99 объявлены только при _POSIX_C_SOURCE. */
+#define _POSIX_C_SOURCE 200809L
+
 #include "d2k_cpuquota.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <pthread.h>
+#include <errno.h>
 
 /* Поля /proc/self/stat после имени процесса: state(0) … utime(11), stime(12). */
 enum { STAT_AFTER_COMM_UTIME = 11, STAT_AFTER_COMM_STIME = 12 };
@@ -108,4 +114,41 @@ int d2k_cpuquota_brake_ms(d2k_cpuquota *q, uint64_t own_cpu_ms, int64_t now_ms) 
     }
     q->brake_ms = (int64_t)over;
     return (int)over;
+}
+
+/* --- общая квота процесса --- */
+
+static pthread_mutex_t quota_mu = PTHREAD_MUTEX_INITIALIZER;
+static d2k_cpuquota     quota_proc;
+
+static int64_t mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+void d2k_cpuquota_set_global(unsigned permille) {
+    pthread_mutex_lock(&quota_mu);
+    d2k_cpuquota_init(&quota_proc, permille);
+    pthread_mutex_unlock(&quota_mu);
+}
+
+void d2k_cpuquota_gate(void) {
+    pthread_mutex_lock(&quota_mu);
+    if (quota_proc.permille == 0) {
+        pthread_mutex_unlock(&quota_mu);
+        return;
+    }
+    int brake = d2k_cpuquota_brake_ms(&quota_proc, d2k_cpuquota_own_ms(), mono_ms());
+    if (brake > 0) {
+        /* Спим, держа замок: пока доля не восстановилась, остальные потоки ждут,
+           а не жгут процессор параллельно. Пауза не сокращается сигналом. */
+        struct timespec pause;
+        pause.tv_sec = brake / 1000;
+        pause.tv_nsec = (long)(brake % 1000) * 1000000L;
+        while (nanosleep(&pause, &pause) < 0 && errno == EINTR) { }
+    }
+    pthread_mutex_unlock(&quota_mu);
 }

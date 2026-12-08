@@ -95,6 +95,7 @@
 #include "d2k_plantlv.h"
 #include "d2k_plan.h"
 #include "d2k_quicprobe.h"
+#include "d2k_cpuquota.h"
 #include "d2k_sched.h"
 #include "../datapath/include/d2k_dns_family.h"
 #include "d2k_shadow_queue.h"
@@ -4340,6 +4341,9 @@ static int plain_trial_allowed(void *context) {
 }
 
 static void *worker_run(void *vp) {
+    /* Квота процессора: расход считается по всему процессу, поэтому держать её
+       обязан каждый поток, который работает, а не только главный круг. */
+    d2k_cpuquota_gate();
     worker_arg *a = (worker_arg *)vp;
     d2k_sched *s = a->s;
     task *t = a->t;

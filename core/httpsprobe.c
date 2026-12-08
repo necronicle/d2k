@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "d2k_hello.h"
+#include "d2k_cpuquota.h"
 #include "d2k_httpsprobe.h"
 #include "d2k_tls12.h"
 #include "d2k_tls13.h"
@@ -330,6 +331,7 @@ static void *worker(void *arg) {
         p->j_count--;
         pthread_mutex_unlock(&p->mu);
 
+        d2k_cpuquota_gate();
         d2k_httpsprobe_result r;
         memset(&r, 0, sizeof r);
         snprintf(r.host, sizeof r.host, "%s", j.host);

@@ -145,6 +145,13 @@ TESTHDR = test_stand.h
 # (петля-мишень test_stand.h, mode 0), поэтому TESTHDR всё равно указан.
 TESTS   = test_p256 test_stun test_voice test_meas test_verdict test_crypto test_h3 test_quicwire test_quic test_quichello test_quicprobe test_quic_fresh_repeats test_quic_arm_data test_quic_arms test_ipfrag test_quic_original_arms test_quic_run_order test_hello test_catalog test_match test_compose test_link test_d2kask test_plantlv test_sched test_verify test_measured
 TESTS += test_boxprops
+TESTS += test_cpuquota
+.PHONY: test-cpuquota
+test_cpuquota: test_cpuquota.c cpuquota.c include/d2k_cpuquota.h
+	$(CC) $(CFLAGS) -o $@ test_cpuquota.c cpuquota.c -lpthread
+test-cpuquota: test_cpuquota
+	./test_cpuquota
+check: test-cpuquota
 TESTS += test_stunprobe
 TESTS += test_stuntrial
 TESTS += test_ech test_sched_summary
