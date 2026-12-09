@@ -1,5 +1,9 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
 # SPDX-License-Identifier: MIT
+# Source: https://github.com/necronicle/d2k
+# When copying or porting substantial portions of this code,
+# retain the copyright notice and the full MIT license text.
 # Run on the existing D2K enrollment VPS as root.
 # Apply: sh upgrade-443.sh /absolute/path/to/new/d2k-enroll /root/new-backup-directory
 # Undo:  sh upgrade-443.sh --rollback /root/same-backup-directory

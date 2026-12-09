@@ -1,3 +1,10 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
 /* x25519.c — обмен ключами X25519 (RFC 7748).
  *
  * ЗАЧЕМ. Проба на блокировку по объёму (core/volume.c) обязана качать объём
