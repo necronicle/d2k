@@ -59,3 +59,38 @@ disabling certificate-chain or hostname verification.
 ### Google network prefixes used by preflight
 
 `core/google_prefixes.inc` contains Google's public `goog.json` network data (snapshot token 1794384546015). D2K uses the same snapshot as Z2K p-88.30. The DNS admission and IP publication behavior in `z2k-detect/internal/gvsub` was used as a reference for the C implementation. [Google data source](https://www.gstatic.com/ipranges/goog.json) · [Z2K reference revision](https://github.com/necronicle/z2k/tree/ea554c1e3c9d3450498f74bb4edccee888f95862/z2k-detect/internal/gvsub)
+
+## Telegram configuration discovery
+
+The MTProto authentication, encryption, TCP discovery and DC configuration
+parser in `telegram/src/mtproto_*` and `telegram/src/dc_map.c` were adapted from
+`https://github.com/t0fox/d2o`, revision
+`f7636f01f69861701b7f5a7412de967a77e5650f`, files at the same paths.
+The upstream README at `6899df95fd9a3a2228c5b88ad71eb936f3effb8b` identifies the
+project license as MIT.
+
+MIT License
+
+Copyright (c) 2026 D2O contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+The gzip inflater is from zlib 1.3.1 at
+`https://github.com/madler/zlib`, revision `51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf`.
+The license is in `licenses/zlib.txt` and is included in release archives.

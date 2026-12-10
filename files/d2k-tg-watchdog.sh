@@ -32,19 +32,7 @@ refresh_general_map() {
         case "$expiry" in ''|*[!0-9]*) expiry=0 ;; esac
         [ "$expiry" -le "$((now + 120))" ] || return 0
     fi
-    tmp=$(mktemp "$map.XXXXXX") || return 1
-    if curl -qfsS --connect-timeout 3 --max-time 8 --max-filesize 4096 \
-        https://raw.githubusercontent.com/necronicle/d2k/telegram-dc-map/general.map -o "$tmp" &&
-        awk -v now="$now" '
-            NR==1 { if ($0 !~ /^[0-9]+$/ || $1 <= now || $1 > now+86400) bad=1; next }
-            { if (NF!=1 || split($1,a,".")!=4) bad=1
-              for(i=1;i<=4;i++) if(a[i]!~/^[0-9]+$/ || a[i]>255) bad=1 }
-            END { exit (bad || NR<2 || NR>129) }
-        ' "$tmp"; then
-        mv -f "$tmp" "$map"
-    else
-        rm -f "$tmp"
-    fi
+    /opt/sbin/d2ktg --refresh-dc-map "$map"
 }
 
 failures=0

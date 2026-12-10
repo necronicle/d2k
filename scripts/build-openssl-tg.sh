@@ -99,6 +99,23 @@ LIBDIR="$PREFIX/lib"
     -lssl -lcrypto -ldl -pthread
 file "$ROOT/build/telegram/openssl-link-smoke-$ARCH"
 
+# Only the inflate implementation is needed to read MTProto gzip_packed.
+ZLIB_COMMIT=51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf
+ZLIB=${ZLIB_SRC_DIR:-"$ROOT/build/telegram/zlib"}
+if [ ! -d "$ZLIB/.git" ]; then
+    git init "$ZLIB"
+    git -C "$ZLIB" remote add origin https://github.com/madler/zlib.git
+fi
+if [ "$(git -C "$ZLIB" rev-parse HEAD 2>/dev/null || true)" != "$ZLIB_COMMIT" ]; then
+    git -C "$ZLIB" fetch --depth 1 origin "$ZLIB_COMMIT"
+    git -C "$ZLIB" checkout --detach "$ZLIB_COMMIT"
+fi
+[ "$(git -C "$ZLIB" rev-parse HEAD)" = "$ZLIB_COMMIT" ] || exit 1
+for part in adler32 crc32 inffast inflate inftrees zutil; do
+    # shellcheck disable=SC2086
+    "$ZIG" cc -target "$TARGET" $TARGET_FLAGS -O2 $SIZE_CFLAGS -c "$ZLIB/$part.c" -o "d2k-zlib-$part.o"
+done
+
 # The router runtime is a single static C executable. Keep all implementation
 # sources in the compile command so the package cannot accidentally omit a
 # newly added module.
@@ -106,7 +123,7 @@ file "$ROOT/build/telegram/openssl-link-smoke-$ARCH"
 "$ZIG" cc -target "$TARGET" $TARGET_FLAGS -static -O2 -std=c11 \
     -Wall -Wextra -Werror -pedantic -DD2K_REQUIRE_QUIC -Wl,-S $SIZE_CFLAGS -Wl,--gc-sections \
     -DD2K_RELEASE_ID="\"${RELEASE_ID:-dev}\"" \
-    -I"$ROOT/telegram/include" -I"$PREFIX/include" \
-    -o "$OUT/d2ktg-linux-$ARCH" "$ROOT"/telegram/src/*.c \
+    -I"$ROOT/telegram/include" -I"$PREFIX/include" -I"$ZLIB" \
+    -o "$OUT/d2ktg-linux-$ARCH" "$ROOT"/telegram/src/*.c ./d2k-zlib-*.o \
     -L"$LIBDIR" -lssl -lcrypto -ldl -pthread
 file "$OUT/d2ktg-linux-$ARCH"

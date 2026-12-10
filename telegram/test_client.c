@@ -153,6 +153,31 @@ static void run(enum scenario selected,unsigned dial,unsigned enroll,unsigned au
     assert(connections==dial && registrations==enroll && auth_calls==auth && tunnels==live);
 }
 
+static void test_general_publish(void) {
+    char path[512], actual[512], expected[512];
+    snprintf(path,sizeof(path),"%s/published",fixture_dir);
+    int64_t now=time(NULL);
+    tg_dc_endpoint options[]={
+        {.id=1,.family=AF_INET,.address={149,154,175,52},.port=80,.media_only=1},
+        {.id=1,.family=AF_INET,.address={149,154,175,52},.port=443},
+        {.id=2,.family=AF_INET,.address={149,154,167,41},.port=443},
+        {.id=2,.family=AF_INET,.address={149,154,167,41},.port=443,.media_only=1},
+        {.id=2,.family=AF_INET,.address={149,154,167,151},.port=443,.cdn=1},
+        {.id=4,.family=AF_INET,.address={149,154,167,91},.port=80,.this_port_only=1}
+    };
+    tg_dc_snapshot snapshot={.config_expires=now+600,.endpoints=options,
+        .endpoint_count=sizeof(options)/sizeof(*options)};
+    assert(tg_general_map_publish(path,&snapshot,now)==0);
+    snapshot.config_expires=now-1;
+    assert(tg_general_map_publish(path,&snapshot,now)!=0);
+    FILE *map=fopen(path,"r");assert(map);
+    size_t got=fread(actual,1,sizeof(actual)-1,map);assert(!ferror(map));
+    actual[got]=0;assert(fclose(map)==0);
+    snprintf(expected,sizeof(expected),"%lld\n149.154.175.52\n149.154.167.50\n",(long long)(now+600));
+    assert(!strcmp(actual,expected));
+    assert(unlink(path)==0);
+}
+
 static void test_general_handoff(void) {
     char map[512];
     snprintf(map,sizeof(map),"%s/general.map",fixture_dir);
@@ -160,7 +185,7 @@ static void test_general_handoff(void) {
     general_lane lane={.lock=PTHREAD_MUTEX_INITIALIZER,.queue=-1};
     uint8_t ordinary[4]={149,154,167,41},media[4]={149,154,162,123};
     uint8_t fallback[4]={149,154,167,50};
-    assert(general_destination(&lane,fallback));
+    assert(!general_destination(&lane,fallback));
     assert(!general_destination(&lane,ordinary));
     FILE *out=fopen(map,"w");assert(out);
     fprintf(out,"%lld\n149.154.167.41\n",(long long)time(NULL)+600);
@@ -183,7 +208,7 @@ static void test_general_handoff(void) {
     assert(take_general_client(queue[1])<0 && (errno==EAGAIN || errno==EWOULDBLOCK));
     lane.expires=time(NULL)-1;
     assert(!general_destination(&lane,ordinary));
-    assert(general_destination(&lane,fallback));
+    assert(!general_destination(&lane,fallback));
     close(accepted);close(client[1]);close(queue[0]);close(queue[1]);
     pthread_mutex_destroy(&lane.lock);
     assert(unlink(map)==0);
@@ -193,11 +218,18 @@ static void test_general_handoff(void) {
 int main(void) {
     char path[512],observer[512];assert(mkdtemp(fixture_dir));
     snprintf(observer,sizeof(observer),"%s/health",fixture_dir);health_path=observer;
+    test_general_publish();
     test_general_handoff();
     run(FRESH,1,2,1,1);
     run(PERSISTED,1,0,1,1);
-    general_map_path="/nonexistent/general.map";
+    char live_map[512];
+    snprintf(live_map,sizeof(live_map),"%s/dual.map",fixture_dir);
+    FILE *map=fopen(live_map,"w");assert(map);
+    fprintf(map,"%lld\n149.154.167.50\n",(long long)time(NULL)+600);
+    assert(fclose(map)==0);
+    general_map_path=live_map;
     run(DUAL,2,0,2,2);
+    assert(unlink(live_map)==0);
     general_map_path=NULL;
     run(UNKNOWN,2,1,2,1);
     run(DENIED,1,0,1,0);

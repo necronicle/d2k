@@ -44,8 +44,9 @@ test-config: $(BUILD_DIR)/test-config
 
 d2ktg: $(BUILD_DIR)/d2ktg
 
-CLIENT_SRC = src/quic.c src/config.c src/tls.c src/ws.c src/ws_pump.c src/identity.c src/register.c src/enroll.c src/net.c src/wire.c src/tunnel.c src/listener.c src/streams.c src/queue.c src/session.c
-CLIENT_HDR = $(wildcard include/*.h) ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h
+DC_MAP_SRC = src/general_map.c src/dc_map.c src/mtproto_auth.c src/mtproto_config.c src/mtproto_crypto.c src/mtproto_encrypted.c src/mtproto_probe.c
+CLIENT_SRC = $(DC_MAP_SRC) src/quic.c src/config.c src/tls.c src/ws.c src/ws_pump.c src/identity.c src/register.c src/enroll.c src/net.c src/wire.c src/tunnel.c src/listener.c src/streams.c src/queue.c src/session.c
+CLIENT_HDR = src/mtproto_auth_keys.inc $(wildcard include/*.h) ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h
 
 .PHONY: test-client
 test: test-client
@@ -53,11 +54,11 @@ test-client: $(BUILD_DIR)/test-client
 	./$(BUILD_DIR)/test-client
 $(BUILD_DIR)/test-client: test_client.c src/main.c $(CLIENT_SRC) $(CLIENT_HDR)
 	mkdir -p $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(OPENSSL_CFLAGS) $(CFLAGS) -pthread -o $@ test_client.c $(CLIENT_SRC) $(OPENSSL_LIBS)
+	$(CC) $(CPPFLAGS) $(OPENSSL_CFLAGS) $(CFLAGS) -pthread -o $@ test_client.c $(CLIENT_SRC) $(OPENSSL_LIBS) -lz
 
 $(BUILD_DIR)/d2ktg: $(CLIENT_HDR) src/main.c $(CLIENT_SRC)
 	mkdir -p $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(OPENSSL_CFLAGS) $(CFLAGS) -pthread -o $@ $(filter %.c,$^) $(OPENSSL_LIBS)
+	$(CC) $(CPPFLAGS) $(OPENSSL_CFLAGS) $(CFLAGS) -pthread -o $@ $(filter %.c,$^) $(OPENSSL_LIBS) -lz
 
 $(BUILD_DIR)/test-wire: test_wire.c src/wire.c include/tg_wire.h
 	mkdir -p $(BUILD_DIR)

@@ -3006,7 +3006,7 @@ telegram_start() {
         stop_pidfile "$TG_PID" || return 1; write_telegram_status error; say "нет правил Telegram firewall $TG_FIREWALL"; return 1
     fi
     if [ -x "$TG_WATCHDOG" ] && ! running "$TG_WD_PID"; then
-        spawn_daemon -S -b -m -p "$TG_WD_PID" -x "$TG_WATCHDOG" \
+        D2K_RUNTIME_DIR="$RUNTIME_DIR" spawn_daemon -S -b -m -p "$TG_WD_PID" -x "$TG_WATCHDOG" \
             || say "Telegram health watchdog не запустился"
     fi
     say "Telegram TCP tunnel запущен на :$TG_PORT"

@@ -45,6 +45,7 @@ for arch in $ARCHES; do
     cp "$ROOT/LICENSE" "$ROOT/LICENSE-BINARY.md" "$ROOT/THIRD_PARTY_NOTICES.md" "$tree/"
     mkdir -p "$tree/licenses"
     cp "$ROOT/licenses/Apache-2.0.txt" "$tree/licenses/"
+    cp "$ROOT/licenses/zlib.txt" "$tree/licenses/zlib.txt"
     tar -czf "$OUT/d2k-$arch.tar.gz" -C "$tree" builds scripts files internal core \
         LICENSE LICENSE-BINARY.md THIRD_PARTY_NOTICES.md licenses
     sum=$(sha "$OUT/d2k-$arch.tar.gz")

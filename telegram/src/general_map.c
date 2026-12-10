@@ -1,0 +1,121 @@
+/* SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Necronicle */
+#define _POSIX_C_SOURCE 200809L
+
+#include "tg_general_map.h"
+#include "tg_mtproto_discovery.h"
+
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { GENERAL_MAP_MAX = 128 };
+static const char fallback_dc[] = "149.154.167.50";
+
+static int usable(const tg_dc_endpoint *endpoint)
+{
+    return endpoint->family == AF_INET &&
+           (endpoint->port == 443 || !endpoint->this_port_only);
+}
+
+/* Exact port entries win. A conflicting DC or role keeps the address on
+ * the primary tunnel, matching the original map generator. */
+static int general_address(const tg_dc_snapshot *snapshot, size_t index)
+{
+    const tg_dc_endpoint *entry = &snapshot->endpoints[index];
+    const tg_dc_endpoint *chosen = NULL;
+    for (size_t i = 0; i < snapshot->endpoint_count; i++) {
+        const tg_dc_endpoint *other = &snapshot->endpoints[i];
+        if (!usable(other) || memcmp(entry->address, other->address, 4))
+            continue;
+        if (i < index)
+            return 0;
+        if (!chosen || (other->port == 443 && chosen->port != 443))
+            chosen = other;
+    }
+    if (!chosen || chosen->media_only || chosen->cdn)
+        return 0;
+    for (size_t i = index; i < snapshot->endpoint_count; i++) {
+        const tg_dc_endpoint *other = &snapshot->endpoints[i];
+        if (usable(other) && !memcmp(entry->address, other->address, 4) &&
+            (other->port == 443) == (chosen->port == 443) &&
+            (other->media_only || other->cdn || other->id != chosen->id))
+            return 0;
+    }
+    return 1;
+}
+
+int tg_general_map_publish(const char *path, const tg_dc_snapshot *snapshot, int64_t now)
+{
+    if (!path || !*path || !snapshot || !snapshot->endpoints ||
+        !snapshot->endpoint_count || snapshot->endpoint_count > TG_DC_MAP_MAX_ENDPOINTS ||
+        now <= 0 || snapshot->config_expires <= now ||
+        snapshot->config_expires - now > 86400)
+        return -1;
+
+    char tmp[1024];
+    int length = snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
+    if (length <= 0 || (size_t)length >= sizeof(tmp))
+        return -1;
+    int fd = mkstemp(tmp);
+    if (fd < 0)
+        return -1;
+    FILE *out = fdopen(fd, "w");
+    if (!out) {
+        close(fd);
+        unlink(tmp);
+        return -1;
+    }
+
+    size_t count = 0;
+    struct in_addr fallback;
+    (void)inet_pton(AF_INET, fallback_dc, &fallback);
+    int listed = 0, ok = fprintf(out, "%lld\n", (long long)snapshot->config_expires) > 0;
+    for (size_t i = 0; ok && i < snapshot->endpoint_count; i++) {
+        const tg_dc_endpoint *entry = &snapshot->endpoints[i];
+        if (!usable(entry))
+            continue;
+        if (!memcmp(entry->address, &fallback, 4))
+            listed = 1;
+        if (general_address(snapshot, i)) {
+            char ip[INET_ADDRSTRLEN];
+            ok = ++count <= GENERAL_MAP_MAX &&
+                 inet_ntop(AF_INET, entry->address, ip, sizeof(ip)) &&
+                 fprintf(out, "%s\n", ip) > 0;
+        }
+    }
+    if (ok && !listed)
+        ok = ++count <= GENERAL_MAP_MAX && fprintf(out, "%s\n", fallback_dc) > 0;
+    if (ok)
+        ok = fflush(out) == 0;
+    if (fclose(out) != 0)
+        ok = 0;
+    if (ok && rename(tmp, path) == 0)
+        return 0;
+    unlink(tmp);
+    return -1;
+}
+
+int tg_general_map_local_request(int fd)
+{
+    struct sockaddr_in peer;
+    socklen_t len = sizeof(peer);
+    return getpeername(fd, (struct sockaddr *)&peer, &len) == 0 &&
+           len >= sizeof(peer) && peer.sin_family == AF_INET &&
+           peer.sin_addr.s_addr == htonl(UINT32_C(0x7f000001));
+}
+
+int tg_general_map_refresh(const char *path)
+{
+    tg_dc_snapshot snapshot = {0};
+    int rc = tg_mtproto_discover_config(fallback_dc, 443, 2, 10000, 1, time(NULL), &snapshot);
+    if (rc != 0)
+        rc = tg_mtproto_discover_config("149.154.167.91", 443, 4, 10000, 1, time(NULL), &snapshot);
+    if (rc == 0)
+        rc = tg_general_map_publish(path, &snapshot, time(NULL));
+    tg_dc_snapshot_destroy(&snapshot);
+    return rc;
+}

@@ -12,6 +12,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "../../runtime/d2k_runtime.h"
 #include "tg_config.h"
+#include "tg_general_map.h"
 #include "tg_identity.h"
 #include "tg_net.h"
 #include "tg_quic.h"
@@ -165,9 +166,16 @@ static int general_destination(general_lane *lane,const uint8_t ip[4]) {
             uint32_t addresses[128];
             size_t count=0;
             if(fscanf(file,"%lld",&expiry)==1 && expiry>now && expiry-now<=86400) {
-                while(count<128 && fscanf(file,"%31s",addr)==1 &&
-                      inet_pton(AF_INET,addr,&addresses[count])==1) count++;
-                if(count && feof(file) && !ferror(file)) {
+                int valid=1;
+                while(fscanf(file,"%31s",addr)==1) {
+                    if(count==sizeof(addresses)/sizeof(addresses[0]) ||
+                       inet_pton(AF_INET,addr,&addresses[count])!=1) {
+                        valid=0;
+                        break;
+                    }
+                    count++;
+                }
+                if(valid && feof(file) && !ferror(file)) {
                     memcpy(lane->addresses,addresses,count*sizeof(*addresses));
                     lane->count=count;
                     lane->expires=(time_t)expiry;
@@ -176,14 +184,14 @@ static int general_destination(general_lane *lane,const uint8_t ip[4]) {
             fclose(file);
         }
     }
-    if(now>=lane->expires) return !memcmp(ip,(uint8_t[]){149,154,167,50},4);
+    if(now>=lane->expires) return 0;
     for(size_t i=0;i<lane->count;i++) if(!memcmp(ip,&lane->addresses[i],4)) return 1;
     return 0;
 }
 
 static int offer_general_client(void *ctx,int fd,const uint8_t ip[4],uint16_t port) {
     general_lane *lane=ctx;
-    if(port!=443 || !general_destination(lane,ip)) return 0;
+    if(port!=443 || tg_general_map_local_request(fd) || !general_destination(lane,ip)) return 0;
     pthread_mutex_lock(&lane->lock);
     int sent=lane->queue>=0 && send(lane->queue,&fd,sizeof(fd),MSG_DONTWAIT)==sizeof(fd);
     pthread_mutex_unlock(&lane->lock);
@@ -486,6 +494,7 @@ int main(int argc,char **argv) {
     if(argc==2&&strcmp(argv[1],"--version")==0){puts(TG_BUILD " features=per-install-enrollment,instagram-ip-probe,meta-hosts-v3 release=" D2K_RELEASE_ID);return 0;}
     if(argc==5&&strcmp(argv[1],"--check-instagram-ip")==0)return check_instagram_ip(argv[2],argv[3],argv[4]);
     if(argc==2&&strcmp(argv[1],"--help")==0){puts("d2ktg [--config FILE]");return 0;}
+    if(argc==3&&strcmp(argv[1],"--refresh-dc-map")==0)return tg_general_map_refresh(argv[2])==0?0:1;
     if(argc==3&&strcmp(argv[1],"--check-config")==0)return check_config(argv[2]);
     for(int i=1;i<argc;i++) {
         if(strcmp(argv[i],"--health-file")==0&&i+1<argc)health_path=argv[++i];
