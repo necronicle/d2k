@@ -21,8 +21,7 @@ PENDING=$(dirname "$MANIFEST")/instagram-dns-pending
 INSTAGRAM_VERIFIED=$(dirname "$MANIFEST")/instagram-dns-verified.tsv
 LOG=${D2K_INSTAGRAM_LOG:-$DIR/log/instagram-dns.log}
 RELAY_URL=${D2K_RELAY_URL:-https://109.120.146.246.nip.io:9443/resolve}
-# The only list: d2ktg --check-instagram-ip and the VPS allowlist carry the
-# same names (scripts/test-instagram-dns.sh compares them).
+# Keep these names in sync with runtime/d2k_meta_names.h.
 HOSTS='instagram.com www.instagram.com graph.instagram.com api.instagram.com i.instagram.com instagram.c10r.instagram.com static.cdninstagram.com scontent.cdninstagram.com static.xx.fbcdn.net scontent.xx.fbcdn.net web.whatsapp.com www.whatsapp.com scontent.whatsapp.net graph.whatsapp.com v.whatsapp.com static.whatsapp.net mmg.whatsapp.net pps.whatsapp.net'
 mkdir -p "$(dirname "$LOG")" "$(dirname "$MANIFEST")" 2>/dev/null || true
 log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >>"$LOG"; }
@@ -41,12 +40,8 @@ mark_refresh_success() {
 BUILTIN_HOSTS=$HOSTS
 builtin_host() { case " $BUILTIN_HOSTS " in *" $1 "*) return 0;; *) return 1;; esac; }
 observed_meta_names() {
-    # Keep the same shape checked by d2kc, d2ktg and /resolve.
-    awk '/^(test-gateway|i-fallback|graph-fallback)\.instagram\.com$/ {
-        if(!seen[$0]++) print;
-        next;
-    }
-    /^(scontent-|video-)[a-z0-9.-]*\.(cdninstagram\.com|fbcdn\.net|whatsapp\.net)$/ && length<=253 {
+    # Same DNS label and zone boundaries as d2k_meta_observed_name().
+    awk '/(^|\.)(instagram\.com|cdninstagram\.com|fbcdn\.net|whatsapp\.(com|net))$/ && length<=253 {
         n=split($0, labels, ".");
         for(i=1;i<=n;i++) if(length(labels[i])>63 || labels[i]!~/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/) next;
         if(!seen[$0]++) print;
@@ -112,8 +107,8 @@ remove_owned() {
     fi
     rm -f "$MANIFEST" "$INSTAGRAM_VERIFIED"
 }
-retired_media_host() {
-    [ "$retire_media" = yes ] && ! builtin_host "$1" || return 1
+retired_observed_host() {
+    [ "$retire_observed" = yes ] && ! builtin_host "$1" || return 1
     for name in $observed_hosts; do [ "$name" != "$1" ] || return 1; done
     return 0
 }
@@ -135,7 +130,7 @@ refresh() {
     action=$1
     observed="${D2K_RUNTIME_DIR:-/tmp/d2k}/live.json.meta-hosts"
     if [ -r "$observed" ]; then
-        observed_hosts=$(observed_meta_names < "$observed" | head -8 | tr '\n' ' ')
+        observed_hosts=$(observed_meta_names < "$observed")
     else
         observed_hosts=
     fi
@@ -148,7 +143,20 @@ refresh() {
         [ -n "$requested" ] || return 0
         HOSTS=$requested
     else
-        HOSTS="$HOSTS $observed_hosts"
+        # Keep the full observations for expiry. Pack only the names that fit
+        # the VPS request limits, prioritizing them in publisher order.
+        requested=$(printf '%s\n' "$observed_hosts" | awk -v builtins="$BUILTIN_HOSTS" '
+            BEGIN {
+                bytes=11
+                count=split(builtins, names, " ")
+                for(i=1;i<=count;i++){seen[names[i]]=1; bytes+=length(names[i])+3}
+            }
+            NF && !seen[$0]++ && count<32 && bytes+length($0)+3<=2048 {
+                printf "%s ", $0
+                count++
+                bytes+=length($0)+3
+            }')
+        HOSTS="$HOSTS $requested"
     fi
     if ! command -v ndmc >/dev/null 2>&1; then log 'ndmc отсутствует — пропускаю (не Keenetic)'; return 0; fi
     [ -s "$META_RANGES" ] || { log "нет списка диапазонов Meta: $META_RANGES"; return 1; }
@@ -251,11 +259,11 @@ refresh() {
     fi
     # Replace an owned pair only after installing a fresh answer for its name.
     # Full refreshes also retire names that left the observed-name list.
-    retire_media=no
+    retire_observed=no
     if [ "$action" = refresh ] && [ -n "$observed_hosts" ]; then
         for name in $observed_hosts; do
             if printf '%s\n' "$filtered" | awk -v h="$name" '$1==h {ok=1} END{exit !ok}'; then
-                retire_media=yes
+                retire_observed=yes
                 break
             fi
         done
@@ -267,7 +275,7 @@ refresh() {
             if ! managed_host "$host"; then continue; fi
             if ! valid_ipv4 "$ip"; then continue; fi
             fresh=$(printf '%s\n' "$filtered" | awk -v h="$host" '$1==h{print $2}' | tr '\n' ' ')
-            [ -n "$fresh" ] || retired_media_host "$host" || continue
+            [ -n "$fresh" ] || retired_observed_host "$host" || continue
             case " $fresh " in *" $ip "*) continue;; esac
             if record_exists "$host" "$ip"; then
                 if LD_LIBRARY_PATH='' ndmc -c "no ip host $host $ip" >/dev/null 2>&1; then
@@ -290,7 +298,7 @@ refresh() {
                 { [ -n "${host:-}" ] && [ -n "${ip:-}" ]; } || continue
                 fresh=$(printf '%s\n' "$filtered" | awk -v h="$host" '$1==h{print $2}' | tr '\n' ' ')
                 if [ -n "$fresh" ]; then case " $fresh " in *" $ip "*) :;; *) continue;; esac; fi
-                retired_media_host "$host" && continue
+                retired_observed_host "$host" && continue
                 printf '%s %s\n' "$host" "$ip" >> "$kept"
             done < "$next"
             mv -f "$kept" "$next"

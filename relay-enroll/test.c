@@ -111,24 +111,26 @@ static void test_resolve(void) {
     assert(strcmp(out,"{\"results\":{\"scontent-fra3-1.cdninstagram.com\":[\"157.240.9.63\"],\"video-ams4-1.xx.fbcdn.net\":[]}}")==0);
     assert(resolve_json("{\"hosts\":[\"test-gateway.instagram.com\","
         "\"i-fallback.instagram.com\",\"graph-fallback.instagram.com\"]}",out,sizeof(out))==200);
+    assert(resolve_json("{\"hosts\":[\"api-v2.instagram.com\",\"edge-new.cdninstagram.com\","
+        "\"assets-new.xx.fbcdn.net\",\"media-new.whatsapp.net\",\"chat-new.whatsapp.com\"]}",out,sizeof(out))==200);
     assert(resolve_json("{\"hosts\":[\"test-gateway.instagram.com.example.org\"]}",out,sizeof(out))==400);
     /* Whitespace is JSON; at most eight distinct addresses per name. */
     assert(resolve_json(" { \"hosts\" : [ \"v.whatsapp.com\" ] } ",out,sizeof(out))==200);
     assert(strstr(out,"\"57.144.0.7\"")&&!strstr(out,"\"57.144.0.8\""));
     /* Every name of the fixed list is accepted in one request. */
     char all[1024]="{\"hosts\":[";
-    for(size_t i=0;i<sizeof(resolve_hosts)/sizeof(resolve_hosts[0]);i++){
+    for(size_t i=0;i<sizeof(d2k_meta_builtin_hosts)/sizeof(d2k_meta_builtin_hosts[0]);i++){
         if(i)strcat(all,",");
-        strcat(all,"\"");strcat(all,resolve_hosts[i]);strcat(all,"\"");}
-    strcat(all,"]}");assert(sizeof(resolve_hosts)/sizeof(resolve_hosts[0])==18);
+        strcat(all,"\"");strcat(all,d2k_meta_builtin_hosts[i]);strcat(all,"\"");}
+    strcat(all,"]}");assert(sizeof(d2k_meta_builtin_hosts)/sizeof(d2k_meta_builtin_hosts[0])==18);
     assert(resolve_json(all,out,sizeof(out))==200);
-    for(size_t i=0;i<sizeof(resolve_hosts)/sizeof(resolve_hosts[0]);i++){
-        char key[96];snprintf(key,sizeof(key),"\"%s\":[",resolve_hosts[i]);assert(strstr(out,key));}
+    for(size_t i=0;i<sizeof(d2k_meta_builtin_hosts)/sizeof(d2k_meta_builtin_hosts[0]);i++){
+        char key[96];snprintf(key,sizeof(key),"\"%s\":[",d2k_meta_builtin_hosts[i]);assert(strstr(out,key));}
     const char *bad[]={
         "{\"hosts\":[\"scontent-fra.cdninstagram.com.example.org\"]}",
         "{\"hosts\":[\"scontent-fra..cdninstagram.com\"]}",
         "{\"hosts\":[\"scontent-fra-.cdninstagram.com\"]}",
-        "{\"hosts\":[\"arbitrary.cdninstagram.com\"]}",
+        "{\"hosts\":[\"notinstagram.com\"]}", "{\"hosts\":[\"edge.instagram.com.example.org\"]}",
         "{\"hosts\":[\"example.com\"]}", "{\"hosts\":[\"instagram.com\",\"evil.example\"]}",
         "{\"hosts\":[\"INSTAGRAM.COM\"]}", "{\"hosts\":[\"instagram.com.\"]}",
         "{\"hosts\":[\"instagram\\u002ecom\"]}", "{\"hosts\":[]}", "{\"hosts\":\"instagram.com\"}",
@@ -334,7 +336,7 @@ static void test_answer_cache(void) {
     assert(handle_resolve(body,strlen(body),out,sizeof(out),&used,0)==200&&fake_calls==before+4);
     fake_ms+=2000;                /* expired */
     assert(handle_resolve(body,strlen(body),out,sizeof(out),&used,0)==200&&fake_calls==before+6);
-    assert(sizeof(answer_cache->entries)/sizeof(answer_cache->entries[0])==sizeof(resolve_hosts)/sizeof(resolve_hosts[0]));
+    assert(sizeof(answer_cache->entries)/sizeof(answer_cache->entries[0])==sizeof(d2k_meta_builtin_hosts)/sizeof(d2k_meta_builtin_hosts[0]));
     munmap(answer_cache,sizeof(*answer_cache));answer_cache=NULL;
     resolver=system_resolve;clock_ms=monotonic_ms;
 }

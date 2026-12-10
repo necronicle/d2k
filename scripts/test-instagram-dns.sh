@@ -18,19 +18,17 @@ ok() { echo "PASS: $*"; }
 
 [ -x "$SCRIPT" ] || fail "Instagram resolver lifecycle script is missing or not executable"
 
-# One host list: the router script, the d2ktg certificate check and the VPS
-# allowlist must carry exactly the same names in the same order.
+# The router request and the shared built-in host list must agree.
 EXPECTED='instagram.com www.instagram.com graph.instagram.com api.instagram.com i.instagram.com instagram.c10r.instagram.com static.cdninstagram.com scontent.cdninstagram.com static.xx.fbcdn.net scontent.xx.fbcdn.net web.whatsapp.com www.whatsapp.com scontent.whatsapp.net graph.whatsapp.com v.whatsapp.com static.whatsapp.net mmg.whatsapp.net pps.whatsapp.net'
 c_hosts() {
     sed -n '/META_HOSTS_BEGIN/,/META_HOSTS_END/p' "$1" | grep -o '"[a-z0-9.-]*"' | tr -d '"' | tr '\n' ' ' | sed 's/ $//'
 }
 script_hosts=$(sed -n "s/^HOSTS='\(.*\)'$/\1/p" "$SCRIPT")
 [ "$script_hosts" = "$EXPECTED" ] || fail "router script host list differs: $script_hosts"
-[ "$(c_hosts "$ROOT/telegram/src/main.c")" = "$EXPECTED" ] || fail "d2ktg check list differs: $(c_hosts "$ROOT/telegram/src/main.c")"
-[ "$(c_hosts "$ROOT/relay-enroll/main.c")" = "$EXPECTED" ] || fail "VPS /resolve allowlist differs: $(c_hosts "$ROOT/relay-enroll/main.c")"
+[ "$(c_hosts "$ROOT/runtime/d2k_meta_names.h")" = "$EXPECTED" ] || fail "shared built-in Meta list differs"
 [ "$(echo "$EXPECTED" | wc -w | tr -d ' ')" = 18 ] || fail "host list must contain 18 names"
 ! grep -n 'instagram.com|www.instagram.com|' "$SCRIPT" >/dev/null || fail "managed_host carries a second hand-written host list"
-ok "router script, d2ktg and VPS allowlist share one 18-name list"
+ok "router and shared built-in Meta list contain the same 18 names"
 
 mkdir -p "$TMP/bin" "$TMP/d2k/state" "$TMP/d2k/files" "$TMP/d2k/log"
 printf 'D2K_RESOLVE_SECRET="test-secret"\nZ2K_RESOLVE_SECRET="old-secret"\n' > "$TMP/d2k/config"
@@ -334,7 +332,7 @@ printf 'system name test-router\n' > "$SAVE/ndmc-state"
 save_refresh() {
     env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$SAVE/d2k" D2K_META_RANGES="$SAVE/d2k/files/meta-ranges.txt" \
         D2K_RELAY_URL=https://resolve.example/resolve \
-        RESOLVE_BODY='{"results":{"instagram.com":["157.240.9.174"],"web.whatsapp.com":["57.144.245.32"],"scontent-fra3-1.cdninstagram.com":["157.240.9.63"],"test-gateway.instagram.com":["157.240.9.64"]}}' \
+        RESOLVE_BODY='{"results":{"instagram.com":["157.240.9.174"],"web.whatsapp.com":["57.144.245.32"],"scontent-fra3-1.cdninstagram.com":["157.240.9.63"],"test-gateway.instagram.com":["157.240.9.64"],"api-v2.instagram.com":["157.240.9.65"],"edge-new.cdninstagram.com":["157.240.9.66"],"assets-new.xx.fbcdn.net":["157.240.9.67"],"media-new.whatsapp.net":["157.240.9.68"],"chat-new.whatsapp.com":["157.240.9.69"]}}' \
         NDMC_STATE="$SAVE/ndmc-state" NDMC_CALLS="$SAVE/ndmc-calls" CURL_CALLS="$SAVE/curl-calls" \
         D2K_INSTAGRAM_LOG="$SAVE/refresh.log" sh "$SCRIPT" refresh
 }
@@ -364,6 +362,8 @@ ok "partial success is retried by exact unresolved name"
 mkdir -p "$SAVE/runtime"
 printf '%s\n' 'scontent-fra3-1.cdninstagram.com' 'video-edge.xx.fbcdn.net' \
     'test-gateway.instagram.com' 'i-fallback.instagram.com' 'graph-fallback.instagram.com' \
+    'api-v2.instagram.com' 'edge-new.cdninstagram.com' 'assets-new.xx.fbcdn.net' \
+    'media-new.whatsapp.net' 'chat-new.whatsapp.com' 'www.instagram.com' 'notinstagram.com' \
     'scontent-fra3-1.cdninstagram.com.example.org' 'scontent-fra3-.cdninstagram.com' \
     'test-gateway.instagram.com.example.org' \
     > "$SAVE/runtime/live.json.meta-hosts"
@@ -379,7 +379,35 @@ for host in test-gateway.instagram.com i-fallback.instagram.com graph-fallback.i
 done
 grep -qx 'ip host test-gateway.instagram.com 157.240.9.64' "$SAVE/ndmc-state" || fail 'app edge was not installed'
 ! grep -q '^ip host i-fallback.instagram.com ' "$SAVE/ndmc-state" || fail 'app host without its own DNS answer was installed'
+for pair in 'api-v2.instagram.com 157.240.9.65' 'edge-new.cdninstagram.com 157.240.9.66' \
+    'assets-new.xx.fbcdn.net 157.240.9.67' 'media-new.whatsapp.net 157.240.9.68' \
+    'chat-new.whatsapp.com 157.240.9.69'; do
+    grep -Fqx "ip host $pair" "$SAVE/ndmc-state" || fail "new Meta name was not installed: $pair"
+done
+! grep -Fq 'notinstagram.com' "$SAVE/curl-calls" || fail 'a lookalike root was forwarded'
 ok "observed Meta CDN and app names are resolved and installed"
+
+# A snapshot can hold more long names than fit in a single request. An
+# omitted name is still observed and its existing pin must survive.
+label=$(printf '%063d' 0 | tr 0 x)
+long_meta_name() { printf 'edge-%s.%s.%s.%s.instagram.com\n' "$1" "$label" "$label" "$label"; }
+awk 'BEGIN {for (i=1;i<=14;i++) print i}' |
+    while read -r index; do long_meta_name "$index"; done > "$SAVE/runtime/live.json.meta-hosts"
+omitted=$(long_meta_name 14)
+printf 'ip host %s 157.240.9.168\n' "$omitted" >> "$SAVE/ndmc-state"
+printf '%s 157.240.9.168\n' "$omitted" >> "$SAVE/d2k/state/instagram-ip-hosts.tsv"
+: > "$SAVE/curl-calls"
+env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$SAVE/d2k" D2K_RUNTIME_DIR="$SAVE/runtime" \
+    D2K_RELAY_URL=https://resolve.example/resolve \
+    RESOLVE_BODY="{\"results\":{\"$(long_meta_name 1)\":[\"157.240.9.169\"]}}" \
+    NDMC_STATE="$SAVE/ndmc-state" NDMC_CALLS="$SAVE/ndmc-calls" CURL_CALLS="$SAVE/curl-calls" \
+    D2K_INSTAGRAM_LOG="$SAVE/refresh.log" sh "$SCRIPT" refresh || fail "refresh with long observed names failed"
+request=$(sed -n 's/^.* --data //p' "$SAVE/curl-calls")
+[ "${#request}" -le 2048 ] || fail "request exceeds the VPS byte limit"
+printf '%s\n' "$request" | grep -Fq "\"$(long_meta_name 1)\"" || fail "highest priority observed name was omitted"
+! printf '%s\n' "$request" | grep -Fq "\"$omitted\"" || fail "long request was not bounded"
+grep -Fqx "ip host $omitted 157.240.9.168" "$SAVE/ndmc-state" || fail "omitted observed name lost its pin"
+ok "long observed names respect the request limit without expiring omitted pins"
 
 # A missing answer only affects that name. Each returned Meta address is
 # installed for its own name, and existing pins survive empty answers.

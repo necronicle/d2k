@@ -544,13 +544,13 @@ static void observe_meta_name(const char *name) {
         char c=name[i];
         lower[i]=(c>='A'&&c<='Z')?(char)(c-'A'+'a'):c;
     }
+    if(!d2k_meta_observed_name(lower) || d2k_meta_builtin_name(lower))return;
     int app=d2k_meta_app_slot(lower);
     if(app>=0){
         unsigned bit=1u<<app;
         if(!(meta_app_seen&bit)){meta_app_seen|=bit;meta_dirty=1;}
         return;
     }
-    if(!d2k_meta_media_name(lower))return;
     for(size_t i=0;i<D2K_META_RECENT_NAMES;i++)
         if(!strcmp(meta_names[i],lower))return;
     memmove(meta_names+1,meta_names,sizeof meta_names-sizeof meta_names[0]);

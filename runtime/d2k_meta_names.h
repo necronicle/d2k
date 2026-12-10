@@ -6,17 +6,33 @@
 #include <stddef.h>
 #include <string.h>
 
-/* The 2048-byte VPS request fits the built-ins, all three exact app
-   names below and up to five media names at the DNS length limit. */
-#define D2K_META_RECENT_NAMES 5
 #define D2K_META_NAME_MAX 253
+#define D2K_META_RESOLVE_MAX_NAMES 32
+#define D2K_META_RESOLVE_BODY_LIMIT 2048
 
-/* These app entry points appeared alongside the blocked CDN flows. Keep
-   them separate from the churn of short-lived CDN names. */
+static const char *const d2k_meta_builtin_hosts[]={
+    /* META_HOSTS_BEGIN */
+    "instagram.com","www.instagram.com","graph.instagram.com","api.instagram.com",
+    "i.instagram.com","instagram.c10r.instagram.com","static.cdninstagram.com",
+    "scontent.cdninstagram.com","static.xx.fbcdn.net","scontent.xx.fbcdn.net",
+    "web.whatsapp.com","www.whatsapp.com","scontent.whatsapp.net","graph.whatsapp.com",
+    "v.whatsapp.com","static.whatsapp.net","mmg.whatsapp.net","pps.whatsapp.net"
+    /* META_HOSTS_END */
+};
+#define D2K_META_BUILTIN_NAMES (sizeof d2k_meta_builtin_hosts / sizeof d2k_meta_builtin_hosts[0])
+
+/* Keep these recurring app entry points ahead of the rolling observations. */
 static const char *const d2k_instagram_app_hosts[]={
     "test-gateway.instagram.com", "i-fallback.instagram.com", "graph-fallback.instagram.com"
 };
 #define D2K_META_APP_NAMES (sizeof d2k_instagram_app_hosts / sizeof d2k_instagram_app_hosts[0])
+#define D2K_META_RECENT_NAMES (D2K_META_RESOLVE_MAX_NAMES - D2K_META_BUILTIN_NAMES - D2K_META_APP_NAMES)
+
+static inline int d2k_meta_builtin_name(const char *name) {
+    for(size_t i=0;i<D2K_META_BUILTIN_NAMES;i++)
+        if(!strcmp(name,d2k_meta_builtin_hosts[i]))return 1;
+    return 0;
+}
 
 static inline int d2k_meta_app_slot(const char *name) {
     for(size_t i=0;i<D2K_META_APP_NAMES;i++)
@@ -24,17 +40,17 @@ static inline int d2k_meta_app_slot(const char *name) {
     return -1;
 }
 
-static inline int d2k_meta_media_name(const char *name) {
-    static const char *const suffixes[]={
-        ".cdninstagram.com", ".fbcdn.net", ".whatsapp.net"
+static inline int d2k_meta_observed_name(const char *name) {
+    static const char *const zones[]={
+        "instagram.com", "cdninstagram.com", "fbcdn.net", "whatsapp.com", "whatsapp.net"
     };
     size_t len=strlen(name), label=0;
-    if(len>D2K_META_NAME_MAX ||
-       (strncmp(name,"scontent-",9) && strncmp(name,"video-",6)))return 0;
+    if(len>D2K_META_NAME_MAX)return 0;
     int zone=0;
-    for(size_t i=0;i<sizeof suffixes/sizeof suffixes[0];i++){
-        size_t n=strlen(suffixes[i]);
-        if(len>n && !strcmp(name+len-n,suffixes[i])){zone=1;break;}
+    for(size_t i=0;i<sizeof zones/sizeof zones[0];i++){
+        size_t n=strlen(zones[i]);
+        if(len>=n && (len==n || name[len-n-1]=='.') &&
+           !strcmp(name+len-n,zones[i])){zone=1;break;}
     }
     if(!zone)return 0;
     for(size_t i=0;i<len;i++){
@@ -48,10 +64,6 @@ static inline int d2k_meta_media_name(const char *name) {
         if(++label>63)return 0;
     }
     return label && name[len-1]!='-';
-}
-
-static inline int d2k_meta_observed_name(const char *name) {
-    return d2k_meta_app_slot(name)>=0 || d2k_meta_media_name(name);
 }
 
 #endif

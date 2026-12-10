@@ -31,11 +31,10 @@ static.xx.fbcdn.net scontent.xx.fbcdn.net web.whatsapp.com www.whatsapp.com
 scontent.whatsapp.net graph.whatsapp.com v.whatsapp.com static.whatsapp.net
 mmg.whatsapp.net pps.whatsapp.net`
 
-Observed media names starting with `scontent-` or `video-` under `cdninstagram.com`,
-`fbcdn.net` and `whatsapp.net` are accepted as exact DNS names. The observed app names
-`test-gateway.instagram.com`, `i-fallback.instagram.com` and
-`graph-fallback.instagram.com` are also accepted. Other names, escapes,
-extra keys or trailing data → 400; nothing is resolved.
+The router can add exact names observed under `instagram.com`, `cdninstagram.com`,
+`fbcdn.net`, `whatsapp.com` and `whatsapp.net`. DNS labels must be valid and the
+zone must match at a label boundary. Other names, escapes, extra keys or
+trailing data → 400. Rejected requests are not resolved.
 Reply 200 `{"results":{"host":["a.b.c.d",…],…}}`: the union of IPv4 A records from
 the VPS's own `getaddrinfo` and from direct UDP queries to 1.1.1.1, 8.8.8.8 and
 9.9.9.9 (Meta's GeoDNS answers for each resolver's location, so one source alone
@@ -67,7 +66,8 @@ dies holding the counter lock cannot wedge the service: the lock is taken over
 from a dead holder, or after one second. Lookups are bounded (`RES_OPTIONS`
 `timeout:2 attempts:1` unless the unit sets its own) and a name is started only
 while it can finish before the deadline, so a reply is always sent.
-The router still checks Meta ranges and the certificate of every address.
+The router checks returned IPv4 addresses against the Meta ranges before
+installing them.
 
 Build with `make` (C11 compiler and OpenSSL development libraries required).
 Copy the binary, `d2k-enroll.service` and `install-server.sh` to a private temporary

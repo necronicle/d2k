@@ -57,8 +57,8 @@
 #define HEADER_DEADLINE_SECONDS 4
 #define REQUEST_ALARM_SECONDS 12
 #define HEADER_LIMIT 4096
-#define RESOLVE_BODY_LIMIT 2048
-#define RESOLVE_MAX_NAMES 32
+#define RESOLVE_BODY_LIMIT D2K_META_RESOLVE_BODY_LIMIT
+#define RESOLVE_MAX_NAMES D2K_META_RESOLVE_MAX_NAMES
 #define RESOLVE_MAX_ADDRESSES 8
 #define RESOLVE_DEADLINE_SECONDS 10
 /* glibc resolver bound per lookup: 2 s per server, one attempt. With at most
@@ -87,19 +87,8 @@ static const char *const public_resolvers[PUBLIC_RESOLVERS]={"1.1.1.1","8.8.8.8"
 
 enum { ROUTE_NONE, ROUTE_HEALTH, ROUTE_REGISTER, ROUTE_RESOLVE };
 
-/* Built-in Meta names and their permanent cache slots. Observed media
-   names also use /resolve, under the same request limits. */
-static const char *const resolve_hosts[]={
-    /* META_HOSTS_BEGIN */
-    "instagram.com","www.instagram.com","graph.instagram.com","api.instagram.com",
-    "i.instagram.com","instagram.c10r.instagram.com","static.cdninstagram.com",
-    "scontent.cdninstagram.com","static.xx.fbcdn.net","scontent.xx.fbcdn.net",
-    "web.whatsapp.com","www.whatsapp.com","scontent.whatsapp.net","graph.whatsapp.com",
-    "v.whatsapp.com","static.whatsapp.net","mmg.whatsapp.net","pps.whatsapp.net"
-    /* META_HOSTS_END */
-};
-
-#define RESOLVE_HOST_COUNT (sizeof(resolve_hosts)/sizeof(resolve_hosts[0]))
+/* Built-in Meta names have permanent cache slots. */
+#define RESOLVE_HOST_COUNT D2K_META_BUILTIN_NAMES
 
 typedef struct { uint32_t ip; unsigned count; } ip_bucket;
 typedef struct { time_t minute; unsigned total,used; ip_bucket ips[RATE_SLOTS]; } rate_limit;
@@ -512,8 +501,8 @@ static int json_name(const char **p,const char *end,const char **start,size_t *l
     *len=(size_t)(*p-*start);(*p)++;return *len>0;
 }
 static int allowed_host(const char *name,size_t len) {
-    for(size_t i=0;i<sizeof(resolve_hosts)/sizeof(resolve_hosts[0]);i++)
-        if(strlen(resolve_hosts[i])==len&&memcmp(resolve_hosts[i],name,len)==0)return (int)i;
+    for(size_t i=0;i<sizeof(d2k_meta_builtin_hosts)/sizeof(d2k_meta_builtin_hosts[0]);i++)
+        if(strlen(d2k_meta_builtin_hosts[i])==len&&memcmp(d2k_meta_builtin_hosts[i],name,len)==0)return (int)i;
     return -1;
 }
 

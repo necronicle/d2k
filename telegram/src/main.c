@@ -439,32 +439,10 @@ static int redirect_log(const char *path) {
 /* DNS edge health, not an application/bypass verdict. Keep the certificate
    bound to the requested Meta name while avoiding its blocked wire SNI.
    No HTTP requests, account data, or relay traffic are involved.
-   The list is the router script's HOSTS and the VPS /resolve allowlist
-   (scripts/test-instagram-dns.sh compares all three). Measured 03.10.2026
-   with SNI example.com: Instagram edges present *.instagram.com and
-   *.cdninstagram.com; fbcdn edges *.facebook.com with *.xx.fbcdn.net in SAN;
-   WhatsApp edges *.whatsapp.net with *.whatsapp.com in SAN (static/mmg/pps
-   .whatsapp.net match *.whatsapp.net). So every name is
-   verified as itself, except the c10r alias below. */
-static const char *const meta_hosts[]={
-    /* META_HOSTS_BEGIN */
-    "instagram.com","www.instagram.com","graph.instagram.com","api.instagram.com",
-    "i.instagram.com","instagram.c10r.instagram.com","static.cdninstagram.com",
-    "scontent.cdninstagram.com","static.xx.fbcdn.net","scontent.xx.fbcdn.net",
-    "web.whatsapp.com","www.whatsapp.com","scontent.whatsapp.net","graph.whatsapp.com",
-    "v.whatsapp.com","static.whatsapp.net","mmg.whatsapp.net","pps.whatsapp.net"
-    /* META_HOSTS_END */
-};
-
-/* The certificate name that authenticates an allowed Meta host. */
+   The c10r DNS alias is authenticated as its canonical service. */
 static const char *meta_verify_name(const char *host) {
-    for(size_t i=0;i<sizeof(meta_hosts)/sizeof(meta_hosts[0]);i++){
-        if(strcmp(host,meta_hosts[i])!=0)continue;
-        /* This DNS alias is not covered by *.instagram.com; authenticate its
-           canonical service rather than disabling certificate validation. */
-        return strcmp(host,"instagram.c10r.instagram.com")==0?"instagram.com":meta_hosts[i];
-    }
-    return d2k_meta_observed_name(host)?host:NULL;
+    if(!d2k_meta_observed_name(host))return NULL;
+    return !strcmp(host,"instagram.c10r.instagram.com")?"instagram.com":host;
 }
 
 static int check_instagram_ip(const char *host,const char *ip,const char *ca) {

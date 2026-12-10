@@ -357,7 +357,7 @@ static void test_meta_observation(void) {
     observe_meta_name("i-fallback.instagram.com");
     observe_meta_name("graph-fallback.instagram.com");
     observe_meta_name("test-gateway.instagram.com.example.org");
-    for(int i=1;i<=5;i++){
+    for(int i=1;i<=(int)D2K_META_RECENT_NAMES;i++){
         char media[64];
         snprintf(media,sizeof media,"scontent-test-%d.cdninstagram.com",i);
         observe_meta_name(media);
@@ -367,13 +367,34 @@ static void test_meta_observation(void) {
     assert(fgets(line,sizeof line,fp)&&!strcmp(line,"test-gateway.instagram.com\n"));
     assert(fgets(line,sizeof line,fp)&&!strcmp(line,"i-fallback.instagram.com\n"));
     assert(fgets(line,sizeof line,fp)&&!strcmp(line,"graph-fallback.instagram.com\n"));
-    for(int i=5;i>=1;i--){
+    for(int i=(int)D2K_META_RECENT_NAMES;i>=1;i--){
         char expected[64];
         snprintf(expected,sizeof expected,"scontent-test-%d.cdninstagram.com\n",i);
         assert(fgets(line,sizeof line,fp)&&!strcmp(line,expected));
     }
     assert(!fgets(line,sizeof line,fp));
     assert(!fclose(fp));
+    observe_meta_name("www.instagram.com");
+    observe_meta_name("test-gateway.instagram.com");
+    observe_meta_name("API-V2.instagram.com");
+    observe_meta_name("edge-new.cdninstagram.com");
+    observe_meta_name("assets-new.xx.fbcdn.net");
+    observe_meta_name("media-new.whatsapp.net");
+    observe_meta_name("chat-new.whatsapp.com");
+    observe_meta_name("notinstagram.com");
+    observe_meta_name("broken..instagram.com");
+    assert(publish_meta_names(live)==0);
+    fp=fopen(path,"r");assert(fp);
+    char names[2048]={0};
+    assert(fread(names,1,sizeof names-1,fp)>0);
+    assert(!fclose(fp));
+    assert(strstr(names,"api-v2.instagram.com\n"));
+    assert(strstr(names,"edge-new.cdninstagram.com\n"));
+    assert(strstr(names,"assets-new.xx.fbcdn.net\n"));
+    assert(strstr(names,"media-new.whatsapp.net\n"));
+    assert(strstr(names,"chat-new.whatsapp.com\n"));
+    assert(!strstr(names,"www.instagram.com\n"));
+    assert(!strstr(names,"notinstagram.com\n")&&!strstr(names,"broken..instagram.com\n"));
     assert(!unlink(path)&&!rmdir(directory));
     puts("Meta hostname observation PASS");
 }
