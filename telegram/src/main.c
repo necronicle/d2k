@@ -11,6 +11,7 @@
 #endif
 #define _POSIX_C_SOURCE 200809L
 #include "../../runtime/d2k_runtime.h"
+#include "../../runtime/d2k_meta_names.h"
 #include "tg_config.h"
 #include "tg_general_map.h"
 #include "tg_identity.h"
@@ -455,7 +456,7 @@ static const char *const meta_hosts[]={
     /* META_HOSTS_END */
 };
 
-/* The certificate name that authenticates host, or NULL outside the list. */
+/* The certificate name that authenticates an allowed Meta host. */
 static const char *meta_verify_name(const char *host) {
     for(size_t i=0;i<sizeof(meta_hosts)/sizeof(meta_hosts[0]);i++){
         if(strcmp(host,meta_hosts[i])!=0)continue;
@@ -463,15 +464,12 @@ static const char *meta_verify_name(const char *host) {
            canonical service rather than disabling certificate validation. */
         return strcmp(host,"instagram.c10r.instagram.com")==0?"instagram.com":meta_hosts[i];
     }
-    return NULL;
+    return d2k_meta_media_name(host)?host:NULL;
 }
 
 static int check_instagram_ip(const char *host,const char *ip,const char *ca) {
     struct in_addr address;const char *verify=meta_verify_name(host);
     if(!verify||inet_pton(AF_INET,ip,&address)!=1)return 2;
-    /* The allowlist above limits this classification to exact Meta names. */
-    int instagram=!strcmp(verify,"instagram.com") || strstr(verify,".instagram.com") ||
-        strstr(verify,".cdninstagram.com");
     (void)signal(SIGPIPE,SIG_IGN);
     alarm(5); /* Bound the entire operation, including slow TLS peers. */
     SSL_CTX *ctx=tg_tls_client_context(ca);if(!ctx)return 1;
@@ -480,8 +478,7 @@ static int check_instagram_ip(const char *host,const char *ip,const char *ca) {
     if(fd>=0) {
         /* Match the field-verified TLS 1.2 probe: the wire SNI is the
            numeric address, while verification still uses the Meta name. */
-        if(instagram)(void)tg_tls_handshake(ctx,fd,verify,ip,TG_TLS_12,&ssl);
-        else ssl=tg_tls_connect_fd_sni(ctx,fd,verify,"example.com");
+        (void)tg_tls_handshake(ctx,fd,verify,ip,TG_TLS_12,&ssl);
     }
     int rc=ssl?0:1;
     if(ssl) { puts("Meta edge reachable; certificate verified (not a bypass verdict)"); }

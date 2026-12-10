@@ -19,6 +19,7 @@ TGBIN=${D2K_RELEASE_ROOT:+$D2K_RELEASE_ROOT/d2ktg}
 TGBIN=${TGBIN:-d2ktg}
 META_RANGES=${D2K_META_RANGES:-$DIR/files/meta-ranges.txt}
 MANIFEST=${D2K_INSTAGRAM_MANIFEST:-$DIR/state/instagram-ip-hosts.tsv}
+PENDING=$(dirname "$MANIFEST")/instagram-dns-pending
 INSTAGRAM_VERIFIED=$(dirname "$MANIFEST")/instagram-dns-verified.tsv
 LOG=${D2K_INSTAGRAM_LOG:-$DIR/log/instagram-dns.log}
 RELAY_URL=${D2K_RELAY_URL:-https://109.120.146.246.nip.io:9443/resolve}
@@ -51,7 +52,17 @@ mark_instagram_verified() {
     rm -f "$snapshot"
     return 1
 }
-managed_host() { case " $HOSTS " in *" $1 "*) return 0;; *) return 1;; esac; }
+BUILTIN_HOSTS=$HOSTS
+builtin_host() { case " $BUILTIN_HOSTS " in *" $1 "*) return 0;; *) return 1;; esac; }
+media_names() {
+    # Keep the same shape checked by d2kc, d2ktg and /resolve.
+    awk '/^(scontent-|video-)[a-z0-9.-]*\.(cdninstagram\.com|fbcdn\.net|whatsapp\.net)$/ && length<=253 {
+        n=split($0, labels, ".");
+        for(i=1;i<=n;i++) if(length(labels[i])>63 || labels[i]!~/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/) next;
+        if(!seen[$0]++) print;
+    }'
+}
+managed_host() { builtin_host "$1" || [ -n "$(printf '%s\n' "$1" | media_names)" ]; }
 valid_ipv4() {
     case "$1" in *[!0-9.]*|*..*|.*|*.) return 1;; esac
     awk -F. 'NF==4 {for(i=1;i<=4;i++) if($i !~ /^[0-9]+$/ || $i>255) exit 1; exit 0} {exit 1}' <<EOF_IP
@@ -75,8 +86,7 @@ meta_family() {
 }
 # 0 when the address is a reachable Meta edge whose certificate is valid for
 # host. DNS pinning checks edge reachability, not whether the SNI is already
-# unblocked: the C control uses a numeric wire SNI for Instagram, a neutral
-# name for the other families, and no HTTP traffic.
+# unblocked: the C control uses numeric wire SNI and sends no HTTP traffic.
 edge_verified() {
     probe_attempt=1
     probe_attempts=${D2K_IP_PROBE_ATTEMPTS:-2}
@@ -133,6 +143,9 @@ recheck_owned() {
             alive_pins=$((alive_pins + 1))
             verified_pins="${verified_pins}${host} ${ip}\n"
         else
+            if [ "$action" = retry ]; then
+                case " $HOSTS " in *" $host "*) :;; *) continue;; esac
+            fi
             dead_pins="${dead_pins}${host} ${ip}
 "
             log "своя запись не прошла локальную TLS-проверку: $host $ip"
@@ -196,7 +209,44 @@ remove_owned() {
     fi
     rm -f "$MANIFEST" "$INSTAGRAM_VERIFIED"
 }
+retired_media_host() {
+    [ "$retire_media" = yes ] && ! builtin_host "$1" || return 1
+    for name in $observed_hosts; do [ "$name" != "$1" ] || return 1; done
+    return 0
+}
+update_pending() {
+    unresolved=$(printf '%b' "$filtered$verified_pins" | awk -v hosts="$HOSTS" '
+        NF==2 { covered[$1]=1 }
+        END {
+            n=split(hosts, requested, /[[:space:]]+/);
+            for(i=1;i<=n;i++) if(requested[i]!="" && !covered[requested[i]]) print requested[i];
+        }') || return 1
+    if [ -z "$unresolved" ]; then rm -f "$PENDING"; return $?; fi
+    [ "$unresolved" != "$(cat "$PENDING" 2>/dev/null)" ] || return 0
+    pending_tmp=$(mktemp "$PENDING.XXXXXX") || return 1
+    if printf '%s\n' "$unresolved" > "$pending_tmp" && mv -f "$pending_tmp" "$PENDING"; then return 0; fi
+    rm -f "$pending_tmp"
+    return 1
+}
 refresh() {
+    action=$1
+    observed="${D2K_RUNTIME_DIR:-/tmp/d2k}/live.json.meta-hosts"
+    if [ -r "$observed" ]; then
+        observed_hosts=$(media_names < "$observed" | head -5 | tr '\n' ' ')
+    else
+        observed_hosts=
+    fi
+    if [ "$action" = retry ]; then
+        [ -s "$PENDING" ] || return 0
+        requested=
+        while read -r name; do
+            if managed_host "$name"; then requested="$requested $name"; fi
+        done < "$PENDING"
+        [ -n "$requested" ] || return 0
+        HOSTS=$requested
+    else
+        HOSTS="$HOSTS $observed_hosts"
+    fi
     if ! command -v ndmc >/dev/null 2>&1; then log 'ndmc отсутствует — пропускаю (не Keenetic)'; return 0; fi
     [ -s "$META_RANGES" ] || { log "нет списка диапазонов Meta: $META_RANGES"; return 1; }
     command -v "$TGBIN" >/dev/null 2>&1 || { log 'нет C-инструмента проверки адресов d2ktg'; return 1; }
@@ -207,7 +257,7 @@ refresh() {
     # retired edge must still go away.
     recheck_owned || return 1
     mark_instagram_verified "" || log 'не удалось сохранить проверенные адреса Instagram для диагностики'
-    # No credential: the VPS answers public DNS data for this fixed list only.
+    # No credential: the VPS answers public DNS data for allowed Meta names.
     RELAY_AUTHORITY=${RELAY_URL#*://}; RELAY_AUTHORITY=${RELAY_AUTHORITY%%/*}
     RELAY_HOST=${RELAY_AUTHORITY%%:*}
     RELAY_PORT=443
@@ -283,6 +333,7 @@ refresh() {
     # again for the target name. Keep the existing limit on fallback probes.
     while read -r host rejected; do
         [ -n "$host" ] || continue
+        builtin_host "$host" || continue
         family=$(meta_family "$host")
         [ -n "$family" ] || continue
         answered=" $(printf '%s\n' "$parsed" | awk -v h="$host" '$1==h{print $2}' | tr '\n' ' ') "
@@ -318,7 +369,7 @@ $(printf '%b' "$missing")
 EOF_MISSING
     # Each family stands on its own. The Instagram family is pinned only with
     # a verified instagram.com; WhatsApp and fbcdn never wait for it.
-    if [ -n "$filtered" ] && ! printf '%b' "$filtered" | awk '$1=="instagram.com" {ok=1} END{exit !ok}'; then
+    if [ -n "$filtered" ] && ! printf '%b' "$filtered$verified_pins" | awk '$1=="instagram.com" {ok=1} END{exit !ok}'; then
         filtered=$(printf '%b' "$filtered" | while read -r host ip; do
             [ -n "${host:-}" ] || continue
             [ "$(meta_family "$host")" = instagram ] || printf '%s %s\\n' "$host" "$ip"
@@ -383,6 +434,15 @@ EOF_MISSING
     # Replace stale pairs owned by D2K only after this host has at least one
     # freshly probed address installed. A failed/empty host probe keeps its
     # previous working pins; unrelated user-owned records are never touched.
+    retire_media=no
+    if [ "$action" = refresh ] && [ -n "$observed_hosts" ]; then
+        for name in $observed_hosts; do
+            if printf '%b' "$filtered" | awk -v h="$name" '$1==h {ok=1} END{exit !ok}'; then
+                retire_media=yes
+                break
+            fi
+        done
+    fi
     if [ -f "$MANIFEST" ]; then
         stale_removed=0
         while read -r host ip _extra; do
@@ -390,7 +450,7 @@ EOF_MISSING
             if ! managed_host "$host"; then continue; fi
             if ! valid_ipv4 "$ip"; then continue; fi
             fresh=$(printf '%b' "$filtered" | awk -v h="$host" '$1==h{print $2}' | tr '\n' ' ')
-            [ -n "$fresh" ] || continue
+            [ -n "$fresh" ] || retired_media_host "$host" || continue
             case " $fresh " in *" $ip "*) continue;; esac
             if record_exists "$host" "$ip"; then
                 if LD_LIBRARY_PATH='' ndmc -c "no ip host $host $ip" >/dev/null 2>&1; then
@@ -413,6 +473,7 @@ EOF_MISSING
                 { [ -n "${host:-}" ] && [ -n "${ip:-}" ]; } || continue
                 fresh=$(printf '%b' "$filtered" | awk -v h="$host" '$1==h{print $2}' | tr '\n' ' ')
                 if [ -n "$fresh" ]; then case " $fresh " in *" $ip "*) :;; *) continue;; esac; fi
+                retired_media_host "$host" && continue
                 printf '%s %s\n' "$host" "$ip" >> "$kept"
             done < "$next"
             mv -f "$kept" "$next"
@@ -425,6 +486,7 @@ EOF_MISSING
     fi
     mark_instagram_verified "$filtered" || log 'не удалось сохранить проверенные адреса Instagram для диагностики'
     log 'обновление DNS Instagram/WhatsApp завершено'
-    mark_refresh_success
+    update_pending || { log 'не удалось сохранить список имён для повтора'; return 1; }
+    if [ "$action" = refresh ]; then mark_refresh_success; fi
 }
-case "${1:-}" in refresh) refresh;; remove) remove_owned;; *) echo "usage: $0 refresh|remove" >&2; exit 2;; esac
+case "${1:-}" in refresh|retry) refresh "$1";; remove) remove_owned && rm -f "$PENDING";; *) echo "usage: $0 {refresh|retry|remove}" >&2; exit 2;; esac

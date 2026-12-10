@@ -27,6 +27,7 @@ EOF
 # The helper fails on its first call, then succeeds (HELPER_FAIL_ALL=1: always fails).
 cat > "$TMP/helper" <<'EOF'
 #!/bin/sh
+printf '%s\n' "$1" >> "$HELPER_CALLS.actions"
 count=$(cat "$HELPER_CALLS" 2>/dev/null || echo 0)
 count=$((count + 1))
 printf '%s\n' "$count" > "$HELPER_CALLS"
@@ -61,10 +62,23 @@ FAKE_HHMM=0231 FAKE_EPOCH=1790656200 run_tick
 [ "$(awk '{print $3}' "$TMP/attempt")" = 0 ] || fail 'success did not reset the failure count'
 FAKE_HHMM=0500 FAKE_EPOCH=1790657940 run_tick
 [ "$(calls)" = 2 ] || fail 'refreshed more than once after success'
+# A partial success retries only its pending set and keeps the daily mark.
+pending="$TMP/d2k/state/instagram-dns-pending"
+printf 'graph.instagram.com\n' > "$pending"
+printf '1790656200 2026-09-29 1 refresh\n' > "$TMP/attempt"
+FAKE_HHMM=0240 FAKE_EPOCH=1790656740 run_tick
+[ "$(calls)" = 2 ] || fail 'partial success retried before backoff'
+FAKE_HHMM=0305 FAKE_EPOCH=1790658300 run_tick
+[ "$(calls)" = 3 ] || fail 'partial success was not retried today'
+[ "$(tail -n 1 "$TMP/calls.actions")" = retry ] || fail 'scheduler retried the entire daily list'
+[ "$(sed -n 2p "$TMP/d2k/state/success")" = 1790656200 ] || fail 'targeted retry rewrote the daily mark'
+rm -f "$pending"
+echo 'PASS: partial success retries only pending names after backoff'
+
 # A success mark in the old one-line format is still read.
 printf '2026-09-29\n' > "$TMP/d2k/state/success"
 FAKE_HHMM=0600 FAKE_EPOCH=1790670000 run_tick
-[ "$(calls)" = 2 ] || fail 'old one-line success mark not honoured'
+[ "$(calls)" = 3 ] || fail 'old one-line success mark not honoured'
 echo 'PASS: daily slot, retry after backoff, one success per day'
 
 # No recorded success (fresh install, or an old mark cleared by the installer):

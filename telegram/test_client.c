@@ -4,7 +4,6 @@
 #define tg_config_read fixture_config
 #define tg_tcp_connect_ipv4 fixture_tcp
 #define tg_tls_handshake fixture_tls
-#define tg_tls_connect_fd_sni fixture_tls_default
 #define tg_ws_upgrade fixture_upgrade
 #define tg_enroll_attempt fixture_enroll
 #define tg_register_last_error fixture_reg_error
@@ -93,12 +92,6 @@ int fixture_tls(SSL_CTX *ctx,int fd,const char *host,const char *sni,
     return 0;
 }
 
-SSL *fixture_tls_default(SSL_CTX *ctx,int fd,const char *host,const char *sni) {
-    SSL *ssl=NULL;
-    (void)fixture_tls(ctx,fd,host,sni,TG_TLS_DEFAULT,&ssl);
-    return ssl;
-}
-
 static void test_dns_edge_probe(void) {
     const char *ip="192.0.2.10";
     const char *ca="../files/tg-roots.pem";
@@ -112,12 +105,16 @@ static void test_dns_edge_probe(void) {
     dns_reject_certificate=1;
     assert(check_instagram_ip(dns_cert_name,ip,ca)==1);
     dns_reject_certificate=0;
-    dns_sni="example.com";
-    dns_tls_mode=TG_TLS_DEFAULT;
     dns_cert_name="web.whatsapp.com";
     assert(check_instagram_ip(dns_cert_name,ip,ca)==0);
     dns_cert_name="static.xx.fbcdn.net";
     assert(check_instagram_ip(dns_cert_name,ip,ca)==0);
+    dns_cert_name="scontent-fra3-1.cdninstagram.com";
+    assert(check_instagram_ip(dns_cert_name,ip,ca)==0);
+    dns_reject_certificate=1;
+    assert(check_instagram_ip(dns_cert_name,ip,ca)==1);
+    dns_reject_certificate=0;
+    assert(check_instagram_ip("video-edge.fbcdn.net.example.org",ip,ca)==2);
     dns_cert_name=NULL;
 }
 

@@ -23,7 +23,7 @@ revocation still apply. The Telegram router redirect remains Telegram-only.
 The same service, port 9443 and TLS also answer d2k's own resolver, used by
 `files/d2k-instagram-dns.sh` instead of the z2k relay's `/resolve`. Body (at most
 2048 bytes, one `Content-Length`, no `Transfer-Encoding`): `{"hosts":["…",…]}`,
-at most 32 names, each exactly one of the fixed list:
+at most 32 names. Built-in names:
 
 `instagram.com www.instagram.com graph.instagram.com api.instagram.com i.instagram.com
 instagram.c10r.instagram.com static.cdninstagram.com scontent.cdninstagram.com
@@ -31,7 +31,9 @@ static.xx.fbcdn.net scontent.xx.fbcdn.net web.whatsapp.com www.whatsapp.com
 scontent.whatsapp.net graph.whatsapp.com v.whatsapp.com static.whatsapp.net
 mmg.whatsapp.net pps.whatsapp.net`
 
-Any other name, escape, extra key or trailing data → 400; nothing is resolved.
+Observed media names starting with `scontent-` or `video-` under `cdninstagram.com`,
+`fbcdn.net` and `whatsapp.net` are accepted as exact DNS names. Other names, escapes,
+extra keys or trailing data → 400; nothing is resolved.
 Reply 200 `{"results":{"host":["a.b.c.d",…],…}}`: the union of IPv4 A records from
 the VPS's own `getaddrinfo` and from direct UDP queries to 1.1.1.1, 8.8.8.8 and
 9.9.9.9 (Meta's GeoDNS answers for each resolver's location, so one source alone
@@ -44,12 +46,14 @@ most 8 distinct, in request order; a name with nothing (or reached after the
 ~10 s request deadline) gets `[]`. The 12 s alarm after the headers remains the
 hard limit. The VPS needs outbound UDP 53 to those three resolvers.
 A non-empty answer is cached per name for 10 minutes in memory shared with the
-children (one entry per allowlisted name, so the cache is bounded); a request whose
-names are all cached costs no DNS and returns at once. Empty answers are not cached.
+children (one entry per built-in name, so the cache is bounded); a request whose
+names are all cached costs no DNS and returns at once. Empty answers and observed
+media names are not cached. Update the VPS before installing clients that send
+observed media names.
 
-There is no authentication: the answer is public DNS data for a fixed list, and a
+There is no authentication: the answer is public DNS data for restricted Meta names, and a
 secret embedded in public router code would protect nothing. Protection is the
-name allowlist, body limit, the connection limits below and a separate rate
+name restrictions, body limit, the connection limits below and a separate rate
 limit — 6 requests per source IP/minute and 600 total/minute — that never shares a
 counter with `/register` (6/IP, 120 total). Connections are admitted in separate
 pools: at most 16 in the TLS handshake/header phase, then 8 for `/register` and 8

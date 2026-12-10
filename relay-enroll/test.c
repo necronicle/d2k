@@ -83,6 +83,11 @@ static int fake_resolve(const char *host,uint32_t *out,size_t cap) {
             if(n<cap)out[n++]=a.s_addr; /* duplicates must be collapsed */
         }
     }
+    if(!n&&cap&&!strcmp(host,"scontent-fra3-1.cdninstagram.com")){
+        struct in_addr a;
+        assert(inet_pton(AF_INET,"157.240.9.63",&a)==1);
+        out[n++]=a.s_addr;
+    }
     if(strcmp(host,"v.whatsapp.com")==0)for(uint32_t i=0;i<12&&n<cap;i++)out[n++]=htonl(0x39900000u+i);
     return (int)n;
 }
@@ -101,6 +106,9 @@ static void test_resolve(void) {
     assert(strcmp(out,"{\"results\":{\"instagram.com\":[\"157.240.0.174\",\"57.144.248.34\"],"
         "\"web.whatsapp.com\":[\"57.144.245.32\"],\"static.xx.fbcdn.net\":[\"157.240.205.11\"],"
         "\"i.instagram.com\":[]}}")==0);
+    assert(resolve_json("{\"hosts\":[\"scontent-fra3-1.cdninstagram.com\","
+        "\"video-ams4-1.xx.fbcdn.net\",\"scontent-fra3-1.cdninstagram.com\"]}",out,sizeof(out))==200);
+    assert(strcmp(out,"{\"results\":{\"scontent-fra3-1.cdninstagram.com\":[\"157.240.9.63\"],\"video-ams4-1.xx.fbcdn.net\":[]}}")==0);
     /* Whitespace is JSON; at most eight distinct addresses per name. */
     assert(resolve_json(" { \"hosts\" : [ \"v.whatsapp.com\" ] } ",out,sizeof(out))==200);
     assert(strstr(out,"\"57.144.0.7\"")&&!strstr(out,"\"57.144.0.8\""));
@@ -114,6 +122,10 @@ static void test_resolve(void) {
     for(size_t i=0;i<sizeof(resolve_hosts)/sizeof(resolve_hosts[0]);i++){
         char key[96];snprintf(key,sizeof(key),"\"%s\":[",resolve_hosts[i]);assert(strstr(out,key));}
     const char *bad[]={
+        "{\"hosts\":[\"scontent-fra.cdninstagram.com.example.org\"]}",
+        "{\"hosts\":[\"scontent-fra..cdninstagram.com\"]}",
+        "{\"hosts\":[\"scontent-fra-.cdninstagram.com\"]}",
+        "{\"hosts\":[\"arbitrary.cdninstagram.com\"]}",
         "{\"hosts\":[\"example.com\"]}", "{\"hosts\":[\"instagram.com\",\"evil.example\"]}",
         "{\"hosts\":[\"INSTAGRAM.COM\"]}", "{\"hosts\":[\"instagram.com.\"]}",
         "{\"hosts\":[\"instagram\\u002ecom\"]}", "{\"hosts\":[]}", "{\"hosts\":\"instagram.com\"}",

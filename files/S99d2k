@@ -2920,7 +2920,7 @@ start() {
     telegram_start || say "Telegram tunnel не поднят; D2K продолжает работу независимо"
     start_panel
     if [ -x "$DNS_SCHEDULER" ] && ! running "$DNS_SCHED_PID"; then
-        D2K_THUMBNAIL_MODE="$MODE" spawn_daemon -S -b -m -p "$DNS_SCHED_PID" -x "$DNS_SCHEDULER" -- run \
+        D2K_RUNTIME_DIR="$RUNTIME_DIR" D2K_THUMBNAIL_MODE="$MODE" spawn_daemon -S -b -m -p "$DNS_SCHED_PID" -x "$DNS_SCHEDULER" -- run \
             || say "планировщик Instagram DNS не запустился — повторы вручную"
     fi
     if [ -x "$UPDATER" ] && ! running "$UPD_PID"; then
@@ -3424,8 +3424,8 @@ case "$1" in
     recover) engine_lock 0 || exit 0; recover ;;
     heal) locked; if running "$DP_PID"; then fw_installed || reapply; ppe_ensure; dns_family_sync; fi
           telegram_reapply ;;
-    dns-tick) "$DNS_SCHEDULER" tick ;;
-    dns-refresh) "$RELEASE/d2k-instagram-dns.sh" refresh ;;
+    dns-tick) D2K_RUNTIME_DIR="$RUNTIME_DIR" "$DNS_SCHEDULER" tick ;;
+    dns-refresh) D2K_RUNTIME_DIR="$RUNTIME_DIR" "$RELEASE/d2k-instagram-dns.sh" refresh ;;
     dns-remove) "$RELEASE/d2k-instagram-dns.sh" remove ;;
     log-tick) "$LOG_MAINTENANCE" tick ;;
     # Для панели. Установка — отдельной сессией: установщик останавливает и

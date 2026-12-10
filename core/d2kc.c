@@ -33,6 +33,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "../runtime/d2k_lifecycle.h"
+#include "../runtime/d2k_meta_names.h"
 #include "d2k_crypto.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -531,6 +532,43 @@ static int64_t now_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
+static char meta_names[D2K_META_RECENT_NAMES][D2K_META_NAME_MAX+1];
+static int meta_dirty=1;
+
+static void observe_meta_name(const char *name) {
+    size_t len=strlen(name);
+    if(len>D2K_META_NAME_MAX)return;
+    char lower[D2K_META_NAME_MAX+1];
+    for(size_t i=0;i<=len;i++){
+        char c=name[i];
+        lower[i]=(c>='A'&&c<='Z')?(char)(c-'A'+'a'):c;
+    }
+    if(!d2k_meta_media_name(lower))return;
+    for(size_t i=0;i<D2K_META_RECENT_NAMES;i++)
+        if(!strcmp(meta_names[i],lower))return;
+    memmove(meta_names+1,meta_names,sizeof meta_names-sizeof meta_names[0]);
+    memcpy(meta_names[0],lower,len+1);
+    meta_dirty=1;
+}
+
+static int publish_meta_names(const char *livepath) {
+    char path[D2K_CATALOG_PATH_MAX+32],tmp[sizeof path+8];
+    int n=snprintf(path,sizeof path,"%s.meta-hosts",livepath);
+    if(n<0||(size_t)n>=sizeof path)return -1;
+    snprintf(tmp,sizeof tmp,"%s.XXXXXX",path);
+    int fd=mkstemp(tmp);
+    if(fd<0)return -1;
+    FILE *out=fdopen(fd,"w");
+    if(!out){close(fd);unlink(tmp);return -1;}
+    int failed=0;
+    for(size_t i=0;i<D2K_META_RECENT_NAMES && meta_names[i][0];i++)
+        if(fprintf(out,"%s\n",meta_names[i])<0){failed=1;break;}
+    if(fclose(out))failed=1;
+    if(failed||rename(tmp,path)){unlink(tmp);return -1;}
+    meta_dirty=0;
+    return 0;
+}
+
 #ifdef D2K_TRUSTED_DOH
 static void observe_dns_answer(void *context,const d2k_dns_answer *answer) {
     d2k_sched_dns_observe_answer(context,answer,now_ms());
@@ -538,6 +576,7 @@ static void observe_dns_answer(void *context,const d2k_dns_answer *answer) {
 }
 static void observe_dns_question(void *context,const char *name,uint16_t type) {
     d2k_sched_dns_observe_question(context,name,type,now_ms());
+    if(type==1 || type==28)observe_meta_name(name);
 }
 #endif
 
@@ -1473,6 +1512,7 @@ int main(int argc, char **argv) {
             while(read(journal_pipe[0],domain,sizeof domain)==sizeof domain) {
                 domain[sizeof domain-1]=0;
                 (void)d2k_sched_dns_journal_error(s,domain);
+                observe_meta_name(domain);
             }
         }
 
@@ -1500,7 +1540,7 @@ int main(int argc, char **argv) {
                     }
                     seen_events++;
                     switch (ev.kind) {
-                    case D2K_EV_HELLO:    seen_hello++; break;
+                    case D2K_EV_HELLO:    seen_hello++; observe_meta_name(ev.name); break;
                     case D2K_EV_SUSPECT:  seen_suspect++; break;
                     case D2K_EV_EXCHANGE: seen_exchange++; break;
                     case D2K_EV_APPLIED:  seen_applied++; break;
@@ -1632,6 +1672,7 @@ int main(int argc, char **argv) {
 
         if (livepath && t - last_live >= LIVE_EVERY_MS) {
             publish_live(s,livepath,catpath,t);
+            if(meta_dirty)(void)publish_meta_names(livepath);
             last_live = t;
         }
 

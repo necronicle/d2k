@@ -13,6 +13,7 @@
 #define _DEFAULT_SOURCE /* MAP_ANONYMOUS on glibc */
 #define _POSIX_C_SOURCE 200809L
 #include "tg_identity.h"
+#include "../runtime/d2k_meta_names.h"
 #include "tg_net.h"
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -86,9 +87,8 @@ static const char *const public_resolvers[PUBLIC_RESOLVERS]={"1.1.1.1","8.8.8.8"
 
 enum { ROUTE_NONE, ROUTE_HEALTH, ROUTE_REGISTER, ROUTE_RESOLVE };
 
-/* The only names /resolve answers. Public DNS data for a fixed Meta set; the
-   router script and d2ktg --check-instagram-ip carry the same list, and
-   scripts/test-instagram-dns.sh compares all three. */
+/* Built-in Meta names and their permanent cache slots. Observed media
+   names also use /resolve, under the same request limits. */
 static const char *const resolve_hosts[]={
     /* META_HOSTS_BEGIN */
     "instagram.com","www.instagram.com","graph.instagram.com","api.instagram.com",
@@ -458,14 +458,14 @@ static void cache_put(int index,const addr_set *set) {
 
 /* Asks every public resolver for every name at once and waits at most
    PUBLIC_WAIT_MS. Answers land in pub[name][server]. */
-static void public_phase(const int *order,size_t count,addr_set pub[][PUBLIC_RESOLVERS]) {
+static void public_phase(const char *const *names,size_t count,addr_set pub[][PUBLIC_RESOLVERS]) {
     uint8_t queries[RESOLVE_MAX_NAMES][DNS_QUERY_LIMIT];size_t qlen[RESOLVE_MAX_NAMES];
     unsigned char answered[RESOLVE_MAX_NAMES*PUBLIC_RESOLVERS]={0};
     uint16_t base=0;if(RAND_bytes((unsigned char *)&base,sizeof(base))!=1)base=(uint16_t)getpid();
     if(!public_dns||public_dns->open(public_dns->ctx)!=0)return;
     size_t pending=0;
     for(size_t i=0;i<count;i++){
-        qlen[i]=dns_build_query(0,resolve_hosts[order[i]],queries[i],sizeof(queries[i]));
+        qlen[i]=dns_build_query(0,names[i],queries[i],sizeof(queries[i]));
         if(!qlen[i])continue;
         for(size_t s=0;s<PUBLIC_RESOLVERS;s++){
             uint16_t id=(uint16_t)(base+i*PUBLIC_RESOLVERS+s);uint8_t q[DNS_QUERY_LIMIT];
@@ -486,7 +486,7 @@ static void public_phase(const int *order,size_t count,addr_set pub[][PUBLIC_RES
         size_t i=k/PUBLIC_RESOLVERS;uint8_t q[DNS_QUERY_LIMIT];
         memcpy(q,queries[i],qlen[i]);q[0]=reply[0];q[1]=reply[1];
         uint32_t a[RESOLVE_MAX_ADDRESSES];
-        int n=dns_parse_reply(reply,(size_t)got,q,qlen[i],resolve_hosts[order[i]],a,RESOLVE_MAX_ADDRESSES);
+        int n=dns_parse_reply(reply,(size_t)got,q,qlen[i],names[i],a,RESOLVE_MAX_ADDRESSES);
         if(n<0)continue; /* malformed or mismatched: wait for a valid one */
         answered[k]=1;pending--;addr_add(&pub[i][server],a,(size_t)n);
     }
@@ -523,22 +523,34 @@ static int allowed_host(const char *name,size_t len) {
    always sent before the connection's hard alarm. */
 static int handle_resolve(const char *body,size_t length,char *out,size_t cap,size_t *out_len,time_t deadline) {
     const char *p=body,*end=body+length,*name;size_t name_len;
-    int order[RESOLVE_MAX_NAMES];size_t count=0;int seen[sizeof(resolve_hosts)/sizeof(resolve_hosts[0])]={0};
+    char hosts[RESOLVE_MAX_NAMES][D2K_META_NAME_MAX+1];
+    int slots[RESOLVE_MAX_NAMES];size_t count=0;
     if(memchr(body,'\0',length))return 400;
     if(!json_char(&p,end,'{')||!json_name(&p,end,&name,&name_len)||name_len!=5||memcmp(name,"hosts",5)!=0||
        !json_char(&p,end,':')||!json_char(&p,end,'['))return 400;
     size_t total=0;
     do{
-        if(!json_name(&p,end,&name,&name_len))return 400;
-        int index=allowed_host(name,name_len);if(index<0)return 400;
+        if(!json_name(&p,end,&name,&name_len)||name_len>D2K_META_NAME_MAX)return 400;
         if(++total>RESOLVE_MAX_NAMES)return 400;
-        if(!seen[index]){seen[index]=1;order[count++]=index;}
+        size_t i=0;
+        for(;i<count;i++)if(strlen(hosts[i])==name_len&&!memcmp(hosts[i],name,name_len))break;
+        if(i<count)continue;
+        memcpy(hosts[count],name,name_len);
+        hosts[count][name_len]=0;
+        int index=allowed_host(name,name_len);
+        if(index<0&&!d2k_meta_media_name(hosts[count]))return 400;
+        slots[count++]=index;
     }while(json_char(&p,end,','));
     if(!json_char(&p,end,']')||!json_char(&p,end,'}'))return 400;
     json_space(&p,end);if(p!=end)return 400;
     /* Cached names need no DNS; the rest are looked up together. */
-    addr_set answers[RESOLVE_MAX_NAMES];int cached[RESOLVE_MAX_NAMES]={0},missing[RESOLVE_MAX_NAMES];size_t misses=0;
-    for(size_t i=0;i<count;i++){answers[i].n=0;if(cache_get(order[i],&answers[i]))cached[i]=1;else missing[misses++]=order[i];}
+    addr_set answers[RESOLVE_MAX_NAMES];int cached[RESOLVE_MAX_NAMES]={0};
+    const char *missing[RESOLVE_MAX_NAMES];size_t misses=0;
+    for(size_t i=0;i<count;i++){
+        answers[i].n=0;
+        if(slots[i]>=0&&cache_get(slots[i],&answers[i]))cached[i]=1;
+        else missing[misses++]=hosts[i];
+    }
     /* Public resolvers first in time (bounded, all at once), only when the
        phase and the reply still fit before the deadline. */
     addr_set pub[RESOLVE_MAX_NAMES][PUBLIC_RESOLVERS];memset(pub,0,sizeof(pub));
@@ -547,18 +559,18 @@ static int handle_resolve(const char *body,size_t length,char *out,size_t cap,si
         if(cached[i])continue;
         uint32_t raw[32];size_t got=0;
         if(!deadline||clock_now()+RESOLVE_NAME_BUDGET<=deadline){
-            int r=resolver(resolve_hosts[order[i]],raw,sizeof(raw)/sizeof(raw[0]));got=r>0?(size_t)r:0;
+            int r=resolver(hosts[i],raw,sizeof(raw)/sizeof(raw[0]));got=r>0?(size_t)r:0;
         }
         /* The VPS's own answer first, then each public resolver in order. */
         addr_add(&answers[i],raw,got);
         for(size_t s=0;s<PUBLIC_RESOLVERS;s++)addr_add(&answers[i],pub[m][s].a,pub[m][s].n);
-        m++;cache_put(order[i],&answers[i]);
+        m++;if(slots[i]>=0)cache_put(slots[i],&answers[i]);
     }
     size_t used=0;int n;
 #define EMIT(...) do{n=snprintf(out+used,cap-used,__VA_ARGS__);if(n<0||(size_t)n>=cap-used)return 502;used+=(size_t)n;}while(0)
     EMIT("{\"results\":{");
     for(size_t i=0;i<count;i++){
-        const char *host=resolve_hosts[order[i]];
+        const char *host=hosts[i];
         const uint32_t *unique=answers[i].a;size_t kept=answers[i].n;
         EMIT("%s\"%s\":[",i?",":"",host);
         for(size_t j=0;j<kept;j++){

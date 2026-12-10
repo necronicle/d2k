@@ -21,7 +21,9 @@ DIR=${D2K_DIR:-/opt/d2k}
 HELPER=${D2K_INSTAGRAM_HELPER:-${D2K_RELEASE_ROOT:-$DIR}/d2k-instagram-dns.sh}
 # First line: local date of the last success; second: its epoch time.
 STATE=${D2K_INSTAGRAM_SCHED_STATE:-$DIR/state/instagram-dns-last-success}
-# "epoch date failures" of the last attempt (volatile: a reboot starts afresh).
+# "epoch date failures action" of the last attempt (volatile: a reboot starts afresh).
+PENDING=${D2K_INSTAGRAM_MANIFEST:-$DIR/state/instagram-ip-hosts.tsv}
+PENDING=$(dirname "$PENDING")/instagram-dns-pending
 ATTEMPT=${D2K_INSTAGRAM_SCHED_ATTEMPT:-/tmp/d2k-instagram-dns-last-attempt}
 LOG=${D2K_INSTAGRAM_SCHED_LOG:-$DIR/log/instagram-dns-scheduler.log}
 RUN_EVERY=${D2K_SCHEDULER_INTERVAL:-60}
@@ -100,7 +102,7 @@ backoff_after() {
 
 write_attempt() {
     mkdir -p "$(dirname "$ATTEMPT")" 2>/dev/null || true
-    printf '%s %s %s\n' "$1" "$2" "$3" > "$ATTEMPT" 2>/dev/null || true
+    printf '%s %s %s %s\n' "$1" "$2" "$3" "$action" > "$ATTEMPT" 2>/dev/null || true
 }
 
 tick() {
@@ -108,18 +110,21 @@ tick() {
     hhmm=$(date +%H%M)
     at=$(run_at)
     now=$(date +%s)
-    last=0; last_day=; fails=0
-    if [ -r "$ATTEMPT" ]; then read -r last last_day fails < "$ATTEMPT" || true; fi
+    last=0; last_day=; fails=0; last_action=
+    if [ -r "$ATTEMPT" ]; then read -r last last_day fails last_action < "$ATTEMPT" || true; fi
     case "$last" in ''|*[!0-9]*) last=0;; esac
     case "$fails" in ''|*[!0-9]*) fails=0;; esac
     case "$now" in ''|*[!0-9]*) return 0;; esac
     [ "$last" -le "$now" ] || last=0
 
+    action=refresh
     if [ -e "$STATE" ]; then
-        [ "$hhmm" -ge "$at" ] || return 0
-        [ "$(head -n 1 "$STATE" 2>/dev/null || true)" != "$today" ] || return 0
-        # Today's slot is always tried once; later retries wait out the backoff.
-        if [ "$last_day" = "$today" ]; then
+        if [ "$(head -n 1 "$STATE" 2>/dev/null || true)" = "$today" ] || [ "$hhmm" -lt "$at" ]; then
+            [ -s "$PENDING" ] || return 0
+            action=retry
+            [ $((now - last)) -ge "$(backoff_after "$fails")" ] || return 0
+        # Today's full slot still runs after a targeted retry before the slot.
+        elif [ "$last_day" = "$today" ] && [ "$last_action" != retry ]; then
             [ $((now - last)) -ge "$(backoff_after "$fails")" ] || return 0
         fi
     else
@@ -129,15 +134,28 @@ tick() {
     mkdir -p "$(dirname "$STATE")" 2>/dev/null || true
     # Counted as failed until the helper says otherwise (a kill mid-run too).
     write_attempt "$now" "$today" $((fails + 1))
-    log "обновление DNS Instagram/WhatsApp: старт"
-    "$HELPER" refresh &
+    if [ "$action" = retry ]; then
+        log 'DNS Instagram/WhatsApp: повтор для имён без рабочего адреса'
+    else
+        log 'обновление DNS Instagram/WhatsApp: старт'
+    fi
+    "$HELPER" "$action" &
     child_pid=$!
     if wait "$child_pid"; then
         child_pid=
-        write_attempt "$now" "$today" 0
+        if [ -s "$PENDING" ]; then
+            [ "$action" = retry ] || write_attempt "$now" "$today" 1
+        else
+            write_attempt "$now" "$today" 0
+        fi
+        [ "$action" = refresh ] || return 0
         tmp="$STATE.new.$$"
         if printf '%s\n%s\n' "$today" "$now" > "$tmp" && mv -f "$tmp" "$STATE"; then
-            log "DNS Instagram/WhatsApp обновлён; следующий запуск после $at завтра"
+            if [ -s "$PENDING" ]; then
+                log 'DNS Instagram/WhatsApp обновлён частично; запланирован повтор для оставшихся имён'
+            else
+                log "DNS Instagram/WhatsApp обновлён; следующий запуск после $at завтра"
+            fi
         else
             rm -f "$tmp"
             log 'обновление успешно, но не удалось сохранить дату; повтор подождёт обычной паузы'

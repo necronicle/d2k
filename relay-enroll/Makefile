@@ -13,13 +13,13 @@ OUT = ../build/relay-enroll
 
 .PHONY: all test
 all: $(OUT)/d2k-enroll
-$(OUT)/d2k-enroll: main.c $(SOURCES)
+$(OUT)/d2k-enroll: main.c ../runtime/d2k_meta_names.h $(SOURCES)
 	mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -I../telegram/include $(OPENSSL_CFLAGS) -o $@ main.c $(SOURCES) $(OPENSSL_LIBS)
 
 test: $(OUT)/test-enroll-server $(OUT)/d2k-enroll
 	$(OUT)/test-enroll-server
 	python3 test-proxy.py $(OUT)/d2k-enroll
-$(OUT)/test-enroll-server: test.c main.c $(SOURCES) ../telegram/src/enroll.c
+$(OUT)/test-enroll-server: test.c main.c ../runtime/d2k_meta_names.h $(SOURCES) ../telegram/src/enroll.c
 	mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -I../telegram/include $(OPENSSL_CFLAGS) -o $@ test.c $(SOURCES) ../telegram/src/enroll.c $(OPENSSL_LIBS)

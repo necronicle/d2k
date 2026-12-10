@@ -399,7 +399,8 @@ printf 'system name test-router\n' > "$SAVE/ndmc-state"
 save_refresh() {
     env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$SAVE/d2k" D2K_META_RANGES="$SAVE/d2k/files/meta-ranges.txt" \
         D2K_RELAY_URL=https://resolve.example/resolve D2K_IP_PROBE_ATTEMPTS=1 \
-        RESOLVE_BODY='{"results":{"instagram.com":["157.240.9.174"],"web.whatsapp.com":["57.144.245.32"]}}' \
+        RESOLVE_BODY='{"results":{"instagram.com":["157.240.9.174"],"web.whatsapp.com":["57.144.245.32"],"scontent-fra3-1.cdninstagram.com":["157.240.9.63"]}}' \
+        PROBE_DEAD='graph.instagram.com:157.240.9.174 graph.instagram.com:157.240.9.63' \
         NDMC_STATE="$SAVE/ndmc-state" NDMC_CALLS="$SAVE/ndmc-calls" CURL_CALLS="$SAVE/curl-calls" \
         D2K_INSTAGRAM_LOG="$SAVE/refresh.log" sh "$SCRIPT" refresh
 }
@@ -410,6 +411,35 @@ save_refresh || { cat "$SAVE/refresh.log" >&2; fail "first refresh failed"; }
 save_refresh || fail "unchanged refresh failed"
 ! grep -q 'system configuration save' "$SAVE/ndmc-calls" || fail "a refresh without changes saved NDM configuration (flash write)"
 ok "NDM configuration is saved only when a pin changed"
+retry="$SAVE/d2k/state/instagram-dns-pending"
+grep -qx 'graph.instagram.com' "$retry" || fail 'partially successful refresh did not queue missing name'
+! grep -qx 'web.whatsapp.com' "$retry" || fail 'working WhatsApp address was queued'
+printf 'graph.instagram.com\n' > "$retry"
+: > "$SAVE/curl-calls"
+env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$SAVE/d2k" D2K_META_RANGES="$SAVE/d2k/files/meta-ranges.txt" \
+    D2K_RELAY_URL=https://resolve.example/resolve D2K_IP_PROBE_ATTEMPTS=1 \
+    RESOLVE_BODY='{"results":{"graph.instagram.com":["157.240.9.175"]}}' \
+    NDMC_STATE="$SAVE/ndmc-state" NDMC_CALLS="$SAVE/ndmc-calls" CURL_CALLS="$SAVE/curl-calls" \
+    D2K_INSTAGRAM_LOG="$SAVE/refresh.log" sh "$SCRIPT" retry || fail 'targeted retry failed'
+grep '/resolve' "$SAVE/curl-calls" | grep -Fq '{"hosts":["graph.instagram.com"]}' || fail 'request was not targeted'
+grep -qx 'ip host graph.instagram.com 157.240.9.175' "$SAVE/ndmc-state" || fail 'targeted retry did not install the address'
+grep -qx 'ip host web.whatsapp.com 57.144.245.32' "$SAVE/ndmc-state" || fail 'targeted retry altered unrelated pin'
+[ ! -s "$retry" ] || fail 'resolved name remained pending'
+ok "partial success is retried by exact unresolved name"
+mkdir -p "$SAVE/runtime"
+printf '%s\n' 'scontent-fra3-1.cdninstagram.com' 'video-edge.xx.fbcdn.net' \
+    'scontent-fra3-1.cdninstagram.com.example.org' 'scontent-fra3-.cdninstagram.com' \
+    > "$SAVE/runtime/live.json.meta-hosts"
+: > "$SAVE/curl-calls"
+D2K_RUNTIME_DIR="$SAVE/runtime" save_refresh || fail 'refresh with observed names failed'
+grep '/resolve' "$SAVE/curl-calls" | grep -Fq '"scontent-fra3-1.cdninstagram.com"' || fail 'observed Instagram media name was not sent to VPS'
+grep '/resolve' "$SAVE/curl-calls" | grep -Fq '"video-edge.xx.fbcdn.net"' || fail 'observed fbcdn name was not sent to VPS'
+! grep '/resolve' "$SAVE/curl-calls" | grep -Eq '(example\.org|fra3-\.)' || fail 'invalid observed names were forwarded'
+grep -qx 'ip host scontent-fra3-1.cdninstagram.com 157.240.9.63' "$SAVE/ndmc-state" || fail 'verified observed edge was not installed'
+! grep -q '^ip host video-edge.xx.fbcdn.net ' "$SAVE/ndmc-state" || fail 'observed name without its own DNS answer was installed'
+ok "only valid observed Meta CDN names are sent to VPS and verified before installation"
+
+
 
 # Each family is pinned on its own: an unverifiable instagram.com keeps the
 # Instagram family as it was, but WhatsApp and fbcdn are still refreshed.

@@ -344,7 +344,27 @@ static void test_lifecycle_size(const char *path) {
     assert(strstr(line,"pid=1200 ") && !fclose(f));
 }
 
+static void test_meta_observation(void) {
+    char directory[]="/tmp/d2k-meta-hosts-XXXXXX",live[128],path[160],line[256];
+    assert(mkdtemp(directory));
+    snprintf(live,sizeof live,"%s/live.json",directory);
+    snprintf(path,sizeof path,"%s.meta-hosts",live);
+    observe_meta_name("scontent-FRA3-1.cdninstagram.com");
+    observe_meta_name("scontent-fra3-1.cdninstagram.com");
+    observe_meta_name("video-ams4-1.xx.fbcdn.net");
+    observe_meta_name("video-ams4-1.xx.fbcdn.net.example.org");
+    assert(publish_meta_names(live)==0);
+    FILE *fp=fopen(path,"r");assert(fp);
+    assert(fgets(line,sizeof line,fp)&&!strcmp(line,"video-ams4-1.xx.fbcdn.net\n"));
+    assert(fgets(line,sizeof line,fp)&&!strcmp(line,"scontent-fra3-1.cdninstagram.com\n"));
+    assert(!fgets(line,sizeof line,fp));
+    assert(!fclose(fp));
+    assert(!unlink(path)&&!rmdir(directory));
+    puts("Meta hostname observation PASS");
+}
+
 int main(void) {
+    test_meta_observation();
     test_ct_snapshots();
     test_journal_text_snapshot_fds(0);
     test_journal_text_snapshot_fds(1);
