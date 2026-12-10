@@ -1722,7 +1722,7 @@ typedef struct {
 } flow_watch;
 
 /* МЁРТВЫЙ АДРЕС (задача 54). Замер доказал, что адрес после рукопожатия не
-   принимает данных (вердикт address). Ключ — имя, транспорт, семейство, адрес и порт,
+   принимает данных (вердикт address). Ключ — имя+транспорт+семейство+АДРЕС,
    отдельно от отсрочек имени: у имени бывают другие адреса, их исходы эту
    запись не трогают, и она не глушит их (fix round 1, I1). Запись живёт и
    после срока: её ступень растёт 10/30/60 мин, пока перепроверка (один
@@ -1733,7 +1733,6 @@ typedef struct {
     uint8_t    transport;
     uint8_t    family;
     char       addr[INET6_ADDRSTRLEN];
-    uint16_t   port;
     uint8_t    streak;
     int64_t    until_ms;
     int        used;
@@ -3162,35 +3161,26 @@ static int recall_noname(const d2k_sched *s, const d2k_ev *ev) {
     return 0;
 }
 
-static target_cooldown *cooldown_find_at(d2k_sched *s, const char *name,
-    uint8_t transport, uint8_t family, const char *ip, uint16_t port,
-    int allow_quic_direct) {
-    if (!s || !name || !name[0]) { return NULL; }
-    target_cooldown *exact = NULL, *fallback = NULL;
-    for (size_t i = 0; i < SCHED_COOLDOWN_SLOTS; i++) {
-        target_cooldown *c = &s->cooldowns[i];
-        if (!c->used || c->transport != transport ||
-            c->family != (family ? family : 4) || strcmp(c->name, name)) continue;
-        if (c->challenge && s->now_ms < c->until_ms) return c;
-        if (ip && c->port == port && !strcmp(c->ip, ip)) exact = c;
-        if ((!ip || (allow_quic_direct && transport == 17 && !c->exhausted && !c->challenge)) &&
-            (!fallback || c->until_ms > fallback->until_ms)) fallback = c;
-    }
-    return exact ? exact : fallback;
-}
-
 static target_cooldown *cooldown_find(d2k_sched *s, const char *name,
                                      uint8_t transport, uint8_t family) {
-    return cooldown_find_at(s, name, transport, family, NULL, 0, 0);
+    if (!s || !name || !name[0]) { return NULL; }
+    for (size_t i = 0; i < SCHED_COOLDOWN_SLOTS; i++) {
+        target_cooldown *c = &s->cooldowns[i];
+        if (c->used && c->transport == transport &&
+            c->family == (family ? family : 4) && strcmp(c->name, name) == 0) {
+            return c;
+        }
+    }
+    return NULL;
 }
 
 static dead_address *dead_find(d2k_sched *s, const char *name, uint8_t transport,
-                               uint8_t family, const char *addr, uint16_t port) {
+                               uint8_t family, const char *addr) {
     if (!s || !name || !name[0] || !addr || !addr[0]) { return NULL; }
     for (size_t i = 0; i < SCHED_COOLDOWN_SLOTS; i++) {
         dead_address *d = &s->dead_addrs[i];
         if (d->used && d->transport == transport && d->family == (family ? family : 4) &&
-            d->port == port && strcmp(d->name, name) == 0 && strcmp(d->addr, addr) == 0) {
+            strcmp(d->name, name) == 0 && strcmp(d->addr, addr) == 0) {
             return d;
         }
     }
@@ -3201,7 +3191,7 @@ static int64_t clear_backoff_ms(unsigned streak);
 
 /* Ступень лестницы мёртвого адреса; возвращает отсрочку. */
 static int64_t dead_step(d2k_sched *s, const task *t) {
-    dead_address *d = dead_find(s, t->name, t->transport, t->family, t->ip, t->port);
+    dead_address *d = dead_find(s, t->name, t->transport, t->family, t->ip);
     if (!d) {
         /* Свободная запись, иначе та, чья отсрочка кончилась раньше всех. */
         for (size_t i = 0; i < SCHED_COOLDOWN_SLOTS; i++) {
@@ -3212,7 +3202,6 @@ static int64_t dead_step(d2k_sched *s, const task *t) {
         memset(d, 0, sizeof *d);
         snprintf(d->name, sizeof d->name, "%s", t->name);
         snprintf(d->addr, sizeof d->addr, "%s", t->ip);
-        d->port = t->port;
         d->transport = t->transport;
         d->family = t->family ? t->family : 4;
         d->used = 1;
@@ -3224,7 +3213,7 @@ static int64_t dead_step(d2k_sched *s, const task *t) {
 }
 
 static void dead_clear(d2k_sched *s, const task *t) {
-    dead_address *d = dead_find(s, t->name, t->transport, t->family, t->ip, t->port);
+    dead_address *d = dead_find(s, t->name, t->transport, t->family, t->ip);
     if (d) { memset(d, 0, sizeof *d); }
 }
 
@@ -3252,21 +3241,20 @@ static void preflight_dns_reconcile(d2k_sched *,const uint8_t *,uint8_t,
     const uint8_t *,uint32_t,int64_t);
 #include "sched_dns.inc"
 
-static target_cooldown *cooldown_for_event(d2k_sched *s, const char *name,
-    uint8_t transport, uint8_t family, const d2k_ev *event) {
-    char ip[INET6_ADDRSTRLEN] = "";
-    uint16_t port = 0;
-    if (event) server_of(event, ip, sizeof ip, &port);
-    return cooldown_find_at(s, name, transport, family, event ? ip : NULL, port, 1);
-}
-
 static int cooldown_blocks(d2k_sched *s, const char *name, uint8_t transport,
                            uint8_t family, uint8_t signal_code, const d2k_ev *event,
                            int64_t *remaining_ms) {
     if (transport==6 && doh_find(s,name)) return 0;
-    target_cooldown *c = cooldown_for_event(s, name, transport, family, event);
+    target_cooldown *c = cooldown_find(s, name, transport, family);
     if (!c) { return 0; }
     if (s->now_ms >= c->until_ms) { return 0; }
+    /* A direct TCP result only covers the endpoint actually checked. */
+    if (event && transport == 6 && !c->challenge && !c->exhausted) {
+        char ip[INET6_ADDRSTRLEN] = "";
+        uint16_t port = 0;
+        server_of(event, ip, sizeof ip, &port);
+        if (port != c->port || strcmp(ip, c->ip)) return 0;
+    }
     /* Неубедительная пара поздних RST (вид 3) говорит только о позднем
        обрыве ответа. Блокировка на рукопожатии (обычный RST, таймаут SNI) —
        другое наблюдение и мерится сразу (финальное ревью, п.4). */
@@ -3344,7 +3332,7 @@ static void cooldown_merge_tried(target_cooldown *c, const task *t) {
 static void cooldown_note_tried(d2k_sched *s, const task *t) {
     target_cooldown *c;
     if (!s || !t || !t->name[0] || !t->n_own_tried) { return; }
-    c = cooldown_find_at(s, t->name, t->transport, t->family, t->ip, t->port, 0);
+    c = cooldown_find(s, t->name, t->transport, t->family);
     if (!c) { return; }
     cooldown_merge_tried(c, t);
 }
@@ -3369,8 +3357,7 @@ static void cooldown_record(d2k_sched *s, const task *t, int kind) {
         raw_cooldown_key(raw_key,sizeof raw_key,t->raw_measure_request.epoch,t->raw_measure_request.generation);
         key=raw_key;
     }
-    target_cooldown *c = cooldown_find_at(s, key, t->transport, t->family, t->ip, t->port, 0);
-    if (c && c->challenge && s->now_ms < c->until_ms && kind != 1 && kind != 4) return;
+    target_cooldown *c = cooldown_find(s, key, t->transport, t->family);
     if (!c) {
         c = cooldown_victim(s);
         memset(c, 0, sizeof *c);
@@ -3379,7 +3366,7 @@ static void cooldown_record(d2k_sched *s, const task *t, int kind) {
         c->family = t->family;
         c->used = 1;
     }
-    /* Store the endpoint whose result and failed plans this entry describes. */
+    /* Адрес — всегда последнего опыта: цель могла переехать. */
     snprintf(c->ip, sizeof c->ip, "%s", t->ip);
     c->port = t->port;
     c->trigger_shape = t->trigger_shape;
@@ -3402,6 +3389,7 @@ static void cooldown_record(d2k_sched *s, const task *t, int kind) {
         c->signal_code = t->trigger_code;
         return;
     }
+    if (c->challenge && s->now_ms < c->until_ms) { return; }
     if (kind == 3) {
         /* Не ослаблять уже действующий общий запрет вида 2. */
         if (c->exhausted && !c->late_rst_only && s->now_ms < c->until_ms) { return; }
@@ -10045,7 +10033,7 @@ static int start_search(d2k_sched *s, task *t) {
     t->state = T_ASKING;
     t->addr_ack = 0;
     t->addr_recheck = !encrypted_dns_task(t) && t->transport == 6 &&
-                      dead_find(s, t->name, t->transport, t->family, t->ip, t->port) != NULL;
+                      dead_find(s, t->name, t->transport, t->family, t->ip) != NULL;
     t->asked_shape = t->ech_offer ? D2K_LINK_SHAPE_ECH_TCP :
         (uint8_t)(t->transport == 17 ? D2K_SHAPE_UNKNOWN : d2k_hello_shape(t->trig, t->trig_len));
     if (start_worker(s, t, JOB_CLASSIFY) != 0) {
@@ -12350,7 +12338,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         char srv[INET6_ADDRSTRLEN];
         uint16_t srv_port = 0;
         server_of(ev, srv, sizeof srv, &srv_port);
-        dead_address *d = dead_find(s, name, ev->transport, ev->family, srv, srv_port);
+        dead_address *d = dead_find(s, name, ev->transport, ev->family, srv);
         if (d && !doh_find(s,name) && s->now_ms < d->until_ms) {
             controller_rst_log(s, ev, 0, "address-cooldown", -1);
             char quiet_key[300];
@@ -12362,7 +12350,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     }
     if (cooldown_blocks(s, name, ev->transport, ev->family, ev->code, ev, &cooldown_left_ms)) {
         controller_rst_log(s, ev, 0, "cooldown", -1);
-        target_cooldown *cool = cooldown_for_event(s, name, ev->transport, ev->family, ev);
+        target_cooldown *cool = cooldown_find(s, name, ev->transport, ev->family);
         const char *reason = cool && cool->denied ? "юридического отказа сервиса" :
                              cool && cool->challenge ? "антибот-ответа" :
                              cool && cool->exhausted ? "неподтверждённого прошлого замера" :
@@ -12542,15 +12530,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
             }
         }
     }
-    if (t && t->state == T_RESTING) {
-        char ip[INET6_ADDRSTRLEN] = "";
-        uint16_t port = 0;
-        server_of(ev, ip, sizeof ip, &port);
-        if (doh_find(s,name) || (ip[0] && (strcmp(t->ip, ip) || t->port != port))) {
-            task_reset(s,t);
-            t=NULL;
-        }
-    }
+    if(t && t->state==T_RESTING && doh_find(s,name)){task_reset(s,t);t=NULL;}
     if (t) {
         /* Поиск уже идёт — но примета всё равно наша: отпечаток растёт по мере
            того, как коробка себя проявляет, и первое подозрение редко
@@ -17218,8 +17198,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     }
                     forget_clear_target_bindings(s, t, now_ms);
                     cooldown_record(s, t, 0);
-                    target_cooldown *cool = cooldown_find_at(s, t->name, t->transport,
-                        t->family, t->ip, t->port, 0);
+                    target_cooldown *cool = cooldown_find(s, t->name, t->transport, t->family);
                     int64_t delay_ms = cool
                                            ? clear_backoff_ms(cool->negative_streak)
                                            : SCHED_CLEAR_BACKOFF_1_MS;
@@ -17263,9 +17242,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                 moved++;
                 continue;
             }
-            target_cooldown *cool = cooldown_find_at(s, t->name, t->transport,
-                t->family, t->ip, t->port, 0);
-            if (cool && !cool->challenge) memset(cool, 0, sizeof *cool);
+            cooldown_clear(s, t->name, t->transport, t->family);
             t->group_block_proven = verdict_proves_block(r.verdict) || volume_proven;
             {
                 /* Volume fingerprint is installed by make_plans before its
