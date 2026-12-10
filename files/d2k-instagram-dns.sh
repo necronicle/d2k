@@ -54,15 +54,19 @@ mark_instagram_verified() {
 }
 BUILTIN_HOSTS=$HOSTS
 builtin_host() { case " $BUILTIN_HOSTS " in *" $1 "*) return 0;; *) return 1;; esac; }
-media_names() {
+observed_meta_names() {
     # Keep the same shape checked by d2kc, d2ktg and /resolve.
-    awk '/^(scontent-|video-)[a-z0-9.-]*\.(cdninstagram\.com|fbcdn\.net|whatsapp\.net)$/ && length<=253 {
+    awk '/^(test-gateway|i-fallback|graph-fallback)\.instagram\.com$/ {
+        if(!seen[$0]++) print;
+        next;
+    }
+    /^(scontent-|video-)[a-z0-9.-]*\.(cdninstagram\.com|fbcdn\.net|whatsapp\.net)$/ && length<=253 {
         n=split($0, labels, ".");
         for(i=1;i<=n;i++) if(length(labels[i])>63 || labels[i]!~/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/) next;
         if(!seen[$0]++) print;
     }'
 }
-managed_host() { builtin_host "$1" || [ -n "$(printf '%s\n' "$1" | media_names)" ]; }
+managed_host() { builtin_host "$1" || [ -n "$(printf '%s\n' "$1" | observed_meta_names)" ]; }
 valid_ipv4() {
     case "$1" in *[!0-9.]*|*..*|.*|*.) return 1;; esac
     awk -F. 'NF==4 {for(i=1;i<=4;i++) if($i !~ /^[0-9]+$/ || $i>255) exit 1; exit 0} {exit 1}' <<EOF_IP
@@ -232,7 +236,7 @@ refresh() {
     action=$1
     observed="${D2K_RUNTIME_DIR:-/tmp/d2k}/live.json.meta-hosts"
     if [ -r "$observed" ]; then
-        observed_hosts=$(media_names < "$observed" | head -5 | tr '\n' ' ')
+        observed_hosts=$(observed_meta_names < "$observed" | head -8 | tr '\n' ' ')
     else
         observed_hosts=
     fi

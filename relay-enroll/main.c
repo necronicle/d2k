@@ -538,7 +538,7 @@ static int handle_resolve(const char *body,size_t length,char *out,size_t cap,si
         memcpy(hosts[count],name,name_len);
         hosts[count][name_len]=0;
         int index=allowed_host(name,name_len);
-        if(index<0&&!d2k_meta_media_name(hosts[count]))return 400;
+        if(index<0&&!d2k_meta_observed_name(hosts[count]))return 400;
         slots[count++]=index;
     }while(json_char(&p,end,','));
     if(!json_char(&p,end,']')||!json_char(&p,end,'}'))return 400;

@@ -32,7 +32,9 @@ scontent.whatsapp.net graph.whatsapp.com v.whatsapp.com static.whatsapp.net
 mmg.whatsapp.net pps.whatsapp.net`
 
 Observed media names starting with `scontent-` or `video-` under `cdninstagram.com`,
-`fbcdn.net` and `whatsapp.net` are accepted as exact DNS names. Other names, escapes,
+`fbcdn.net` and `whatsapp.net` are accepted as exact DNS names. The observed app names
+`test-gateway.instagram.com`, `i-fallback.instagram.com` and
+`graph-fallback.instagram.com` are also accepted. Other names, escapes,
 extra keys or trailing data → 400; nothing is resolved.
 Reply 200 `{"results":{"host":["a.b.c.d",…],…}}`: the union of IPv4 A records from
 the VPS's own `getaddrinfo` and from direct UDP queries to 1.1.1.1, 8.8.8.8 and
@@ -48,8 +50,8 @@ hard limit. The VPS needs outbound UDP 53 to those three resolvers.
 A non-empty answer is cached per name for 10 minutes in memory shared with the
 children (one entry per built-in name, so the cache is bounded); a request whose
 names are all cached costs no DNS and returns at once. Empty answers and observed
-media names are not cached. Update the VPS before installing clients that send
-observed media names.
+names are not cached. Update the VPS before installing clients that send newly
+allowed observed names.
 
 There is no authentication: the answer is public DNS data for restricted Meta names, and a
 secret embedded in public router code would protect nothing. Protection is the

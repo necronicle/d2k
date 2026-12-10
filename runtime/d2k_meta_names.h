@@ -6,10 +6,23 @@
 #include <stddef.h>
 #include <string.h>
 
-/* The VPS typically receives the 18 built-ins in the same 2048-byte
-   request. Five fully qualified names still fit at the DNS length limit. */
+/* The 2048-byte VPS request fits the built-ins, all three exact app
+   names below and up to five media names at the DNS length limit. */
 #define D2K_META_RECENT_NAMES 5
 #define D2K_META_NAME_MAX 253
+
+/* These app entry points appeared alongside the blocked CDN flows. Keep
+   them separate from the churn of short-lived CDN names. */
+static const char *const d2k_instagram_app_hosts[]={
+    "test-gateway.instagram.com", "i-fallback.instagram.com", "graph-fallback.instagram.com"
+};
+#define D2K_META_APP_NAMES (sizeof d2k_instagram_app_hosts / sizeof d2k_instagram_app_hosts[0])
+
+static inline int d2k_meta_app_slot(const char *name) {
+    for(size_t i=0;i<D2K_META_APP_NAMES;i++)
+        if(!strcmp(name,d2k_instagram_app_hosts[i]))return (int)i;
+    return -1;
+}
 
 static inline int d2k_meta_media_name(const char *name) {
     static const char *const suffixes[]={
@@ -35,6 +48,10 @@ static inline int d2k_meta_media_name(const char *name) {
         if(++label>63)return 0;
     }
     return label && name[len-1]!='-';
+}
+
+static inline int d2k_meta_observed_name(const char *name) {
+    return d2k_meta_app_slot(name)>=0 || d2k_meta_media_name(name);
 }
 
 #endif

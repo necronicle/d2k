@@ -399,7 +399,7 @@ printf 'system name test-router\n' > "$SAVE/ndmc-state"
 save_refresh() {
     env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$SAVE/d2k" D2K_META_RANGES="$SAVE/d2k/files/meta-ranges.txt" \
         D2K_RELAY_URL=https://resolve.example/resolve D2K_IP_PROBE_ATTEMPTS=1 \
-        RESOLVE_BODY='{"results":{"instagram.com":["157.240.9.174"],"web.whatsapp.com":["57.144.245.32"],"scontent-fra3-1.cdninstagram.com":["157.240.9.63"]}}' \
+        RESOLVE_BODY='{"results":{"instagram.com":["157.240.9.174"],"web.whatsapp.com":["57.144.245.32"],"scontent-fra3-1.cdninstagram.com":["157.240.9.63"],"test-gateway.instagram.com":["157.240.9.64"]}}' \
         PROBE_DEAD='graph.instagram.com:157.240.9.174 graph.instagram.com:157.240.9.63' \
         NDMC_STATE="$SAVE/ndmc-state" NDMC_CALLS="$SAVE/ndmc-calls" CURL_CALLS="$SAVE/curl-calls" \
         D2K_INSTAGRAM_LOG="$SAVE/refresh.log" sh "$SCRIPT" refresh
@@ -428,7 +428,9 @@ grep -qx 'ip host web.whatsapp.com 57.144.245.32' "$SAVE/ndmc-state" || fail 'ta
 ok "partial success is retried by exact unresolved name"
 mkdir -p "$SAVE/runtime"
 printf '%s\n' 'scontent-fra3-1.cdninstagram.com' 'video-edge.xx.fbcdn.net' \
+    'test-gateway.instagram.com' 'i-fallback.instagram.com' 'graph-fallback.instagram.com' \
     'scontent-fra3-1.cdninstagram.com.example.org' 'scontent-fra3-.cdninstagram.com' \
+    'test-gateway.instagram.com.example.org' \
     > "$SAVE/runtime/live.json.meta-hosts"
 : > "$SAVE/curl-calls"
 D2K_RUNTIME_DIR="$SAVE/runtime" save_refresh || fail 'refresh with observed names failed'
@@ -437,7 +439,12 @@ grep '/resolve' "$SAVE/curl-calls" | grep -Fq '"video-edge.xx.fbcdn.net"' || fai
 ! grep '/resolve' "$SAVE/curl-calls" | grep -Eq '(example\.org|fra3-\.)' || fail 'invalid observed names were forwarded'
 grep -qx 'ip host scontent-fra3-1.cdninstagram.com 157.240.9.63' "$SAVE/ndmc-state" || fail 'verified observed edge was not installed'
 ! grep -q '^ip host video-edge.xx.fbcdn.net ' "$SAVE/ndmc-state" || fail 'observed name without its own DNS answer was installed'
-ok "only valid observed Meta CDN names are sent to VPS and verified before installation"
+for host in test-gateway.instagram.com i-fallback.instagram.com graph-fallback.instagram.com; do
+    grep '/resolve' "$SAVE/curl-calls" | grep -Fq "\"$host\"" || fail "observed app host $host was not sent to VPS"
+done
+grep -qx 'ip host test-gateway.instagram.com 157.240.9.64' "$SAVE/ndmc-state" || fail 'verified app edge was not installed'
+! grep -q '^ip host i-fallback.instagram.com ' "$SAVE/ndmc-state" || fail 'app host without its own DNS answer was installed'
+ok "observed Meta CDN and app names are resolved and verified before installation"
 
 
 

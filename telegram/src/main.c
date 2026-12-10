@@ -464,7 +464,7 @@ static const char *meta_verify_name(const char *host) {
            canonical service rather than disabling certificate validation. */
         return strcmp(host,"instagram.c10r.instagram.com")==0?"instagram.com":meta_hosts[i];
     }
-    return d2k_meta_media_name(host)?host:NULL;
+    return d2k_meta_observed_name(host)?host:NULL;
 }
 
 static int check_instagram_ip(const char *host,const char *ip,const char *ca) {

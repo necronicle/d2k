@@ -109,6 +109,9 @@ static void test_resolve(void) {
     assert(resolve_json("{\"hosts\":[\"scontent-fra3-1.cdninstagram.com\","
         "\"video-ams4-1.xx.fbcdn.net\",\"scontent-fra3-1.cdninstagram.com\"]}",out,sizeof(out))==200);
     assert(strcmp(out,"{\"results\":{\"scontent-fra3-1.cdninstagram.com\":[\"157.240.9.63\"],\"video-ams4-1.xx.fbcdn.net\":[]}}")==0);
+    assert(resolve_json("{\"hosts\":[\"test-gateway.instagram.com\","
+        "\"i-fallback.instagram.com\",\"graph-fallback.instagram.com\"]}",out,sizeof(out))==200);
+    assert(resolve_json("{\"hosts\":[\"test-gateway.instagram.com.example.org\"]}",out,sizeof(out))==400);
     /* Whitespace is JSON; at most eight distinct addresses per name. */
     assert(resolve_json(" { \"hosts\" : [ \"v.whatsapp.com\" ] } ",out,sizeof(out))==200);
     assert(strstr(out,"\"57.144.0.7\"")&&!strstr(out,"\"57.144.0.8\""));

@@ -111,6 +111,8 @@ static void test_dns_edge_probe(void) {
     assert(check_instagram_ip(dns_cert_name,ip,ca)==0);
     dns_cert_name="scontent-fra3-1.cdninstagram.com";
     assert(check_instagram_ip(dns_cert_name,ip,ca)==0);
+    dns_cert_name="test-gateway.instagram.com";
+    assert(check_instagram_ip(dns_cert_name,ip,ca)==0);
     dns_reject_certificate=1;
     assert(check_instagram_ip(dns_cert_name,ip,ca)==1);
     dns_reject_certificate=0;

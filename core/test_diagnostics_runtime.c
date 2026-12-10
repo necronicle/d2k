@@ -353,10 +353,25 @@ static void test_meta_observation(void) {
     observe_meta_name("scontent-fra3-1.cdninstagram.com");
     observe_meta_name("video-ams4-1.xx.fbcdn.net");
     observe_meta_name("video-ams4-1.xx.fbcdn.net.example.org");
+    observe_meta_name("TEST-GATEWAY.instagram.com");
+    observe_meta_name("i-fallback.instagram.com");
+    observe_meta_name("graph-fallback.instagram.com");
+    observe_meta_name("test-gateway.instagram.com.example.org");
+    for(int i=1;i<=5;i++){
+        char media[64];
+        snprintf(media,sizeof media,"scontent-test-%d.cdninstagram.com",i);
+        observe_meta_name(media);
+    }
     assert(publish_meta_names(live)==0);
     FILE *fp=fopen(path,"r");assert(fp);
-    assert(fgets(line,sizeof line,fp)&&!strcmp(line,"video-ams4-1.xx.fbcdn.net\n"));
-    assert(fgets(line,sizeof line,fp)&&!strcmp(line,"scontent-fra3-1.cdninstagram.com\n"));
+    assert(fgets(line,sizeof line,fp)&&!strcmp(line,"test-gateway.instagram.com\n"));
+    assert(fgets(line,sizeof line,fp)&&!strcmp(line,"i-fallback.instagram.com\n"));
+    assert(fgets(line,sizeof line,fp)&&!strcmp(line,"graph-fallback.instagram.com\n"));
+    for(int i=5;i>=1;i--){
+        char expected[64];
+        snprintf(expected,sizeof expected,"scontent-test-%d.cdninstagram.com\n",i);
+        assert(fgets(line,sizeof line,fp)&&!strcmp(line,expected));
+    }
     assert(!fgets(line,sizeof line,fp));
     assert(!fclose(fp));
     assert(!unlink(path)&&!rmdir(directory));

@@ -533,6 +533,7 @@ static int64_t now_ms(void) {
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 static char meta_names[D2K_META_RECENT_NAMES][D2K_META_NAME_MAX+1];
+static unsigned meta_app_seen;
 static int meta_dirty=1;
 
 static void observe_meta_name(const char *name) {
@@ -542,6 +543,12 @@ static void observe_meta_name(const char *name) {
     for(size_t i=0;i<=len;i++){
         char c=name[i];
         lower[i]=(c>='A'&&c<='Z')?(char)(c-'A'+'a'):c;
+    }
+    int app=d2k_meta_app_slot(lower);
+    if(app>=0){
+        unsigned bit=1u<<app;
+        if(!(meta_app_seen&bit)){meta_app_seen|=bit;meta_dirty=1;}
+        return;
     }
     if(!d2k_meta_media_name(lower))return;
     for(size_t i=0;i<D2K_META_RECENT_NAMES;i++)
@@ -561,7 +568,13 @@ static int publish_meta_names(const char *livepath) {
     FILE *out=fdopen(fd,"w");
     if(!out){close(fd);unlink(tmp);return -1;}
     int failed=0;
-    for(size_t i=0;i<D2K_META_RECENT_NAMES && meta_names[i][0];i++)
+    for(size_t i=0;i<D2K_META_APP_NAMES;i++){
+        if((meta_app_seen&(1u<<i))&&fprintf(out,"%s\n",d2k_instagram_app_hosts[i])<0){
+            failed=1;
+            break;
+        }
+    }
+    for(size_t i=0;!failed && i<D2K_META_RECENT_NAMES && meta_names[i][0];i++)
         if(fprintf(out,"%s\n",meta_names[i])<0){failed=1;break;}
     if(fclose(out))failed=1;
     if(failed||rename(tmp,path)){unlink(tmp);return -1;}
