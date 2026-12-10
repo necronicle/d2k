@@ -102,6 +102,20 @@ run FORCE=1 NOTES="Две строки
 для людей"
 has "notes given by hand replace the list" "для людей"
 
+printf '%s\n' example > "$T/repo/example"
+g add example
+g commit -qm 'fix: temporary behavior change'
+fix=$(g rev-parse HEAD)
+g revert --no-edit "$fix" >/dev/null
+revert=$(g rev-parse HEAD)
+run
+expect "a fix fully reverted before release does not trigger one" "$(key release)" false
+lacks "a reverted fix is omitted from release notes" "temporary behavior change"
+g revert --no-edit "$revert" >/dev/null
+run
+expect "reverting the revert restores the original fix" "$(key release)" true
+has "the restored fix is in the notes" "- fix: temporary behavior change"
+
 if [ "$fails" -ne 0 ]; then
     echo "test-release-plan: $fails failed" >&2
     exit 1

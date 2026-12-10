@@ -39,14 +39,26 @@ last=$(git describe --tags --abbrev=0 --match 'd2k-*' HEAD 2>/dev/null || true)
 range=HEAD
 [ -z "$last" ] || range="$last..HEAD"
 
-# type(scope)!: subject. A combined type like docs+fix counts when one of its
-# parts counts; "!" after the type marks a breaking change of any type.
-worthy=$(git log --format=%s "$range" \
-    | grep -E '^([a-z]+\+)*(feat|fix|perf)(\+[a-z]+)*(\([^)]*\))?!?: |^[a-z+]+(\([^)]*\))?!: ' || true)
-breaking=$(git log --format=%s -E --grep='^BREAKING[ -]CHANGE: ' "$range")
-if [ -n "$breaking" ]; then
-    worthy=$(printf '%s\n%s\n' "$worthy" "$breaking" | grep -v '^$' | awk '!seen[$0]++')
-fi
+# Read newest first, so a revert of a revert leaves the original fix active.
+# Reverts outside the range do not suppress unrelated subjects with the same text.
+worthy=$(git log --topo-order --format='%x1e%H%n%s%n%b' "$range" | awk -v RS="$(printf '\036')" '
+    {
+        n=split($0, lines, "\n")
+        if(n<2 || lines[1] in reverted) next
+        subject=lines[2]
+        breaking=0
+        for(i=3;i<=n;i++) {
+            if(subject ~ /^(Revert|Reapply) "/ && lines[i] ~ /^This reverts commit [0-9a-f]+\.$/) {
+                hash=lines[i]
+                sub(/^This reverts commit /, "", hash)
+                sub(/\.$/, "", hash)
+                reverted[hash]=1
+            }
+            if(lines[i] ~ /^BREAKING[ -]CHANGE: /) breaking=1
+        }
+        if(breaking || subject ~ /^([a-z]+\+)*(feat|fix|perf)(\+[a-z]+)*(\([^)]*\))?!?: |^[a-z+]+(\([^)]*\))?!: /)
+            if(!seen[subject]++) print subject
+    }')
 
 if [ -n "$last" ] && [ "$(git rev-parse "$last^{commit}")" = "$sha" ]; then
     release=false; why="$short already is release $last"
