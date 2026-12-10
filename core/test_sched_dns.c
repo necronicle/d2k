@@ -707,7 +707,62 @@ static void family_fallback_proof(void) {
     unlink(path);d2k_sched_free(s);d2k_catalog_free(&cat);
 }
 
+static void exhausted_endpoint_cooldown(void) {
+    d2k_catalog catalog={0};
+    d2k_sched *s=d2k_sched_new(&catalog,-1,0x2d);
+    assert(s);
+    s->now_ms=1000;
+    const char *name="i.instagram.com";
+    for(uint8_t transport=6;transport<=17;transport+=11){
+        task t={.transport=transport,.family=4,.port=443,.trigger_code=D2K_SUSPECT_REPEAT};
+        snprintf(t.name,sizeof t.name,"%s",name);
+        snprintf(t.ip,sizeof t.ip,"192.0.2.1");
+        cooldown_record(s,&t,2);
+        d2k_ev ev={.family=4,.transport=transport,.low_port=443,.high_port=50000};
+        assert(inet_pton(AF_INET,"192.0.2.1",ev.low_ip)==1);
+        assert(cooldown_blocks(s,name,transport,4,t.trigger_code,&ev,NULL));
+        ev.low_port=8443;
+        assert(!cooldown_blocks(s,name,transport,4,t.trigger_code,&ev,NULL));
+        ev.low_port=443;
+        assert(inet_pton(AF_INET,"192.0.2.2",ev.low_ip)==1);
+        assert(!cooldown_blocks(s,name,transport,4,t.trigger_code,&ev,NULL));
+        snprintf(t.ip,sizeof t.ip,"192.0.2.2");
+        cooldown_record(s,&t,2);
+        assert(cooldown_blocks(s,name,transport,4,t.trigger_code,&ev,NULL));
+        assert(inet_pton(AF_INET,"192.0.2.1",ev.low_ip)==1);
+        assert(cooldown_blocks(s,name,transport,4,t.trigger_code,&ev,NULL));
+    }
+    d2k_sched_free(s);
+    d2k_catalog_free(&catalog);
+}
+
+static void fresh_endpoint_replaces_resting_task(void) {
+    d2k_catalog catalog={0};
+    d2k_sched *s=d2k_sched_new(&catalog,-1,0x2d);
+    assert(s);
+    s->now_ms=1000;
+    s->meas_limit=0;
+    task *previous=task_append_slot(s);
+    assert(previous);
+    previous->state=T_RESTING;
+    previous->family=4;
+    previous->port=443;
+    previous->transport=6;
+    snprintf(previous->name,sizeof previous->name,"i.instagram.com");
+    snprintf(previous->ip,sizeof previous->ip,"192.0.2.1");
+    cooldown_record(s,previous,2);
+    d2k_ev ev={.family=4,.transport=6,.low_port=443,.high_port=50000,.code=D2K_SUSPECT_RST_CUT};
+    assert(inet_pton(AF_INET,"192.0.2.2",ev.low_ip)==1);
+    assert(on_suspect_as(s,&ev,"i.instagram.com",0)==0);
+    task *next=task_of(s,"i.instagram.com",6,4);
+    assert(next&&next->state==T_QUEUED&&!strcmp(next->ip,"192.0.2.2"));
+    d2k_sched_free(s);
+    d2k_catalog_free(&catalog);
+}
+
 int main(void) {
+    exhausted_endpoint_cooldown();
+    fresh_endpoint_replaces_resting_task();
     family_fallback_proof();
     journal_driven_dns();
     named_flow_address_history();
