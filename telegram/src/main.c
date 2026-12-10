@@ -469,11 +469,20 @@ static const char *meta_verify_name(const char *host) {
 static int check_instagram_ip(const char *host,const char *ip,const char *ca) {
     struct in_addr address;const char *verify=meta_verify_name(host);
     if(!verify||inet_pton(AF_INET,ip,&address)!=1)return 2;
+    /* The allowlist above limits this classification to exact Meta names. */
+    int instagram=!strcmp(verify,"instagram.com") || strstr(verify,".instagram.com") ||
+        strstr(verify,".cdninstagram.com");
     (void)signal(SIGPIPE,SIG_IGN);
     alarm(5); /* Bound the entire operation, including slow TLS peers. */
     SSL_CTX *ctx=tg_tls_client_context(ca);if(!ctx)return 1;
     int fd=tg_tcp_connect_ipv4(ip,443,3000);
-    SSL *ssl=fd<0?NULL:tg_tls_connect_fd_sni(ctx,fd,verify,"example.com");
+    SSL *ssl=NULL;
+    if(fd>=0) {
+        /* Match the field-verified TLS 1.2 probe: the wire SNI is the
+           numeric address, while verification still uses the Meta name. */
+        if(instagram)(void)tg_tls_handshake(ctx,fd,verify,ip,TG_TLS_12,&ssl);
+        else ssl=tg_tls_connect_fd_sni(ctx,fd,verify,"example.com");
+    }
     int rc=ssl?0:1;
     if(ssl) { puts("Meta edge reachable; certificate verified (not a bypass verdict)"); }
     SSL_free(ssl);SSL_CTX_free(ctx);if(fd>=0)close(fd);alarm(0);return rc;

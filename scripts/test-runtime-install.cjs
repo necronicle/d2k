@@ -183,9 +183,7 @@ exec /bin/cp "$@"
   // installer: the service's scheduler runs it in the background with a log.
   assert(!calls().includes('dns-refresh'), 'installer must not run the DNS refresh synchronously');
   assert.match(installOut, /в фоне/, 'installer must say the DNS refresh runs in the background');
-  // An upgrade keeps a success younger than a day (no release-day herd on
-  // /resolve); an older or time-less mark is cleared, so the scheduler
-  // refreshes right away.
+  // Without a release change, keep a fresh success and clear stale marks.
   const dnsSuccess = path.join(tmp, 'opt/d2k/state/instagram-dns-last-success');
   const oldPool = path.join(tmp, 'opt/d2k/state/provider-ips');
   fs.writeFileSync(oldPool, 'd2k-provider-ips 1\n9999999999 4 0 192.0.2.1\n');
@@ -193,16 +191,28 @@ exec /bin/cp "$@"
   fs.writeFileSync(dnsSuccess, `2026-10-02\n${nowSec - 3600}\n`);
   run('install');
   assert(!fs.existsSync(oldPool), "upgrade discarded the old unfiltered IP pool");
-  assert(fs.existsSync(dnsSuccess), 'upgrade must keep a DNS success mark younger than 24 h');
+  assert(fs.existsSync(dnsSuccess), 'reinstall must keep a DNS success mark younger than 24 h');
   fs.writeFileSync(dnsSuccess, `2026-10-01\n${nowSec - 90000}\n`);
   run('install');
-  assert(!fs.existsSync(dnsSuccess), 'upgrade must clear a DNS success mark older than 24 h');
+  assert(!fs.existsSync(dnsSuccess), 'reinstall must clear a DNS success mark older than 24 h');
   fs.writeFileSync(dnsSuccess, `2026-10-02\n${nowSec + 7200}\n`);
   run('install');
   assert(!fs.existsSync(dnsSuccess), 'a success mark from the future is not trusted');
   fs.writeFileSync(dnsSuccess, '2026-10-02\n');
   run('install');
-  assert(!fs.existsSync(dnsSuccess), 'upgrade must clear an old-format DNS success mark so the scheduler refreshes right away');
+  assert(!fs.existsSync(dnsSuccess), 'reinstall must clear an old-format DNS success mark so the scheduler refreshes right away');
+  const releaseId = path.join(tmp, 'opt/d2k/release-id');
+  const dnsAttempt = `${runtime}-instagram-dns-last-attempt`;
+  const freshDns = `2026-10-02\n${nowSec - 3600}\n`;
+  fs.writeFileSync(releaseId, 'd2k-old\n');
+  fs.writeFileSync(dnsSuccess, freshDns);
+  fs.writeFileSync(dnsAttempt, `${nowSec} 2026-10-02 2\n`);
+  run('install', { D2K_RELEASE_ID: 'd2k-new' });
+  assert(!fs.existsSync(dnsSuccess), 'new release must start a background refresh even after recent success');
+  assert(!fs.existsSync(dnsAttempt), 'old release backoff must not delay new release refresh');
+  fs.writeFileSync(dnsSuccess, freshDns);
+  run('install', { D2K_RELEASE_ID: 'd2k-new' });
+  assert.equal(fs.readFileSync(dnsSuccess, 'utf8'), freshDns, 'same release must keep the fresh DNS success');
   assert(!calls().includes('dns-refresh'), 'upgrade must not run the DNS refresh synchronously');
   // A d2ktg without the 15-name certificate check would silently skip WhatsApp/fbcdn.
   const tgFixture = path.join(tmp, 'source/builds/d2ktg-linux-amd64');

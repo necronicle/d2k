@@ -44,6 +44,38 @@ int main(void) {
  b.len=0;diagnostic_instagram_dns(&b,&si);
  assert(strstr(output,"\"state\":\"fresh\"")&&strstr(output,"\"last_success_age_hours\":1"));
  assert(strstr(output,"\"hosts_owned\":2"));
+ assert(strstr(output,"\"expected_hosts\":8,\"covered_hosts\":2,\"fresh_hosts\":0"));
+ assert(strstr(output,"\"name\":\"instagram.com\",\"addresses\":1,\"state\":\"unverified\""));
+ snprintf(sp,sizeof sp,"%s/instagram-dns-verified.tsv",state);
+ sf=fopen(sp,"w");assert(sf);
+ fprintf(sf,"%lld\ninstagram.com 57.144.248.34\ni.instagram.com 57.144.34.192\n",
+       (long long)time(NULL)-3600);fclose(sf);
+ b.len=0;diagnostic_instagram_dns(&b,&si);
+ assert(strstr(output,"\"expected_hosts\":8,\"covered_hosts\":2,\"fresh_hosts\":1"));
+ assert(strstr(output,"\"name\":\"instagram.com\",\"addresses\":1,\"state\":\"fresh\""));
+ assert(strstr(output,"\"name\":\"i.instagram.com\",\"addresses\":1,\"state\":\"unverified\""));
+ assert(strstr(output,"\"name\":\"graph.instagram.com\",\"addresses\":0,\"state\":\"missing\""));
+ assert(!strstr(output,"57.144."));
+ sf=fopen(sp,"w");assert(sf);
+ fprintf(sf,"%lld\ninstagram.com 57.144.248.34\n",(long long)time(NULL)-4*86400);fclose(sf);
+ b.len=0;diagnostic_instagram_dns(&b,&si);
+ assert(strstr(output,"\"name\":\"instagram.com\",\"addresses\":1,\"state\":\"stale\""));
+ const char *all_instagram=
+     "instagram.com 57.144.248.34\nwww.instagram.com 57.144.248.34\n"
+     "graph.instagram.com 57.144.248.192\napi.instagram.com 57.144.248.192\n"
+     "i.instagram.com 57.144.248.192\ninstagram.c10r.instagram.com 57.144.248.192\n"
+     "static.cdninstagram.com 57.144.248.192\nscontent.cdninstagram.com 57.144.248.192\n";
+ sf=fopen(sp,"w");assert(sf);
+ fprintf(sf,"%lld\n%s",(long long)time(NULL)-3600,all_instagram);fclose(sf);
+ snprintf(sp,sizeof sp,"%s/instagram-ip-hosts.tsv",state);
+ sf=fopen(sp,"w");assert(sf);fputs(all_instagram,sf);
+ fputs("web.whatsapp.com 57.144.245.32\n",sf);fclose(sf);
+ b.len=0;diagnostic_instagram_dns(&b,&si);
+ assert(strstr(output,"\"expected_hosts\":8,\"covered_hosts\":8,\"fresh_hosts\":8"));
+ assert(strstr(output,"\"all_present\":true,\"all_fresh\":true"));
+ assert(strstr(output,"\"hosts_owned\":9")&&!strstr(output,"web.whatsapp.com"));
+ snprintf(sp,sizeof sp,"%s/instagram-dns-verified.tsv",state);
+ unlink(sp);
  snprintf(sp,sizeof sp,"%s/instagram-dns-last-success",state);
  sf=fopen(sp,"w");assert(sf);
  fprintf(sf,"2026-11-01\n%lld\n",(long long)time(NULL)-30*86400);fclose(sf);

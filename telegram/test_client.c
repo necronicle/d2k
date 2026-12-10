@@ -4,6 +4,7 @@
 #define tg_config_read fixture_config
 #define tg_tcp_connect_ipv4 fixture_tcp
 #define tg_tls_handshake fixture_tls
+#define tg_tls_connect_fd_sni fixture_tls_default
 #define tg_ws_upgrade fixture_upgrade
 #define tg_enroll_attempt fixture_enroll
 #define tg_register_last_error fixture_reg_error
@@ -22,6 +23,10 @@ static char fixture_dir[]="/tmp/d2ktg-client-XXXXXX";
 static char install_id[33];
 static unsigned connections,registrations,auth_calls;
 static atomic_uint tunnels;
+static const char *dns_cert_name;
+static const char *dns_sni;
+static enum tg_tls_mode dns_tls_mode;
+static int dns_reject_certificate;
 
 int fixture_config(const char *unused,tg_config *cfg) {
     (void)unused;
@@ -56,6 +61,10 @@ int fixture_secret(const char *name,uint16_t port,const char *ip,const char *roo
 }
 
 int fixture_tcp(const char *ip,uint16_t port,unsigned timeout) {
+    if(dns_cert_name) {
+        assert(!strcmp(ip,"192.0.2.10") && port==443 && timeout==3000);
+        return open("/dev/null",O_RDWR);
+    }
     assert(connections<3);
     if(scenario==CUSTOM)assert(!strcmp(ip,"192.0.2.10") && port==8443 && timeout==10000);
     else assert(!strcmp(ip,official_ips[0]) && port==443 && timeout==5000);
@@ -65,6 +74,16 @@ int fixture_tcp(const char *ip,uint16_t port,unsigned timeout) {
 
 int fixture_tls(SSL_CTX *ctx,int fd,const char *host,const char *sni,
                 enum tg_tls_mode mode,SSL **out) {
+    if(dns_cert_name) {
+        assert(fd>=0 && !strcmp(host,dns_cert_name));
+        assert(!strcmp(sni,dns_sni) && mode==dns_tls_mode);
+        if(dns_reject_certificate) {
+            *out=NULL;
+            return TG_SECURITY_ERROR;
+        }
+        *out=SSL_new(ctx);assert(*out);
+        return 0;
+    }
     assert(fd>=0 && !strcmp(host,scenario==CUSTOM?"custom.test":official_ws_name) && !strcmp(sni,host));
     enum tg_tls_mode expected=TG_TLS_DEFAULT;
     if((scenario==SHORT_SESSION && connections==2) || scenario==FRESH)expected=TG_TLS_SHORT13;
@@ -72,6 +91,34 @@ int fixture_tls(SSL_CTX *ctx,int fd,const char *host,const char *sni,
     if(scenario==CERTIFICATE)return TG_SECURITY_ERROR;
     *out=SSL_new(ctx);assert(*out);
     return 0;
+}
+
+SSL *fixture_tls_default(SSL_CTX *ctx,int fd,const char *host,const char *sni) {
+    SSL *ssl=NULL;
+    (void)fixture_tls(ctx,fd,host,sni,TG_TLS_DEFAULT,&ssl);
+    return ssl;
+}
+
+static void test_dns_edge_probe(void) {
+    const char *ip="192.0.2.10";
+    const char *ca="../files/tg-roots.pem";
+    dns_sni=ip;
+    dns_tls_mode=TG_TLS_12;
+    dns_cert_name="instagram.com";
+    assert(check_instagram_ip("instagram.com",ip,ca)==0);
+    assert(check_instagram_ip("instagram.c10r.instagram.com",ip,ca)==0);
+    dns_cert_name="scontent.cdninstagram.com";
+    assert(check_instagram_ip(dns_cert_name,ip,ca)==0);
+    dns_reject_certificate=1;
+    assert(check_instagram_ip(dns_cert_name,ip,ca)==1);
+    dns_reject_certificate=0;
+    dns_sni="example.com";
+    dns_tls_mode=TG_TLS_DEFAULT;
+    dns_cert_name="web.whatsapp.com";
+    assert(check_instagram_ip(dns_cert_name,ip,ca)==0);
+    dns_cert_name="static.xx.fbcdn.net";
+    assert(check_instagram_ip(dns_cert_name,ip,ca)==0);
+    dns_cert_name=NULL;
 }
 
 int fixture_upgrade(SSL *ssl,const char *host,const char *path) {
@@ -220,6 +267,7 @@ int main(void) {
     snprintf(observer,sizeof(observer),"%s/health",fixture_dir);health_path=observer;
     test_general_publish();
     test_general_handoff();
+    test_dns_edge_probe();
     run(FRESH,1,2,1,1);
     run(PERSISTED,1,0,1,1);
     char live_map[512];

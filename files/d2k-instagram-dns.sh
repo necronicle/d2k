@@ -19,6 +19,7 @@ TGBIN=${D2K_RELEASE_ROOT:+$D2K_RELEASE_ROOT/d2ktg}
 TGBIN=${TGBIN:-d2ktg}
 META_RANGES=${D2K_META_RANGES:-$DIR/files/meta-ranges.txt}
 MANIFEST=${D2K_INSTAGRAM_MANIFEST:-$DIR/state/instagram-ip-hosts.tsv}
+INSTAGRAM_VERIFIED=$(dirname "$MANIFEST")/instagram-dns-verified.tsv
 LOG=${D2K_INSTAGRAM_LOG:-$DIR/log/instagram-dns.log}
 RELAY_URL=${D2K_RELAY_URL:-https://109.120.146.246.nip.io:9443/resolve}
 # The only list: d2ktg --check-instagram-ip and the VPS allowlist carry the
@@ -37,6 +38,18 @@ mark_refresh_success() {
         rm -f "$tmp"
         log 'не удалось записать дату успешного обновления; планировщик может повторить его сегодня'
     fi
+}
+mark_instagram_verified() {
+    # Snapshot of exactly which pairs passed the current local check. The
+    # diagnostic reader intersects it with the current ownership manifest.
+    snapshot=$(mktemp "$INSTAGRAM_VERIFIED.XXXXXX") || return 1
+    if { date +%s &&
+        printf '%b' "$verified_pins$1" | awk 'NF==2 && ($1=="instagram.com" || $1 ~ /\.(instagram|cdninstagram)\.com$/) && !seen[$0]++'; } > "$snapshot" &&
+        mv -f "$snapshot" "$INSTAGRAM_VERIFIED"; then
+        return 0
+    fi
+    rm -f "$snapshot"
+    return 1
 }
 managed_host() { case " $HOSTS " in *" $1 "*) return 0;; *) return 1;; esac; }
 valid_ipv4() {
@@ -62,7 +75,8 @@ meta_family() {
 }
 # 0 when the address is a reachable Meta edge whose certificate is valid for
 # host. DNS pinning checks edge reachability, not whether the SNI is already
-# unblocked: the C control uses a neutral wire SNI and no HTTP traffic.
+# unblocked: the C control uses a numeric wire SNI for Instagram, a neutral
+# name for the other families, and no HTTP traffic.
 edge_verified() {
     probe_attempt=1
     probe_attempts=${D2K_IP_PROBE_ATTEMPTS:-2}
@@ -159,7 +173,7 @@ EOF_DEAD
     dead_pins=
 }
 remove_owned() {
-    [ -s "$MANIFEST" ] || { rm -f "$MANIFEST"; log 'нет D2K-owned DNS-записей Instagram/WhatsApp'; return 0; }
+    [ -s "$MANIFEST" ] || { rm -f "$MANIFEST" "$INSTAGRAM_VERIFIED"; log 'нет D2K-owned DNS-записей Instagram/WhatsApp'; return 0; }
     command -v ndmc >/dev/null 2>&1 || { log 'ndmc отсутствует; manifest оставлен'; return 1; }
     while read -r host ip _extra; do
         { [ -n "${host:-}" ] && [ -n "${ip:-}" ]; } || continue
@@ -180,7 +194,7 @@ remove_owned() {
         log 'не удалось сохранить конфигурацию NDM; manifest оставлен для повтора'
         return 1
     fi
-    rm -f "$MANIFEST"
+    rm -f "$MANIFEST" "$INSTAGRAM_VERIFIED"
 }
 refresh() {
     if ! command -v ndmc >/dev/null 2>&1; then log 'ndmc отсутствует — пропускаю (не Keenetic)'; return 0; fi
@@ -192,6 +206,7 @@ refresh() {
     # Owned pins are checked first, from here: if the VPS is gone, a pin to a
     # retired edge must still go away.
     recheck_owned || return 1
+    mark_instagram_verified "" || log 'не удалось сохранить проверенные адреса Instagram для диагностики'
     # No credential: the VPS answers public DNS data for this fixed list only.
     RELAY_AUTHORITY=${RELAY_URL#*://}; RELAY_AUTHORITY=${RELAY_AUTHORITY%%/*}
     RELAY_HOST=${RELAY_AUTHORITY%%:*}
@@ -408,6 +423,7 @@ EOF_MISSING
         log 'не удалось сохранить конфигурацию NDM'
         return 1
     fi
+    mark_instagram_verified "$filtered" || log 'не удалось сохранить проверенные адреса Instagram для диагностики'
     log 'обновление DNS Instagram/WhatsApp завершено'
     mark_refresh_success
 }

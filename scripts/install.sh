@@ -667,17 +667,18 @@ case "$PANEL_VERSION" in
     *) die "скачанный d2kpanel устарел: в нём нет управления Telegram-туннелем" ;;
 esac
 engine_version() {
-    version=$("$TMP/$1" --version 2>/dev/null) || return 1
-    case "$version" in "$1 release="*" wire="*) ;; *) return 1 ;; esac
-    metadata=${version#"$1 release="}
+    component=${1##*/}
+    version=$("$1" --version 2>/dev/null) || return 1
+    case "$version" in "$component release="*" wire="*) ;; *) return 1 ;; esac
+    metadata=${version#"$component release="}
     release=${metadata% wire=*}
     wire=${metadata##* wire=}
     case "$release" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
     case "$wire" in ''|*[!0-9]*) return 1 ;; esac
     printf '%s\n' "$metadata"
 }
-controller=$(engine_version d2kc) || die "неизвестная версия движка d2kc"
-datapath=$(engine_version d2kd) || die "неизвестная версия движка d2kd"
+controller=$(engine_version "$TMP/d2kc") || die "неизвестная версия движка d2kc"
+datapath=$(engine_version "$TMP/d2kd") || die "неизвестная версия движка d2kd"
 [ "$controller" = "$datapath" ] || die "версии движка расходятся: d2kc $controller, d2kd $datapath"
 if [ -n "${D2K_RELEASE_ID:-}" ]; then
     [ "${controller% wire=*}" = "$D2K_RELEASE_ID" ] || die "версия движка расходится с выпуском $D2K_RELEASE_ID: $controller"
@@ -753,6 +754,11 @@ if [ "$FW" = nft ]; then
 fi
 
 # --- остановка прежней версии --------------------------------------------
+previous_release=$(sed -n 1p "$DIR/release-id" 2>/dev/null || true)
+if [ -z "$previous_release" ] && [ -x "$SBIN/d2kc" ]; then
+    previous_controller=$(engine_version "$SBIN/d2kc") || previous_controller=
+    previous_release=${previous_controller% wire=*}
+fi
 if [ -x "$INIT" ]; then
     say "останавливаю прежнюю версию"
     "$INIT" stop || die "прежняя версия не остановилась — файлы выпуска не заменены"
@@ -810,12 +816,9 @@ install_atomic "$TMP/d2k-fw-heal.sh" "$DIR/d2k-fw-heal.sh"
 install_atomic "$TMP/d2k-ppe-deoffload.sh" "$DIR/d2k-ppe-deoffload.sh"
 install_atomic "$TMP/d2k-log-maintenance.sh" "$DIR/d2k-log-maintenance.sh"
 install_atomic "$TMP/d2k-update.sh" "$DIR/d2k-update.sh"
-# Что стоит и под какую арку — для автообновления. Выпуск называет себя сам
-# (D2K_RELEASE_ID от d2k-update.sh); ручная установка из main выпуска не знает.
+# Архитектура установленной сборки — для автообновления.
 printf '%s\n' "$ARCH" > "$TMP/release-arch"
 install_data_atomic "$TMP/release-arch" "$DIR/release-arch"
-printf '%s\n' "${D2K_RELEASE_ID:-}" > "$TMP/release-id"
-install_data_atomic "$TMP/release-id" "$DIR/release-id"
 install_atomic "$TMP/d2k-tg-firewall.sh" "$DIR/d2k-tg-firewall.sh"
 install_atomic "$TMP/d2k-tg-watchdog.sh" "$DIR/d2k-tg-watchdog.sh"
 install_atomic "$TMP/d2k-instagram-dns.sh" "$DIR/d2k-instagram-dns.sh"
@@ -878,8 +881,6 @@ function endpoint(line, key, old, new, value) {
 }' "$DIR/config" > "$TMP/config.endpoint" || die "не обновить адрес VPS"
 # A private sibling keeps credentials private before and after atomic rename.
 install_atomic "$TMP/config.endpoint" "$DIR/config" 0600
-rm -rf "$TMP"
-TMP=
 # Upgrade the old unconfigured Telegram template without changing a user's
 # enable/disable choice or custom relay. No fleet credential is installed.
 TG_INSTALL_URL=$(sed -n 's/^TG_RELAY_URL=//p' "$DIR/config" | tail -n 1)
@@ -899,16 +900,17 @@ if [ "$TG_INSTALL_URL" = wss://85.192.60.175.nip.io/ws ] &&
 fi
 # Instagram/WhatsApp DNS pins come from d2k's own C resolver on the VPS.
 # Checking 18 names can wait on silent edges, so the installer does not run it.
-# A success younger than a day is kept: a release must not send the whole
-# fleet to /resolve at once. An older mark (or one without its time, from an
-# older version) is cleared, so the service's scheduler refreshes right after
-# start, in the background. A resolver/VPS outage never fails the install.
+# A new release refreshes in the background even after a recent success.
+# Reinstalling the same release keeps a success younger than a day.
 DNS_MARK="$DIR/state/instagram-dns-last-success"
 dns_mark_at=$(sed -n 2p "$DNS_MARK" 2>/dev/null || true)
 dns_now=$(date +%s)
 case "$dns_mark_at:$dns_now" in
     *[!0-9:]*|:*|*:) dns_mark_at= ;;
 esac
+if [ -n "$previous_release" ] && [ "$previous_release" != "${controller% wire=*}" ]; then
+    dns_mark_at=
+fi
 if [ -n "$dns_mark_at" ] && [ "$dns_mark_at" -le "$dns_now" ] && [ $((dns_now - dns_mark_at)) -lt 86400 ]; then
     say "DNS Instagram/WhatsApp обновлялся меньше суток назад — следующее обновление по расписанию"
 else
@@ -916,6 +918,12 @@ else
     say "DNS Instagram/WhatsApp обновляется в фоне после запуска: результат в $DIR/log/instagram-dns.log; прежние записи сохраняются"
 fi
 say "далее — ежедневно в 01:00–04:59 (своя минута у каждой установки), при неудаче повтор с нарастающей паузой"
+# Записываем новый выпуск после сброса расписания. Если установка прервётся
+# раньше, повторная установка по-прежнему увидит прежний выпуск.
+printf '%s\n' "${D2K_RELEASE_ID:-}" > "$TMP/release-id"
+install_data_atomic "$TMP/release-id" "$DIR/release-id"
+rm -rf "$TMP"
+TMP=
 # Убираем только legacy Go-панельный бинарник прежней установки; новый C
 # runtime уже проверен выше и установлен отдельно как d2kpanel.
 rm -f "$SBIN/d2k"
