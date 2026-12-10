@@ -163,8 +163,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install OpenSSL and curl headers
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev libcurl4-openssl-dev pkg-config
+      - name: Install unit test dependencies
+        env:
+          COMPONENT: ${{ matrix.component }}
+        run: |
+          packages=(libssl-dev pkg-config)
+          # The field-report fixture is only built by the core-rest shard.
+          if [[ "$COMPONENT" == core-rest ]]; then
+            packages+=(libcurl4-openssl-dev)
+          fi
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update -qq &&
+               sudo apt-get -o Acquire::Retries=3 install -y -qq "${packages[@]}"; then
+              exit 0
+            fi
+            if [[ "$attempt" != 3 ]]; then
+              sleep "$((attempt * 5))"
+            fi
+          done
+          exit 1
       - uses: ./.github/actions/setup-zig
         with:
           version: ${{ env.ZIG_VERSION }}
