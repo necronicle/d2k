@@ -11,7 +11,6 @@
 #endif
 #define _POSIX_C_SOURCE 200809L
 #include "../../runtime/d2k_runtime.h"
-#include "../../runtime/d2k_meta_names.h"
 #include "tg_config.h"
 #include "tg_general_map.h"
 #include "tg_identity.h"
@@ -436,33 +435,6 @@ static int redirect_log(const char *path) {
     if(dup2(fd,STDERR_FILENO)<0){close(fd);return -1;}close(fd);return 0;
 }
 
-/* DNS edge health, not an application/bypass verdict. Keep the certificate
-   bound to the requested Meta name while avoiding its blocked wire SNI.
-   No HTTP requests, account data, or relay traffic are involved.
-   The c10r DNS alias is authenticated as its canonical service. */
-static const char *meta_verify_name(const char *host) {
-    if(!d2k_meta_observed_name(host))return NULL;
-    return !strcmp(host,"instagram.c10r.instagram.com")?"instagram.com":host;
-}
-
-static int check_instagram_ip(const char *host,const char *ip,const char *ca) {
-    struct in_addr address;const char *verify=meta_verify_name(host);
-    if(!verify||inet_pton(AF_INET,ip,&address)!=1)return 2;
-    (void)signal(SIGPIPE,SIG_IGN);
-    alarm(5); /* Bound the entire operation, including slow TLS peers. */
-    SSL_CTX *ctx=tg_tls_client_context(ca);if(!ctx)return 1;
-    int fd=tg_tcp_connect_ipv4(ip,443,3000);
-    SSL *ssl=NULL;
-    if(fd>=0) {
-        /* Match the field-verified TLS 1.2 probe: the wire SNI is the
-           numeric address, while verification still uses the Meta name. */
-        (void)tg_tls_handshake(ctx,fd,verify,ip,TG_TLS_12,&ssl);
-    }
-    int rc=ssl?0:1;
-    if(ssl) { puts("Meta edge reachable; certificate verified (not a bypass verdict)"); }
-    SSL_free(ssl);SSL_CTX_free(ctx);if(fd>=0)close(fd);alarm(0);return rc;
-}
-
 static int offline_self_check(void) {
     uint8_t encoded[8], payload[2]={0x12,0x34}; tg_frame frame;
     size_t n=tg_mux_encode(encoded,sizeof encoded,7,1,payload,sizeof payload);
@@ -475,8 +447,7 @@ int main(int argc,char **argv) {
     if (offline >= 0) return offline;
     general_map_path=getenv("D2K_TG_GENERAL_MAP");
     const char *config="/opt/d2k/config",*log_path=NULL;
-    if(argc==2&&strcmp(argv[1],"--version")==0){puts(TG_BUILD " features=per-install-enrollment,instagram-ip-probe,meta-hosts-v3 release=" D2K_RELEASE_ID);return 0;}
-    if(argc==5&&strcmp(argv[1],"--check-instagram-ip")==0)return check_instagram_ip(argv[2],argv[3],argv[4]);
+    if(argc==2&&strcmp(argv[1],"--version")==0){puts(TG_BUILD " features=per-install-enrollment release=" D2K_RELEASE_ID);return 0;}
     if(argc==2&&strcmp(argv[1],"--help")==0){puts("d2ktg [--config FILE]");return 0;}
     if(argc==3&&strcmp(argv[1],"--refresh-dc-map")==0)return tg_general_map_refresh(argv[2])==0?0:1;
     if(argc==3&&strcmp(argv[1],"--check-config")==0)return check_config(argv[2]);

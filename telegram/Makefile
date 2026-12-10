@@ -46,7 +46,7 @@ d2ktg: $(BUILD_DIR)/d2ktg
 
 DC_MAP_SRC = src/general_map.c src/dc_map.c src/mtproto_auth.c src/mtproto_config.c src/mtproto_crypto.c src/mtproto_encrypted.c src/mtproto_probe.c
 CLIENT_SRC = $(DC_MAP_SRC) src/quic.c src/config.c src/tls.c src/ws.c src/ws_pump.c src/identity.c src/register.c src/enroll.c src/net.c src/wire.c src/tunnel.c src/listener.c src/streams.c src/queue.c src/session.c
-CLIENT_HDR = ../runtime/d2k_meta_names.h src/mtproto_auth_keys.inc $(wildcard include/*.h) ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h
+CLIENT_HDR = src/mtproto_auth_keys.inc $(wildcard include/*.h) ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h
 
 .PHONY: test-client
 test: test-client

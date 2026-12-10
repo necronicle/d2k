@@ -46,7 +46,7 @@ exit 1
   fixture('scripts/architecture.sh', '#!/bin/sh\nprintf "amd64\\n"\n');
   for (const name of ['check-cpu.sh', 'select-panel-ip.sh']) fixture(`scripts/${name}`, '#!/bin/sh\nexit 0\n');
   fixture('builds/d2kpanel-linux-amd64', '#!/bin/sh\necho features=telegram-control\n');
-  fixture('builds/d2ktg-linux-amd64', '#!/bin/sh\necho features=per-install-enrollment,instagram-ip-probe,meta-hosts-v3\n');
+  fixture('builds/d2ktg-linux-amd64', '#!/bin/sh\necho features=per-install-enrollment\n');
   fixture('builds/d2kfetch-linux-amd64', '#!/bin/sh\necho d2kfetch ${D2K_RELEASE_ID:-dev}\n');
   fixture('builds/d2kd-linux-amd64', engineFixture('d2kd'));
   fixture('builds/d2kshadow-linux-amd64', '#!/bin/sh\nexit 2\n');
@@ -214,12 +214,12 @@ exec /bin/cp "$@"
   run('install', { D2K_RELEASE_ID: 'd2k-new' });
   assert.equal(fs.readFileSync(dnsSuccess, 'utf8'), freshDns, 'same release must keep the fresh DNS success');
   assert(!calls().includes('dns-refresh'), 'upgrade must not run the DNS refresh synchronously');
-  // A d2ktg without the 15-name certificate check would silently skip WhatsApp/fbcdn.
+  // Reject clients that cannot register an installation.
   const tgFixture = path.join(tmp, 'source/builds/d2ktg-linux-amd64');
   const tgCurrent = fs.readFileSync(tgFixture);
-  fs.writeFileSync(tgFixture, '#!/bin/sh\necho features=per-install-enrollment,instagram-ip-probe,meta-hosts-v2\n');
+  fs.writeFileSync(tgFixture, '#!/bin/sh\necho features=legacy-client\n');
   const stale = spawnSync('/bin/sh', [path.join(tmp, 'install.sh')], { env, encoding: 'utf8', timeout: 10000 });
-  assert.notEqual(stale.status, 0, 'installer must reject a d2ktg without the Meta host list check');
+  assert.notEqual(stale.status, 0, 'installer must reject a d2ktg without per-install enrollment');
   assert.match(stale.stdout + stale.stderr, /d2ktg устарел/);
   fs.writeFileSync(tgFixture, tgCurrent);
   // Netis N6 (MT7621, field 04.10): xt_connbytes ships as a module file but is

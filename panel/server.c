@@ -15,7 +15,6 @@
 #include "server.h"
 #include "../runtime/d2k_lifecycle.h"
 
-#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -1002,8 +1001,7 @@ static void diagnostic_health(panel_buf *b,const d2k_panel_config *cfg) {
  *
  * Файлы состояния: <state>/instagram-dns-last-success (строка 1 — местная дата,
  * строка 2 — её epoch), /tmp/d2k-instagram-dns-last-attempt
- * ("epoch дата отказов_подряд"), <state>/instagram-ip-hosts.tsv (свои записи)
- * и <state>/instagram-dns-verified.tsv (epoch и подтверждённые пары).
+ * ("epoch дата отказов_подряд") и <state>/instagram-ip-hosts.tsv (свои записи).
  */
 static int state_text(const char *path,char *buf,size_t cap) {
     int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
@@ -1020,67 +1018,9 @@ static int state_text(const char *path,char *buf,size_t cap) {
 
 #define INSTAGRAM_DNS_FRESH_SECONDS (72 * 3600)
 
-static int dns_pair_verified(const char *pairs,const char *pair) {
-    size_t len=strlen(pair);
-    for(const char *p=pairs;(p=strstr(p,pair));p+=len) {
-        if((p==pairs||p[-1]=='\n')&&(!p[len]||p[len]=='\n')) return 1;
-    }
-    return 0;
-}
-
-static void diagnostic_instagram_coverage(panel_buf *b,char *owned,const char *verified,long long now) {
-    static const char *const hosts[]={
-        "instagram.com","www.instagram.com","graph.instagram.com","api.instagram.com",
-        "i.instagram.com","instagram.c10r.instagram.com","static.cdninstagram.com",
-        "scontent.cdninstagram.com"
-    };
-    enum { HOST_COUNT=sizeof hosts/sizeof hosts[0] };
-    unsigned addresses[HOST_COUNT]={0},checked[HOST_COUNT]={0};
-    char *end,*save;
-    long long at=strtoll(verified,&end,10);
-    int have_check=end!=verified&&*end=='\n'&&at>0&&at<=now;
-    for(char *line=strtok_r(owned,"\n",&save);line;line=strtok_r(NULL,"\n",&save)) {
-        char host[64],ip[16],extra[2];
-        struct in_addr addr;
-        if(sscanf(line,"%63s %15s %1s",host,ip,extra)!=2||inet_pton(AF_INET,ip,&addr)!=1) continue;
-        for(size_t i=0;i<HOST_COUNT;i++) {
-            if(strcmp(host,hosts[i])) continue;
-            char pair[sizeof host+sizeof ip];
-            snprintf(pair,sizeof pair,"%s %s",host,ip);
-            addresses[i]++;
-            if(have_check&&dns_pair_verified(end+1,pair)) checked[i]++;
-            break;
-        }
-    }
-    int covered=0,fresh=0;
-    int recent=have_check&&now-at<=INSTAGRAM_DNS_FRESH_SECONDS;
-    for(size_t i=0;i<HOST_COUNT;i++) {
-        if(!addresses[i]) continue;
-        covered++;
-        if(recent&&addresses[i]==checked[i]) fresh++;
-    }
-    buf_printf(b,",\"coverage\":{\"expected_hosts\":%d,\"covered_hosts\":%d,\"fresh_hosts\":%d",
-               HOST_COUNT,covered,fresh);
-    buf_printf(b,",\"all_present\":%s,\"all_fresh\":%s,\"checked_epoch\":",
-               covered==HOST_COUNT?"true":"false",fresh==HOST_COUNT?"true":"false");
-    if(have_check) buf_printf(b,"%lld",at); else buf_puts(b,"null");
-    buf_puts(b,",\"hosts\":[");
-    for(size_t i=0;i<HOST_COUNT;i++) {
-        const char *status=!addresses[i]?"missing":
-            addresses[i]!=checked[i]?"unverified":recent?"fresh":"stale";
-        if(i) buf_puts(b,",");
-        buf_puts(b,"{\"name\":");
-        buf_json_string(b,hosts[i]);
-        buf_printf(b,",\"addresses\":%u,\"state\":",addresses[i]);
-        buf_json_string(b,status);
-        buf_printf(b,",\"checked_addresses\":%u}",checked[i]);
-    }
-    buf_puts(b,"]}");
-}
-
 static void diagnostic_instagram_dns(panel_buf *b,const d2k_panel_config *cfg) {
     const char *state=cfg&&cfg->state_dir?cfg->state_dir:"/opt/d2k/state";
-    char path[512],text[512],owned_pairs[8192]="",verified_pairs[8192]="";
+    char path[512],text[512],owned_pairs[8192];
     long long now=(long long)time(NULL);
     long long success=0,attempt=0,failures=-1;
     int owned=0,have_success=0,have_attempt=0;
@@ -1095,8 +1035,6 @@ static void diagnostic_instagram_dns(panel_buf *b,const d2k_panel_config *cfg) {
     if(snprintf(path,sizeof path,"%s/instagram-ip-hosts.tsv",state)<(int)sizeof path&&
        !state_text(path,owned_pairs,sizeof owned_pairs))
         for(const char *p=owned_pairs;*p;p++) if(*p=='\n') owned++;
-    if(snprintf(path,sizeof path,"%s/instagram-dns-verified.tsv",state)<(int)sizeof path)
-        (void)state_text(path,verified_pairs,sizeof verified_pairs);
     if(snprintf(path,sizeof path,"%s","/tmp/d2k-instagram-dns-last-attempt")<(int)sizeof path&&
        !state_text(path,text,sizeof text)) {
         long long e=0;int f=0;
@@ -1116,9 +1054,7 @@ static void diagnostic_instagram_dns(panel_buf *b,const d2k_panel_config *cfg) {
     if(have_attempt) buf_printf(b,"%lld",attempt); else buf_puts(b,"null");
     buf_puts(b,",\"last_attempt_failures\":");
     if(have_attempt) buf_printf(b,"%lld",failures); else buf_puts(b,"null");
-    buf_printf(b,",\"hosts_owned\":%d",owned);
-    diagnostic_instagram_coverage(b,owned_pairs,verified_pairs,now);
-    buf_puts(b,"}");
+    buf_printf(b,",\"hosts_owned\":%d}",owned);
 }
 
 #define DIAG_DOWNLOAD_EXTRA (8192+2*D2K_LIFE_LIMIT)

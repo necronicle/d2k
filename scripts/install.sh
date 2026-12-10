@@ -688,16 +688,6 @@ case "$TG_VERSION" in
     *features=per-install-enrollment*) ;;
     *) die "скачанный d2ktg устарел: в нём нет автоматической регистрации установки" ;;
 esac
-case "$TG_VERSION" in
-    *instagram-ip-probe*) ;;
-    *) die "скачанный d2ktg устарел: нет проверки доступности Instagram IP" ;;
-esac
-# The DNS helper pins 18 Instagram/fbcdn/WhatsApp names; an older d2ktg knows
-# fewer and would silently reject the rest.
-case "$TG_VERSION" in
-    *meta-hosts-v3*) ;;
-    *) die "скачанный d2ktg устарел: нет проверки сертификатов WhatsApp и fbcdn" ;;
-esac
 # Проверка запуска демона без доступа к очереди и сети: ключ справки
 # завершает разбор аргументов до инициализации состояния.
 rc=0

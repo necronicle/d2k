@@ -211,25 +211,10 @@ case "$*" in
         printf '%s' '{"results":{"instagram.com":["157.240.9.174"],"www.instagram.com":["157.240.9.175"],"web.whatsapp.com":["157.240.9.52"]}}'
         exit 0
         ;;
-    *https://instagram.com/*|*https://www.instagram.com/*)
-        printf '200'
-        exit 0
-        ;;
 esac
 exec /usr/bin/curl "$@"
 CURL
-cat > /tmp/d2k-test-bin/d2ktg <<'TGPROBE'
-#!/bin/sh
-if [ "$1" = --check-instagram-ip ]; then
-    [ "$#" = 4 ] || exit 2
-    case "$2:$3" in
-        instagram.com:157.240.9.174|www.instagram.com:157.240.9.175|web.whatsapp.com:157.240.9.52) exit 0 ;;
-        *) exit 1 ;;
-    esac
-fi
-exec /opt/sbin/d2ktg "$@"
-TGPROBE
-chmod +x /tmp/d2k-test-bin/ndmc /tmp/d2k-test-bin/curl /tmp/d2k-test-bin/d2ktg
+chmod +x /tmp/d2k-test-bin/ndmc /tmp/d2k-test-bin/curl
 printf 'ip host www.instagram.com 157.240.9.175\nip host instagram.com 203.0.113.10\nip host unrelated.example 192.0.2.7\n' > /tmp/d2k-ndmc-state
 export D2K_STUB_PATH=/tmp/d2k-test-bin
 panel_curl() {
