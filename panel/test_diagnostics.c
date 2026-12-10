@@ -27,6 +27,31 @@ int main(void) {
  fixture=tmpfile();assert(fixture);fputs("2000 52 3 2 65535 4 5 100 1\n",fixture);rewind(fixture);
  b.len=0;diagnostic_queue(&b,fixture,2000);fclose(fixture);
  assert(strstr(output,"\"bound\":true")&&strstr(output,"\"userspace_drops\":5"));
+ /* Обновление Instagram/WhatsApp-адресов: без отметки успеха диагностика обязана
+    сказать never — иначе разбор «приложение не грузит вход» идёт по ложному следу
+    блокировки DPI, хотя адреса просто никогда не обновлялись. */
+ char state[]="/tmp/d2k-diag-instagram-XXXXXX";assert(mkdtemp(state));
+ d2k_panel_config si={.state_dir=state};
+ b.len=0;diagnostic_instagram_dns(&b,&si);
+ assert(strstr(output,"\"instagram_dns\":{\"state\":\"never\""));
+ assert(strstr(output,"\"last_success_epoch\":null")&&strstr(output,"\"hosts_owned\":0"));
+ char sp[512];snprintf(sp,sizeof sp,"%s/instagram-dns-last-success",state);
+ FILE *sf=fopen(sp,"w");assert(sf);
+ fprintf(sf,"2026-12-10\n%lld\n",(long long)time(NULL)-3600);fclose(sf);
+ snprintf(sp,sizeof sp,"%s/instagram-ip-hosts.tsv",state);
+ sf=fopen(sp,"w");assert(sf);
+ fputs("instagram.com 57.144.248.34\ni.instagram.com 57.144.248.192\n",sf);fclose(sf);
+ b.len=0;diagnostic_instagram_dns(&b,&si);
+ assert(strstr(output,"\"state\":\"fresh\"")&&strstr(output,"\"last_success_age_hours\":1"));
+ assert(strstr(output,"\"hosts_owned\":2"));
+ snprintf(sp,sizeof sp,"%s/instagram-dns-last-success",state);
+ sf=fopen(sp,"w");assert(sf);
+ fprintf(sf,"2026-11-01\n%lld\n",(long long)time(NULL)-30*86400);fclose(sf);
+ b.len=0;diagnostic_instagram_dns(&b,&si);
+ assert(strstr(output,"\"state\":\"stale\""));
+ snprintf(sp,sizeof sp,"%s/instagram-ip-hosts.tsv",state);unlink(sp);
+ snprintf(sp,sizeof sp,"%s/instagram-dns-last-success",state);unlink(sp);
+ rmdir(state);
  char dir[]="/tmp/d2k-diag-panel-XXXXXX";assert(mkdtemp(dir));
  d2k_panel_config c={.control_enabled=1,.diagnostics_dir=dir};
  int sv[2];assert(socketpair(AF_UNIX,SOCK_STREAM,0,sv)==0);

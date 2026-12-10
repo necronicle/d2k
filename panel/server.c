@@ -991,6 +991,70 @@ static void diagnostic_health(panel_buf *b,const d2k_panel_config *cfg) {
     buf_puts(b,"]");
 }
 
+/* Состояние обновления Instagram/WhatsApp-адресов с VPS.
+ *
+ * ЗАЧЕМ. Движок пишет `ip host` только из ответа VPS. Если обновление ни разу
+ * не удалось, записи остаются с даты установки, часть адресов к тому времени
+ * мертва, и приложение не проходит вход. Снаружи это неотличимо от блокировки
+ * DPI, поэтому в диагностике нужен момент последнего успеха и число отказов
+ * подряд — иначе разбор идёт по ложному следу.
+ *
+ * Файлы состояния: <state>/instagram-dns-last-success (строка 1 — местная дата,
+ * строка 2 — её epoch), /tmp/d2k-instagram-dns-last-attempt
+ * ("epoch дата отказов_подряд") и <state>/instagram-ip-hosts.tsv (свои записи).
+ */
+static int state_text(const char *path,char *buf,size_t cap) {
+    int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+    if(fd<0)return -1;
+    struct stat st;
+    int ok=!fstat(fd,&st)&&S_ISREG(st.st_mode)&&st.st_uid==geteuid()&&
+           (uint64_t)st.st_size<cap;
+    ssize_t n=ok?read(fd,buf,cap-1):-1;
+    close(fd);
+    if(n<0)return -1;
+    buf[n]=0;
+    return 0;
+}
+
+static void diagnostic_instagram_dns(panel_buf *b,const d2k_panel_config *cfg) {
+    const char *state=cfg&&cfg->state_dir?cfg->state_dir:"/opt/d2k/state";
+    char path[512],text[512];
+    long long now=(long long)time(NULL);
+    long long success=0,attempt=0,failures=-1;
+    int owned=0,have_success=0,have_attempt=0;
+    if(snprintf(path,sizeof path,"%s/instagram-dns-last-success",state)<(int)sizeof path&&
+       !state_text(path,text,sizeof text)) {
+        const char *nl=strchr(text,'\n');
+        const char *num=nl?nl+1:text;
+        char *end=NULL;
+        long long v=strtoll(num,&end,10);
+        if(end!=num&&v>0){success=v;have_success=1;}
+    }
+    if(snprintf(path,sizeof path,"%s/instagram-ip-hosts.tsv",state)<(int)sizeof path&&
+       !state_text(path,text,sizeof text))
+        for(const char *p=text;*p;p++) if(*p=='\n') owned++;
+    if(snprintf(path,sizeof path,"%s","/tmp/d2k-instagram-dns-last-attempt")<(int)sizeof path&&
+       !state_text(path,text,sizeof text)) {
+        long long e=0;int f=0;
+        if(sscanf(text,"%lld %*s %d",&e,&f)==2&&e>0){attempt=e;failures=f;have_attempt=1;}
+    }
+    /* 72 часа — не прихоть: обновление идёт раз в сутки, отказ откладывается на
+     * 30 мин, 1 ч, 2 ч, … до следующего окна, так что трое суток без успеха
+     * значат, что VPS или сеть не отвечают вовсе. */
+    const char *verdict=!have_success?"never":now-success>72*3600?"stale":"fresh";
+    buf_puts(b,",\"instagram_dns\":{\"state\":");
+    buf_json_string(b,verdict);
+    buf_puts(b,",\"last_success_epoch\":");
+    if(have_success) buf_printf(b,"%lld",success); else buf_puts(b,"null");
+    buf_puts(b,",\"last_success_age_hours\":");
+    if(have_success) buf_printf(b,"%lld",(now-success)/3600); else buf_puts(b,"null");
+    buf_puts(b,",\"last_attempt_epoch\":");
+    if(have_attempt) buf_printf(b,"%lld",attempt); else buf_puts(b,"null");
+    buf_puts(b,",\"last_attempt_failures\":");
+    if(have_attempt) buf_printf(b,"%lld",failures); else buf_puts(b,"null");
+    buf_printf(b,",\"hosts_owned\":%d}",owned);
+}
+
 #define DIAG_DOWNLOAD_EXTRA (8192+2*D2K_LIFE_LIMIT)
 
 /* Older opt-in reports include browsing identifiers and free-form classifier
@@ -1041,6 +1105,7 @@ static int download_diagnostics(int fd,const d2k_panel_config *cfg,char *body,si
     diagnostic_queue(&b,q,cfg->queue_num);
     if(q)fclose(q);
     diagnostic_health(&b,cfg);
+    diagnostic_instagram_dns(&b,cfg);
     char state[24];int enabled=0,configured=0,running=0;
     telegram_config_flags(cfg,&enabled,&configured);
     telegram_status_value(cfg,enabled,configured,&running,state);
