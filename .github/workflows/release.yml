@@ -17,19 +17,17 @@ name: D2K release
 # Routers take releases/latest/download/latest.json, check the signature with
 # the pinned key and install the archive for their CPU (files/d2k-update.sh).
 #
-# The manual run (Actions → D2K release → Run workflow) stays for one case:
-# release main now even without a fix or a feature.
+# For a manual release dispatch CI on main with publish enabled. The CI gate
+# also applies when there is no fix or feature in the release plan.
 on:
   workflow_call:
     inputs:
+      force:
+        description: Release after CI even without a fix or feature.
+        type: boolean
+        default: false
       notes:
         description: Release notes; empty means the fix/feat list.
-        type: string
-        required: false
-  workflow_dispatch:
-    inputs:
-      notes:
-        description: Что изменилось (покажется в панели). Пусто — список fix/feat с прошлого выпуска.
         type: string
         required: false
 
@@ -62,7 +60,7 @@ jobs:
           persist-credentials: false
       - id: plan
         env:
-          FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+          FORCE: ${{ inputs.force && '1' || '0' }}
           NOTES: ${{ inputs.notes }}
         run: sh scripts/release-plan.sh
 
@@ -132,7 +130,7 @@ jobs:
       RELEASE_ID: ${{ needs.plan.outputs.id }}
       VERSION: ${{ needs.plan.outputs.version }}
       NOTES: ${{ needs.plan.outputs.notes }}
-      MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+      MANUAL: ${{ inputs.force }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -190,32 +188,4 @@ jobs:
       # "workflow" scope would also pass, but it is a long-lived secret with
       # the owner's rights, and the release does not need it.
       - name: Publish, unless main has moved on
-        run: |
-          set -euo pipefail
-          superseded() {
-            head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
-            [ "$head" != "$SHA" ] || return 1
-            msg="main is at ${head:0:7} now, not at ${SHA:0:7}: the newer CI run releases it"
-            if [ "$MANUAL" = true ]; then echo "::error::$msg"; exit 1; fi
-            echo "::notice::$msg"
-          }
-          superseded && exit 0
-          # A run cancelled between "draft" and "public" leaves its draft.
-          # Only drafts of this workflow go: d2k-* and never published.
-          gh release list --limit 100 --json tagName,isDraft \
-            --jq '.[] | select(.isDraft and (.tagName | startswith("d2k-"))) | .tagName' |
-            while read -r t; do gh release delete "$t" --yes; done
-          out="$RUNNER_TEMP/release"
-          printf '%s\n' "$NOTES" > "$RUNNER_TEMP/notes.txt"
-          # Draft first: a draft has no tag and no download link yet. Routers
-          # see the release only after every asset is uploaded.
-          gh release create "$RELEASE_ID" --draft --target "$SHA" \
-            --title "D2K $VERSION" --notes-file "$RUNNER_TEMP/notes.txt" \
-            "$out"/d2k-*.tar.gz "$out/latest.json" "$out/latest.json.sig"
-          # The tag is made here. main can move in the seconds since the check.
-          if ! gh release edit "$RELEASE_ID" --draft=false --latest; then
-            gh release delete "$RELEASE_ID" --yes || true
-            superseded && exit 0
-            exit 1
-          fi
-          echo "::notice::released $RELEASE_ID"
+        run: sh scripts/release-publish.sh

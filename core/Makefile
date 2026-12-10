@@ -439,8 +439,8 @@ D2KFETCH_OBJ = thumbnail_dns.o dns_message.o dns_upstreams.o domain.o verify.o v
 	p256.o x25519.o crypto.o quic.o quicsnap.o quicsnap_reseal.o quicprobe.o \
 	quicarms.o quichello.o volume.o ipfrag.o net4.o props.o
 
-d2kfetch: d2kfetch.c $(D2KFETCH_OBJ) $(HDR)
-	$(CC) $(CFLAGS) -o $@ $< $(D2KFETCH_OBJ) $(TEST_LDFLAGS)
+d2kfetch: d2kfetch.c $(D2KFETCH_OBJ) $(HDR) libd2k_udp.a
+	$(CC) $(CFLAGS) -o $@ $< $(D2KFETCH_OBJ) libd2k_udp.a $(TEST_LDFLAGS)
 
 # Same sources as the host tool, linked (not merely compiled) for the router.
 .PHONY: fetch-release

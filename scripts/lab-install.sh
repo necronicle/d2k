@@ -47,7 +47,7 @@ cleanup() {
     rm -rf "$WORK"
 }
 trap cleanup EXIT
-tar -C "$ROOT" -cf - --exclude='.git' --exclude='*.o' --exclude='state' \
+tar -C "$ROOT" -cf - --exclude='.git' --exclude='*.o' --exclude='*.a' --exclude='state' \
     --exclude='./build' --exclude='./.impeccable' --exclude='./spike' . | tar -C "$WORK" -xf -
 
 cat > "$WORK/install-lab.sh" <<'DRIVER'
@@ -112,7 +112,7 @@ nfq6_direct() {
 
 echo "== подготовка контейнера =="
 apt-get update -qq >/dev/null 2>&1
-apt-get install -y -qq iptables ipset iproute2 openssl ca-certificates >/dev/null 2>&1
+apt-get install -y -qq iptables ipset iproute2 openssl ca-certificates libssl-dev zlib1g-dev pkg-config >/dev/null 2>&1
 command -v start-stop-daemon >/dev/null || fail "нет start-stop-daemon — установщик на такой системе не работает"
 
 case "$(uname -m)" in
@@ -126,6 +126,7 @@ echo "== сборка того, что будет установлено =="
 # Кросс-сборка проверяется отдельно, гейтом; здесь проверяется установка.
 make -s -C core d2kc d2kfetch d2kshadow
 make -s -C datapath d2kd
+make -s -C telegram d2ktg BUILD_DIR=/tmp/d2k-tg-lab
 cc -Wall -Wextra -Werror -o /tmp/d2k-ipv6-direct tests/ipv6-direct.c
 
 mkdir -p "$REL/builds" "$REL/files/fake" "$REL/internal/web/assets" "$REL/scripts"
@@ -137,11 +138,9 @@ cp core/profiles/modern.hex "$REL/core/profiles/modern.hex"
 cp core/profiles/legacy.hex "$REL/core/profiles/legacy.hex"
 cp core/d2kfetch "$REL/builds/d2kfetch-linux-$ARCH"
 cp datapath/d2kd "$REL/builds/d2kd-linux-$ARCH"
-# d2ktg берётся готовым из builds/ — единственный бинарник, который там
-# остался в git. Его собирают со статическим OpenSSL, это минуты на арку, а
-# лаборатория проверяет установку, не сам туннель. Остальные четыре собираются
-# выше нативно; на роутер все пять идут только подписанным выпуском.
-cp builds/d2ktg-linux-arm64 "$REL/builds/d2ktg-linux-$ARCH"
+# The native build exercises the same sources as the release; the release
+# matrix separately checks the statically linked router package under QEMU.
+cp /tmp/d2k-tg-lab/d2ktg "$REL/builds/d2ktg-linux-$ARCH"
 make -s -C panel clean >/dev/null
 make -s -C panel d2kpanel
 cp panel/d2kpanel "$REL/builds/d2kpanel-linux-$ARCH"

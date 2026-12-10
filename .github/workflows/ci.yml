@@ -31,6 +31,15 @@ on:
   pull_request:
     paths-ignore: ['**/*.md', 'docs/**', 'LICENSE']
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Опубликовать выпуск после успешного CI на main
+        type: boolean
+        default: false
+      notes:
+        description: Описание выпуска. Пустое поле оставляет автоматическое описание.
+        type: string
+        required: false
 
 # Least privilege: read the code, nothing else.
 permissions:
@@ -130,12 +139,6 @@ jobs:
               RELEASE_ID=ci VERSION=ci
           done
           ls -l out
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: d2k-${{ matrix.arch }}
-          path: out/
-          retention-days: 7
-          if-no-files-found: error
 
   unit:
     name: Unit — ${{ matrix.component }}
@@ -265,7 +268,7 @@ jobs:
 
   integration-install:
     name: Integration — install, upgrade, uninstall (ARM64 container)
-    needs: build
+    needs: [lint, warnings]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
@@ -318,8 +321,7 @@ jobs:
 
   ci-ok:
     name: CI passed
-    # Branch protection requires THIS job only. Adding or renaming jobs above
-    # then needs no change in repository settings.
+    # This job is the single status to require if main enables branch protection.
     if: always()
     needs: [lint, warnings, build, unit, sanitizers, integration-scripts, integration-install, integration-panel]
     runs-on: ubuntu-latest
@@ -337,14 +339,16 @@ jobs:
 
   release:
     name: Release
-    # Only a green push to main ships; a pull request never does. A newer push
+    # A green main run can ship automatically or by explicit request. A newer push
     # cancels this run with the rest of CI (concurrency above): its own run
     # releases the newer head, and publish itself refuses a commit main has left.
     needs: ci-ok
     # Выпуск закрыт, пока владелец не откроет его переменной репозитория
     # (решение 11.11.2026: первая сборка нового движка выходит готовым
     # продуктом вместе с лицензией, в открытый necronicle/d2k).
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.D2K_RELEASE_ENABLED == 'true'
+    if: >-
+      github.ref == 'refs/heads/main' && vars.D2K_RELEASE_ENABLED == 'true' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
     permissions:
       contents: write
     # The signing key is a secret of the d2k-signing environment, and only
@@ -354,4 +358,7 @@ jobs:
     # holds no secrets, so inherit hands over nothing beyond what the
     # environment already guards.
     uses: ./.github/workflows/release.yml
+    with:
+      force: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+      notes: ${{ inputs.notes || '' }}
     secrets: inherit # zizmor: ignore[secrets-inherit]
