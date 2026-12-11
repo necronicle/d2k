@@ -11497,6 +11497,8 @@ static task *deferred_pick(d2k_sched *s) {
    цели не плодит копию, а растит её вес (hot_count): место в замерах даёт
    повторяемость, а не первый попавшийся сброс. */
 static int defer_suspicion(d2k_sched *s, task *t) {
+    /* Само подозрение — уже повод; поле веса считается как у ждущих. */
+    if (!t->hot_count) t->hot_count = 1;
     t->queued_response_priority = preflight_family_enabled(t->family) && can_measure_silent_tls(t);
     t->queued_event = s->event_sequence;
     t->queued_ms = s->clock_seen ? s->now_ms : 0;
@@ -11512,13 +11514,32 @@ static int defer_suspicion(d2k_sched *s, task *t) {
         task_reset(s, t);
         return 1;
     }
-    if (cur) {
-        /* Новый сброс — это то, что пользователь делает сейчас; первая
-           сброшенная примета уже не новость, а затычка. */
+    if (cur && t->hot_count > cur->hot_count) {
+        /* МЕСТО ДЕРЖИТ ТОТ, О КОМ ПОВОДОВ БОЛЬШЕ, а при равенстве — более
+           свежий. Поле 11.12.2026: за десять минут 171 отложение и 170
+           вытеснений «более свежей» — накопленный вес у цели, которую
+           страница просит снова и снова, снимался следующим сбросом, и
+           обещанного места она не получала ни разу. */
+        say(s, "по %s отложенная примета уступила место более весомой: %s "
+               "(%u поводов против %u)", cur->name, t->name, t->hot_count, cur->hot_count);
+        search_report(s, cur, s->now_ms, "queue-deferred", "none",
+                      "место отложенной приметы заняла более весомая; замер не начинался");
+        task_reset(s, cur);
+    } else if (cur && t->hot_count == cur->hot_count && t->queued_event >= cur->queued_event) {
         say(s, "по %s отложенная примета уступила место более свежей: %s", cur->name, t->name);
         search_report(s, cur, s->now_ms, "queue-deferred", "none",
-                      "место отложенной приметы заняла более свежая; замер не начинался");
+                      "место отложенной приметы заняла более свежая при равном числе поводов; "
+                      "замер не начинался");
         task_reset(s, cur);
+    } else if (cur) {
+        /* Место держит примета с большим числом поводов — новый сброс ждёт
+           следующего раза, а не снимает чужой вес. */
+        say(s, "по %s места под отложенную примету нет: держит %s (%u поводов)",
+            t->name, cur->name, cur->hot_count);
+        search_report(s, t, s->now_ms, "queue-deferred", "none",
+                      "место отложенной приметы занято целью с большим числом поводов");
+        task_reset(s, t);
+        return 1;
     }
     t->deferred = 1;
     /* Первое подозрение уже состоялось — это повод номер один; повторные
