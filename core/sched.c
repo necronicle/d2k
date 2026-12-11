@@ -837,6 +837,10 @@ typedef struct {
     uint64_t   hot_event;
     unsigned   hot_count;
     int64_t    rest_until_ms;
+    /* ОЧЕРЕДЬ БЫЛА ЗАПОЛНЕНА, А ЗАМЕР НЕ ПОСТАВЛЕН (№58): примета ждёт
+       первого свободного места в очереди замеров вместо молчаливого сброса.
+       Место одно: ячейка задачи и так стоит 114 КиБ, второе не заводим. */
+    int        deferred;
     int        probes;
     uint64_t   report_id;
     int        report_closed;
@@ -11478,6 +11482,55 @@ static int make_response_queue_room(d2k_sched *s, task *incoming) {
     return 1;
 }
 
+static task *deferred_pick(d2k_sched *s) {
+    for (size_t i = 0; i < s->task_count; i++)
+        if (s->tasks[i]->deferred) return s->tasks[i];
+    return NULL;
+}
+
+/* ОЧЕРЕДЬ ЗАПОЛНЕНА — ПРИМЕТА НЕ ТЕРЯЕТСЯ (№58). Шестнадцать слотов держат
+   первые подозрения страницы (реклама грузится раньше самого сайта), а
+   подозрения самого сайта сбрасывались молча: в одном журнале 117 сбросов,
+   26 из них — один и тот же узел, снова и снова. Отложенное место одно:
+   второго бюджета движок не выдумывает. Держит его САМАЯ СВЕЖАЯ сброшенная
+   примета — то, что пользователь делает сейчас, — а повторный повод той же
+   цели не плодит копию, а растит её вес (hot_count): место в замерах даёт
+   повторяемость, а не первый попавшийся сброс. */
+static int defer_suspicion(d2k_sched *s, task *t) {
+    t->queued_response_priority = preflight_family_enabled(t->family) && can_measure_silent_tls(t);
+    t->queued_event = s->event_sequence;
+    t->queued_ms = s->clock_seen ? s->now_ms : 0;
+    task *cur = deferred_pick(s);
+    if (cur && !strcmp(cur->name, t->name) && cur->transport == t->transport &&
+        cur->family == t->family) {
+        cur->hot_event = s->event_sequence;
+        cur->hot_count++;
+        say(s, "по %s очередь была заполнена: та же примета уже ждёт места "
+               "(%u-е подозрение), новых задач не завожу", t->name, cur->hot_count);
+        search_report(s, t, s->now_ms, "queue-deferred", "none",
+                      "та же примета уже ждёт свободного места в очереди замеров");
+        task_reset(s, t);
+        return 1;
+    }
+    if (cur) {
+        /* Новый сброс — это то, что пользователь делает сейчас; первая
+           сброшенная примета уже не новость, а затычка. */
+        say(s, "по %s отложенная примета уступила место более свежей: %s", cur->name, t->name);
+        search_report(s, cur, s->now_ms, "queue-deferred", "none",
+                      "место отложенной приметы заняла более свежая; замер не начинался");
+        task_reset(s, cur);
+    }
+    t->deferred = 1;
+    /* Первое подозрение уже состоялось — это повод номер один; повторные
+       подозрения той же цели считаются этим же полем (задача 29). */
+    if (!t->hot_count) t->hot_count = 1;
+    t->state = T_RESTING;
+    t->rest_until_ms = INT64_MAX; /* отложенную не уносит тик отдыха */
+    say(s, "по %s очередь занята: примета отложена до первого свободного места в замеры",
+        t->name);
+    return 1;
+}
+
 static int launch_or_queue(d2k_sched *s, task *t) {
     if(newchain_task(s,t))return 0;
 
@@ -11499,6 +11552,7 @@ static int launch_or_queue(d2k_sched *s, task *t) {
     if (active >= s->meas_limit || start_gap) {
         if (queued_measurements(s) >= SCHED_MAX_QUEUED_MEASUREMENTS &&
             !make_response_queue_room(s,t)) {
+            if (defer_suspicion(s, t)) return 0;
             say(s, "по %s измерение не поставлено: ограниченная очередь заполнена; "
                    "следующий поток снова сможет поднять подозрение", t->name);
             search_report(s, t, s->now_ms, "queue-full", "none", "ограниченная очередь измерений заполнена, зондов не было");
@@ -12554,6 +12608,17 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
                 s->pending_flow_cut_kb = 0;
             }
         }
+        if (t->deferred) {
+            /* ПРИМЕТА ЖДЁТ МЕСТА В ОЧЕРЕДИ (№58). Повторное подозрение той же
+               цели растит её вес тем же полем, что и у ждущих (задача 29):
+               новая задача на ту же цель только множила бы копии, и каждая
+               следующая упиралась бы в ту же заполненную очередь. */
+            t->hot_event = s->event_sequence;
+            t->hot_count++;
+            say(s, "по %s примета ждёт свободного места в замерах: повод %u-й раз",
+                t->name, t->hot_count);
+            return 0;
+        }
         if (late_app_rst) {
             if (t->state != T_WATCHING) {
                 controller_rst_log(s, ev, 0, "existing-task", t->state);
@@ -12578,7 +12643,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
             }
         }
     }
-    if (t && t->state == T_RESTING) {
+    if (t && t->state == T_RESTING && !t->deferred) {
         target_cooldown *rest = ev->transport == 17
             ? cooldown_find(s, name, ev->transport, ev->family) : NULL;
         if (doh_find(s, name) ||
@@ -15985,7 +16050,7 @@ static task *queued_pick(d2k_sched *s) {
 }
 
 static int queued_release(d2k_sched *s, int64_t now_ms) {
-    if (!queued_measurements(s)) return 0;
+    if (!queued_measurements(s) && !deferred_pick(s)) return 0;
     size_t active = measurements_in_flight(s);
     /* Once work has actually waited in the queue, pace its release even if
        a long-running measurement still occupies a slot. A fresh event may
@@ -15996,6 +16061,28 @@ static int queued_release(d2k_sched *s, int64_t now_ms) {
                     now_ms - s->last_measure_start_ms < measure_start_gap_ms(s);
     if (active >= s->meas_limit) return 0;
     task *t = queued_pick(s);
+    /* ЖДУЩАЯ ПРИМЕТА — ВПЕРЁД ТОЛЬКО ПО ПОВТОРЯЕМОСТИ, а не по свежести:
+       очередь и так держит часы, и отдавать её слот каждому сбросу значило
+       бы мерить страницу в обратном порядке. Отложенная получает место, если
+       её сигнал повторился (hot_count >= 2 — тот же вес, что поднимает
+       ждущих по задаче 29) или если ждать больше нечего. Класс проверки
+       молчания после приветствия (queued_response_priority) главнее обоих. */
+    task *def = deferred_pick(s);
+    if (def && (!t || (def->hot_count >= 2 &&
+                       def->queued_response_priority >= t->queued_response_priority))) {
+        if (t) {
+            say(s, "по %s место в очереди замеров уступило отложенной примете %s",
+                t->name, def->name);
+            search_report(s, t, now_ms, "queue-replaced", "none",
+                          "место отдано отложенной примете с более сильным поводом; "
+                          "замер не начинался");
+            task_reset(s, t);
+        }
+        def->deferred = 0;
+        def->rest_until_ms = 0;
+        def->state = T_QUEUED;
+        t = def;
+    }
     if (!t || start_gap) return 0;
     s->last_measure_start_ms = now_ms;
     s->measure_start_seen = 1;
@@ -16460,6 +16547,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
         if(t->state==T_DOH_HEALTH){moved+=doh_health_complete(s,t);continue;}
         if(t->state==T_DNS_PLAIN_TRIAL){plain_trial_tick(s,t);continue;}
         if (t->state == T_RESTING) {
+            if (t->deferred) continue; /* ждёт места в очереди замеров, не отдыхает */
             if (now_ms >= t->rest_until_ms) { task_done(s, t); moved++; }
             continue;
         }

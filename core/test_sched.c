@@ -10690,6 +10690,48 @@ lifecycle_test:
         d2k_sched_free(s); d2k_catalog_free(&c3);
         tcp_release_waiters = 0;
     }
+    {
+        /* (4) ОЧЕРЕДЬ ЗАПОЛНЕНА, А ПРИМЕТА НЕ ТЕРЯЕТСЯ (№58). В журнале
+           пользователя 117 подозрений сброшено молча, 26 из них — один и тот
+           же узел: очередь из шестнадцати мест стояла занятой рекламой
+           страницы, а подозрения самого сайта падали. Теперь девятнадцатое
+           подозрение ждёт свободного места, а повторные поводы той же цели
+           растят его вес и выводят вперёд холодных ждущих. */
+        d2k_catalog c4 = {0};
+        d2k_sched *s = d2k_sched_new(&c4, sv[0], 0x2d);
+        saidbuf[0] = '\0';
+        d2k_sched_set_say(s, collect_say, NULL);
+        drain(); forget_sent(); d2k_sched_sync(s); sync_out(s);
+        d2k_ev ack = {0}; ack.kind = D2K_EV_ACK; ack.code = D2K_CMD_SET_SUFFIX;
+        ack.num = 1u << 8;
+        area_ack_id(&ack);
+        d2k_sched_event(s, &ack); sync_out(s);
+        tick_once(s);
+        tcp_wait_until_stop = 1; tcp_release_waiters = 0; tcp_calls = 0;
+        for (uint16_t i = 0; i < 19; i++) {
+            char nm[64];
+            snprintf(nm, sizeof nm, "flood-%u.example", (unsigned)i);
+            d2k_ev h = ev_hello(6, (uint16_t)(42000 + i), nm);
+            d2k_sched_event(s, &h);
+            d2k_ev su = ev_suspect(6, (uint16_t)(42000 + i));
+            d2k_sched_event(s, &su);
+        }
+        CHECK(said("по flood-18.example очередь занята: примета отложена"),
+              "lifecycle/queue: примета сверх ограниченной очереди сброшена, а не отложена");
+        d2k_ev h18 = ev_hello(6, 42118, "flood-18.example");
+        d2k_sched_event(s, &h18);
+        d2k_ev su18 = ev_suspect(6, 42118);
+        d2k_sched_event(s, &su18);
+        CHECK(said("примета ждёт свободного места в замерах: повод 2-й раз"),
+              "lifecycle/queue: повторный повод отложенной цели завёл копию, а не вес");
+        tcp_wait_until_stop = 0; tcp_release_waiters = 1;
+        for (int i = 0; i < 12; i++) spin(s, 1);
+        CHECK(said("уступило отложенной примете flood-18.example"),
+              "lifecycle/queue: отложенная примета не получила слота впереди холодных");
+        d2k_sched_free(s);
+        d2k_catalog_free(&c4);
+        tcp_release_waiters = 0;
+    }
     if (lifecycle_only) { goto voice_only_done; }
     /* --- узнанная коробка отдаёт свои планы, и успех идёт ЕЙ ----------- */
     {
