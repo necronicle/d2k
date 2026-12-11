@@ -77,7 +77,36 @@ static d2k_qc *app_conn(int *server) {
     return c;
 }
 
+static void test_initial_retransmission(void) {
+    int server = -1;
+    d2k_qc *fixture = app_conn(&server);
+    int fd = dup(fixture->fd);
+    assert(fd >= 0);
+    d2k_qc_close(fixture);
+    struct sockaddr_in address;
+    socklen_t size = sizeof address;
+    assert(getsockname(server, (struct sockaddr *)&address, &size) == 0);
+    d2k_quic_form form = {2, 1200, 1490};
+    d2k_qc_opts o = {.ip = "127.0.0.1", .port = ntohs(address.sin_port),
+        .sni = "example.org", .alpn = "h3", .deadline_ms = 650,
+        .use_fd = fd, .form = &form};
+    d2k_qc *c = NULL;
+    char err[200];
+    CHECK(d2k_qc_connect(&o, &c, err, sizeof err) != 0 && !c,
+          "silent server must not complete the handshake");
+    uint8_t packet[2048];
+    ssize_t n;
+    int seen = 0;
+    while ((n = recv(server, packet, sizeof packet, 0)) > 0) {
+        CHECK(n == 1200, "PTO must keep the original Initial datagram size");
+        seen++;
+    }
+    CHECK(seen == 4, "PTO must resend both fragments of the split ClientHello");
+    close(server);
+}
+
 int main(void) {
+    test_initial_retransmission();
     char err[200];
 #ifdef SO_NOSIGPIPE
     /* A local socket setup failure must not become a measured network failure.

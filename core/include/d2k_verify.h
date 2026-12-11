@@ -243,6 +243,8 @@ void d2k_verify_quic_form_set(const d2k_quic_form *form);
    предел — мера этапа данных плеча (поле 24.10.2026: 139 КБ от
    www.cloudflare.com сочтены обрывом на 32 КиБ). Поточная настройка. */
 void d2k_verify_quic_read_all_set(int on);
+/* Require a full HTTP/3 response and set its deadline independently of TLS. */
+void d2k_verify_quic_full_response_set(int wait_ms);
 unsigned d2k_verify_budget_get(void);
 
 /* Пакеты TCP с данными обеих сторон на сокете: TCP_INFO data_segs_in +

@@ -65,7 +65,13 @@ static d2k_quic_arm wire_measure(d2k_quic_arm (*run)(d2k_quic_arm_context *),
     d2k_quic_arm_context *ctx, uint16_t port, d2k_hello trigger, d2k_hello control,
     uint32_t wait_ms, uint32_t mark) {
     original_wire wire={.port=port,.wait_ms=wait_ms,.mark=mark,.path=ctx?ctx->path:NULL};
-    if(d2k_quic_sni(trigger.bytes,trigger.len,wire.target_sni,sizeof wire.target_sni)!=0) {
+    d2k_qsnap snap;
+    int named;
+    if(d2k_qsnap_parse(trigger.bytes,trigger.len,&snap)==0)
+        named=d2k_qsnap_sni(&snap,wire.target_sni,sizeof wire.target_sni);
+    else
+        named=d2k_quic_sni(trigger.bytes,trigger.len,wire.target_sni,sizeof wire.target_sni);
+    if(named!=0) {
         wire.target_sni[0]='\0';
         /* У буквальной IP-цели donor ClientHello не содержит SNI, но askArms
            всё равно строит каждый Initial для host. pool[0] — именно

@@ -64,6 +64,18 @@ int main(void) {
                (errno == EAGAIN || errno == EWOULDBLOCK));
         assert(fcntl(probe, F_GETFD) == -1 && errno == EBADF);
     }
+    d2k_quic_form form = {2, 1200, 2100};
+    assert(d2k_props_bind_udp_family(6, &probe, &sport) == 0);
+    o.use_fd = probe;
+    o.pad_to = 0;
+    o.form = &form;
+    o.first_send = first_hook;
+    assert(d2k_qc_connect(&o, &c, err, sizeof err) != 0 && c == NULL);
+    assert(hook_called == 1);
+    assert(recv(server, packet, sizeof packet, 0) == 1200);
+    assert(recv(server, packet, sizeof packet, 0) == 1200);
+    assert(recv(server, packet, sizeof packet, 0) < 0 &&
+           (errno == EAGAIN || errno == EWOULDBLOCK));
     close(server);
     puts("QUIC IPv6: Initial sent on reserved native tuple; silence is not success");
     return 0;

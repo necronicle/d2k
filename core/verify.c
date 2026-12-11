@@ -933,6 +933,14 @@ static __thread int g_verify_quic_form_set;
    плеча — до предела этапа данных. Поточная настройка, как форма. */
 static __thread int g_verify_quic_read_all;
 void d2k_verify_quic_read_all_set(int on) { g_verify_quic_read_all = on ? 1 : 0; }
+static __thread int g_verify_quic_full_wait_ms;
+void d2k_verify_quic_full_response_set(int wait_ms) {
+    g_verify_quic_full_wait_ms = wait_ms > 0 ? wait_ms : 0;
+}
+static int64_t quic_response_wait_ms(int deadline_ms, const d2k_qstall *stall) {
+    if (stall) return d2k_qstall_response_wait(stall, g_verify_quic_full_wait_ms);
+    return deadline_ms > 0 ? deadline_ms : 5000;
+}
 void d2k_verify_quic_form_set(const d2k_quic_form *f) {
     if (f && f->n) { g_verify_quic_form = *f; g_verify_quic_form_set = 1; }
     else { g_verify_quic_form_set = 0; }
@@ -2065,14 +2073,22 @@ static int h3_read_headers(h3_recv_fn recv, void *ctx, uint8_t *rx, size_t cap,
     return *status == 0 && *got >= cap;
 }
 
-typedef struct { d2k_qc *c; } quic_recv_ctx;
+typedef struct { d2k_qc *c; d2k_qstall *stall; } quic_recv_ctx;
 /* Куски по 200 мс безопасны: срок повтора запроса живёт в соединении
    (d2k_qc_stream_recv), а не в куске. */
 static long quic_recv_chunk(void *ctx, uint8_t *buf, size_t cap, char *err,
                             size_t errcap) {
+    quic_recv_ctx *q = ctx;
+    if (q->stall) {
+        uint64_t prog = 0, acked = 0;
+        d2k_qc_app_progress(q->c, &prog, NULL);
+        int have_ack = d2k_qc_outbound(q->c, NULL, &acked);
+        int act = d2k_qstall_step(q->stall, verify_now_ms(), prog,
+                                    d2k_qc_rx_wire_bytes(q->c), have_ack, acked);
+        if (act == D2K_QSTALL_PROBE) d2k_qstall_send_probe(q->stall, q->c, err, errcap);
+    }
     uint64_t sid = 0;
-    return d2k_qc_stream_recv(((quic_recv_ctx *)ctx)->c, &sid, buf, cap, 200,
-                              err, errcap);
+    return d2k_qc_stream_recv(q->c, &sid, buf, cap, 200, err, errcap);
 }
 typedef void (*h3_progress_fn)(void *ctx, uint64_t *bytes, int *complete);
 static void quic_recv_progress(void *ctx, uint64_t *bytes, int *complete) {
@@ -2111,7 +2127,7 @@ typedef struct {
     void *ctx;
 } quic_budget_io;
 
-static void budget_quic(const quic_budget_io *io, int deadline_ms, unsigned budget,
+static void budget_quic(const quic_budget_io *io, int64_t deadline_ms, unsigned budget,
                         d2k_ver_result *r) {
     /* ПОРОГ ПЕРЕЙДЁН — ЕЩЁ НЕ ПРОЙДЕН: одно правило с этапом данных поиска
        (d2k_qbudget, core/include/d2k_quicprobe.h). Прежде здесь хватало числа
@@ -2134,7 +2150,7 @@ static void budget_quic(const quic_budget_io *io, int deadline_ms, unsigned budg
     uint64_t done = 0;
     char err[160];
     err[0] = '\0';
-    int wait = deadline_ms > 0 ? deadline_ms : 5000;
+    int64_t wait = deadline_ms > 0 ? deadline_ms : 5000;
     for (;;) {
         long pk = io->packets(io->ctx);
         if (pk < 0) {
@@ -2269,19 +2285,12 @@ d2k_ver_result d2k_verify_probe_quic_path_on(int use_fd, const char *ip, uint16_
 }
 
 /* The full-response caller and the field read-all switch share one drain. */
-static void quic_read_response(d2k_qc *c, int64_t until, int full_response,
-                               int *closed, uint64_t *bytes, int *complete,
-                               char *err, size_t errcap) {
-    quic_recv_ctx ctx = { c };
-    *closed = quic_read_body(quic_recv_chunk, quic_recv_progress, &ctx, *closed,
-                            until, full_response, bytes, complete, err, errcap);
-}
-
 static d2k_ver_result verify_quic_response(int full_response, int use_fd, const char *ip, uint16_t port,
                                                  const char *sni, int deadline_ms,
                                                  size_t hello_wire, uint32_t mark,
                                                  const char *path) {
     if (!path || !path[0]) path = "/";
+    full_response = full_response || g_verify_quic_full_wait_ms;
     d2k_ver_result r;
     memset(&r, 0, sizeof r);
     r.fd = -1;
@@ -2376,8 +2385,17 @@ static d2k_ver_result verify_quic_response(int full_response, int use_fd, const 
     size_t got = 0;
     int closed = 0;
     uint64_t wire_before = d2k_qc_rx_wire_bytes(c);
-    int64_t until = verify_now_ms() + (deadline_ms > 0 ? deadline_ms : 5000);
-    quic_recv_ctx rctx = { c };
+    int64_t start = verify_now_ms();
+    d2k_qstall stall;
+    quic_recv_ctx rctx = { .c = c };
+    if (g_verify_quic_full_wait_ms) {
+        uint64_t prog = 0;
+        d2k_qc_app_progress(c, &prog, NULL);
+        d2k_qstall_init(&stall, d2k_qc_rtt_ms(c), start, prog, wire_before);
+        rctx.stall = &stall;
+    }
+    int64_t response_wait_ms = quic_response_wait_ms(deadline_ms, rctx.stall);
+    int64_t until = start + response_wait_ms;
     int h3_status = 0;
     int headers_too_long = h3_read_headers(quic_recv_chunk, &rctx, rx,
         D2K_VERIFY_HEADER_LIMIT, until, &got, &h3_status, &closed, err, sizeof err);
@@ -2414,7 +2432,8 @@ static d2k_ver_result verify_quic_response(int full_response, int use_fd, const 
     if (r.status != 0 && r.level != D2K_VER_DENIED) {
         uint64_t bytes = 0;
         int complete = 0;
-        quic_read_response(c, until, full_response, &closed, &bytes, &complete, err, sizeof err);
+        closed = quic_read_body(quic_recv_chunk, quic_recv_progress, &rctx, closed,
+                                until, full_response, &bytes, &complete, err, sizeof err);
         r.body_bytes = bytes;
         r.body_complete = complete;
         /* То же правило, что у этапа данных плеча (d2k_quic_arm_data_judge). */
@@ -2427,7 +2446,7 @@ static d2k_ver_result verify_quic_response(int full_response, int use_fd, const 
             if (g_verify_budget) {
                 quic_budget_ctx qc = { c, host, path };
                 quic_budget_io qio = { qb_request, qb_recv, qb_progress, qb_packets, &qc };
-                budget_quic(&qio, deadline_ms, g_verify_budget, &r);
+                budget_quic(&qio, response_wait_ms, g_verify_budget, &r);
             }
         } else if (full_response) {
             snprintf(r.reason, sizeof r.reason,

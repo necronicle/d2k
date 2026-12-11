@@ -1563,9 +1563,14 @@ static d2k_quic_arm_data quic_arm_data(const d2k_quic_arm_question *q, const cha
     /* После Retry (и в повторах по PTO) Initial уходит БЕЗ воздействия:
        ровно так поток плана ведёт датапат — session.c пропускает Initial
        потока, где план уже применён («поток уже показывал приветствие»). */
-    snprintf(d.note, sizeof d.note, "hello d2k_qc, ClientHello %zu как у Initial %zu фильтра, "
-             "GET %.32s; после Retry Initial без воздействия, как датапат",
-             filter_ch, filter_len, path);
+    if (q->form && q->form->n > 1) {
+        snprintf(d.note, sizeof d.note, "d2k_qc, ClientHello %u, Initial %u × %u байт, GET %.32s",
+                 q->form->ch_len, q->form->n, q->form->dgram_len, path);
+    } else {
+        snprintf(d.note, sizeof d.note, "hello d2k_qc, ClientHello %zu как у Initial %zu фильтра, "
+                 "GET %.32s; после Retry Initial без воздействия, как датапат",
+                 filter_ch, filter_len, path);
+    }
     d2k_qc_opts o;
     memset(&o, 0, sizeof o);
     o.ip = q->addr;
@@ -1574,21 +1579,22 @@ static d2k_quic_arm_data quic_arm_data(const d2k_quic_arm_question *q, const cha
     o.alpn = "h3";
     o.deadline_ms = (int)(2u * step);
     o.pad_to = filter_ch;
+    o.form = q->form;
     o.mark = mark;
     o.first_send = qp_arm_first_send;
     o.first_send_user = &a;
     d2k_qc *c = NULL;
     char err[200];
     err[0] = '\0';
-    int connected = d2k_qc_connect(&o, &c, err, sizeof err) == 0;
+    int connect_rc = d2k_qc_connect(&o, &c, err, sizeof err);
     d.local_port = a.local_port;
-    if (!connected) {
-        if (!a.initial_out) {
+    if (connect_rc != 0) {
+        if (connect_rc == -2 || !a.initial_out) {
             snprintf(d.reason, sizeof d.reason, "этап данных не состоялся: %.120s", err);
             return d;
         }
         d.verdict = d2k_quic_arm_data_judge(0, 0, 0, 0);
-        snprintf(d.reason, sizeof d.reason, "фильтр прошёл, рукопожатия нет: %.120s", err);
+        snprintf(d.reason, sizeof d.reason, "рукопожатия нет: %.120s", err);
         return d;
     }
     d2k_quic_data_stage(c, sni, path, q->need_complete, q->budget_pk, step, &d);
@@ -1660,8 +1666,7 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
     int stalled = 0, budget = 0, req_failed = 0, oneway = 0;
     uint64_t tx0 = 0, rx0 = 0, pk = 0, done_bytes = 0;
     d2k_qc_dgrams(c, &tx0, &rx0);
-    int64_t limit = (int64_t)(4u * step);
-    if (limit < 4 * st.rto_ms) limit = 4 * st.rto_ms;
+    int64_t limit = d2k_qstall_response_wait(&st, 4 * (int64_t)step);
     (void)progress_at;
     /* ВОСПРОИЗВЕДЕНИЕ ПО БЮДЖЕТУ КОРОБКИ (поле 04.10, rua.gr в Safari).
        Коробка рвёт поток после бюджета пакетов, а ответ на один запрос
@@ -1722,13 +1727,7 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
             status = 0;
             continue;
         }
-        if (act == D2K_QSTALL_PROBE && d2k_qc_ping(c, err, sizeof err) == 0) {
-            /* Номер пакета с PING: подтверждение сличается с ним, а не с
-               фактом прихода чего-нибудь (см. d2k_qstall). */
-            uint64_t pn = 0;
-            (void)d2k_qc_outbound(c, &pn, NULL);
-            d2k_qstall_sent(&st, pn);
-        }
+        if (act == D2K_QSTALL_PROBE) d2k_qstall_send_probe(&st, c, err, sizeof err);
         long n = d2k_qc_stream_recv(c, &sid, buf, sizeof buf, 200, err, sizeof err);
         if (n < 0) { closed = 1; }
         if (n > 0 && head_len < D2K_VERIFY_HEADER_LIMIT) {
@@ -2352,10 +2351,16 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
     memset(&r, 0, sizeof r);
     char arm_path[sizeof ((d2k_quic_arm *)0)->probe_path] = "";
     int arm_split_unfit = 0, data_cut = 0;
+    int prefer_known_handshake = 0, handshake_replay_only = 0;
     unsigned arm_budget = 0;
+    unsigned profile_blob = 0, profile_copies = 0;
     if(arm) {
         arm_split_unfit = arm->split_unfit != 0;
         data_cut = arm->data_cut;
+        prefer_known_handshake = arm->prefer_known_handshake;
+        handshake_replay_only = arm->handshake_replay_only;
+        profile_blob = arm->profile_blob;
+        profile_copies = arm->profile_copies;
         arm_budget = arm->budget_pk;
         /* Input only when the caller filled it: a terminated, public resource
            path (d2k_resource_path_ok). Anything else -- including an
@@ -2368,6 +2373,7 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
         arm->split_unfit = arm_split_unfit;
         arm->data_cut = data_cut;
         arm->budget_pk = arm_budget;
+        arm->prefer_known_handshake = prefer_known_handshake;
     }
 
     /* ОДИН guard на весь класс "структурно непригодный вход" — было разведено
@@ -2665,26 +2671,73 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                     dq.addr = pool[0];
                     dq.label = "прямой запрос HTTP/3";
                     dq.need_complete = 1;
+                    d2k_qsnap snap;
+                    d2k_quic_form form;
+                    if (d2k_qsnap_parse(trigger.bytes, trigger.len, &snap) == 0 &&
+                        d2k_qsnap_form(&snap, &form) == 0)
+                        dq.form = &form;
+                    else {
+                        uint8_t hello[2048];
+                        size_t hello_len = 0;
+                        if (d2k_quic_client_hello(trigger.bytes, trigger.len, hello, sizeof hello, &hello_len) == 0) {
+                            form = (d2k_quic_form){1, 1200, (uint16_t)hello_len};
+                            dq.form = &form;
+                        }
+                    }
                     /* Поле 04.10: короткий ответ кончается внутри бюджета
                        коробки — запросы повторяются на новых потоках до
                        2 × бюджет датаграмм или тишины сервера. */
                     dq.budget_pk = arm_budget ? arm_budget : D2K_QUIC_BOX_BUDGET_PKTS;
-                    d2k_quic_arm_data dd = d2k_quic_arm_data_hook(&dq, sni,
-                        arm_path[0] ? arm_path : NULL, port, dyn_wait, mark);
-                    r.probes += 1;
-                    qp_progress("прямой запрос HTTP/3", 1);
-                    d2k_quic_arm_data dd2;
-                    memset(&dd2, 0, sizeof dd2);
-                    if (dd.verdict == D2K_QAD_CUT) {
+                    d2k_quic_arm_data dd = {0}, dd2 = {0};
+                    int cached_handshake_stall = seeded && seed->quic_handshake_stall;
+                    if (cached_handshake_stall) {
+                        dd.verdict = dd2.verdict = D2K_QAD_NO_HANDSHAKE;
+                    } else {
+                        dd = d2k_quic_arm_data_hook(&dq, sni,
+                            arm_path[0] ? arm_path : NULL, port, dyn_wait, mark);
+                        r.probes += 1;
+                        qp_progress("прямой запрос HTTP/3", 1);
+                    }
+                    if (!cached_handshake_stall && (dd.verdict == D2K_QAD_CUT ||
+                        (dd.verdict == D2K_QAD_NO_HANDSHAKE && !handshake_replay_only))) {
                         dd2 = d2k_quic_arm_data_hook(&dq, sni,
                             arm_path[0] ? arm_path : NULL, port, dyn_wait, mark);
                         r.probes += 1;
                         qp_progress("прямой запрос HTTP/3, повтор", 1);
                     }
-                    if (dd.verdict == D2K_QAD_CUT && dd2.verdict == D2K_QAD_PASS) {
+                    if (dd.verdict == D2K_QAD_NO_HANDSHAKE &&
+                        dd2.verdict == D2K_QAD_NO_HANDSHAKE) {
+                        r.verdict = D2K_V_INCONCLUSIVE;
+                        arm->handshake_stall_seen = 1;
+                        arm->handshake_deadline_ms = 2 * dyn_wait;
+                        reason_set(&r, "Initial отвечает (%d/%d), оба прямых HTTP/3-зонда без "
+                                   "рукопожатия", base.pass, D2K_QUIC_REPEATS);
+                        if (!prefer_known_handshake && data_cut != 2 && budget_left(&start)) {
+                            d2k_quic_arm_context context = {.pool=pool, .n_pool=1, .marked=all_marked,
+                                .can_ask=arm_budget_left, .limit_user=&start, .spent=arm_budget_spent,
+                                .path=arm_path[0]?arm_path:NULL, .no_split=arm_split_unfit,
+                                .need_complete=1, .measured_only=1, .form=dq.form,
+                                .profile_blob=profile_blob, .profile_copies=profile_copies};
+                            *arm = d2k_quic_strategy_measure(&context, port, trigger, control,
+                                                             dyn_wait, mark);
+                            arm->handshake_stall_seen = 1;
+                            arm->handshake_deadline_ms = 2 * dyn_wait;
+                            r.probes += arm->probes;
+                            if (!context.marked) all_marked = 0;
+                            if (context.marked && arm->kind != D2K_QA_NOT_FOUND &&
+                                arm->kind != D2K_QA_FLAKY && arm->n_trace &&
+                                arm->trace[arm->n_trace-1].data == D2K_QAD_PASS) {
+                                r.verdict = D2K_V_OPAQUE;
+                                reason_append(&r, "; измеренное воздействие завершило HTTP/3");
+                            } else if (arm->probes) {
+                                reason_append(&r, "; воздействие не подтверждено (%d зондов)", arm->probes);
+                            }
+                        }
+                    } else if ((dd.verdict == D2K_QAD_CUT || dd.verdict == D2K_QAD_NO_HANDSHAKE) &&
+                               dd2.verdict == D2K_QAD_PASS) {
                         r.verdict = D2K_V_FLAKY;
                         reason_set(&r, "Initial проходит (%d/%d), свой запрос HTTP/3 встал один раз "
-                                       "из двух (второй: %.100s) — обрыв не воспроизводится",
+                                   "из двух (второй: %.100s) — сбой не воспроизводится",
                                    base.pass, D2K_QUIC_REPEATS, dd2.reason);
                     } else if (dd.verdict == D2K_QAD_CUT && dd2.verdict != D2K_QAD_CUT) {
                         r.verdict = D2K_V_INCONCLUSIVE;
@@ -2809,7 +2862,7 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                             .spent=arm_budget_spent,
                             .path=arm_path[0]?arm_path:NULL,
                             .no_split=arm_split_unfit,
-                            .need_complete=1, .budget_pk=dq.budget_pk};
+                            .need_complete=1, .budget_pk=dq.budget_pk, .form=dq.form};
                         arm->data_cut_seen = 1;
                         if (data_cut == 2) {
                             /* Перепроверка перед снятием запрета QUIC: нужен

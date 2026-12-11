@@ -588,10 +588,13 @@ static int ver_fail_after; /* обращения после этого номе�
 static unsigned ver_good_split; /* stage-3 matrix: only this sent program reaches application */
 static int sent_first_split_index(unsigned wanted_offset);
 
+static int quic_stall_fixture, quic_complete_fixture;
 static d2k_ver_result stub_ver(int use_fd, const char *ip, uint16_t port, uint8_t transport,
                                const char *sni, int deadline_ms, size_t hello_wire,
                                uint8_t client_shape) {
     ver_last_fd = use_fd;
+    if (quic_stall_fixture && transport == 17)
+        CHECK(deadline_ms==3000, "QUIC: plan handshake deadline differed from direct measurement");
     uint8_t routed_local6[16] = {0};
     ver_socket_family = 0;
     if (use_fd >= 0) {
@@ -637,6 +640,8 @@ static d2k_ver_result stub_ver(int use_fd, const char *ip, uint16_t port, uint8_
             ? D2K_VER_APPLICATION : D2K_VER_HANDSHAKE;
     }
     r.status = (r.level == D2K_VER_APPLICATION) ? 200 : 0;
+    if (transport == 17 && r.level == D2K_VER_APPLICATION)
+        r.body_complete = quic_complete_fixture;
     r.local_limit = r.level == D2K_VER_APPLICATION ? 0 : ver_local_limit;
     if (ver_calls >= 1 && ver_calls <= 8) ver_budget_seen[ver_calls - 1] = d2k_verify_budget_get();
     if (r.level == D2K_VER_APPLICATION && ver_calls >= 1 && ver_calls <= ver_budget_n) {
@@ -2385,7 +2390,20 @@ static d2k_vres stub_quic_seeded(const char *ip, uint16_t port, const char *sni,
                                  d2k_quic_arm *arm, const d2k_base_seed *seed) {
     quic_seeded_calls++;
     quic_seeded_ctl = seed ? seed->ctl_pass : -1;
-    return stub_quic(ip, port, sni, trigger, control, mark, arm);
+    int prefer_known = arm->prefer_known_handshake;
+    d2k_vres result = stub_quic(ip, port, sni, trigger, control, mark, arm);
+    if (quic_stall_fixture) {
+        if (quic_seeded_calls==1) {
+            CHECK(prefer_known, "QUIC: catalog comparison was not armed");
+        } else {
+            CHECK(!prefer_known && seed && seed->quic_handshake_stall,
+                  "QUIC: synthesis did not receive the paired direct measurement");
+        }
+        arm->prefer_known_handshake=prefer_known;
+        arm->handshake_stall_seen=1;
+        arm->handshake_deadline_ms=3000;
+    }
+    return result;
 }
 
 /* Коробка с одним планом и одной подтверждённой привязкой — фикстура своего
@@ -18870,7 +18888,10 @@ own_first_test:
         /* (j) QUIC: базовый вопрос QUIC подтвердил блокировку — свой QUIC-план
            той же формы подтверждается зондом H3 до полного поиска; (k) не
            подтвердился — полный поиск получает ответ базы. */
-        for (int miss = 0; miss < 2; miss++) {
+        for (int scenario = 0; scenario < 4; scenario++) {
+            int miss = scenario % 2;
+            quic_stall_fixture = scenario >= 2;
+            quic_complete_fixture = quic_stall_fixture && !miss;
             d2k_catalog c = {0};
             char pid[40], ptcp[40];
             own_box(&c, "box-quic-own", pid, 81, 3, "q-first.own", 17, D2K_LINK_SHAPE_QUIC, 4,
@@ -18879,8 +18900,8 @@ own_first_test:
                     1790000000, 0);
             d2k_sched_quic_base_hook = stub_quic_base;
             d2k_sched_quic_seeded_hook = stub_quic_seeded;
-            quic_answer = D2K_V_INCONCLUSIVE; base_blocked_answer = 1;
-            ver_answer = miss ? D2K_VER_HANDSHAKE : D2K_VER_APPLICATION;
+            quic_answer = D2K_V_INCONCLUSIVE; base_blocked_answer = !quic_stall_fixture;
+            ver_answer = miss && !quic_stall_fixture ? D2K_VER_HANDSHAKE : D2K_VER_APPLICATION;
             d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
             saidbuf[0] = '\0';
             d2k_sched_set_say(s, collect_say, NULL);
@@ -18893,7 +18914,8 @@ own_first_test:
             d2k_ev h = ev_hello(17, port, name); d2k_sched_event(s, &h);
             d2k_ev su = ev_suspect(17, port); d2k_sched_event(s, &su);
             if (miss) {
-                for (int i = 0; i < 30 && quic_calls == 0; i++) { skip_ahead(s, 6000); spin(s, 40); }
+                int expected = quic_stall_fixture ? 2 : 1;
+                for (int i = 0; i < 30 && quic_calls < expected; i++) { skip_ahead(s, 6000); spin(s, 40); }
             } else {
                 settle(s);
                 d2k_ev ap = ev_applied(17, port); d2k_sched_event(s, &ap);
@@ -18906,7 +18928,7 @@ own_first_test:
                   "own-first/QUIC: свой план испытан не QUIC-зондом");
             if (!miss) {
                 const d2k_cat_binding *bd = binding_of(&c, name, 17);
-                CHECK(quic_calls == 0 && bd && !strcmp(bd->plan_id, pid) &&
+                CHECK(quic_calls == quic_stall_fixture && bd && !strcmp(bd->plan_id, pid) &&
                       bd->input == D2K_INPUT_TRANSFER && bd->shape == D2K_LINK_SHAPE_QUIC,
                       "own-first/QUIC: свой QUIC-план не подтверждён переносом до полного поиска");
                 const char *owner = NULL;
@@ -18916,16 +18938,29 @@ own_first_test:
                 CHECK(owner && !strcmp(owner, "box-quic-own"),
                       "own-first/QUIC: привязка легла не под коробку QUIC-плана");
             } else {
-                CHECK(quic_calls == 1 && quic_seeded_calls == 1 && quic_seeded_ctl == 3,
+                CHECK(quic_calls == 1 + quic_stall_fixture &&
+                      quic_seeded_calls == quic_calls && quic_seeded_ctl == 3,
                       "own-first/QUIC: полный поиск не получил ответ базового вопроса");
                 CHECK(!binding_of(&c, name, 17) && !binding_of(&c, name, 6),
                       "own-first/QUIC: неподтверждённый план привязан");
+                if (quic_stall_fixture) {
+                    spin(s,40);
+                    saidbuf[0]='\0';
+                    d2k_sched_event(s,&su);
+                    CHECK(said("замер отложен"), "QUIC: duplicate flow restarted the measurement");
+                    saidbuf[0]='\0';
+                    h.high_port=su.high_port=(uint16_t)(port+10);
+                    d2k_sched_event(s,&h);
+                    d2k_sched_event(s,&su);
+                    CHECK(said("источник нового замера"), "QUIC: a fresh failing flow was ignored");
+                }
             }
             if (fails) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s); d2k_catalog_free(&c);
             d2k_sched_quic_base_hook = NULL;
             d2k_sched_quic_seeded_hook = NULL;
         }
+        quic_stall_fixture = quic_complete_fixture = 0;
         quic_answer = D2K_V_OPAQUE;
 
         /* (l) Финальное ревью core, M1 + M3. Поиск со своими планами (свой

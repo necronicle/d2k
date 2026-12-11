@@ -4900,6 +4900,12 @@ static void sweep_udp_one(void *ctx, d2k_flow *f) {
         }
         return;
     }
+    /* The queue sees only the first packets. If conntrack saw more replies,
+       their timing belongs to ct_flow, not to the Initial-silence check. */
+    if ((f->saw_initial || f->client_shape == D2K_PLAN_SHAPE_QUIC) &&
+        f->ct_known && f->ct_reply > f->rev_pkts) {
+        return;
+    }
     /* Один ответ не закрывает наблюдение навсегда: цензор может пропустить
        первый Initial, а затем съесть повтор PTO. Считаем поток отвечающим,
        только если после последней клиентской повторной посылки уже был ответ. */
@@ -5321,20 +5327,21 @@ size_t d2k_session_sweep(d2k_session *s, uint64_t now_ns) {
         return 0;
     }
     struct sweep_ctx c = { s, now_ns, 0 };
+    struct ct_ctx cc = { s, now_ns, 0 };
     d2k_track_walk(s->flows, sweep_one, &c);
+    if (s->ct_query) {
+        d2k_track_walk(s->uflows, ct_flow, &cc);
+    }
     d2k_track_walk(s->uflows, sweep_udp_one, &c);
     /* Счётчики — только наблюдаемых потоков, по одному запросу ядру на
        поток (ctnetlink по кортежу, ~10 мкс на роутере). Нет наблюдаемых —
        ни одного запроса. */
     if (s->ct_query) {
-        struct ct_ctx cc = { s, now_ns, 0 };
-        d2k_track_walk(s->uflows, ct_flow, &cc);
         d2k_track_walk(s->flows, ct_tcp_flow, &cc);
         d2k_track_walk(s->uflows, ct_adopted_flow, &cc);
         d2k_track_walk(s->flows, ct_adopted_flow, &cc);
-        c.told += cc.told;
     }
-    return c.told;
+    return c.told + cc.told;
 }
 
 size_t d2k_session_expire(d2k_session *s, uint64_t now_ns, uint64_t idle_ns) {

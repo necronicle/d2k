@@ -569,6 +569,23 @@ static int budget_checks(void) {
    D2K_QUIC_ARM_DATA_BYTES — мера этапа данных плеча; прибор поля читает до FIN. */
 static int read_body_checks(void) {
     int fails = 0;
+    d2k_qstall stall;
+    d2k_qstall_init(&stall, 700, 100, 0, 0);
+    d2k_verify_quic_full_response_set(6000);
+    if (quic_response_wait_ms(3000, &stall) != 8400) {
+        fprintf(stderr, "QUIC plan verification cut the measured response window short\n");
+        fails++;
+    }
+    d2k_qstall_init(&stall, 20, 100, 0, 0);
+    if (quic_response_wait_ms(3000, &stall) != 6000) {
+        fprintf(stderr, "QUIC response was limited to the handshake deadline\n");
+        fails++;
+    }
+    d2k_verify_quic_full_response_set(0);
+    if (quic_response_wait_ms(3000, NULL) != 3000) {
+        fprintf(stderr, "QUIC response deadline leaked to ordinary probes\n");
+        fails++;
+    }
     for (int mode = 0; mode < 4; mode++) {
         int all = mode & 1, full_response = (mode & 2) != 0;
         static q_srv q; memset(&q, 0, sizeof q);
@@ -852,7 +869,7 @@ int main(void) {
             assert(d2k_qc_stream_send(c, 0, req, sizeof req, 1, err, sizeof err) == 0);
             size_t fl = h3_headers_frame(frame, sizes[k]);
             real_h3_serve(server, &to, frame, fl);
-            quic_recv_ctx rc = { c };
+            quic_recv_ctx rc = { .c = c };
             size_t got = 0; int st = 0, closed = 0;
             int too_long = h3_read_headers(quic_recv_chunk, &rc, rx, sizeof rx,
                 verify_now_ms() + 20000, &got, &st, &closed, err, sizeof err);
@@ -862,6 +879,27 @@ int main(void) {
             }
             d2k_qc_close(c); close(server);
         }
+    }
+    /* After a pause the verification client sends the same PING as the arm. */
+    {
+        int server = -1;
+        struct sockaddr_in to;
+        d2k_qc *c = real_h3_conn(&server, &to);
+        uint64_t before = 0, after = 0;
+        d2k_qc_dgrams(c, &before, NULL);
+        d2k_qstall stall;
+        d2k_qstall_init(&stall, 20, verify_now_ms() - 1100, 0, 0);
+        quic_recv_ctx rc = { .c = c, .stall = &stall };
+        uint8_t buf[16];
+        char err[120] = "";
+        (void)quic_recv_chunk(&rc, buf, sizeof buf, err, sizeof err);
+        d2k_qc_dgrams(c, &after, NULL);
+        if (after != before + 1 || !stall.probe_pn_set) {
+            fprintf(stderr, "QUIC plan confirmation did not probe the paused response\n");
+            fails++;
+        }
+        d2k_qc_close(c);
+        close(server);
     }
     /* A full fetch must read beyond 32 KiB. FIN with a missing range and
        a large response without FIN must never become complete. */
@@ -874,8 +912,10 @@ int main(void) {
         static uint8_t reply[70000];
         real_h3_serve_end(server, &to, reply, sizeof reply, mode != 2, mode == 3);
         int closed = 0, complete = 0; uint64_t bytes = 0;
-        quic_read_response(c, verify_now_ms() + 250, mode != 0,
-                           &closed, &bytes, &complete, err, sizeof err);
+        quic_recv_ctx rc = { .c = c };
+        closed = quic_read_body(quic_recv_chunk, quic_recv_progress, &rc, closed,
+                                verify_now_ms() + 250, mode != 0,
+                                &bytes, &complete, err, sizeof err);
         int good = mode == 0 ? (!complete && bytes >= 32768 && bytes < 70000) :
                    mode == 1 ? (complete && bytes == 70000) :
                    (!complete && bytes == (mode == 2 ? 70000 : 68900));

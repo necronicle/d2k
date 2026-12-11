@@ -1924,6 +1924,40 @@ static d2k_session *stall_flow(uint16_t cport, int rev) {
     return s;
 }
 
+static void test_quic_replies_outside_queue(void) {
+    const uint64_t S = 1000000000ull;
+    const uint16_t port = 50430;
+    for (int outside = 0; outside <= 1; outside++) {
+        d2k_session *s = stall_flow(port, 1);
+        CHECK(s != NULL, "QUIC reply window: session");
+        if (!s) return;
+        uint8_t packet[1300], output[4096];
+        d2k_result result;
+        size_t n = build_udp_pkt(packet, port, 443, v1_initial, sizeof v1_initial);
+        d2k_session_packet(s, packet, n, S + 100000000ull, output, sizeof output, &result);
+        ct_write(port, 8, outside ? 11 : 1, 1);
+        ct_queries = 0;
+        d2k_session_sweep(s, 3 * S);
+        CHECK(ct_queries == 1, "QUIC reply window: one conntrack query per flow");
+        if (outside) {
+            CHECK(d2k_session_suspects(s) == 0,
+                  "QUIC replies beyond NFQUEUE were reported as Initial silence");
+            ct_write(port, 11, 14, 1);
+            d2k_session_sweep(s, 4 * S);
+            CHECK(d2k_session_suspects(s) == 0, "QUIC reply window: replies are still progressing");
+            ct_write(port, 14, 14, 1);
+            d2k_session_sweep(s, 5 * S);
+            CHECK(d2k_session_suspects(s) == 1 && last_suspect_code(s) == D2K_SUSPECT_QUIC_STALL,
+                  "QUIC reply window: later stall was lost");
+        } else {
+            CHECK(d2k_session_suspects(s) == 1 && last_suspect_code(s) == D2K_SUSPECT_SILENT,
+                  "QUIC reply window: an Initial with no further reply was ignored");
+        }
+        d2k_session_free(s);
+    }
+    ct_write(0, 0, 0, 0);
+}
+
 /* ДОЛГИЙ ПОТОК (очередь 28.10, задание 05). Очередь видит первые 8 датаграмм,
    дальше запись потока живёт только 120 с после последнего пакета В ОЧЕРЕДИ —
    пятиминутный здоровый поток забывался на третьей минуте, и его обрыв на
@@ -3379,6 +3413,7 @@ int main(void) {
     test_measured_udp_refinement(6,1);
     test_quic_deny();
     test_quic_post_handshake_stall();
+    test_quic_replies_outside_queue();
     test_quic_long_stream();
     test_udp_raw_silence();
     test_flow_fact_udp();

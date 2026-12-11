@@ -164,13 +164,13 @@ static d2k_quic_arm_data data_cut(const d2k_quic_arm_question *q,const char *sni
         return d;
     }
     if(plain) {
-        /* direct_seq: 1 — обрыв, 2 — ответ целиком; 0 — по direct_cut. */
+        /* direct_seq: 1 — обрыв, 2 — ответ целиком, 3 — нет рукопожатия. */
         int v = direct_data_calls < 4 && direct_seq[direct_data_calls] ?
                 direct_seq[direct_data_calls] : (direct_cut ? 1 : 2);
         CHECK(q->need_complete == 1);
         direct_budget = q->budget_pk;
-        d.verdict=v==1?D2K_QAD_CUT:D2K_QAD_PASS;
-        d.app_bytes=v==1?1169:D2K_QUIC_ARM_DATA_BYTES;
+        d.verdict=v==3?D2K_QAD_NO_HANDSHAKE:v==1?D2K_QAD_CUT:D2K_QAD_PASS;
+        d.app_bytes=v==3?0:v==1?1169:D2K_QUIC_ARM_DATA_BYTES;
         /* Задача 28: числа остановки задаёт тест, когда ему нужно проверить,
            на чём сошлась пара. Ноль — как прежде, оба повтора одинаковы. */
         if(direct_data_calls<2 && (direct_bytes[direct_data_calls] ||
@@ -317,6 +317,53 @@ static void flaky_initial_keeps_data_question(void) {
         (d2k_hello){tb, tn, NULL, 0, 0, 0},(d2k_hello){cb, cn, NULL, 0, 0, 0},0,&arm);
     CHECK(r.verdict==D2K_V_FLAKY && direct_data_calls==0);
     base_pass_short=0; all_pass=0; direct_cut=0;
+    d2k_quic_arm_data_hook=saved;
+}
+
+static void initial_ack_without_handshake(void) {
+    uint8_t target[1500], control[1500];
+    size_t target_len=0, control_len=0;
+    CHECK(d2k_quic_probe_initial("target.example",target,sizeof target,&target_len)==0);
+    CHECK(d2k_quic_probe_initial("neutral.example",control,sizeof control,&control_len)==0);
+    d2k_quic_arm_data_wire_fn saved=d2k_quic_arm_data_hook;
+    d2k_quic_arm_data_hook=data_cut;
+    all_pass=1;
+    calls=data_calls=direct_data_calls=ctl_calls=0;
+    direct_seq[0]=3;
+    direct_seq[1]=2;
+    d2k_quic_arm arm={.data_cut=1};
+    d2k_vres result=d2k_quic_run("::1",443,"target.example",
+        (d2k_hello){target,target_len,NULL,0,0,0},
+        (d2k_hello){control,control_len,NULL,0,0,0},0,&arm);
+    CHECK(direct_data_calls==2 && result.verdict==D2K_V_FLAKY);
+    CHECK(data_calls==0 && ctl_calls==0);
+    direct_seq[1]=3;
+    strategy_mode='Y';
+    calls=data_calls=direct_data_calls=0;
+    arm=(d2k_quic_arm){.data_cut=1,.prefer_known_handshake=1};
+    result=d2k_quic_run("::1",443,"target.example",
+        (d2k_hello){target,target_len,NULL,0,0,0},
+        (d2k_hello){control,control_len,NULL,0,0,0},0,&arm);
+    CHECK(result.verdict==D2K_V_INCONCLUSIVE && arm.handshake_stall_seen);
+    CHECK(direct_data_calls==2 && data_calls==0);
+
+    d2k_base_seed seed={.valid=1,.repeats=3,.ctl_pass=3,.ctl_marked=1,
+        .pass=3,.direct_asked=1,.direct_marked=1,.quic_handshake_stall=1};
+    const uint8_t *datagrams[]={target,target};
+    const size_t lengths[]={target_len,target_len};
+    uint8_t packed[3200];
+    size_t packed_len=d2k_qsnap_pack(datagrams,lengths,2,packed,sizeof packed);
+    CHECK(packed_len>0);
+    calls=data_calls=direct_data_calls=0;
+    arm=(d2k_quic_arm){.data_cut=1};
+    result=d2k_quic_run_seeded("::1",443,"target.example",
+        (d2k_hello){packed,packed_len,NULL,0,0,0},
+        (d2k_hello){control,control_len,NULL,0,0,0},0,&arm,&seed);
+    CHECK(result.verdict==D2K_V_OPAQUE && arm.handshake_stall_seen && !arm.data_cut_seen);
+    CHECK(direct_data_calls==0 && data_calls==1 && arm_need_complete==1);
+    memset(direct_seq,0,sizeof direct_seq);
+    strategy_mode='U';
+    all_pass=0;
     d2k_quic_arm_data_hook=saved;
 }
 
@@ -554,6 +601,7 @@ int main(void) {
     stall_machine();
     post_handshake_stall();
     flaky_initial_keeps_data_question();
+    initial_ack_without_handshake();
     if(fails)return 1;
     puts("original Run order: passed");return 0;
 }

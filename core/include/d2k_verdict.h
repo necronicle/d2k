@@ -269,6 +269,7 @@ typedef struct {
     uint32_t rtt_ms;
     uint8_t  ttl_in;
     int      direct_asked, direct_err, direct_marked;
+    int      quic_handshake_stall; /* Paired HTTP/3 attempts on this same input. */
     /* ОТВЕТЫ ВОПРОСОВ О СВОЙСТВАХ ПРЕРВАННОГО ПРОГОНА (этап 25). Прогон тем же
      * входом (цель, порт, байты триггера — тот же ключ, что у базы) был
      * прерван уступкой или отменой после этих вопросов; перезапуск берёт их

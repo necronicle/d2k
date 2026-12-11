@@ -967,6 +967,52 @@ static int qc_no_sigpipe(int fd) {
 #endif
 }
 
+static int send_first_initial(d2k_qc *c, const d2k_qc_opts *o,
+                              const uint8_t *frame, size_t len, size_t pad,
+                              char *err, size_t errcap) {
+    if (!o->first_send)
+        return send_level(c, D2K_QW_LEVEL_INITIAL, frame, len, pad, err, errcap);
+    uint8_t packet[DGRAM_OUT];
+    size_t n = seal_level(c, D2K_QW_LEVEL_INITIAL, frame, len, pad,
+                          packet, sizeof packet, err, errcap);
+    if (!n) return -2;
+    int sent = o->first_send(c->fd, packet, n, o->first_send_user);
+    if (sent < 0) {
+        say(err, errcap, "воздействие перед первым Initial не ушло");
+        return -1;
+    }
+    if (!sent && send(c->fd, packet, n, 0) != (ssize_t)n) {
+        say(err, errcap, "датаграмма не ушла: %s", strerror(errno));
+        return -1;
+    }
+    c->tx_dgrams++;
+    return 0;
+}
+
+static int send_initial_flight(d2k_qc *c, const d2k_qc_opts *o,
+                               const uint8_t *frame, size_t frame_len, size_t hello_len,
+                               int first, char *err, size_t errcap) {
+    if (!o->form || o->form->n <= 1) {
+        if (first) return send_first_initial(c, o, frame, frame_len, 1200, err, errcap);
+        return send_level(c, D2K_QW_LEVEL_INITIAL, frame, frame_len, 1200, err, errcap);
+    }
+    size_t parts = o->form->n > D2K_QSNAP_MAX_DGRAMS ? D2K_QSNAP_MAX_DGRAMS : o->form->n;
+    size_t chunk = (hello_len + parts - 1) / parts;
+    size_t pad = o->form->dgram_len ? o->form->dgram_len : 1200;
+    /* Preserve CRYPTO offsets and datagram sizes after loss or Retry. The
+       effect being measured belongs exclusively to the first Initial. */
+    for (size_t off = 0; off < hello_len; off += chunk) {
+        size_t len = hello_len - off < chunk ? hello_len - off : chunk;
+        uint8_t part[2600];
+        size_t plen = crypto_frame(part, sizeof part, off, c->transcript + off, len);
+        if (!plen) return -2;
+        int rc = first && off == 0 ? send_first_initial(c, o, part, plen, pad, err, errcap)
+            : send_level(c, D2K_QW_LEVEL_INITIAL, part, plen, pad, err, errcap);
+        if (rc != 0) return -2;
+    }
+    return 0;
+}
+
 int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap) {
     if (err && errcap) { err[0] = '\0'; }
     if (!o || !o->ip || !out) { say(err, errcap, "нечем поднимать соединение"); return -1; }
@@ -1075,50 +1121,9 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
             c->local_port = ntohs(v4->sin_port);
         }
     }
-    /* Первая датаграмма клиента обязана быть не короче 1200 байт
-       (RFC 9000 §14.1): иначе сервер вправе её не обслуживать. */
-    if (o->form && o->form->n > 1 && !o->first_send) {
-        /* ПОЛЁТ ИЗ НЕСКОЛЬКИХ ДАТАГРАММ (задача 66). ClientHello режется на
-           form->n кадров CRYPTO по смещениям, каждый уходит своим Initial с
-           номерами 0..n-1 под общим DCID — ровно так его шлёт клиент, чьё
-           приветствие в одну датаграмму не влезло. Размер каждой датаграммы —
-           из формы: он тоже свойство клиента, по которому коробка решает. */
-        size_t parts = o->form->n > D2K_QSNAP_MAX_DGRAMS
-                       ? D2K_QSNAP_MAX_DGRAMS : o->form->n;
-        size_t chunk = (c->tr_len + parts - 1) / parts;
-        size_t pad = o->form->dgram_len ? o->form->dgram_len : 1200;
-        for (size_t i = 0; i < parts; i++) {
-            size_t off = i * chunk;
-            if (off >= c->tr_len) { break; }
-            size_t take = c->tr_len - off < chunk ? c->tr_len - off : chunk;
-            uint8_t part[2600];
-            size_t plen = crypto_frame(part, sizeof part, off, c->transcript + off, take);
-            int send_rc = plen ? send_level(c, D2K_QW_LEVEL_INITIAL, part, plen,
-                                             pad, err, errcap) : -2;
-            if (send_rc != 0) { d2k_qc_close(c); return send_rc; }
-        }
-    } else if (!o->first_send) {
-        int send_rc = send_level(c, D2K_QW_LEVEL_INITIAL, frame, flen, 1200, err, errcap);
-        if (send_rc != 0) { d2k_qc_close(c); return send_rc; }
-    } else {
-        /* Замер плеча (задача 39): воздействие плеча идёт ПЕРЕД первым
-           Initial на той же четвёрке, ровно как в вопросе-фильтре. Повторы
-           по таймеру уходят как есть — так же их пропускает датапат. */
-        uint8_t pkt[DGRAM_OUT];
-        size_t n = seal_level(c, D2K_QW_LEVEL_INITIAL, frame, flen, 1200,
-                              pkt, sizeof pkt, err, errcap);
-        if (n == 0) { d2k_qc_close(c); return -2; }
-        int sent = o->first_send(c->fd, pkt, n, o->first_send_user);
-        if (sent < 0) {
-            say(err, errcap, "воздействие перед первым Initial не ушло");
-            d2k_qc_close(c); return -1;
-        }
-        if (sent == 0 && send(c->fd, pkt, n, 0) != (ssize_t)n) {
-            say(err, errcap, "датаграмма не ушла: %s", strerror(errno));
-            d2k_qc_close(c); return -1;
-        }
-        c->tx_dgrams++;
-    }
+    size_t hello_len = c->tr_len;
+    int send_rc = send_initial_flight(c, o, frame, flen, hello_len, 1, err, errcap);
+    if (send_rc != 0) { d2k_qc_close(c); return send_rc; }
 
     c->sent0_ms = now_ms();
     int64_t deadline = now_ms() + (o->deadline_ms > 0 ? o->deadline_ms : 5000);
@@ -1133,8 +1138,7 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
         if (r < 0) { d2k_qc_close(c); return -1; }
         if (r == 2) {
             if (prepare_retry(c, err, errcap) != 0 ||
-                send_level(c, D2K_QW_LEVEL_INITIAL, frame, flen, 1200,
-                           err, errcap) != 0) {
+                send_initial_flight(c, o, frame, flen, hello_len, 0, err, errcap) != 0) {
                 d2k_qc_close(c); return -1;
             }
             pto = now_ms() + 333;
@@ -1249,7 +1253,7 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
             if (++tries > 3) { break; }
             pto = now_ms() + (333 << tries);
             if (!sh_done) {
-                (void)send_level(c, D2K_QW_LEVEL_INITIAL, frame, flen, 1200, err, errcap);
+                (void)send_initial_flight(c, o, frame, flen, hello_len, 0, err, errcap);
             }
         }
     }

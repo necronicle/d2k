@@ -44,7 +44,7 @@ const uint8_t *d2k_quic_original_blob(size_t index, size_t *len, const char **na
 
 const uint8_t d2k_quic_benign[D2K_QUIC_BENIGN_LEN] = {0};
 
-/* Исход одного опроса: 1 прошло (фильтр 3/3 и этап данных), 0 не прошло.
+/* Исход одного опроса: 1 прошло, 0 не прошло.
    *measured — смысл askArms: все попытки ушли, и этап данных (если был)
    состоялся. *retry (может быть NULL) — исход НЕ решающий и спросить ещё
    раз есть на чём: не отправилось, повторы разошлись (1–2 из 3) или этап
@@ -74,37 +74,45 @@ static int ask_q(d2k_quic_arm_context *c, d2k_quic_arm *r, d2k_quic_arm_question
     }
     q->addr=c->pool[c->residual ? c->next++ : 0];
     snprintf(step->addr,sizeof step->addr,"%s",q->addr);
-    int sent=0;
-    d2k_tally t=c->probe(q,c->user,&sent);
-    step->sent=sent; step->answered=t.pass;
-    if(sent>0) r->probes+=sent;
-    if(sent>0 && d2k_quic_progress_hook) d2k_quic_progress_hook(label,sent); /* задача 49 */
-    if(!t.marked) c->marked=0;
-    /* Unsent/local failures are not negative network observations. An
-       ECONNREFUSED refusal (probe.go:643/663) is not err (quic_ask_ex counts
-       it as fail): donor measure probe.go:573-574 keeps Refused out of
-       NotBuilt, so askArms.ask
-       (arms.go:69-94) treats the question as asked and not passed. */
-    if(sent!=D2K_QUIC_REPEATS || t.err>0) {
-        r->incomplete=1; step->not_measured=3; if(retry) *retry=1; return 0;
+    /* Для обрыва Handshake на многодатаграммном ClientHello проверяем сразу
+       полный обмен той же формы. Фильтр задаёт вопрос одним Initial и видит
+       только ответ на него, который не различает это состояние. */
+    int full_probe = c->measured_only && c->need_complete && c->form &&
+                     c->form->n > 1 && !q->control && c->data;
+    if (!full_probe) {
+        int sent=0;
+        d2k_tally t=c->probe(q,c->user,&sent);
+        step->sent=sent; step->answered=t.pass;
+        if(sent>0) r->probes+=sent;
+        if(sent>0 && d2k_quic_progress_hook) d2k_quic_progress_hook(label,sent);
+        if(!t.marked) c->marked=0;
+        /* ECONNREFUSED belongs to fail. Local failures belong to err and
+           provide no negative evidence about the path. */
+        if(sent!=D2K_QUIC_REPEATS || t.err>0) {
+            r->incomplete=1; step->not_measured=3; if(retry) *retry=1; return 0;
+        }
+        if(t.pass!=D2K_QUIC_REPEATS) {
+            *measured=1;
+            if(t.pass>0 && retry) *retry=1;
+            return 0;
+        }
+        /* Fragment survival is a reachability control on a neutral name. */
+        if(q->control || !c->data) { *measured=1; return 1; }
     }
     *measured=1;
-    if(t.pass!=D2K_QUIC_REPEATS) {
-        /* 0/3 — решающее «нет»; 1–2 из 3 — повторы разошлись. */
-        if(t.pass>0 && retry) *retry=1;
-        return 0;
-    }
-    /* Fragment survival is a reachability control on a neutral name, not an
-       arm; its answer is the original question. */
-    if(q->control || !c->data) return 1;
-    /* Task 39: the cheap filter passed; the arm counts only if real
-       application data flows after a handshake with the same action. */
     struct timespec t0,t1;
     clock_gettime(CLOCK_MONOTONIC,&t0);
     q->need_complete=c->need_complete;
     q->budget_pk=c->budget_pk;
+    q->form=c->form;
     d2k_quic_arm_data d=c->data(q,c->data_user);
     clock_gettime(CLOCK_MONOTONIC,&t1);
+    if (full_probe) {
+        r->probes++;
+        step->sent = d.local_port || d.verdict != D2K_QAD_NOT_RUN;
+        step->answered = d.verdict == D2K_QAD_PASS;
+        if (d2k_quic_progress_hook) d2k_quic_progress_hook(label,1);
+    }
     if(c->spent) {
         int64_t ms=(int64_t)(t1.tv_sec-t0.tv_sec)*1000+(t1.tv_nsec-t0.tv_nsec)/1000000L;
         c->spent(c->limit_user,ms>0?(uint32_t)ms:0u);
@@ -284,6 +292,27 @@ d2k_quic_arm d2k_quic_strategy_arms(d2k_quic_arm_context *c) {
     r.clearance=D2K_PROP_UNKNOWN; r.split_crypto=D2K_PROP_UNKNOWN;
     r.longer=D2K_PROP_UNKNOWN;
 
+    if (c && c->measured_only && c->need_complete && c->form && c->form->n > 1 &&
+        c->data && c->profile_blob && c->profile_copies > 1 && c->profile_copies <= 255) {
+        d2k_quic_arm_question q = {.copies = (int)c->profile_copies};
+        const char *name = NULL;
+        q.blob = d2k_quic_original_blob(c->profile_blob - 1, &q.blob_len, &name);
+        int measured = 0;
+        if (q.blob && ask_q(c, &r, &q, "воздействие первого замера на форме клиента",
+                            &measured, NULL)) {
+            r.kind = c->marked ? D2K_QA_COPIES : D2K_QA_FLAKY;
+            r.strategy = D2K_QS_PROFILE_RECHECK;
+            r.copies = q.copies;
+            r.len = q.blob_len;
+            memcpy(r.bytes, q.blob, q.blob_len);
+            snprintf(r.blob_name, sizeof r.blob_name, "%s", name);
+            snprintf(r.reason, sizeof r.reason,
+                     "воздействие первого замера (%s ×%d) завершило HTTP/3 на форме клиента",
+                     name, q.copies);
+            return r;
+        }
+    }
+
     int8_t ttl_asked=0;
     int8_t ttl_answer=D2K_PROP_UNKNOWN;
     if(c && c->need_complete && c->budget_pk) {
@@ -378,6 +407,10 @@ d2k_quic_arm d2k_quic_strategy_arms(d2k_quic_arm_context *c) {
             }
             /* Запасной путь — перебор приманок оригинала: и при неизмеримом
                ответе, и после двух «нет». */
+            if(c->measured_only) {
+                snprintf(r.reason,sizeof r.reason,"измеренные воздействия не завершили HTTP/3");
+                return r;
+            }
             int strategy_incomplete=r.incomplete;
             d2k_quic_arm_context local=*c;
             local.benign_answered=r.clearance_asked;

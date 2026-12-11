@@ -34,6 +34,7 @@ typedef struct {
        нуля — запросы на новых потоках той же связи, пока она не перенесёт
        2 × budget_pk датаграмм или сервер не замолчит (PING). */
     unsigned budget_pk;
+    const d2k_quic_form *form;
 } d2k_quic_arm_question;
 
 /* БЕЗОБИДНАЯ ДАТАГРАММА ВОПРОСА «ОСТАТОЧНОЕ РАЗРЕШЕНИЕ» (задача 40).
@@ -138,6 +139,9 @@ typedef struct {
     /* Финальное ревью core, I1: разрез CRYPTO клиенту неприменим (ClientHello
        шире датаграммы) — вопрос о нём не задаётся, он не может стать планом. */
     int no_split;
+    int measured_only; /* Ask named strategy questions without the fallback ladder. */
+    const d2k_quic_form *form;
+    unsigned profile_blob, profile_copies; /* One measured hypothesis from the same target. */
     /* Задача 50, раунд 3: этап данных засчитывает только ответ целиком. */
     int need_complete;
     /* Same data-stage packet budget as the direct comparison; 0: one response. */

@@ -150,6 +150,7 @@
 #include <stdint.h>
 
 #include "d2k_meas.h"    /* d2k_hello (снимок — те же поля годятся датаграмме), d2k_mark_hook */
+#include "d2k_quicconn.h"
 #include "d2k_verdict.h" /* d2k_vres — тот же вердикт, что у TCP-дерева */
 
 /* "255.255.255.255" + NUL. Только IPv4 — как и весь остальной d2k сегодня
@@ -417,7 +418,8 @@ typedef enum {
     D2K_QS_FAKE_SPLIT, /* partial fake response, then measured fake x CRYPTO split */
     D2K_QS_TTL_LIFETIME, /* limited-hop decoy changes post-handshake progress */
     D2K_QS_FRAG,       /* оба ответа «нет», IP-фрагментация (вопрос замера) прошла */
-    D2K_QS_LENGTH
+    D2K_QS_LENGTH,
+    D2K_QS_PROFILE_RECHECK /* The same measured effect passed with the captured form. */
 } d2k_quic_strategy;
 
 /* ЧЕСТНЫЙ ЗАМЕР ПЛЕЧА (задача 39). Вопрос оригинала — «ответил ли сервер на
@@ -591,6 +593,20 @@ static inline int d2k_qstall_step(d2k_qstall *st, int64_t now_ms, uint64_t prog_
     return D2K_QSTALL_PROBE;
 }
 
+static inline int64_t d2k_qstall_response_wait(const d2k_qstall *st, int64_t wait_ms) {
+    int64_t floor_ms = 4 * st->rto_ms;
+    return wait_ms < floor_ms ? floor_ms : wait_ms;
+}
+
+static inline void d2k_qstall_send_probe(d2k_qstall *st, d2k_qc *c,
+                                        char *err, size_t errcap) {
+    if (d2k_qc_ping(c, err, errcap) == 0) {
+        uint64_t pn = 0;
+        (void)d2k_qc_outbound(c, &pn, NULL);
+        d2k_qstall_sent(st, pn);
+    }
+}
+
 /* Вердикт этапа данных с признаком обрыва транспорта (раунд 3).
  * stalled — d2k_qstall сказал «встал»; need_complete — засчитывается только
  * ответ целиком (поиск по обрыву после рукопожатия: свой прямой запрос и
@@ -749,6 +765,12 @@ typedef struct {
        прогоне (а не, скажем, рукопожатие заблокировано при data_cut на
        входе). Только он ведёт к снятию QUIC (stall_cut планировщика). */
     int               data_cut_seen;
+    int               prefer_known_handshake; /* Input: compare catalog plans before new questions. */
+    int               handshake_stall_seen; /* Output: two direct attempts without a handshake. */
+    uint32_t          handshake_deadline_ms; /* Match the direct attempt when checking a catalog plan. */
+    int               handshake_replay_only; /* Input: the client offer needs exact ECH replay. */
+    unsigned          profile_blob; /* Input: measured original blob index + 1, once per snapshot. */
+    unsigned          profile_copies;
 } d2k_quic_arm;
 
 /* One original run: arm search happens before properties with the SAME pool.

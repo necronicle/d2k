@@ -95,6 +95,7 @@
 #include "d2k_plantlv.h"
 #include "d2k_plan.h"
 #include "d2k_quicprobe.h"
+#include "d2k_quic_arms.h"
 #include "d2k_cpuquota.h"
 #include "d2k_sched.h"
 #include "../datapath/include/d2k_dns_family.h"
@@ -1565,6 +1566,10 @@ typedef struct {
     int        ech_grease; /* resolved for the measured input, not a new ECH verdict */
     uint64_t   grease_input;
     int        late_rst_only; /* глушит только поздние RST/объёмные триггеры */
+    int        quic_handshake_stall;
+    int        quic_handshake_retry;
+    int        quic_had_snapshot;
+    d2k_flowkey quic_stalled_flow;
     /* АДРЕС ПОСЛЕДНЕГО ОПЫТА И ПОКОЛЕНИЕ ЗНАНИЯ (24.10.2026).
        Нужны проверке плана, появившегося в каталоге ПОСЛЕ того, как цель уже
        отдохнула: без адреса задачу не собрать, а без поколения одна и та же
@@ -3241,6 +3246,8 @@ static void preflight_dns_reconcile(d2k_sched *,const uint8_t *,uint8_t,
     const uint8_t *,uint32_t,int64_t);
 #include "sched_dns.inc"
 
+static int quic_named_find(const d2k_sched *, const char *, uint8_t);
+
 static int cooldown_blocks(d2k_sched *s, const char *name, uint8_t transport,
                            uint8_t family, uint8_t signal_code, const d2k_ev *event,
                            int64_t *remaining_ms) {
@@ -3248,6 +3255,13 @@ static int cooldown_blocks(d2k_sched *s, const char *name, uint8_t transport,
     target_cooldown *c = cooldown_find(s, name, transport, family);
     if (!c) { return 0; }
     if (s->now_ms >= c->until_ms) { return 0; }
+    if (event && c->quic_handshake_stall && !c->quic_handshake_retry &&
+        (signal_code != c->signal_code ||
+         !ev_matches_flow(event, &c->quic_stalled_flow) ||
+         (!c->quic_had_snapshot && quic_named_find(s, name, family) >= 0))) {
+        c->quic_handshake_retry = 1;
+        return 0;
+    }
     /* A direct TCP result only covers the endpoint actually checked. */
     if (event && transport == 6 && !c->challenge && !c->exhausted) {
         char ip[INET6_ADDRSTRLEN] = "";
@@ -3385,6 +3399,7 @@ static void cooldown_record(d2k_sched *s, const task *t, int kind) {
         c->denied = kind == 4;
         c->exhausted = 0;
         c->late_rst_only = 0;
+        c->quic_handshake_stall = 0;
         c->until_ms = s->now_ms + SCHED_CHALLENGE_BACKOFF_MS;
         c->signal_code = t->trigger_code;
         return;
@@ -3409,6 +3424,13 @@ static void cooldown_record(d2k_sched *s, const task *t, int kind) {
         c->ech_input = t->trig_snapped && t->transport == 6 &&
             d2k_hello_ech_offer(t->trig, t->trig_len, NULL) == 1;
         c->signal_code = t->trigger_code;
+        if (!c->quic_handshake_stall || s->now_ms >= c->until_ms)
+            c->quic_handshake_retry = 0;
+        c->quic_handshake_stall = t->transport == 17 && t->arm.handshake_stall_seen;
+        if (c->quic_handshake_stall) {
+            c->quic_had_snapshot = t->trig_snapped;
+            c->quic_stalled_flow = t->trigger_flow;
+        }
         c->until_ms = s->now_ms + SCHED_INCOMPLETE_BACKOFF_MS;
         return;
     }
@@ -3416,6 +3438,7 @@ static void cooldown_record(d2k_sched *s, const task *t, int kind) {
     c->challenge = 0;
     c->denied = 0;   /* иначе позже причина читалась бы «юридический отказ» */
     c->exhausted = 0;
+    c->quic_handshake_stall = 0;
     c->signal_code = t->trigger_code;
     c->until_ms = s->now_ms + clear_backoff_ms(c->negative_streak);
 }
@@ -4574,7 +4597,20 @@ static void *worker_run(void *vp) {
             a_form_ok = d2k_qsnap_parse(trig.bytes, trig.len, &a_pack) == 0 &&
                         d2k_qsnap_form(&a_pack, &a_form) == 0;
         }
+        int require_full_quic = t->transport == 17 && t->arm.handshake_stall_seen;
+        int quic_deadline = require_full_quic && t->arm.handshake_deadline_ms
+            ? (int)t->arm.handshake_deadline_ms : SCHED_VERIFY_STEP_MS;
+        if (require_full_quic && !a_form_ok) {
+            uint8_t hello[2048];
+            size_t hello_len = 0;
+            if (d2k_quic_client_hello(trig.bytes, trig.len, hello, sizeof hello, &hello_len) == 0) {
+                a_form = (d2k_quic_form){1, 1200, (uint16_t)hello_len};
+                a_form_ok = 1;
+            }
+        }
         d2k_verify_quic_form_set(a_form_ok ? &a_form : NULL);
+        /* The arm uses 2 × step for the handshake and 4 × step for the response. */
+        d2k_verify_quic_full_response_set(require_full_quic ? 2 * quic_deadline : 0);
         if (t->transport == 17 && t->quic_ech) {
             /* QUIC с ECH: свой клиент ECH не повторит — кандидат проверяется
                повтором пачки клиента под планом. */
@@ -4657,9 +4693,9 @@ static void *worker_run(void *vp) {
                hello shape -- a QUIC Initial never has one -- and the RX hook
                is chosen only for transport 6. No further condition needed. */
             vr = d2k_sched_quic_path_ver_hook(a_use_fd, t->ip, t->port, t->name,
-                SCHED_VERIFY_STEP_MS, trig.len, t->measure_path);
+                quic_deadline, trig.len, t->measure_path);
         } else vr = (t->gate_active ? d2k_sched_preflight_ver_hook : verifier)(a_use_fd, t->ip, t->port, t->transport,
-                                               t->name, SCHED_VERIFY_STEP_MS,
+                                               t->name, quic_deadline,
                                                trig.len,
                                                (uint8_t)(t->transport == 17
                                                          ? D2K_SHAPE_UNKNOWN
@@ -4679,6 +4715,8 @@ static void *worker_run(void *vp) {
            идут с того же сокета (план поставлен под его порт) новым
            соединением каждый, без бюджета — он измерен первым зондом. Повтор
            пачки клиента (ECH) — один по природе, его не трогаем. */
+        if (require_full_quic && vr.level == D2K_VER_APPLICATION && !vr.body_complete)
+            vr.level = D2K_VER_HANDSHAKE;
         if (t->transport == 17 && !t->quic_ech && vr.level >= D2K_VER_APPLICATION &&
             !vr.unsupported && !vr.local_refusal && vr.budget != D2K_BUDGET_CUT) {
             /* Повторяется только то, что первым зондом прошло целиком: план,
@@ -4689,10 +4727,12 @@ static void *worker_run(void *vp) {
                 vr.fd = -1;
                 d2k_ver_result again = t->measure_path[0]
                     ? d2k_sched_quic_path_ver_hook(fd, t->ip, t->port, t->name,
-                                                   SCHED_VERIFY_STEP_MS, trig.len,
+                                                   quic_deadline, trig.len,
                                                    t->measure_path)
-                    : verifier(fd, t->ip, t->port, 17, t->name, SCHED_VERIFY_STEP_MS,
+                    : verifier(fd, t->ip, t->port, 17, t->name, quic_deadline,
                                trig.len, (uint8_t)D2K_SHAPE_UNKNOWN);
+                if (require_full_quic && again.level == D2K_VER_APPLICATION && !again.body_complete)
+                    again.level = D2K_VER_HANDSHAKE;
                 if (again.level < D2K_VER_APPLICATION) {
                     char why[sizeof again.reason];
                     snprintf(why, sizeof why, "%s", again.reason);
@@ -4716,6 +4756,7 @@ static void *worker_run(void *vp) {
         }
         d2k_verify_budget_set(0);
         d2k_verify_quic_form_set(NULL);
+        d2k_verify_quic_full_response_set(0);
 
         pthread_mutex_lock(&s->mu);
         t->ver = vr;
@@ -5029,6 +5070,9 @@ static void *worker_run(void *vp) {
         t->arm.data_cut = t->trigger_code != D2K_SUSPECT_QUIC_STALL &&
                           t->trigger_code != D2K_SUSPECT_SILENT ? 0 :
                           t->deny_recheck ? 2 : 1;
+        t->arm.handshake_replay_only = t->quic_ech;
+        t->arm.prefer_known_handshake = seed && seed->pass > 0 &&
+            seed->direct_asked && !seed->quic_handshake_stall && !t->quic_ech;
         /* Бюджет коробки (задача 55, task_budget): свой запрос повторяется
            на новых потоках до 2 × бюджет датаграмм или тишины сервера. */
         t->arm.budget_pk = a_budget;
@@ -7861,7 +7905,7 @@ static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
                 /* Task 39: the filter alone is not an arm's pass. */
                 step->data==D2K_QAD_NO_HANDSHAKE ? "ответ есть, рукопожатия нет: не прошло" :
                 step->data==D2K_QAD_CUT ? "рукопожатие есть, поток встал без полного ответа ниже порога: не прошло" :
-                step->answered==D2K_QUIC_REPEATS ? "прошло" :
+                (step->data==D2K_QAD_PASS || step->answered==D2K_QUIC_REPEATS) ? "прошло" :
                 step->answered>0 ? "неустойчиво, не засчитано" : "не прошло";
             say(s, "по %s (QUIC) %s, адрес %s: %d/%d, %s%s%s", t->name,
                 step->label, step->addr[0]?step->addr:"—", step->answered,step->sent,note,
@@ -7906,7 +7950,8 @@ static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
                               t->arm.strategy == D2K_QS_FRAG ||
                               t->arm.strategy == D2K_QS_LENGTH ||
                               t->arm.strategy == D2K_QS_TTL_LIFETIME ||
-                              t->arm.strategy == D2K_QS_FAKE_SPLIT)) {
+                              t->arm.strategy == D2K_QS_FAKE_SPLIT ||
+                              t->arm.strategy == D2K_QS_PROFILE_RECHECK)) {
                 /* Задача 40: план собран из ответа вопроса, приманки не
                    перебирались. */
                 say(s, "по %s (QUIC) стратегия из замера за %d %s: %s",
@@ -12530,7 +12575,15 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
             }
         }
     }
-    if(t && t->state==T_RESTING && doh_find(s,name)){task_reset(s,t);t=NULL;}
+    if (t && t->state == T_RESTING) {
+        target_cooldown *rest = ev->transport == 17
+            ? cooldown_find(s, name, ev->transport, ev->family) : NULL;
+        if (doh_find(s, name) ||
+            (rest && rest->quic_handshake_stall && rest->quic_handshake_retry)) {
+            task_reset(s, t);
+            t = NULL;
+        }
+    }
     if (t) {
         /* Поиск уже идёт — но примета всё равно наша: отпечаток растёт по мере
            того, как коробка себя проявляет, и первое подозрение редко
@@ -12914,6 +12967,25 @@ static d2k_shape watch_shape(const task *t, const uint8_t *b, size_t n) {
 
 static void remeasure_snapped(d2k_sched *s, task *t, const uint8_t *bytes, size_t len) {
     if (len == 0 || len > sizeof t->trig) { return; }
+    t->arm.profile_blob = t->arm.profile_copies = 0;
+    /* Keep just the recipe from the same endpoint. The snapshot run has to
+       prove a complete response with its own form before using it. */
+    if (t->transport == 17 && !t->trig_snapped && t->arm_ready &&
+        t->res.verdict == D2K_V_OPAQUE && t->arm.kind == D2K_QA_COPIES &&
+        t->arm.copies > 1 && t->arm.n_trace && t->arm.n_trace <= D2K_QUIC_ARM_STEPS) {
+        const d2k_quic_arm_step *step = &t->arm.trace[t->arm.n_trace - 1];
+        if (step->data == D2K_QAD_PASS && strcmp(step->addr, t->ip) == 0) {
+            for (unsigned i = 0; i < D2K_QUIC_BLOBS; i++) {
+                size_t blob_len = 0;
+                const uint8_t *blob = d2k_quic_original_blob(i, &blob_len, NULL);
+                if (blob && blob_len == t->arm.len && !memcmp(blob, t->arm.bytes, blob_len)) {
+                    t->arm.profile_blob = i + 1;
+                    t->arm.profile_copies = (unsigned)t->arm.copies;
+                    break;
+                }
+            }
+        }
+    }
     search_report(s, t, s->now_ms, "superseded", NULL, "пришёл снимок приветствия клиента: замер начинается заново его байтами");
     d2k_run_cache_clear(&t->run_cache);
     /* Байты могут лежать в самой задаче (t->snap): memmove, и копия
@@ -16853,7 +16925,9 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
             }
             /* Ответ базы годится одному полному прогону (задача 32). */
             int base_answer = t->own_first == 1;
-            if (!base_answer) { t->seed_use = 0; t->seed.valid = 0; }
+            int quic_compare_known = t->transport == 17 && t->arm.handshake_stall_seen &&
+                                     t->arm.prefer_known_handshake;
+            if (!base_answer && !quic_compare_known) { t->seed_use = 0; t->seed.valid = 0; }
             if (t->trigger_planned == D2K_LINK_PLANNED_NO && !t->doh_transport_failed &&
                 installed_family_ready(s, t, 0, 0)) {
                 say(s, "по %s снимок подтвердил совместимое установленное семейство; "
@@ -17049,11 +17123,15 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                той же формы, на изолированных портах собственным зондом с
                полным ответом. Иначе — полный прогон как прежде; ответ базы в
                его вердикт не идёт. */
-            if (t->own_first == 1) {
+            if (t->own_first == 1 || quic_compare_known) {
                 t->own_first = 3;
-                t->seed = r.base;
-                t->seed_input = seed_input_of(t->trig, t->trig_len, t->ip, t->port);
-                size_t own = r.base_blocked ? own_first_plans(s, t, 1) : 0;
+                if (quic_compare_known) {
+                    t->seed.quic_handshake_stall = 1;
+                } else {
+                    t->seed = r.base;
+                    t->seed_input = seed_input_of(t->trig, t->trig_len, t->ip, t->port);
+                }
+                size_t own = r.base_blocked || quic_compare_known ? own_first_plans(s, t, 1) : 0;
                 if (own > 0) {
                     t->own_first = 2;
                     t->res = r;
@@ -17069,13 +17147,13 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     t->exec_refused = t->exec_probed = 0;
                     t->rx_phase = 0;
                     t->state = T_PLANNING;
-                    say(s, "по %s базовый вопрос донора: рукопожатие не проходит (%s) — "
+                    say(s, "по %s рукопожатие не проходит (%s) — "
                            "пробую свои подтверждённые планы до полного замера: %zu",
                         t->name, r.reason, own);
                     moved++;
                     continue;
                 }
-                if (r.base_blocked) {
+                if (r.base_blocked || quic_compare_known) {
                     say(s, "по %s базовый вопрос донора: рукопожатие не проходит (%s), "
                            "своих подтверждённых планов этой формы нет — продолжаю полный замер",
                         t->name, r.reason);
@@ -17229,7 +17307,8 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     int cut_by_deadline = !strncmp(r.reason, "срок замера истёк",
                                                    strlen("срок замера истёк"));
                     search_report(s, t, now_ms, "inconclusive", "none",
-                                  (encrypted_dns_task(t) || cut_by_deadline) && r.reason[0]
+                                  (encrypted_dns_task(t) || cut_by_deadline ||
+                                   (t->transport == 17 && t->arm.handshake_stall_seen)) && r.reason[0]
                                       ? r.reason
                                   : t->vol.rx_unmeasured
                                       ? "прикладная проверка не получила полного HTTP-ответа"
@@ -17247,7 +17326,9 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
             {
                 /* Volume fingerprint is installed by make_plans before its
                    catalog lookup; do not match the earlier generic reset. */
-                size_t known = volume_proven || t->ech_trial || r.program_len ? 0 : known_plans(s, t);
+                /* This QUIC branch has already tried its catalog plans before synthesis. */
+                size_t known = volume_proven || t->ech_trial || r.program_len ||
+                    (t->transport == 17 && t->arm.handshake_stall_seen) ? 0 : known_plans(s, t);
                 if (known > 0) {
                     t->res = r;
                     /* Поиск принадлежит замеру и в этой ветке (задача 37):
@@ -17679,9 +17760,11 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                ServerHello на те же байты под планом: тоже граница
                рукопожатия, и слабее предыдущей (своё рукопожатие не
                завершено); verify_confirm так его и записывает. */
-            int wire_proof = t->ver.level == D2K_VER_APPLICATION ||
-                ((t->ver.handshake_proof || t->ver.replay_proof) &&
-                 t->ver.level == D2K_VER_HANDSHAKE);
+            int wire_proof = t->transport == 17 && t->arm.handshake_stall_seen
+                ? t->ver.level == D2K_VER_APPLICATION && t->ver.body_complete
+                : t->ver.level == D2K_VER_APPLICATION ||
+                  ((t->ver.handshake_proof || t->ver.replay_proof) &&
+                   t->ver.level == D2K_VER_HANDSHAKE);
             if (!wire_proof) {
                 /* СПЕРВА — НАША ЛИ ЭТО НЕУДАЧА. Зонд мог не дойти до
                    приложения просто потому, что воздействия не было: посылка
