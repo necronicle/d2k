@@ -267,6 +267,27 @@ extern d2k_quic_ask_fn d2k_quic_ask_frames_hook;
  * NULL (умолчание) — никому не нужно; планировщик ставит свой приёмник. */
 typedef void (*d2k_quic_progress_fn)(const char *question, int probes);
 extern d2k_quic_progress_fn d2k_quic_progress_hook;
+/* ПОЧЕМУ ВОПРОС НЕ УШЁЛ. «0/0» в журнале не отличает «план не собрался» от
+ * «сокет не открылся» и «метка не встала», а лечатся они по-разному.
+ * Код причины и младший байт errno одной короткой величиной: строка в
+ * структуре задачи стоила бы сотни килобайт на 64 слотах, а называет дверь
+ * код не хуже. 0 — причина не записана (тесты без quicprobe.o). */
+enum {
+    D2K_QERR_NONE = 0,
+    D2K_QERR_NOTASK = 1,   /* нет адреса или имени вопроса */
+    D2K_QERR_SPLITCTL = 2, /* разрез CRYPTO не сочетается с контролем */
+    D2K_QERR_FRAGSHAPE = 3,/* форма фрагментации не описана */
+    D2K_QERR_FRAGPLAN = 4, /* план фрагментации или его отправка не собрались */
+    D2K_QERR_SOCKET = 5,   /* сокет попытки не открылся */
+    D2K_QERR_MARK = 6,     /* метка замера не встала */
+    D2K_QERR_SEND = 7,     /* датаграмма не ушла (errno в младшем байте) */
+    D2K_QERR_DATA = 8      /* этап данных не состоялся (причина в data_note) */
+};
+#define D2K_QERR_CODE(v) ((unsigned)((v) >> 8))
+#define D2K_QERR_ERRNO(v) ((int)((v) & 0xffu))
+#define D2K_QERR_MAKE(code, e) (((unsigned)(code) << 8) | ((unsigned)(e) & 0xffu))
+typedef unsigned (*d2k_quic_probe_err_fn)(void);
+extern d2k_quic_probe_err_fn d2k_quic_probe_err_hook;
 /* Called only between complete arm questions, with no live probe socket.
  * A scheduler pause is not network time. <0 cancels without sending. */
 typedef int (*d2k_quic_yield_fn)(uint32_t *paused_ms);
@@ -696,6 +717,9 @@ typedef struct {
     /* Каким приветствием и по какому пути шёл этап данных (раунд 1, m1):
        клиент d2k_qc, добивка до длины Initial фильтра. */
     char data_note[256];
+    /* Причина, по которой вопрос не ушёл (not_measured==3): D2K_QERR_* и
+       errno в младшем байте. Короткая намеренно — трасса живёт в задаче. */
+    unsigned short why;
 } d2k_quic_arm_step;
 
 typedef struct {

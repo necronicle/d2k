@@ -709,6 +709,16 @@ static int qp_open_fresh(int family, const struct sockaddr *a, socklen_t alen,
     return fd;
 }
 
+/* ПРИЧИНА НЕСОСТОЯВШЕГОСЯ ВОПРОСА. «0/0» в журнале не отличает несобранный
+   план от незакрытого сокета и от невставшей метки, а лечатся они по-разному
+   (поле 11.12.2026: контроль фрагментации давал 0/0 на всей серии целей).
+   Код и errno одной величиной: строка в трассе задачи стоила бы сотни
+   килобайт на 64 слотах. Причина живёт в нити замера — поток у прогона свой. */
+static __thread unsigned qp_probe_code;
+static void qp_reason(int code) { qp_probe_code = D2K_QERR_MAKE(code, 0); }
+static void qp_reason_errno(int code, int e) { qp_probe_code = D2K_QERR_MAKE(code, e); }
+static unsigned qp_probe_err(void) { return qp_probe_code; }
+
 /* Открывает, метит, подключает и отправляет ОДНУ попытку (включая
    необязательный мусор-приманку перед основным куском); НЕ ждёт ответа —
    ожидание общее для всех попыток серии, см. quic_ask_ex. Возвращает fd
@@ -732,11 +742,12 @@ static int qp_send_one(const char *addr, uint16_t port,
                         d2k_hello msg, uint32_t mark, int *marked, int split, unsigned longer) {
     *marked = (mark == 0);
     if (!addr || !msg.bytes || msg.len == 0) {
+        qp_reason(D2K_QERR_NOTASK);
         return -1;
     }
     uint8_t dst[16];
     int family = qp_addr_parse(addr, dst);
-    if (!family) return -1;
+    if (!family) { qp_reason(D2K_QERR_NOTASK); return -1; }
     struct sockaddr_storage a;
     memset(&a, 0, sizeof a);
     socklen_t alen;
@@ -751,6 +762,7 @@ static int qp_send_one(const char *addr, uint16_t port,
     }
     int fd = qp_open_fresh(family, (struct sockaddr *)&a, alen, src_port, mark, marked);
     if (fd < 0) {
+        qp_reason(*marked ? D2K_QERR_SOCKET : D2K_QERR_MARK);
         return -1;
     }
 #ifdef IP_RECVTTL
@@ -797,7 +809,7 @@ static int qp_send_one(const char *addr, uint16_t port,
         rc=d2k_quic_question_plan(&q,plan,sizeof plan);
         if(!rc)rc=d2k_udp_plan_send(fd,plan,msg.bytes,msg.len,mark);
     }else if(send(fd,msg.bytes,msg.len,0)!=(ssize_t)msg.len)rc=errno==ECONNREFUSED?-2:-1;
-    if(rc){close(fd);return rc;}
+    if(rc){qp_reason_errno(D2K_QERR_SEND, errno);close(fd);return rc;}
     return fd;
 }
 
@@ -1019,12 +1031,16 @@ static int qp_send_fragmented(const char *addr,uint16_t port,d2k_hello msg,
     *marked=1; /* an unsent/unsupported question cannot contaminate a trial */
 #ifndef __linux__
     (void)addr;(void)port;(void)msg;(void)plan;(void)mark;
+    qp_reason(D2K_QERR_FRAGPLAN);
     return -1; /* original frag_other.go: not built, not negative evidence */
 #else
-    if(!addr || !msg.bytes || !msg.len || msg.len>D2K_QW_MAX_DGRAM)return -1;
+    if(!addr || !msg.bytes || !msg.len || msg.len>D2K_QW_MAX_DGRAM){
+        qp_reason(D2K_QERR_FRAGPLAN);
+        return -1;
+    }
     uint8_t target[16];
     int family=qp_addr_parse(addr,target);
-    if(!family)return -1;
+    if(!family){ qp_reason(D2K_QERR_NOTASK); return -1; }
     struct sockaddr_storage dst;
     memset(&dst,0,sizeof dst);
     socklen_t dst_len;
@@ -1040,14 +1056,16 @@ static int qp_send_fragmented(const char *addr,uint16_t port,d2k_hello msg,
     /* Fresh local port (task 39): same discipline as every other attempt. */
     int rx_marked=1;
     int rx=qp_open_fresh(family,(struct sockaddr *)&dst,dst_len,0,mark,&rx_marked);
-    if(rx<0)return -1;
-    if(mark && !rx_marked){*marked=0;close(rx);return -1;}
+    if(rx<0){ qp_reason(D2K_QERR_SOCKET); return -1; }
+    if(mark && !rx_marked){*marked=0;qp_reason(D2K_QERR_MARK);close(rx);return -1;}
     int shape=0;
     for(int i=1;i<=4;i++){d2k_ipfrag_plan candidate;
         if(!d2k_ipfrag_shape(i,&candidate) && !memcmp(&candidate,plan,sizeof candidate)){shape=i;break;}}
     char text[16384];d2k_quic_arm_question q={0};q.frag=shape;
     if(!shape || d2k_quic_question_plan(&q,text,sizeof text) ||
-       d2k_udp_plan_send(rx,text,msg.bytes,msg.len,mark)){close(rx);return -1;}
+       d2k_udp_plan_send(rx,text,msg.bytes,msg.len,mark)){
+        qp_reason(!shape ? D2K_QERR_FRAGSHAPE : D2K_QERR_FRAGPLAN);
+        close(rx);return -1;}
     return rx;
 #endif
 }
@@ -1456,7 +1474,12 @@ static d2k_tally quic_ask_arm(const d2k_quic_arm_question *q, const char *sni,
        donor arms.go:204-205 builds buildInitial(neutralName(), ...) per
        attempt, so each repeat draws a fresh neutral name below. */
     int neutral=q && q->control;
+    /* Приёмник причины ставится здесь, а не статическим инициализатором:
+       переменная живёт в quicarms.c (тот линкуется и без quicprobe.o). */
+    d2k_quic_probe_err_hook=qp_probe_err;
+    qp_probe_code=0;
     if(!q || !q->addr || (!neutral && (!sni || !sni[0]))) {
+        qp_reason(D2K_QERR_NOTASK);
         if(sent_out)*sent_out=0;
         return bad;
     }
@@ -1467,11 +1490,13 @@ static d2k_tally quic_ask_arm(const d2k_quic_arm_question *q, const char *sni,
     int ttl=q->ttl;
     int copies=q->copies>1?q->copies:1;
     if(q->split && (q->frag || neutral)) {
+        qp_reason(D2K_QERR_SPLITCTL);
         if(sent_out)*sent_out=0;
         return bad; /* разрез CRYPTO не совместим с фрагментами и нейтральным контролем */
     }
     if(q->frag) {
         if(q->blob_len || d2k_ipfrag_shape(q->frag,&plan)!=0) {
+            qp_reason(D2K_QERR_FRAGSHAPE);
             if(sent_out)*sent_out=0;
             return bad;
         }

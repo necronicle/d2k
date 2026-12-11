@@ -7899,9 +7899,12 @@ static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
         }
         for (size_t qi=0; qi<t->arm.n_trace && qi<D2K_QUIC_ARM_STEPS; qi++) {
             const d2k_quic_arm_step *step=&t->arm.trace[qi];
+            char wnote[96];
             const char *note=step->not_measured==1 ? "не задано: адреса" :
                 step->not_measured==2 ? "не задано: бюджет" :
-                step->not_measured==3 ? "не измерено: не собрано/локальный отказ" :
+                step->not_measured==3 ? (snprintf(wnote,sizeof wnote,"не измерено: "),
+                    d2k_quic_why(wnote+strlen(wnote),sizeof wnote-strlen(wnote),step->why),
+                    wnote) :
                 /* Task 39: the filter alone is not an arm's pass. */
                 step->data==D2K_QAD_NO_HANDSHAKE ? "ответ есть, рукопожатия нет: не прошло" :
                 step->data==D2K_QAD_CUT ? "рукопожатие есть, поток встал без полного ответа ниже порога: не прошло" :

@@ -52,6 +52,31 @@ const uint8_t d2k_quic_benign[D2K_QUIC_BENIGN_LEN] = {0};
 /* Ход прогона (задача 49), см. d2k_quicprobe.h. */
 d2k_quic_progress_fn d2k_quic_progress_hook = NULL;
 d2k_quic_yield_fn d2k_quic_yield_hook = NULL;
+/* quicprobe.o ставит сюда причину несостоявшегося вопроса; тесты, которые
+   линкуются без него, оставляют NULL и «0/0» печатается как прежде. */
+d2k_quic_probe_err_fn d2k_quic_probe_err_hook = NULL;
+
+/* Причина несостоявшегося вопроса человеческим текстом — одна для журнала,
+   тестов и полевого прибора d2karm. */
+void d2k_quic_why(char *buf, size_t cap, unsigned v) {
+    unsigned c = D2K_QERR_CODE(v);
+    const char *t;
+    switch (c) {
+    case 0: t = "причина не записана"; break;
+    case D2K_QERR_NOTASK: t = "нет адреса или имени вопроса"; break;
+    case D2K_QERR_SPLITCTL: t = "разрез CRYPTO не сочетается с контролем"; break;
+    case D2K_QERR_FRAGSHAPE: t = "форма фрагментации не описана"; break;
+    case D2K_QERR_FRAGPLAN: t = "план фрагментации или отправка не собрались"; break;
+    case D2K_QERR_SOCKET: t = "сокет попытки не открылся"; break;
+    case D2K_QERR_MARK: t = "метка замера не встала"; break;
+    case D2K_QERR_SEND:
+        snprintf(buf, cap, "датаграмма не ушла: %s", strerror(D2K_QERR_ERRNO(v)));
+        return;
+    case D2K_QERR_DATA: t = "этап данных не состоялся"; break;
+    default: t = "неизвестная причина"; break;
+    }
+    snprintf(buf, cap, "%s", t);
+}
 
 static int ask_q(d2k_quic_arm_context *c, d2k_quic_arm *r, d2k_quic_arm_question *q,
                  const char *label, int *measured, int *retry) {
@@ -66,6 +91,7 @@ static int ask_q(d2k_quic_arm_context *c, d2k_quic_arm *r, d2k_quic_arm_question
     if(r->n_trace>=D2K_QUIC_ARM_STEPS) { r->incomplete=1; return 0; }
     d2k_quic_arm_step *step=&r->trace[r->n_trace++];
     snprintf(step->label,sizeof step->label,"%s",label);
+    step->why=0;
     if(c && c->can_ask && !c->can_ask(c->limit_user)) {
         r->incomplete=1; step->not_measured=2; return 0;
     }
@@ -89,7 +115,10 @@ static int ask_q(d2k_quic_arm_context *c, d2k_quic_arm *r, d2k_quic_arm_question
         /* ECONNREFUSED belongs to fail. Local failures belong to err and
            provide no negative evidence about the path. */
         if(sent!=D2K_QUIC_REPEATS || t.err>0) {
-            r->incomplete=1; step->not_measured=3; if(retry) *retry=1; return 0;
+            r->incomplete=1; step->not_measured=3; if(retry) *retry=1;
+            step->why=(unsigned short)(d2k_quic_probe_err_hook ?
+                                       d2k_quic_probe_err_hook() : 0u);
+            return 0;
         }
         if(t.pass!=D2K_QUIC_REPEATS) {
             *measured=1;
@@ -133,6 +162,7 @@ static int ask_q(d2k_quic_arm_context *c, d2k_quic_arm *r, d2k_quic_arm_question
     if(d.verdict==D2K_QAD_PASS) return 1;
     if(d.verdict==D2K_QAD_NOT_RUN) {
         r->incomplete=1; step->not_measured=3; *measured=0; if(retry) *retry=1;
+        step->why=(unsigned short)D2K_QERR_MAKE(D2K_QERR_DATA, 0);
     }
     return 0;
 }

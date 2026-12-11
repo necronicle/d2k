@@ -254,7 +254,33 @@ static void test_split_handshake_question(void) {
     CHECK(r.n_trace == 2 && r.trace[0].data == D2K_QAD_CUT && r.trace[1].data == D2K_QAD_PASS);
 }
 
+/* «0/0» без причины не отличить от несобранного плана и незакрытого
+   сокета: вопрос, который не ушёл, обязан назвать дверь, на которой встал
+   (поле 11.12.2026, контроль фрагментации 0/0 на всей серии целей). */
+static unsigned dead_reason(void) { return D2K_QERR_MAKE(D2K_QERR_FRAGPLAN, 0); }
+static d2k_tally dead_probe(const d2k_quic_arm_question *q, void *u, int *sent) {
+    (void)q; (void)u; *sent = 0;
+    return (d2k_tally){.marked = 1, .fail = D2K_QUIC_REPEATS, .err = D2K_QUIC_REPEATS};
+}
+static d2k_quic_arm_data dead_data(const d2k_quic_arm_question *q, void *u) {
+    (void)q; (void)u;
+    return (d2k_quic_arm_data){.verdict = D2K_QAD_NOT_RUN};
+}
+static void test_unasked_reason(void) {
+    d2k_quic_arm_context c = {.pool = pool, .n_pool = 1, .marked = 1,
+                              .probe = dead_probe, .data = dead_data};
+    d2k_quic_probe_err_hook = dead_reason;
+    d2k_quic_arm r = d2k_quic_strategy_arms(&c);
+    d2k_quic_probe_err_hook = NULL;
+    CHECK(r.n_trace > 0);
+    CHECK(r.trace[0].not_measured == 3);
+    CHECK(D2K_QERR_CODE(r.trace[0].why) == D2K_QERR_FRAGPLAN);
+    { char w[96]; d2k_quic_why(w, sizeof w, r.trace[0].why);
+      CHECK(strstr(w, "план фрагментации") != NULL); }
+}
+
 int main(void) {
+    test_unasked_reason();
     test_split_handshake_question();
     test_yield_budget();
     test_length_before_fallback();

@@ -158,6 +158,10 @@ typedef d2k_tally (*d2k_quic_ask_arm_fn)(const d2k_quic_arm_question *,
     const char *, uint16_t, uint32_t, uint32_t, int *);
 extern d2k_quic_ask_arm_fn d2k_quic_ask_arm_hook;
 
+/* Причина несостоявшегося вопроса (D2K_QERR_*) текстом: журнал, тесты и
+   полевой прибор печатают одну и ту же формулировку. */
+void d2k_quic_why(char *buf, size_t cap, unsigned why);
+
 d2k_quic_arm d2k_quic_original_arms(d2k_quic_arm_context *ctx);
 
 /* СТРАТЕГИЯ ИЗ ОТВЕТОВ (задача 40) — рабочий путь подбора QUIC.
