@@ -591,6 +591,11 @@ static int sent_first_split_index(unsigned wanted_offset);
 
 static int quic_stall_fixture, quic_complete_fixture;
 static uint64_t ver_server_records;   /* сколько байт TLS «прислал» сервер в стенде */
+static int plain_tcp_answer;                 /* 1 — «TCP без плана есть», 0 — нет */
+static int stub_plain_tcp(const char *ip, uint16_t port, int family) {
+    (void)ip; (void)port; (void)family;
+    return plain_tcp_answer;
+}
 static d2k_ver_result stub_ver(int use_fd, const char *ip, uint16_t port, uint8_t transport,
                                const char *sni, int deadline_ms, size_t hello_wire,
                                uint8_t client_shape) {
@@ -3437,6 +3442,7 @@ int main(int argc, char **argv) {
     int lifecycle_only = argc == 2 && strcmp(argv[1], "--lifecycle-only") == 0;
     int foreign_udp_only = argc == 2 && strcmp(argv[1], "--foreign-udp-only") == 0;
     int synth_first_only = argc == 2 && strcmp(argv[1], "--synth-first-only") == 0;
+    d2k_sched_plain_tcp_hook = stub_plain_tcp;
     int own_first_only = argc == 2 && strcmp(argv[1], "--own-first-only") == 0;
     int measured_only = argc == 2 && strcmp(argv[1], "--measured-only") == 0;
     int unfit_only = argc == 2 && strcmp(argv[1], "--unfit-only") == 0;
@@ -16823,17 +16829,23 @@ tls_session_test: ;
         uint16_t tls;
         int san;
         const char *outcome, *reason;
+        uint64_t recs;
     } tls_cases[] = {
-        {D2K_VER_TRANSPORT, 0, -1, "stream-only", "TLS-сессия не состоялась"},
-        {D2K_VER_APPLICATION, 0, 1, "stream-only", "приветствие не принято"},
-        {D2K_VER_APPLICATION, 0x0304, 0, "inconclusive", "сертификат не совпал"},
-        {D2K_VER_APPLICATION, 0x0304, -1, "inconclusive", "имя в сертификате не проверено"},
-        {D2K_VER_APPLICATION, 0x0303, 1, "probe-confirmed", NULL},
-        {D2K_VER_APPLICATION, 0x0304, 1, "probe-confirmed", NULL}
+        {D2K_VER_TRANSPORT, 0, -1, "stream-only", "TLS-сессия не состоялась", 0},
+        {D2K_VER_APPLICATION, 0, 1, "stream-only", "приветствие не принято", 0},
+        {D2K_VER_APPLICATION, 0x0304, 0, "inconclusive", "сертификат не совпал", 0},
+        {D2K_VER_APPLICATION, 0x0304, -1, "inconclusive", "имя в сертификате не проверено", 0},
+        {D2K_VER_APPLICATION, 0x0303, 1, "probe-confirmed", NULL, 0},
+        {D2K_VER_APPLICATION, 0x0304, 1, "probe-confirmed", NULL, 0},
+        /* Сервер УСПЕЛ ответить (4096 байт TLS), а сессия не сложилась: это не
+           «приветствие не принято», а «оборвалось дальше» — причина обязана
+           называть байты, иначе два разных диагноза снова слипнутся. */
+        {D2K_VER_APPLICATION, 0, 1, "stream-only", "сервер ответил 4096 байт", 4096}
     };
     for (size_t i = 0; i < sizeof tls_cases / sizeof tls_cases[0]; i++) {
         ver_tls_version = tls_cases[i].tls;
         ver_name_ok = tls_cases[i].san;
+        ver_server_records = tls_cases[i].recs;
         ver_budget_n = 1;
         ver_budget_seq[0] = D2K_BUDGET_PASSED;
         d2k_catalog cN;
@@ -16865,6 +16877,9 @@ tls_session_test: ;
         if (tls_cases[i].reason) {
             CHECK(said(tls_cases[i].reason), "нет причины отказа от подтверждения");
             CHECK(!said("probe-confirmed") && !said("ПОДТВЕРЖДЕНО"), "ложное подтверждение");
+            if (tls_cases[i].recs == 0 && tls_cases[i].san == 1)
+                CHECK(said("без плана TCP: нет"),
+                      "вывод о месте блокировки не назвал контроль без плана");
         }
         d2k_sched_free(s);
         d2k_catalog_free(&cN);

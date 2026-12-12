@@ -644,6 +644,21 @@ static d2k_voice_res voice_default(const d2k_voice_opt *opt) {
 d2k_sched_voice_fn d2k_sched_voice_hook = voice_default;
 d2k_sched_stun_fn d2k_sched_stun_hook = d2k_stun_probe;
 /* Вопрос к UDP-потоку чужого протокола: по умолчанию настоящий прибор. */
+/* КОНТРОЛЬ БЕЗ ПЛАНА: встаёт ли TCP на этом пути вообще (12.12.2026).
+ * Соединение открывается и сразу закрывается: вопрос только в том, ответил ли
+ * адресат на SYN. План здесь не применяется — в этом весь смысл. */
+static int plain_tcp_connect(const char *ip, uint16_t port, int family) {
+    uint8_t local[16] = {0};
+    uint16_t local_port = 0;
+    int fd = -1;
+    d2k_hello h = {NULL, 0, NULL, 0, 0, 0};
+    int rc = d2k_props_contact_on_family(-1, ip, port, h, (uint8_t)family,
+                                         local, &local_port, &fd);
+    if (fd >= 0) { close(fd); }
+    return rc == 0 ? 1 : 0;
+}
+d2k_sched_plain_tcp_fn d2k_sched_plain_tcp_hook = plain_tcp_connect;
+
 d2k_sched_udpreplay_fn d2k_sched_udpreplay_hook = d2k_udpreplay;
 d2k_sched_stun_run_fn d2k_sched_stun_run_hook = d2k_stun_probe_run;
 d2k_sched_spawn_fn d2k_sched_spawn_hook = NULL;
@@ -13781,14 +13796,28 @@ static int named_tls_unconfirmed(d2k_sched *s, task *t, int64_t now_ms) {
            дело не дошло) или ответил и оборвался дальше. Для полевого случая
            12.12.2026 (клиент WARP) первое означает, что режут на приветствии,
            второе — что дальше по рукопожатию. */
-        static __thread char whybuf[192];
+        static __thread char whybuf[256];
+        /* Второе измерение того же пути — без плана. Одно «TCP установлен под
+           планом» не отличает «коробка ломает содержимое» от «сюда не отвечает
+           никто»; поле 12.12.2026 дало ровно этот случай. */
+        const int plain = d2k_sched_plain_tcp_hook ? d2k_sched_plain_tcp_hook(t->ip, t->port, t->family) : -1;
+        const char *ctl = plain == 1 ? "без плана TCP: есть" :
+                          plain == 0 ? "без плана TCP: нет" : "без плана TCP: не спрашивалось";
+        /* ГДЕ РЕЖУТ — выводится из ДВУХ измерений: что было без плана и что
+           пришло в ответ на наше приветствие. Это и есть «место блокировки»,
+           которого не хватало: одна строка «TLS не состоялся» его не называла. */
+        const char *where =
+            plain == 0 ? "режут до TLS: соединения нет и без плана" :
+            plain == 1 && v->server_records == 0 ? "режут приветствие TLS: TCP есть, ответа нет" :
+            plain == 1 ? "обрыв после ответа сервера: TCP и часть TLS прошли" :
+            "место блокировки не определить: контроль без плана не спрашивался";
         if (v->server_records == 0) {
             snprintf(whybuf, sizeof whybuf,
-                     "поток прошёл, сервер не прислал ни байта TLS (приветствие не принято)");
+                     "поток прошёл, сервер не прислал ни байта TLS (приветствие не принято); %s; %s", ctl, where);
         } else {
             snprintf(whybuf, sizeof whybuf,
-                     "поток прошёл, сервер ответил %llu байт TLS, сессия не сложилась",
-                     (unsigned long long)v->server_records);
+                     "поток прошёл, сервер ответил %llu байт TLS, сессия не сложилась; %s; %s",
+                     (unsigned long long)v->server_records, ctl, where);
         }
         why = whybuf;
     } else return 0;
