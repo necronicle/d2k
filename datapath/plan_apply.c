@@ -332,6 +332,13 @@ size_t d2k_plan_max_emit(const d2k_plan *p) {
         return 0;
     }
     size_t max = 0;
+    if (p->exact) {
+        for (size_t i = 0; i < p->exact->n; i++) {
+            const d2k_emit *e = &p->exact->v[i];
+            if (e->kind == D2K_EMIT_FAKE && e->len > max) max = e->len;
+        }
+        return max ? max + emit_overhead(p, NULL) : 0;
+    }
     for (size_t i = 0; i < p->n_fakes; i++) {
         const struct d2k_payload *pl = d2k_find_payload(p, p->fakes[i].payload_id);
         if (!pl) {
@@ -380,6 +387,32 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
         return -1;
     }
     memset(out, 0, sizeof *out);
+    if (p->exact) {
+        const struct d2k_stream_plan *x = p->exact;
+        /* Одинаковой длины мало: литералы рассчитаны для конкретных байтов. */
+        if (!in->payload || in->payload_len != x->len ||
+            memcmp(in->payload, x->data, x->len)) {
+            out->refuse_why = "байты входа отличаются от программы";
+            return -1;
+        }
+        for (size_t i = 0; i < x->n; i++) {
+            if (in->segment_cap && x->v[i].len > in->segment_cap) {
+                out->refuse_why = "дробление изменило бы границы сегмента";
+                return -1;
+            }
+        }
+        out->v = malloc(x->n * sizeof *out->v);
+        if (!out->v) return -1;
+        for (size_t i = 0; i < x->n; i++) {
+            d2k_emit *e = &out->v[i];
+            *e = x->v[i];
+            if (e->kind == D2K_EMIT_PAYLOAD) e->bytes = in->payload + e->seq;
+            e->seq += in->seq;
+        }
+        out->n = x->n;
+        out->fate = D2K_ORIG_DROP;
+        return 0;
+    }
     if (p->record_boundary_offset) {
         /* A length-changing plan requires ownership of every subsequent TCP
          * packet in both directions. Until that path is wired, never report

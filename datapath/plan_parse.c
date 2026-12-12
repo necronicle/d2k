@@ -24,7 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "d2k_plan.h"
+#include "d2k_plan_bridge.h"
 #include "plan_internal.h"
 #include "d2k_preflight_plan.h"
 
@@ -734,6 +734,86 @@ int d2k_plan_load(const uint8_t *buf, size_t len,
     return 0;
 }
 
+int d2k_plan_from_stream(const d2k_wire_program *program,
+                         const uint8_t *stream, size_t len,
+                         d2k_plan **out, char *err, size_t errlen) {
+    if (out) *out = NULL;
+    if (!out || !program || !stream || !len || !program->n ||
+        program->n > D2K_WIRE_MAX_SEG || program->n > D2K_WIRE_BATCH_MAX) {
+        fail(err, errlen, "нет входа или недопустимое число сегментов");
+        return -1;
+    }
+    size_t covered = 0, literals = 0;
+    for (size_t i = 0; i < program->n; i++) {
+        const d2k_wire_seg *s = &program->seg[i];
+        if (!s->len || s->urg > s->len || s->bad_checksum > 1) {
+            fail(err, errlen, "пустой сегмент, неверный указатель срочности или флаг суммы");
+            return -1;
+        }
+        if (s->src == D2K_WIRE_LITERAL) {
+            if (s->len > sizeof s->literal) {
+                fail(err, errlen, "литерал длиннее своего буфера");
+                return -1;
+            }
+            /* До нагрузки номер задаёт начало пакета. Для литерала внутри
+             * потока программа не задаёт позицию, а угадывать её нельзя. */
+            if (covered || s->off != -1) {
+                fail(err, errlen, "нужен начальный литерал без смещения");
+                return -1;
+            }
+            literals += s->len;
+        } else if (s->src == D2K_WIRE_FROM_STREAM) {
+            if (s->off < 0 || (size_t)s->off != covered || s->len > len - covered) {
+                fail(err, errlen, "срез вне входа или нарушен порядок смежных срезов");
+                return -1;
+            }
+            covered += s->len;
+        } else {
+            fail(err, errlen, "неизвестный источник байтов");
+            return -1;
+        }
+    }
+    /* Снимается весь оригинал: частичное покрытие потеряло бы остаток.
+     * После проверки обе длины ограничены числом и шириной сегментов. */
+    if (covered != len) {
+        fail(err, errlen, "срезы не покрывают вход целиком");
+        return -1;
+    }
+    d2k_plan *p = calloc(1, sizeof *p);
+    if (!p || !(p->exact = calloc(1, sizeof *p->exact + len + literals))) {
+        free(p);
+        fail(err, errlen, "нет памяти для плана потока");
+        return -1;
+    }
+    p->transport = 6;
+    struct d2k_stream_plan *x = p->exact;
+    x->n = program->n;
+    x->len = len;
+    memcpy(x->data, stream, len);
+    uint8_t *dst = x->data + len;
+    for (size_t i = 0; i < x->n; i++) {
+        const d2k_wire_seg *s = &program->seg[i];
+        d2k_emit *e = &x->v[i];
+        e->len = s->len;
+        e->delay_us = s->delay_us;
+        e->ttl = s->ttl;
+        e->urgent = s->urg != 0;
+        e->urgent_ptr = s->urg;
+        e->poison = s->bad_checksum ? D2K_POISON_BADSUM : 0;
+        x->poison |= e->poison;
+        if (s->src == D2K_WIRE_LITERAL) {
+            e->kind = D2K_EMIT_FAKE;
+            e->bytes = memcpy(dst, s->literal, s->len);
+            dst += s->len;
+        } else {
+            e->kind = D2K_EMIT_PAYLOAD;
+            e->seq = (uint32_t)s->off;
+        }
+    }
+    *out = p;
+    return 0;
+}
+
 void d2k_plan_free(d2k_plan *p) {
     if (!p) {
         return;
@@ -741,6 +821,7 @@ void d2k_plan_free(d2k_plan *p) {
     for (size_t i = 0; i < p->n_payloads; i++) {
         free(p->payloads[i].bytes);
     }
+    free(p->exact);
     free(p->payloads);
     free(p->poisons);
     free(p->splits);
@@ -753,7 +834,7 @@ uint8_t d2k_plan_poison_used(const d2k_plan *p) {
     if (!p) {
         return 0;
     }
-    uint8_t used = 0;
+    uint8_t used = p->exact ? p->exact->poison : 0;
     for (size_t i = 0; i < p->n_poisons; i++) {
         used |= p->poisons[i].flags;
     }
@@ -827,9 +908,9 @@ uint8_t d2k_plan_proto(const d2k_plan *p) {
 }
 
 int d2k_plan_stream_input(const d2k_plan *p) {
-    return p && p->transport == 6 &&
+    return p && p->transport == 6 && (p->exact || (
            (p->wire_profile == D2K_WIRE_DETECT_TCP || p->wire_profile == D2K_WIRE_TCP_TEMPLATE) &&
-           (p->input_tls || p->input_len);
+           (p->input_tls || p->input_len)));
 }
 
 const uint8_t *d2k_plan_id(const d2k_plan *p) {
