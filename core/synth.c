@@ -209,20 +209,20 @@ int d2k_syn_compose(const d2k_syn_in *in, d2k_syn_plan *out) {
 
 /* ПЛАН В ТЕКСТ ИСПОЛНИТЕЛЯ.
  *
- * ЧЕСТНОЕ СОСТОЯНИЕ НА 12.12.2026: НИ ОДИН приём ещё не выдаётся, и это не
- * недоделка, а найденная разбором плана (plantlv.c) граница. Исполнитель ждёт
- * ПОЛНЫЙ план: заголовок d2k-plan, разрез по якорю, порядок. Перестановка без
- * разрезов — не план, а слово: кусков, которые можно переставить, нет.
+ * ЧТО ТРЕБУЕТ ФОРМА (plantlv.c): заголовок d2k-plan, разрезы ПО ЯКОРЮ, порядок.
+ * «order reverse» без разрезов не план: переставлять нечего.
  *
- * Значит синтезу для любого приёма нужна ещё ГЕОМЕТРИЯ: где резать
- * ОТНОСИТЕЛЬНО ЯКОРЯ, который датапат вычисляет по текущему пакету. Знаний
- * «коробка не держит порядок» для этого мало — иначе смещение пришлось бы
- * взять константой, то есть вернуть таблицу приёмов.
+ * ОТКУДА ГЕОМЕТРИЯ. Двоичный поиск дерева (detect/classify.c) находит ПЕРВУЮ
+ * позицию разреза, которая уже не проходит (res->boundary → reasm_boundary).
+ * Значит точка, которая проходит, — на байт левее: это доказанный bisection'ом
+ * факт, а не подобранная константа. Абсолютную позицию переводим в смещение от
+ * якоря payload_start вычитанием измеренного начала нагрузки.
  *
- * Поэтому функция отказывает ЦЕЛИКОМ и называет, чего не хватает. Половина
- * плана опаснее отсутствующего: она выглядит рабочей. */
-int d2k_syn_emit(const d2k_syn_plan *plan, char *buf, size_t cap,
-                 char *err, size_t errcap) {
+ * ЧЕГО НЕ ХВАТАЕТ БЕЗ ЗАМЕРА. Нет порога — нет плана: подставить «разумную»
+ * позицию значило бы вернуть таблицу приёмов. Нет начала нагрузки — нечем
+ * перевести абсолютную позицию в якорную, и тоже нет плана. */
+int d2k_syn_emit(const d2k_syn_in *in, const d2k_syn_plan *plan,
+                 char *buf, size_t cap, char *err, size_t errcap) {
     if (err && errcap) { err[0] = '\0'; }
     if (!plan || !buf || !cap) { return -1; }
     buf[0] = '\0';
@@ -230,12 +230,83 @@ int d2k_syn_emit(const d2k_syn_plan *plan, char *buf, size_t cap,
         if (err && errcap) { snprintf(err, errcap, "плана нет: нечего переводить"); }
         return -1;
     }
-    const d2k_syn_step *st = &plan->steps[0];
-    if (err && errcap) {
-        snprintf(err, errcap,
-                 "приём %s: нужна геометрия разреза относительно якоря — её даёт "
-                 "отдельный замер, а не константа",
-                 st->rule ? st->rule->name : "(без имени)");
+    /* Заголовок обязателен: без него текст не план вовсе (plantlv.c:
+       «нет заголовка d2k-plan»). */
+    size_t used = 0;
+    {
+        const char *hdr = "d2k-plan 1 1\n"
+                          "id 00000000000000000000000000000000\n"
+                          "proto tcp tls\n";
+        size_t n = strlen(hdr);
+        if (n + 1 > cap) {
+            if (err && errcap) { snprintf(err, errcap, "план не помещается в буфер"); }
+            return -1;
+        }
+        memcpy(buf, hdr, n); used = n; buf[used] = '\0';
     }
-    return -1;
+    int wrote_split = 0;
+    for (size_t i = 0; i < plan->n; i++) {
+        const d2k_syn_step *st = &plan->steps[i];
+        if (!st->rule) { continue; }
+        switch (st->rule->op) {
+        case D2K_SYN_OP_SPLIT: {
+            /* Порог измерен (иначе шага бы не было), но нужен ещё перевод в
+               якорь: без начала нагрузки позицию не выразить. */
+            if (!in || in->payload_start_off == 0) {
+                if (err && errcap) {
+                    snprintf(err, errcap,
+                             "приём %s: начало нагрузки не измерено — абсолютную "
+                             "позицию не перевести в якорь", st->rule->name);
+                }
+                buf[0] = '\0';
+                return -1;
+            }
+            long off = (long)st->value - 1 - (long)in->payload_start_off;
+            if (off < -32768 || off > 32767) {
+                if (err && errcap) { snprintf(err, errcap, "смещение разреза вне int16"); }
+                buf[0] = '\0';
+                return -1;
+            }
+            char line[80];
+            int n = snprintf(line, sizeof line, "split payload_start %+ld\n", off);
+            if (n <= 0 || used + (size_t)n + 1 > cap) {
+                if (err && errcap) { snprintf(err, errcap, "план не помещается в буфер"); }
+                return -1;
+            }
+            memcpy(buf + used, line, (size_t)n); used += (size_t)n; buf[used] = '\0';
+            wrote_split = 1;
+            break;
+        }
+        case D2K_SYN_OP_REORDER: {
+            const char *line = "order reverse\n";
+            size_t n = strlen(line);
+            if (used + n + 1 > cap) {
+                if (err && errcap) { snprintf(err, errcap, "план не помещается в буфер"); }
+                return -1;
+            }
+            memcpy(buf + used, line, n); used += n; buf[used] = '\0';
+            break;
+        }
+        case D2K_SYN_OP_OVERLAP:
+        case D2K_SYN_OP_GARBAGE:
+        case D2K_SYN_OP_DUPLICATE:
+        case D2K_SYN_OP_SYNDATA:
+        case D2K_SYN_OP_OOB:
+        case D2K_SYN_OP_MD5OPT:
+        case D2K_SYN_OP_FAKETTL:
+        case D2K_SYN_OP_NONE:
+            if (err && errcap) {
+                snprintf(err, errcap,
+                         "приём %s: формы плана пока нет — нужен свой замер "
+                         "параметра", st->rule->name);
+            }
+            buf[0] = '\0';
+            return -1;
+        }
+    }
+    if (!wrote_split && !used) {
+        if (err && errcap) { snprintf(err, errcap, "план пуст"); }
+        return -1;
+    }
+    return 0;
 }

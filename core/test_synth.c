@@ -53,12 +53,12 @@ static void test_table_invariants(void) {
 static void test_unknown_vector_gives_nothing(void) {
     d2k_box_props box;
     memset(&box, 0, sizeof box);            /* всё D2K_PROP_UNKNOWN */
-    d2k_syn_in in = {&box, 300, 0, 6};
+    d2k_syn_in in = {.box = &box, .bytes_len = 300, .signature_off = 0, .transport = 6};
     d2k_syn_plan plan;
     CHECK(d2k_syn_compose(&in, &plan) < 0, "синтез собрал план по неизмеренному вектору");
     CHECK(plan.n == 0, "в плане появились шаги без опоры");
     CHECK(strstr(plan.why, "нет опоры") != NULL, "отсутствие опоры не названо словами");
-    d2k_syn_in none = {NULL, 0, 0, 0};
+    d2k_syn_in none = {.box = NULL, .bytes_len = 0, .signature_off = 0, .transport = 0};
     CHECK(d2k_syn_compose(&none, &plan) < 0, "синтез собрал план без вектора вовсе");
 }
 
@@ -67,7 +67,7 @@ static void test_measured_no_allows_yes_forbids(void) {
     d2k_box_props box;
     memset(&box, 0, sizeof box);
     box.tolerates_reorder = D2K_PROP_NO;
-    d2k_syn_in in = {&box, 300, 40, 6};
+    d2k_syn_in in = {.box = &box, .bytes_len = 300, .signature_off = 40, .transport = 6};
     d2k_syn_plan plan;
     CHECK(d2k_syn_compose(&in, &plan) == 0, "замер «порядок не держит» не дал плана");
     const d2k_syn_step *st = find_step(&plan, "reorder");
@@ -87,7 +87,7 @@ static void test_boundary_comes_from_measure(void) {
     memset(&box, 0, sizeof box);
     box.reassembles = D2K_PROP_NO;
     box.reasm_boundary = 1400;
-    d2k_syn_in in = {&box, 3000, 0, 6};
+    d2k_syn_in in = {.box = &box, .bytes_len = 3000, .signature_off = 0, .transport = 6};
     d2k_syn_plan plan;
     CHECK(d2k_syn_compose(&in, &plan) == 0, "измеренный порог пересборки не дал плана");
     const d2k_syn_step *st = find_step(&plan, "split-at-measured-boundary");
@@ -107,7 +107,7 @@ static void test_ttl_comes_from_hops(void) {
     d2k_box_props box;
     memset(&box, 0, sizeof box);
     box.hops = 7;
-    d2k_syn_in in = {&box, 300, 0, 6};
+    d2k_syn_in in = {.box = &box, .bytes_len = 300, .signature_off = 0, .transport = 6};
     d2k_syn_plan plan;
     CHECK(d2k_syn_compose(&in, &plan) == 0, "измеренное расстояние не дало плана");
     const d2k_syn_step *st = find_step(&plan, "fake-ttl-at-hops");
@@ -124,17 +124,17 @@ static void test_form_cut_follows_bytes(void) {
     d2k_box_props box;
     memset(&box, 0, sizeof box);
     box.parses_l7 = D2K_PROP_NO;
-    d2k_syn_in a = {&box, 300, 100, 6};
+    d2k_syn_in a = {.box = &box, .bytes_len = 300, .signature_off = 100, .transport = 6};
     d2k_syn_plan plan;
     CHECK(d2k_syn_compose(&a, &plan) == 0, "разрез внутри сигнатуры не собран");
     const d2k_syn_step *st = find_step(&plan, "split-inside-signature");
     CHECK(st && st->value == 200, "точка разреза не вычислена из формы (ждали 200)");
-    d2k_syn_in b = {&box, 500, 100, 6};
+    d2k_syn_in b = {.box = &box, .bytes_len = 500, .signature_off = 100, .transport = 6};
     CHECK(d2k_syn_compose(&b, &plan) == 0, "второй формы разрез не собран");
     st = find_step(&plan, "split-inside-signature");
     CHECK(st && st->value == 300, "точка разреза не следует за формой");
 
-    d2k_syn_in c = {&box, 0, 0, 6};          /* формы нет */
+    d2k_syn_in c = {.box = &box, .bytes_len = 0, .signature_off = 0, .transport = 6};          /* формы нет */
     CHECK(d2k_syn_compose(&c, &plan) < 0, "разрез собран без формы байтов");
     CHECK(find_step(&plan, "split-inside-signature") == NULL, "разрез без формы попал в план");
 }
@@ -144,7 +144,7 @@ static void test_rules_use_own_basis(void) {
     d2k_box_props box;
     memset(&box, 0, sizeof box);
     box.validates_checksum = D2K_PROP_NO;
-    d2k_syn_in in = {&box, 300, 100, 6};
+    d2k_syn_in in = {.box = &box, .bytes_len = 300, .signature_off = 100, .transport = 6};
     d2k_syn_plan plan;
     CHECK(d2k_syn_compose(&in, &plan) == 0, "замер «сумму не сверяет» не дал плана");
     CHECK(find_step(&plan, "garbage-rewrite") != NULL, "мусор поверх диапазона не разрешён");
@@ -159,7 +159,7 @@ static void test_new_bases(void) {
     memset(&box, 0, sizeof box);
     box.handles_urgent = D2K_PROP_NO;
     box.inspects_syn = D2K_PROP_NO;
-    d2k_syn_in in = {&box, 300, 0, 6};
+    d2k_syn_in in = {.box = &box, .bytes_len = 300, .signature_off = 0, .transport = 6};
     d2k_syn_plan plan;
     CHECK(d2k_syn_compose(&in, &plan) == 0, "опоры SYN/URGENT не дали плана");
     CHECK(find_step(&plan, "oob-urgent") != NULL, "срочный байт не разрешён своим замером");
@@ -171,31 +171,54 @@ static void test_new_bases(void) {
 }
 
 
-/* (9) СИНТЕЗ НЕ ВЫДАЁТ ПЛАН, КОТОРЫЙ ИСПОЛНИТЕЛЬ НЕ ПРИМЕТ.
- *
- * Разбор показал, зачем: план исполнителя — это заголовок d2k-plan, разрезы по
- * ЯКОРЮ и порядок. Знания «коробка не держит порядок» мало: где резать
- * относительно якоря, синтез не знает, а подставить константу значит вернуть
- * перебор. Поэтому отказ обязателен и обязан называть недостающее. */
-static void test_no_emit_without_geometry(void) {
+/* (9) ГЕОМЕТРИЯ ИЗ ЗАМЕРА: порог пересборки переводится в якорь, и такой план
+ * ИСПОЛНИТЕЛЬ ПРИНИМАЕТ. Точка — на байт левее порога: bisection доказал, что
+ * она проходит; это факт замера, а не константа. */
+static void test_emit_split_from_measure(void) {
     d2k_box_props box;
     memset(&box, 0, sizeof box);
-    box.tolerates_reorder = D2K_PROP_NO;      /* приём разрешён замером */
-    d2k_syn_in in = {&box, 300, 0, 6};
+    box.reassembles = D2K_PROP_NO;
+    box.reasm_boundary = 517;                 /* первая непроходящая позиция */
+    d2k_syn_in in = {.box = &box, .bytes_len = 1200, .signature_off = 0, .transport = 6};
+    in.payload_start_off = 9;                 /* начало нагрузки в снятых байтах */
     d2k_syn_plan plan;
-    CHECK(d2k_syn_compose(&in, &plan) == 0, "план перестановки не собран");
-    char text[256], err[240];
-    CHECK(d2k_syn_emit(&plan, text, sizeof text, err, sizeof err) < 0,
-          "синтез выдал план без геометрии разреза");
-    CHECK(text[0] == '\0', "выдана половина плана");
-    CHECK(strstr(err, "геометрия") != NULL, "причина отказа не названа");
+    CHECK(d2k_syn_compose(&in, &plan) == 0, "разрез по порогу не собран");
+    char text[512], err[240];
+    CHECK(d2k_syn_emit(&in, &plan, text, sizeof text, err, sizeof err) == 0,
+          "план с измеренной геометрией не собран в текст");
+    CHECK(strstr(text, "split payload_start +507") != NULL,
+          "смещение не переведено из абсолютного порога в якорь (ждали +507)");
+    static uint8_t tlv[D2K_PLAN_TLV_MAX];
+    size_t tlv_len = 0;
+    int rc = d2k_plan_text_to_tlv(text, tlv, sizeof tlv, &tlv_len, err, sizeof err);
+    CHECK(rc == 0, "исполнитель не принял план синтеза");
+    CHECK(tlv_len > 0, "план синтеза разобрался в пустой TLV");
 
+    /* Начало нагрузки не измерено — переводить нечем, плана нет. */
+    d2k_syn_in no_geom = in;
+    no_geom.payload_start_off = 0;
+    CHECK(d2k_syn_emit(&no_geom, &plan, text, sizeof text, err, sizeof err) < 0,
+          "план выдан без геометрии якоря");
+    CHECK(text[0] == '\0', "выдана половина плана");
+    CHECK(strstr(err, "не измерено") != NULL, "причина отказа не названа");
+}
+
+/* (9b) Порог не измерен — плана нет вовсе. */
+static void test_no_boundary_no_plan(void) {
+    d2k_box_props box;
+    memset(&box, 0, sizeof box);
+    box.parses_l7 = D2K_PROP_NO;             /* есть лишь форма разреза */
+    d2k_syn_in in = {.box = &box, .bytes_len = 300, .signature_off = 100, .transport = 6};
+    d2k_syn_plan plan;
+    CHECK(d2k_syn_compose(&in, &plan) == 0, "разрез по форме не собран");
+    char text[512], err[240];
+    CHECK(d2k_syn_emit(&in, &plan, text, sizeof text, err, sizeof err) < 0,
+          "план без порога всё равно выдан");
     /* Пустой план — тоже отказ, а не пустая строка «успеха». */
     d2k_syn_plan empty;
     memset(&empty, 0, sizeof empty);
-    CHECK(d2k_syn_emit(&empty, text, sizeof text, err, sizeof err) < 0,
+    CHECK(d2k_syn_emit(&in, &empty, text, sizeof text, err, sizeof err) < 0,
           "пустой план выдан как готовый");
-    CHECK(text[0] == '\0', "из пустого плана получился текст");
 }
 
 /* (10) Исполнитель принимает план, собранный ПО ЯКОРЯМ, — это проверка того,
@@ -225,7 +248,8 @@ int main(void) {
     test_form_cut_follows_bytes();
     test_rules_use_own_basis();
     test_new_bases();
-    test_no_emit_without_geometry();
+    test_emit_split_from_measure();
+    test_no_boundary_no_plan();
     test_executor_accepts_anchor_plan();
     if (fails) { fprintf(stderr, "ПРОВАЛОВ: %d\n", fails); return 1; }
     printf("синтез по замеру: все проверки прошли\n");

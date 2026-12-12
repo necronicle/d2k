@@ -108,6 +108,10 @@ typedef struct {
     const d2k_box_props *box;
     size_t               bytes_len;     /* длина приветствия/датаграммы */
     size_t               signature_off; /* где начинается сигнатура, если известна */
+    size_t               payload_start_off; /* смещение начала полезной нагрузки в
+                                               снятых байтах: якорь payload_start
+                                               исполнителя (plantlv.c) считается от
+                                               него; ноль — не известно */
     int                  transport;     /* 6 | 17 */
 } d2k_syn_in;
 
@@ -125,8 +129,16 @@ int d2k_syn_basis_value(const d2k_box_props *box, d2k_syn_basis basis);
  * которых у синтеза нет), план не выдаётся ВОВСЕ: Half-emitted план опаснее
  * отсутствующего — он выглядит рабочим.
  *
- * Возврат: 0 — текст собран; <0 — приём без формы, причина в err. */
-int d2k_syn_emit(const d2k_syn_plan *plan, char *buf, size_t cap,
-                 char *err, size_t errcap);
+ * Геометрия разреза берётся из ЗАМЕРА: порог пересборки (reasm_boundary) —
+ * первая позиция, которая уже не проходит (двоичный поиск дерева,
+ * detect/classify.c). Рабочая точка — на байт левее порога: bisection доказал,
+ * что она проходит. Абсолютную позицию переводим в смещение от якоря
+ * payload_start вычитанием измеренного начала нагрузки — это ПЕРЕВОД, а не
+ * константа.
+ *
+ * Возврат: 0 — текст собран; <0 — приём без формы или геометрия не измерена,
+ * причина в err. */
+int d2k_syn_emit(const d2k_syn_in *in, const d2k_syn_plan *plan,
+                 char *buf, size_t cap, char *err, size_t errcap);
 
 #endif /* D2K_SYNTH_H */
