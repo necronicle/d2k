@@ -3716,7 +3716,8 @@ static int fill_hellos(d2k_sched *s, task *t) {
            с другим именем (core/quichello.c). */
         if (t->trig_len == 0) {
             if (t->by_addr && s->udp_foreign_len[t->family == 6] > 0 &&
-                !strcmp(s->udp_foreign_name[t->family == 6], t->name)) {
+                (!s->udp_foreign_name[t->family == 6][0] ||
+                 !strcmp(s->udp_foreign_name[t->family == 6], t->name))) {
                 /* БАЙТЫ КЛИЕНТА У АДРЕСНОЙ ЦЕЛИ (12.12.2026). Свой Initial
                    здесь был бы подменой вопроса: клиент спрашивает одно, мы
                    спрашивали бы другое. Гадать имя тоже нельзя — его нет. */

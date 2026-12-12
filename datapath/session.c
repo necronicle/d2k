@@ -2067,6 +2067,27 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
         fl->stun_txid_valid = 1;
     }
     if (!voice && !d2k_quic_is_initial(pkt + payload_off, payload_len)) {
+        /* БАЙТЫ КЛИЕНТА ДЛЯ ВОПРОСА ЧУЖОГО UDP (12.12.2026).
+         *
+         * Здесь поток, чей протокол движок не знает (поле: рукопожатие
+         * WireGuard — так работает клиент WARP). Снимка QUIC у него не будет
+         * никогда: разбор Initial отвергает чужие байты первым шагом, и до
+         * сих пор такой поток уходил в QUIC-лестницу, где спрашивать было
+         * нечего («не измерено»). Вопрос к нему строится из ТОЙ ЖЕ
+         * датаграммы, что прислал клиент, поэтому первую и отдаём — в слот
+         * снимка своего транспорта и семейства, один раз на поток. */
+        if (!fl->raw_shape_done && payload_len > 0) {
+            size_t rk = shape_slot(17, key.family == 6 ? 6 : 4);
+            if (payload_len <= sizeof s->shape[rk]) {
+                memcpy(s->shape[rk], pkt + payload_off, payload_len);
+                s->shape_len[rk] = payload_len;
+                s->shape_key[rk] = key;
+                s->shape_at[rk] = now_ns;
+                fl->raw_shape_done = 1;
+                d2k_journal_add(s->jrn, now_ns, &key, D2K_JRN_SHAPE, 0,
+                                (uint32_t)payload_len, NULL, NULL, 0, NULL);
+            }
+        }
         /* UDP БЕЗ РАСПОЗНАННОГО ПРОТОКОЛА (этап 16): опыт на ПРОДОЛЖЕНИИ
            самого клиента — точная запись опыта по 5-tuple этого потока
            (SET_ADDR_PROBE контроллера, trial ID, lease) или постоянный
@@ -2185,6 +2206,17 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
     uint8_t seen_shape = voice ? D2K_PLAN_SHAPE_VOICE : D2K_PLAN_SHAPE_QUIC;
     fl->client_shape = seen_shape;
 
+    /* БАЙТЫ КЛИЕНТА ДЛЯ ВОПРОСА ЧУЖОГО UDP (12.12.2026).
+     *
+     * Снимок QUIC здесь не снимается: разбор Initial отвергает чужие байты
+     * первым шагом, и поток без имени раньше уходил в QUIC-лестницу, где
+     * спрашивать было нечего («не измерено»). Класс трафика при этом живой —
+     * поле: рукопожатие WireGuard (клиент WARP). Вопрос к нему строится из
+     * ТОЙ ЖЕ датаграммы, что прислал клиент, поэтому её и отдаём: в слот
+     * снимка своего транспорта и семейства, один раз на поток.
+     *
+     * Гейт `!named` держит QUIC-путь нетронутым: у QUIC-потока имя есть, и он
+     * снимается прежней веткой ниже. */
     /* Внешний UDP hold уже сохранил эту датаграмму.  Пока ClientHello не
        собран, только накапливаем состояние; когда имя появилось, сообщаем
        владельцу hold, чтобы он взял ПЕРВУЮ исходную датаграмму и повторил её

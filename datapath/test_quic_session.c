@@ -3403,6 +3403,38 @@ static void test_udp_continue_stun(void) {
     d2k_nat_hook = saved;
 }
 
+/* БАЙТЫ КЛИЕНТА ДЛЯ ЧУЖОГО UDP (12.12.2026). Поток WireGuard/WARP: датаграмма
+ * не QUIC, имени нет, снимка QUIC не будет. Но вопрос к такому потоку
+ * строится из ЕГО байт, поэтому первая датаграмма обязана попасть в слот
+ * снимка своего транспорта и семейства — и ровно один раз на поток. */
+static void test_foreign_udp_raw_snapshot(void) {
+    d2k_session *s = d2k_session_new(64, 32);
+    uint8_t pkt[2200], buf[4096];
+    d2k_result r;
+    static const uint8_t wg1[] = {0x01, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef,
+                                  0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    static const uint8_t wg2[] = {0x01, 0x00, 0x00, 0x00, 0xaa, 0xbb, 0xcc, 0xdd};
+    CHECK(s != NULL, "стенд чужого UDP не поднялся");
+    if (!s) { return; }
+    /* Исходящий крючок — как на роутере: направление даётся крючком, а не
+       портом (у чужого UDP 443 в паре может не быть вовсе). */
+    d2k_session_set_hook(s, D2K_HOOK_OUTPUT);
+    size_t n = build_udp_pkt(pkt, 50040, 4500, wg1, sizeof wg1);
+    d2k_session_packet(s, pkt, n, 1000, buf, sizeof buf, &r);
+    size_t sl = 0;
+    const uint8_t *sh = d2k_session_shape_family(s, 17, 4, &sl);
+    CHECK(sh != NULL && sl == sizeof wg1 && !memcmp(sh, wg1, sizeof wg1),
+          "байты клиента чужого UDP не сняты как вход вопроса");
+    /* Повтор того же потока снимок не переписывает: вопрос задаётся ПЕРВОЙ
+       датаграммой, той, что клиент спросил первой. */
+    n = build_udp_pkt(pkt, 50040, 4500, wg2, sizeof wg2);
+    d2k_session_packet(s, pkt, n, 1100, buf, sizeof buf, &r);
+    sh = d2k_session_shape_family(s, 17, 4, &sl);
+    CHECK(sh != NULL && sl == sizeof wg1 && !memcmp(sh, wg1, sizeof wg1),
+          "вторая датаграмма чужого UDP переписала вход вопроса");
+    d2k_session_free(s);
+}
+
 int main(void) {
     D2K_TEST_NAT_NO_TABLE();
     test_udp_continue();
@@ -3416,6 +3448,7 @@ int main(void) {
     test_quic_replies_outside_queue();
     test_quic_long_stream();
     test_udp_raw_silence();
+    test_foreign_udp_raw_snapshot();
     test_flow_fact_udp();
     test_adopted_flows();
     test_udp_raw_experiment();
