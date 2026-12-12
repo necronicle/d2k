@@ -18265,8 +18265,29 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                         const char *where = plain == 0 ? "режут до TLS: соединения нет и без плана"
                             : plain == 1 ? "режут приветствие TLS: TCP есть, ответа нет"
                             : "место блокировки не определить: контроль не спрашивался";
+                        /* ФОРМА БАЙТОВ КЛИЕНТА — чтобы сравнивать случаи, а не
+                           гадать: длина приветствия, есть ли имя и ECH, какой
+                           ALPN клиент просит. Всё это уже разбирается по
+                           координатам (hello.c), а не поиском подстрок. */
+                        char form[160] = "форма приветствия: снятых байтов нет";
+                        if (t->trig_len > 0) {
+                            size_t so = 0, sl = 0, al = 0;
+                            uint8_t alpn[96], ech_id = 0;
+                            int hs = d2k_hello_sni(t->trig, t->trig_len, &so, &sl);
+                            int ea = d2k_hello_ech_offer(t->trig, t->trig_len, &ech_id);
+                            int ap = d2k_hello_alpn(t->trig, t->trig_len, alpn, sizeof alpn, &al);
+                            int ah = ap ? d2k_alpn_is_http(alpn, al) : 0;
+                            snprintf(form, sizeof form,
+                                     "форма приветствия: %zu байт, имя %s%s, ECH %s, "
+                                     "ALPN %s%s", t->trig_len,
+                                     hs ? "есть" : "нет", hs ? "" : " (пустое)",
+                                     ea ? "есть" : "нет",
+                                     ap ? (ah ? "http" : "не http") : "нет",
+                                     (ap && !ah) ? " (не HTTP-профиль)" : "");
+                        }
                         say(s, "по %s план %zu: outcome=stream-only TCP установлен, TLS-сессия не "
-                               "состоялась (%s); %s", t->name, t->next_plan, t->ver.reason, where);
+                               "состоялась (%s); %s; %s", t->name, t->next_plan,
+                            t->ver.reason, where, form);
                     }
                     /* ТОЛЬКО ПРИ D2K_VER_TRANSPORT, а не при любой неудаче.
                        Это подпись голого зонда: соединение встало, а приложение
