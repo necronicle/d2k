@@ -13749,6 +13749,42 @@ static void budget_uncountable_note(d2k_sched *s, const task *t) {
 
 static int partial_finish(d2k_sched *s, task *t, int64_t now_ms);
 
+static int named_tls_probe(const task *t) {
+    return t->transport == 6 && !t->by_addr && !(t->ech_offer && t->ech_replay) &&
+           !encrypted_dns_task(t);
+}
+
+/* У повтора ECH нет ключей клиента, у DNS свой контракт проверки.
+   Для HTTPS версия появляется после успешного TLS; у зонда без HTTP
+   проверенный Finished сам доказывает сессию даже без номера версии. */
+static int named_tls_unconfirmed(d2k_sched *s, task *t, int64_t now_ms) {
+    if (!named_tls_probe(t)) return 0;
+    const d2k_ver_result *v = &t->ver;
+    /* Спрашиваем только о том случае, ради которого правило и введено: поток
+       ПРОВЕЗЁН, а TLS-сессия не состоялась (поле 12.12.2026 — пакеты и ответы
+       были, приложение не подключилось). Если потока не было вовсе, это
+       обычное «план не подтвердился»: там поиск обязан идти дальше по
+       кандидатам, а не закрывать задачу выводом о сессии, которой не с чего
+       было состояться. */
+    const int flowed = v->level == D2K_VER_APPLICATION ||
+                       (v->level == D2K_VER_HANDSHAKE && v->handshake_proof) ||
+                       v->budget == D2K_BUDGET_PASSED;
+    if (!flowed) { return 0; }
+    const char *outcome = "inconclusive", *why;
+    if (v->name_ok != 1) {
+        why = v->name_ok == 0 ? "сертификат не совпал с запрошенным именем"
+                              : "имя в сертификате не проверено";
+    } else if (!(v->level == D2K_VER_APPLICATION && v->negotiated_tls) &&
+               !(v->level == D2K_VER_HANDSHAKE && v->handshake_proof)) {
+        outcome = "stream-only";
+        why = "поток прошёл, TLS-сессия не подтверждена";
+    } else return 0;
+    search_report(s, t, now_ms, outcome, NULL, why);
+    trial_retire(s, t);
+    task_done(s, t);
+    return 1;
+}
+
 /* ОБРЫВ ПОСРЕДИ ПОВТОРОВ ПРИ ДОКАЗАННОМ ПРИМЕНЕНИИ (задача 55; ревью I-1,
    I-3). Ответ приложения был, план исполнился на потоке зонда, а поток не
    перенёс 2 × бюджет коробки — действие (a) поля 04.10. Кандидат не
@@ -13768,6 +13804,9 @@ static int partial_finish(d2k_sched *s, task *t, int64_t now_ms);
    отказ нельзя — частичный результат записывается сразу (отметка «оборван»,
    повторная проверка после отдыха), объёмный блок остаётся открытым. */
 static void budget_cut_reject(d2k_sched *s, task *t, int64_t now_ms) {
+    /* Иначе ответ чужого узла ухудшит бюджет прежней привязки и попадёт
+       в partial_finish как лучший частичный результат для этого имени. */
+    if (named_tls_unconfirmed(s, t, now_ms)) return;
     char cut_id[40]; uint8_t cut_wire[D2K_PLAN_ID_LEN];
     plan_ident(t->plans[t->next_plan - 1], cut_id, sizeof cut_id, cut_wire);
     /* Объёмный обрыв этой цели измерен — остановка потока принадлежит ему. */
@@ -14008,6 +14047,7 @@ static void search_report(d2k_sched *s, task *t, int64_t now_ms,
 
 static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     if(newchain_task(s,t)) {t->stop=1;task_done(s,t);return;}
+    if (named_tls_unconfirmed(s, t, now_ms)) return;
 
     /* A complete error page can prove HTTP reachability, not recovery of
      * the resource whose transfer was cut. Packet counts cannot upgrade it. */
@@ -18171,6 +18211,12 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                             if (ev_matches_flow(&own, &t->ver_early[k])) { touched = 1; break; }
                         }
                     }
+                    /* Не закрываем весь поиск: это исход только того кандидата,
+                       чьё применение к потоку зонда удалось подтвердить. */
+                    if (touched && named_tls_probe(t) && t->ver.level == D2K_VER_TRANSPORT &&
+                        !t->ver.local_limit && s->dropped_seen == t->ver_dropped0)
+                        say(s, "по %s план %zu: outcome=stream-only TCP установлен, TLS-сессия не состоялась (%s)",
+                            t->name, t->next_plan, t->ver.reason);
                     /* ТОЛЬКО ПРИ D2K_VER_TRANSPORT, а не при любой неудаче.
                        Это подпись голого зонда: соединение встало, а приложение
                        молчит — ровно так выглядит зонд, которого коробка

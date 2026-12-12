@@ -563,7 +563,8 @@ static size_t ver_last_wire;
 /* Что подменённый зонд говорит про имя сервера: -1 «сказать нечего» (так
    ведёт себя стенд без сертификата), 0 — измеренное несовпадение, 1 —
    совпадение. */
-static int ver_name_ok = -1;
+static int ver_name_ok = 1;
+static uint16_t ver_tls_version = 0x0304;
 
 /* Умеет ли подменённый зонд такой транспорт. Ноль — умеет (так он вёл себя
    всегда), единица — «не про кандидата, а про транспорт». */
@@ -624,7 +625,7 @@ static d2k_ver_result stub_ver(int use_fd, const char *ip, uint16_t port, uint8_
     /* «Сказать нечего», а не «чужое имя»: ноль здесь значил бы ИЗМЕРЕННОЕ
        несовпадение, и обнуление структуры молча отменяло бы все
        подтверждения теста. */
-    r.name_ok = ver_name_ok;
+    r.name_ok = -1;
     r.unsupported = ver_unsupported;
     r.cloudflare_challenge = ver_cloudflare_challenge;
     /* Сокета нет вовсе: ver_close планировщика на отрицательном дескрипторе
@@ -638,6 +639,10 @@ static d2k_ver_result stub_ver(int use_fd, const char *ip, uint16_t port, uint8_
     if (ver_good_split) {
         r.level = sent_first_split_index(ver_good_split) == ver_calls - 1
             ? D2K_VER_APPLICATION : D2K_VER_HANDSHAKE;
+    }
+    if (transport == 6 && r.level == D2K_VER_APPLICATION) {
+        r.name_ok = ver_name_ok;
+        r.negotiated_tls = ver_tls_version;
     }
     r.status = (r.level == D2K_VER_APPLICATION) ? 200 : 0;
     if (transport == 17 && r.level == D2K_VER_APPLICATION)
@@ -719,7 +724,7 @@ static d2k_ver_result stub_alpn_ver(int use_fd, const char *ip, uint16_t port,
     if (alpn_ver_seen_len) memcpy(alpn_ver_seen, alpn, alpn_ver_seen_len);
     d2k_ver_result r;
     memset(&r, 0, sizeof r);
-    r.fd = -1; r.name_ok = -1; r.family = 4;
+    r.fd = -1; r.name_ok = sni && *sni ? 1 : -1; r.family = 4;
     r.level = D2K_VER_HANDSHAKE;
     r.handshake_proof = 1;
     memcpy(r.local_ip4, ver_local_ip4, 4);
@@ -3426,6 +3431,7 @@ int main(int argc, char **argv) {
     int addr_only = argc == 2 && strcmp(argv[1], "--addr-only") == 0; /* только адресный TCP-путь (этап 11) */
     int retire_only = argc == 2 && strcmp(argv[1], "--retire-only") == 0;
     int recheck_only = argc == 2 && strcmp(argv[1], "--recheck-only") == 0;
+    int tls_session_only = argc == 2 && strcmp(argv[1], "--tls-session-only") == 0;
     int lifecycle_only = argc == 2 && strcmp(argv[1], "--lifecycle-only") == 0;
     int foreign_udp_only = argc == 2 && strcmp(argv[1], "--foreign-udp-only") == 0;
     int synth_first_only = argc == 2 && strcmp(argv[1], "--synth-first-only") == 0;
@@ -3436,8 +3442,8 @@ int main(int argc, char **argv) {
     int ech_only = argc == 2 && strcmp(argv[1], "--ech-only") == 0;
     int measure_only = argc == 2 && strcmp(argv[1], "--measure-only") == 0; /* этап 23: оркестрация замера */
     int record_only = argc == 2 && strcmp(argv[1], "--record-candidate-only") == 0;
-    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !lifecycle_only && !foreign_udp_only && !synth_first_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
-        fprintf(stderr, "usage: test_sched [--voice-only|--rst-only|--admission-only|--question-only|--retire-only|--recheck-only|--lifecycle-only|--own-first-only|--measured-only|--ech-only|--addr-only|--measure-only]\n");
+    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !tls_session_only && !lifecycle_only && !foreign_udp_only && !synth_first_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
+        fprintf(stderr, "usage: test_sched [--voice-only|--rst-only|--admission-only|--question-only|--retire-only|--recheck-only|--tls-session-only|--lifecycle-only|--own-first-only|--measured-only|--ech-only|--addr-only|--measure-only]\n");
         return 2;
     }
     /* Real default verifier, before replacing hooks: the Plan is scoped to
@@ -4047,6 +4053,7 @@ int main(int argc, char **argv) {
     if (question_only) { goto question_test; }
     if (retire_only) { goto retire_test; }
     if (recheck_only) { goto recheck_test; }
+    if (tls_session_only) { goto tls_session_test; }
     if (lifecycle_only) { goto lifecycle_test; }
     if (own_first_only) { goto own_first_test; }
     if (measured_only) { goto measured_test; }
@@ -16805,41 +16812,65 @@ restore_followup_test:
         }
         d2k_sched_free(s); d2k_catalog_free(&cB);
     }
-    ver_answer = D2K_VER_APPLICATION; ver_name_ok = -1;
+    ver_answer = D2K_VER_APPLICATION;
 
-    /* --- mismatch alone is diagnostic, not evidence of a block page ---- */
-    {
-        /* Complete ordinary response from a shared/default TLS frontend. */
+tls_session_test: ;
+    /* Применение к нужному потоку и бюджет не заменяют ни TLS, ни SAN. */
+    static const struct {
+        d2k_ver_level level;
+        uint16_t tls;
+        int san;
+        const char *outcome, *reason;
+    } tls_cases[] = {
+        {D2K_VER_TRANSPORT, 0, -1, "stream-only", "TLS-сессия не состоялась"},
+        {D2K_VER_APPLICATION, 0, 1, "stream-only", "TLS-сессия не подтверждена"},
+        {D2K_VER_APPLICATION, 0x0304, 0, "inconclusive", "сертификат не совпал"},
+        {D2K_VER_APPLICATION, 0x0304, -1, "inconclusive", "имя в сертификате не проверено"},
+        {D2K_VER_APPLICATION, 0x0303, 1, "probe-confirmed", NULL},
+        {D2K_VER_APPLICATION, 0x0304, 1, "probe-confirmed", NULL}
+    };
+    for (size_t i = 0; i < sizeof tls_cases / sizeof tls_cases[0]; i++) {
+        ver_tls_version = tls_cases[i].tls;
+        ver_name_ok = tls_cases[i].san;
+        ver_budget_n = 1;
+        ver_budget_seq[0] = D2K_BUDGET_PASSED;
         d2k_catalog cN;
         memset(&cN, 0, sizeof cN);
         d2k_sched *s = d2k_sched_new(&cN, sv[0], 0x2d);
         saidbuf[0] = '\0';
         d2k_sched_set_say(s, collect_say, NULL);
         tcp_answer = D2K_V_PREFIX;
-        ver_answer = D2K_VER_APPLICATION;
+        ver_answer = tls_cases[i].level;
         ver_fail_first = 0;
         ver_answer_port = 40180;
         ver_calls = 0;
-        ver_name_ok = 0;                 /* ИЗМЕРЕННОЕ несовпадение */
         forget_sent();
 
         d2k_ev h = ev_hello(6, 40180, "подмена.цель");
         d2k_sched_event(s, &h);
         d2k_ev su = ev_suspect(6, 40180);
         d2k_sched_event(s, &su);
-        settle(s);
+        spin_until_installed(s);
         d2k_ev ap = ev_applied(6, 40180);
         d2k_sched_event(s, &ap);
-        run_out(s);
+        settle(s);
 
-        CHECK(said("сертификат не совпал"),
-              "несовпадение сертификата потеряло диагностическое предупреждение");
-        CHECK(binding_of(&cN, "подмена.цель", 6) != NULL,
-              "полный ответ и исполненный план отвергнуты только из-за имени сертификата");
-        ver_name_ok = -1;
+        char outcome[64];
+        snprintf(outcome, sizeof outcome, "outcome=%s", tls_cases[i].outcome);
+        CHECK(said(outcome), "не назван исход проверки TLS");
+        CHECK((binding_of(&cN, h.name, 6) != NULL) == (tls_cases[i].reason == NULL),
+              "привязка должна требовать TLS и совпадения имени");
+        if (tls_cases[i].reason) {
+            CHECK(said(tls_cases[i].reason), "нет причины отказа от подтверждения");
+            CHECK(!said("probe-confirmed") && !said("ПОДТВЕРЖДЕНО"), "ложное подтверждение");
+        }
         d2k_sched_free(s);
         d2k_catalog_free(&cN);
     }
+    ver_name_ok = 1;
+    ver_tls_version = 0x0304;
+    ver_budget_n = 0;
+    if (tls_session_only) { goto voice_only_done; }
 
     /* --- зонд ходит ДЛИНОЙ КЛИЕНТА, а не своей ------------------------- */
     {
