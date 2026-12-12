@@ -154,6 +154,7 @@ test-cpuquota: test_cpuquota
 check: test-cpuquota
 TESTS += test_stunprobe
 TESTS += test_udpreplay
+TESTS += test_synth
 TESTS += test_stuntrial
 TESTS += test_ech test_sched_summary
 TESTS += test_domain test_groups
@@ -272,7 +273,7 @@ check: test-ech d2kfetch
 
 .PHONY: all check san gcc-warn cross clean d2kask-aarch64 d2kc-linux-arm64 d2kvoice-linux-arm64 test-meas test-verdict test-crypto test-quicwire test-h3 test-quic test-quichello test-quicprobe test-quic-fresh-repeats test-quic-arm-data test-quic-arms test-ipfrag test-quic-original-arms test-quic-run-order test-hello test-catalog test-match test-compose test-link test-d2kask test-plantlv test-sched test-rst-trigger test-voice-sched test-verify FORCE
 
-all: boxprops.o meas.o verdict.o crypto.o quic.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o plantlv.o x25519.o tls13.o suite.o mlkem.o keccak.o tls13core.o volume.o sched.o stunprobe.o udpreplay.o udpreplay.o stuntrial.o quichello.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o d2kask d2kc d2kvoice
+all: boxprops.o meas.o verdict.o crypto.o quic.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o plantlv.o x25519.o tls13.o suite.o mlkem.o keccak.o tls13core.o volume.o synth.o sched.o stunprobe.o udpreplay.o udpreplay.o stuntrial.o quichello.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o d2kask d2kc d2kvoice
 
 
 meas.o: meas.c $(HDR)
@@ -1682,6 +1683,13 @@ clean-diagnostics-runtime:
 clean: clean-diagnostics-runtime
 
 # Address-only STUN transaction; no Discord or QUIC context is substituted.
+.PHONY: test-synth
+check: test-synth
+test-synth: test_synth
+	./test_synth
+test_synth: test_synth.c synth.c $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_synth.c synth.c $(TEST_LDFLAGS)
+
 .PHONY: test-udpreplay
 check: test-udpreplay
 test-udpreplay: test_udpreplay
@@ -1703,6 +1711,9 @@ stunprobe.o: stunprobe.c $(HDR)
 # где sched.o, — иначе линковка продукта упадёт на крючке вопроса.
 udpreplay.o: udpreplay.c $(HDR)
 	$(CC) $(CFLAGS) -c -o $@ udpreplay.c
+
+synth.o: synth.c $(HDR)
+	$(CC) $(CFLAGS) -c -o $@ synth.c
 # Без явного правила stuntrial.o шёл встроенным правилом make — без единой
 # зависимости от заголовков (d2k_stuntrial.h, d2k_link.h, d2k_ctl.h).
 stuntrial.o: stuntrial.c $(HDR)
