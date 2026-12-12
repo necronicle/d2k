@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "d2k_plan.h"
 #include "d2k_plantlv.h"
 #include "d2k_synth.h"
 
@@ -193,6 +194,13 @@ static void test_emit_split_from_measure(void) {
     int rc = d2k_plan_text_to_tlv(text, tlv, sizeof tlv, &tlv_len, err, sizeof err);
     CHECK(rc == 0, "исполнитель не принял план синтеза");
     CHECK(tlv_len > 0, "план синтеза разобрался в пустой TLV");
+    /* ПОСЛЕДНЯЯ ДВЕРЬ: план синтеза обязан загрузиться в ТОТ ЖЕ объект плана,
+       с которым работает датапат (d2k_plan_load). Иначе «принят разбором» и
+       «исполним» — разные утверждения. */
+    d2k_plan *pl = NULL;
+    int lrc = d2k_plan_load(tlv, tlv_len, &pl, err, sizeof err);
+    CHECK(lrc == 0 && pl != NULL, "датапат не загрузил план синтеза");
+    d2k_plan_free(pl);
 
     /* Начало нагрузки не измерено — переводить нечем, плана нет. */
     d2k_syn_in no_geom = in;
