@@ -109,6 +109,7 @@
 #include "d2k_volume.h"
 #include "d2k_domain.h"
 #include "d2k_meas.h"
+#include "d2k_synth.h"
 
 /* --------------------------------------------------------------------
  * Пределы. Перенесены с Go-стороны (internal/controller/controller.go, блок
@@ -5357,6 +5358,42 @@ static unsigned task_budget(const d2k_sched *s, task *t) {
  * снимать вопрос никогда — стоит повторов на каждой цели коробки.
  *
  * Отпечаток ещё не набран (n_sig == 0) — узнавать нечем, знания нет. */
+/* СИНТЕЗ ПО УЖЕ ИЗМЕРЕННОМУ ВЕКТОРУ (12.12.2026).
+ *
+ * Когда коробка этой цели уже измерена (вектор лежит в каталоге и совпал по
+ * отпечатку), план можно не перебирать, а ВЫВЕСТИ: d2k_syn_compose делает шаги
+ * из свойств, d2k_syn_emit переводит их в текст исполнителя. Здесь это
+ * называется ВСЛУХ — и когда план собрался, и когда опоры не хватает: без
+ * строки в журнале синтез не отличить от молчания, а вердикт не связать с
+ * замером (ТЗ: один plan hash опыт не идентифицирует).
+ *
+ * Исполнение синтезированного плана пока идёт прежним путём (свои планы
+ * каталога и плечи): здесь только сборка и её обоснование, чтобы поле показало,
+ * ЧТО синтез говорит о живых коробках. */
+static void synth_announce(d2k_sched *s, task *t) {
+    if (!t->known_valid || t->transport != 6 || t->trig_len == 0) { return; }
+    d2k_syn_in in;
+    memset(&in, 0, sizeof in);
+    in.box = &t->known_props;
+    in.bytes_len = t->trig_len;
+    /* Начало нагрузки записи TLS — сразу за пятибайтным заголовком записи;
+       это строение протокола, а не подобранное число. Для не-TLS входа его
+       нет, и тогда перевод в якорь честно не состоится. */
+    in.payload_start_off = t->trig[0] == 0x16 && t->trig_len > 5 ? 5 : 0;
+    in.transport = t->transport;
+    d2k_syn_plan plan;
+    if (d2k_syn_compose(&in, &plan) != 0) {
+        say(s, "по %s синтез: опоры нет (%s)", t->name, plan.why);
+        return;
+    }
+    char text[512], err[240];
+    if (d2k_syn_emit(&in, &plan, text, sizeof text, err, sizeof err) != 0) {
+        say(s, "по %s синтез: план не собран — %s", t->name, err);
+        return;
+    }
+    say(s, "по %s синтез собрал план по замеру: %s", t->name, plan.why);
+}
+
 static void known_snapshot(d2k_sched *s, task *t) {
     t->known_valid = 0;
     memset(&t->known_props, 0, sizeof t->known_props);
@@ -5430,7 +5467,11 @@ static int start_worker(d2k_sched *s, task *t, task_job job) {
     if (job == JOB_VERIFY) { t->probe_fd = -1; }
     /* ЗНАНИЕ О КОРОБКЕ СНИМАЕТСЯ ЗДЕСЬ, В ГЛАВНОМ ПОТОКЕ, по той же причине,
        что и сокет вопроса выше: рабочий поток каталога не читает. */
-    if (job == JOB_CLASSIFY) { known_snapshot(s, t); }
+    if (job == JOB_CLASSIFY) {
+        known_snapshot(s, t);
+        /* Вектор известен — спрашиваем синтез до всякого перебора. */
+        synth_announce(s, t);
+    }
     t->job = job;
     t->worker_owner=s;
     t->quic_yield_request=t->quic_yield_waiting=t->quic_parked=0;
