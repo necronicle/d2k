@@ -18283,14 +18283,21 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                             int hs = d2k_hello_sni(t->trig, t->trig_len, &so, &sl);
                             int ea = d2k_hello_ech_offer(t->trig, t->trig_len, &ech_id);
                             int ap = d2k_hello_alpn(t->trig, t->trig_len, alpn, sizeof alpn, &al);
-                            int ah = ap ? d2k_alpn_is_http(alpn, al) : 0;
+                            /* SNI возвращает ноль при успехе, а отсутствие имени
+                               не отличает от ошибки разбора. У ECH и ALPN
+                               отрицательный ответ тоже не означает отсутствия. */
+                            int ah = ap > 0 && d2k_alpn_is_http(alpn, al);
                             snprintf(form, sizeof form,
-                                     "форма приветствия (режим: %s): %zu байт, имя %s%s, ECH %s, "
+                                     "форма приветствия (режим: %s): %zu байт, имя %s, ECH %s, "
                                      "ALPN %s%s", mode, t->trig_len,
-                                     hs ? "есть" : "нет", hs ? "" : " (пустое)",
-                                     ea ? "есть" : "нет",
-                                     ap ? (ah ? "http" : "не http") : "нет",
-                                     (ap && !ah) ? " (не HTTP-профиль)" : "");
+                                     /* В адресном режиме имени нет ПО ЗАМЫСЛУ —
+                                        так и говорим, а не «не определено»:
+                                        разбор его тут и не должен найти. */
+                                     t->by_addr ? "нет (адресный режим)" :
+                                     (hs == 0 && sl) ? "есть" : "не определено",
+                                     ea < 0 ? "не определено" : ea ? "есть" : "нет",
+                                     ap < 0 ? "не определено" : ap ? (ah ? "http" : "не http") : "нет",
+                                     (ap > 0 && !ah) ? " (не HTTP-профиль)" : "");
                         }
                         say(s, "по %s план %zu: outcome=stream-only TCP установлен, TLS-сессия не "
                                "состоялась (%s); %s; %s", t->name, t->next_plan,

@@ -3438,6 +3438,7 @@ int main(int argc, char **argv) {
     int addr_only = argc == 2 && strcmp(argv[1], "--addr-only") == 0; /* только адресный TCP-путь (этап 11) */
     int retire_only = argc == 2 && strcmp(argv[1], "--retire-only") == 0;
     int recheck_only = argc == 2 && strcmp(argv[1], "--recheck-only") == 0;
+    int hello_sni_only = argc == 2 && strcmp(argv[1], "--hello-sni-only") == 0;
     int tls_session_only = argc == 2 && strcmp(argv[1], "--tls-session-only") == 0;
     int lifecycle_only = argc == 2 && strcmp(argv[1], "--lifecycle-only") == 0;
     int foreign_udp_only = argc == 2 && strcmp(argv[1], "--foreign-udp-only") == 0;
@@ -3450,8 +3451,8 @@ int main(int argc, char **argv) {
     int ech_only = argc == 2 && strcmp(argv[1], "--ech-only") == 0;
     int measure_only = argc == 2 && strcmp(argv[1], "--measure-only") == 0; /* этап 23: оркестрация замера */
     int record_only = argc == 2 && strcmp(argv[1], "--record-candidate-only") == 0;
-    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !tls_session_only && !lifecycle_only && !foreign_udp_only && !synth_first_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
-        fprintf(stderr, "usage: test_sched [--voice-only|--rst-only|--admission-only|--question-only|--retire-only|--recheck-only|--tls-session-only|--lifecycle-only|--own-first-only|--measured-only|--ech-only|--addr-only|--measure-only]\n");
+    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !hello_sni_only && !tls_session_only && !lifecycle_only && !foreign_udp_only && !synth_first_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
+        fprintf(stderr, "usage: test_sched [--voice-only|--rst-only|--admission-only|--question-only|--retire-only|--recheck-only|--hello-sni-only|--tls-session-only|--lifecycle-only|--own-first-only|--measured-only|--ech-only|--addr-only|--measure-only]\n");
         return 2;
     }
     /* Real default verifier, before replacing hooks: the Plan is scoped to
@@ -4061,6 +4062,7 @@ int main(int argc, char **argv) {
     if (question_only) { goto question_test; }
     if (retire_only) { goto retire_test; }
     if (recheck_only) { goto recheck_test; }
+    if (hello_sni_only) { goto hello_sni_test; }
     if (tls_session_only) { goto tls_session_test; }
     if (lifecycle_only) { goto lifecycle_test; }
     if (own_first_only) { goto own_first_test; }
@@ -16821,6 +16823,59 @@ restore_followup_test:
         d2k_sched_free(s); d2k_catalog_free(&cB);
     }
     ver_answer = D2K_VER_APPLICATION;
+
+hello_sni_test:
+    {
+        uint16_t saved_port = g_server_port;
+        d2k_sched_alpn_ver_fn saved_alpn = d2k_sched_alpn_ver_hook;
+        d2k_sched_alpn_ver_hook = stub_alpn_ver;
+        g_server_port = 443;
+        for (int addr = 0; addr <= 1; addr++) {
+            d2k_catalog c = {0};
+            d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+            CHECK(s != NULL, "не создан стенд проверки SNI");
+            if (!s) break;
+            saidbuf[0] = '\0';
+            d2k_sched_set_say(s, collect_say, NULL);
+            tcp_calls = ver_calls = ver_fail_first = 0;
+            tcp_last_wire = 0;
+            tcp_answer = D2K_V_PREFIX;
+            ver_answer = D2K_VER_TRANSPORT;
+            ver_answer_port = 40181;
+            forget_sent();
+            d2k_ev h = ev_hello(6, 40181, addr ? "" : "registration.example");
+            d2k_ev su = ev_suspect(6, 40181);
+            su.code = D2K_SUSPECT_RST;
+            d2k_sched_event(s, &h);
+            d2k_sched_event(s, &su);
+            spin_until_installed(s);
+            d2k_ev ap = ev_applied(6, 40181);
+            d2k_sched_event(s, &ap);
+            settle(s);
+            /* Ошибка разбора обрезанного снимка не доказывает отсутствие SNI. */
+            size_t off = 0, len = 0;
+            int full = tcp_calls && tcp_last_wire <= sizeof tcp_last_trig &&
+                       d2k_hello_complete(tcp_last_trig, tcp_last_wire);
+            CHECK(full, "не получено полное приветствие измерителя");
+            if (full) {
+                int rc = d2k_hello_sni(tcp_last_trig, tcp_last_wire, &off, &len);
+                if (addr) {
+                    CHECK(rc == -1, "адресному профилю приписано имя");
+                } else {
+                    CHECK(rc == 0 && len == strlen(h.name) && !memcmp(tcp_last_trig + off, h.name, len),
+                          "именованный профиль потерял SNI цели");
+                    char expected[128];
+                    snprintf(expected, sizeof expected, "форма приветствия (режим: по имени): %zu байт, имя есть,", tcp_last_wire);
+                    CHECK(said(expected), "журнал не показал SNI, найденный в приветствии");
+                }
+            }
+            d2k_sched_free(s);
+            d2k_catalog_free(&c);
+        }
+        g_server_port = saved_port;
+        d2k_sched_alpn_ver_hook = saved_alpn;
+    }
+    if (hello_sni_only) { goto voice_only_done; }
 
 tls_session_test: ;
     /* Применение к нужному потоку и бюджет не заменяют ни TLS, ни SAN. */
