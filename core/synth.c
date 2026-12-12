@@ -9,65 +9,104 @@
 /* synth.c — правила «расхождение → преобразование» и сборка плана по замеру.
  *
  * ЧТО ЗДЕСЬ ГЛАВНОЕ. Правило не спрашивает «что бы попробовать»; оно спрашивает
- * «что замер РАЗРЕШАЕТ». Нет измеренного свойства — нет и шага. Поэтому таблица
- * не является списком приёмов: половина приёмов из docs/synthesis-primitives.md
- * сюда не попала именно потому, что у них пока нет опоры в замере или нет
- * вычисляемого параметра.
+ * «что замер РАЗРЕШАЕТ». Поэтому таблица не является списком приёмов: приёмы, у
+ * которых нет поля в измеренном векторе, сюда не попадают вовсе.
  *
- * ПАРАМЕТР ВЫЧИСЛЯЕТСЯ, А НЕ ВЫБИРАЕТСЯ. Точка разреза берётся из формы байтов
- * клиента (середина остатка за сигнатурой), а не из таблицы констант: таблица
- * констант — это ровно тот перебор, от которого уходим. Если параметр вычислить
- * не из чего (нет длины, сигнатура упирается в конец), шаг НЕ добавляется, а
- * причина называется вслух.
+ * ОПОРА — d2k_box_props, то есть ТО ЖЕ знание, что лежит в каталоге коробок и
+ * сливается при повторной проверке (core/boxprops.c). Своей копии модели у
+ * синтеза нет: иначе он решал бы по устаревшей тени замера.
+ *
+ * ПАРАМЕТР БЕРЁТСЯ ИЗ ЧИСЛА ЗАМЕРА, А НЕ ИЗ КОНСТАНТЫ. Где замер дал величину —
+ * порог пересборки (reasm_boundary) или расстояние до коробки (hops) — параметр
+ * приёма это ровно она. Где величины нет (форма байтов), точка разреза
+ * вычисляется из самих байтов клиента. Вычислить не из чего — шаг не
+ * добавляется, и причина называется вслух: молча подставить «разумное» число
+ * значило бы вернуть таблицу констант.
  */
 #include <stdio.h>
 #include <string.h>
 
 #include "d2k_synth.h"
 
-/* ПОРЯДОК — ПРИОРИТЕТ. Каждое правило опирается на ОДНО свойство коробки и
- * срабатывает только при его определённом значении. `requires` читается так:
- * «замер сказал NO — значит коробка этого не делает, и приём допустим».
+/* ПОРЯДОК — ПРИОРИТЕТ. `requires` читается так: «замер сказал NO — значит
+ * коробка этого не делает, и приём допустим».
  *
- * ipfrag, oob, syndata, wssize, fake-ttl, опции TCP, имитация ретрансмита в
- * таблице ОТСУТСТВУЮТ сознательно: у них нет ни измеряемого свойства в текущем
- * векторе, ни вычисляемого параметра. Они появятся, когда появится замер,
- * который их разрешает, — иначе это заготовки. */
+ * ЧЕГО ЗДЕСЬ НЕТ И ПОЧЕМУ: wssize (окно получателя) и подмена содержимого
+ * подделки (fake-TTL с чужим именем) пока не имеют ни поля в векторе, ни
+ * исполнителя формы, которая примет вычисленный параметр. Их место —
+ * docs/synthesis-primitives.md, как инвентарь возможного. */
 const d2k_syn_rule d2k_syn_rules[] = {
-    /* Коробка не собирает поток и не разбирает L7 — резать можно ВНУТРИ
-       сигнатуры; точку даёт форма байтов клиента. */
-    {"split-inside-signature", D2K_SYN_OP_SPLIT,   D2K_SYN_BASIS_L7,          D2K_P_NO, 1, "cut"},
-    /* Коробка не держит порядок — перестановка допустима. */
-    {"reorder",                D2K_SYN_OP_REORDER, D2K_SYN_BASIS_REORDER,     D2K_P_NO, 0, NULL},
+    /* ПОРОГ ПЕРЕСБОРКИ ИЗМЕРЕН — резать ровно по нему. Это первый приём, у
+       которого параметр не вычисляется нами, а ИЗМЕРЕН: reasm_boundary — первая
+       позиция разреза, которая уже не проходит (d2k_boxprops.h). */
+    {"split-at-measured-boundary", D2K_SYN_OP_SPLIT, D2K_SYN_BASIS_REASSEMBLES,
+     D2K_PROP_NO, D2K_SYN_PARAM_REASM_BOUNDARY, "reasm_boundary"},
+    /* Порога нет, но L7 не разбирается — резать можно внутри сигнатуры; точку
+       даёт форма байтов клиента. */
+    {"split-inside-signature", D2K_SYN_OP_SPLIT, D2K_SYN_BASIS_L7,
+     D2K_PROP_NO, D2K_SYN_PARAM_FORM_CUT, "cut"},
+    /* Не держит порядок — перестановка допустима. */
+    {"reorder", D2K_SYN_OP_REORDER, D2K_SYN_BASIS_REORDER,
+     D2K_PROP_NO, D2K_SYN_PARAM_NONE, NULL},
     /* Не держит перекрытие слева — можно перезаписать её видение. */
-    {"overlap-rewrite",        D2K_SYN_OP_OVERLAP, D2K_SYN_BASIS_LEFT_OVERLAP, D2K_P_NO, 0, NULL},
+    {"overlap-rewrite", D2K_SYN_OP_OVERLAP, D2K_SYN_BASIS_LEFT_OVERLAP,
+     D2K_PROP_NO, D2K_SYN_PARAM_NONE, NULL},
     /* Не сверяет контрольную сумму — можно положить мусор поверх диапазона. */
-    {"garbage-rewrite",        D2K_SYN_OP_GARBAGE, D2K_SYN_BASIS_CHECKSUM,    D2K_P_NO, 0, NULL},
+    {"garbage-rewrite", D2K_SYN_OP_GARBAGE, D2K_SYN_BASIS_CHECKSUM,
+     D2K_PROP_NO, D2K_SYN_PARAM_NONE, NULL},
     /* Не считает разнесённые копии — можно навязать копией. */
-    {"duplicate-impose",       D2K_SYN_OP_DUPLICATE, D2K_SYN_BASIS_DUPLICATES, D2K_P_NO, 0, NULL},
+    {"duplicate-impose", D2K_SYN_OP_DUPLICATE, D2K_SYN_BASIS_DUPLICATES,
+     D2K_PROP_NO, D2K_SYN_PARAM_NONE, NULL},
+    /* Не смотрит данные в SYN — сигнатуру можно спрятать там. */
+    {"syndata", D2K_SYN_OP_SYNDATA, D2K_SYN_BASIS_SYN,
+     D2K_PROP_NO, D2K_SYN_PARAM_NONE, NULL},
+    /* Не учитывает срочный байт — байт вне полосы попадёт серверу, а не её
+       разбору (полевой промах классификатора 23.10.2026: 111 целей из 124). */
+    {"oob-urgent", D2K_SYN_OP_OOB, D2K_SYN_BASIS_URGENT,
+     D2K_PROP_NO, D2K_SYN_PARAM_NONE, NULL},
+    /* Не сверяет TCP-MD5 — можно добавить опцию, которой у клиента нет. */
+    {"md5-option", D2K_SYN_OP_MD5OPT, D2K_SYN_BASIS_MD5,
+     D2K_PROP_NO, D2K_SYN_PARAM_NONE, NULL},
+    /* РАССТОЯНИЕ ИЗМЕРЕНО — подделка с TTL, который до коробки дойдёт, а до
+       сервера нет. Параметр — hops из замера, а не перебор 1..16. */
+    {"fake-ttl-at-hops", D2K_SYN_OP_FAKETTL, D2K_SYN_BASIS_HOPS,
+     D2K_PROP_YES, D2K_SYN_PARAM_HOPS, "hops"},
 };
 const size_t d2k_syn_rule_count = sizeof d2k_syn_rules / sizeof d2k_syn_rules[0];
 
-d2k_pval d2k_syn_basis_value(const d2k_props *box, d2k_syn_basis basis) {
-    if (!box) { return D2K_P_UNKNOWN; }
+int d2k_syn_basis_value(const d2k_box_props *box, d2k_syn_basis basis) {
+    if (!box) { return D2K_PROP_UNKNOWN; }
     switch (basis) {
-    case D2K_SYN_BASIS_LEFT_OVERLAP: return box->tolerates_left_overlap;
+    case D2K_SYN_BASIS_REASSEMBLES:  return box->reassembles;
     case D2K_SYN_BASIS_REORDER:      return box->tolerates_reorder;
+    case D2K_SYN_BASIS_LEFT_OVERLAP: return box->tolerates_left_overlap;
     case D2K_SYN_BASIS_CHECKSUM:     return box->validates_checksum;
     case D2K_SYN_BASIS_L7:           return box->parses_l7;
     case D2K_SYN_BASIS_DUPLICATES:   return box->counts_duplicates;
+    case D2K_SYN_BASIS_SYN:          return box->inspects_syn;
+    case D2K_SYN_BASIS_URGENT:       return box->handles_urgent;
+    case D2K_SYN_BASIS_MD5:          return box->validates_md5;
+    case D2K_SYN_BASIS_HOPS:
+        /* Величина: ноль — «не измерено» (d2k_boxprops.h). Признак из неё не
+           делаем: смысл у правила другой — «расстояние известно». */
+        return box->hops > 0 ? D2K_PROP_YES : D2K_PROP_UNKNOWN;
     case D2K_SYN_BASIS_NONE:         break;
     }
-    return D2K_P_UNKNOWN;
+    return D2K_PROP_UNKNOWN;
 }
 
 static const char *basis_name(d2k_syn_basis basis) {
     switch (basis) {
-    case D2K_SYN_BASIS_LEFT_OVERLAP: return "перекрытие слева";
+    case D2K_SYN_BASIS_REASSEMBLES:  return "сборка потока";
     case D2K_SYN_BASIS_REORDER:      return "порядок";
+    case D2K_SYN_BASIS_LEFT_OVERLAP: return "перекрытие слева";
     case D2K_SYN_BASIS_CHECKSUM:     return "контрольная сумма";
     case D2K_SYN_BASIS_L7:           return "разбор L7";
     case D2K_SYN_BASIS_DUPLICATES:   return "повторы";
+    case D2K_SYN_BASIS_SYN:          return "данные в SYN";
+    case D2K_SYN_BASIS_URGENT:       return "срочный байт";
+    case D2K_SYN_BASIS_MD5:          return "подпись TCP-MD5";
+    case D2K_SYN_BASIS_HOPS:         return "расстояние до коробки";
     case D2K_SYN_BASIS_NONE:         break;
     }
     return "опора не названа";
@@ -84,9 +123,9 @@ static void why_append(d2k_syn_plan *out, const char *line) {
     snprintf(out->why + used, sizeof out->why - used, "%s", line);
 }
 
-/* Параметр разреза из ФОРМЫ, а не из таблицы: середина остатка за сигнатурой.
+/* Точка разреза из ФОРМЫ байтов: середина остатка за сигнатурой.
  * Возврат: >0 — точка, 0 — вычислить нечем. */
-static int compute_cut(const d2k_syn_in *in) {
+static int compute_form_cut(const d2k_syn_in *in) {
     if (!in || in->bytes_len < 2) { return 0; }
     size_t off = in->signature_off < in->bytes_len ? in->signature_off : 0;
     size_t rest = in->bytes_len - off;
@@ -94,6 +133,21 @@ static int compute_cut(const d2k_syn_in *in) {
     size_t cut = off + rest / 2;
     if (cut == 0 || cut >= in->bytes_len) { return 0; }
     return (int)cut;
+}
+
+/* Параметр правила. 0 — вычислить не из чего (тогда шаг не появляется). */
+static int rule_param(const d2k_syn_rule *rule, const d2k_syn_in *in) {
+    switch (rule->param) {
+    case D2K_SYN_PARAM_REASM_BOUNDARY:
+        return in->box->reasm_boundary > 0 ? (int)in->box->reasm_boundary : 0;
+    case D2K_SYN_PARAM_HOPS:
+        return in->box->hops > 0 ? (int)in->box->hops : 0;
+    case D2K_SYN_PARAM_FORM_CUT:
+        return compute_form_cut(in);
+    case D2K_SYN_PARAM_NONE:
+        return 0;
+    }
+    return 0;
 }
 
 int d2k_syn_compose(const d2k_syn_in *in, d2k_syn_plan *out) {
@@ -106,12 +160,13 @@ int d2k_syn_compose(const d2k_syn_in *in, d2k_syn_plan *out) {
     int unknown_seen = 0, param_refused = 0;
     for (size_t i = 0; i < d2k_syn_rule_count && out->n < D2K_SYN_MAX_STEPS; i++) {
         const d2k_syn_rule *rule = &d2k_syn_rules[i];
-        d2k_pval v = d2k_syn_basis_value(in->box, rule->basis);
-        if (v == D2K_P_UNKNOWN) {
+        int v = d2k_syn_basis_value(in->box, rule->basis);
+        if (v == D2K_PROP_UNKNOWN) {
             /* «Не измерено» — не «нет»: права применить приём это не даёт. */
             if (!unknown_seen) {
-                char line[160];
-                snprintf(line, sizeof line, "нет опоры: %s не измерен", basis_name(rule->basis));
+                char line[200];
+                snprintf(line, sizeof line, "нет опоры: %s не измерен",
+                         basis_name(rule->basis));
                 why_append(out, line);
                 unknown_seen = 1;
             }
@@ -119,14 +174,14 @@ int d2k_syn_compose(const d2k_syn_in *in, d2k_syn_plan *out) {
         }
         if (v != rule->requires) { continue; }
         int value = 0;
-        if (rule->needs_param) {
-            if (rule->op == D2K_SYN_OP_SPLIT) { value = compute_cut(in); }
+        if (rule->param != D2K_SYN_PARAM_NONE) {
+            value = rule_param(rule, in);
             if (value <= 0) {
                 if (!param_refused) {
-                    char line[192];
+                    char line[240];
                     snprintf(line, sizeof line,
-                             "параметр %s вычислить не из чего: форма байтов не измерена",
-                             rule->param_name ? rule->param_name : "");
+                             "параметр %s не измерен — шаг не собираю",
+                             rule->param_name ? rule->param_name : "приёма");
                     why_append(out, line);
                     param_refused = 1;
                 }
@@ -138,9 +193,10 @@ int d2k_syn_compose(const d2k_syn_in *in, d2k_syn_plan *out) {
         out->steps[out->n].from_measure = 1;
         out->n++;
         {
-            char line[192];
-            snprintf(line, sizeof line, "%s по замеру (%s: нет)", rule->name,
-                     basis_name(rule->basis));
+            char line[240];
+            snprintf(line, sizeof line, "%s по замеру (%s: нет%s)", rule->name,
+                     basis_name(rule->basis),
+                     value > 0 ? ", параметр из замера" : "");
             why_append(out, line);
         }
     }
