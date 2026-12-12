@@ -2081,6 +2081,16 @@ struct d2k_sched {
     uint8_t      udp_foreign[2][SCHED_TRIG_MAX];
     size_t       udp_foreign_len[2];
     char         udp_foreign_name[2][256];
+    /* ОТЛОЖЕННЫЙ ВОПРОС К ЧУЖОМУ UDP (12.12.2026). Событие снимка приходит
+       РАНЬШЕ, чем заводится задача, и повторно входить в разбор событий из
+       него нельзя (рекурсия по той же таблице). Поэтому адрес потока
+       откладывается и превращается в задачу на ближайшем тике. */
+    struct {
+        int      used;
+        uint8_t  family;
+        uint16_t low_port, high_port;
+        uint8_t  low_ip[16], high_ip[16];
+    } udp_ask[4];
     /* ПОСЛЕДНЯЯ СНЯТАЯ ФОРМА TCP — С ИМЕНЕМ, ЧЬЯ ОНА.
      *
      * Снимок приходит РАНЬШЕ подозрения: датапат сперва видит приветствие, а
@@ -13401,6 +13411,23 @@ static void on_shape(d2k_sched *s, const d2k_ev *ev) {
             say(s, "снят вход чужого UDP: %zu байт клиента%s — этому потоку будет задан "
                    "вопрос его байтами", ev->shape_len,
                 ev->name[0] ? "" : " (без имени, по адресу)");
+            /* Вопрос задаётся НЕ по догадке о молчании, а потому что байты
+               клиента у нас в руках. Заводим задачу на ближайшем тике. */
+            for (int k = 0; k < 4; k++) {
+                if (s->udp_ask[k].used && s->udp_ask[k].family == ev->family &&
+                    s->udp_ask[k].low_port == ev->low_port &&
+                    s->udp_ask[k].high_port == ev->high_port &&
+                    !memcmp(s->udp_ask[k].low_ip, ev->low_ip, 16)) { break; }
+                if (!s->udp_ask[k].used) {
+                    s->udp_ask[k].used = 1;
+                    s->udp_ask[k].family = ev->family;
+                    s->udp_ask[k].low_port = ev->low_port;
+                    s->udp_ask[k].high_port = ev->high_port;
+                    memcpy(s->udp_ask[k].low_ip, ev->low_ip, 16);
+                    memcpy(s->udp_ask[k].high_ip, ev->high_ip, 16);
+                    break;
+                }
+            }
         }
         return;
     }
@@ -16647,8 +16674,34 @@ static int synthesis_resume(d2k_sched *s,task *t)
     return 1;
 }
 
+/* ОТЛОЖЕННЫЙ ВОПРОС К ЧУЖОМУ UDP — ЗАДАЧЕЙ (12.12.2026).
+ * Разбираем на тике, а не из обработчика события: повторный вход в разбор
+ * событий по той же таблице запрещён. Подозрение здесь не догадка о молчании,
+ * а следствие того, что байты клиента уже сняты: вопрос задастся его байтами.
+ * Возврат: сколько задач завели. */
+static int udp_ask_drain(d2k_sched *s) {
+    int started = 0;
+    for (int k = 0; k < 4; k++) {
+        if (!s->udp_ask[k].used) { continue; }
+        d2k_ev su;
+        memset(&su, 0, sizeof su);
+        su.kind = D2K_EV_SUSPECT;
+        su.transport = 17;
+        su.code = D2K_SUSPECT_SILENT;
+        su.family = s->udp_ask[k].family;
+        su.low_port = s->udp_ask[k].low_port;
+        su.high_port = s->udp_ask[k].high_port;
+        memcpy(su.low_ip, s->udp_ask[k].low_ip, 16);
+        memcpy(su.high_ip, s->udp_ask[k].high_ip, 16);
+        s->udp_ask[k].used = 0;
+        on_suspect_as(s, &su, NULL, 1);
+        started++;
+    }
+    return started;
+}
 int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
     if (!s) { return 0; }
+    (void)udp_ask_drain(s);
     /* Привязка монотонных часов к стенным делается ПО ПЕРВОМУ ТИКУ, а не при
        заведении планировщика, и не своим вызовом clock_gettime. Причина: часы
        сюда приносит ВЫЗЫВАЮЩИЙ, и какие они — его дело. d2kc даёт

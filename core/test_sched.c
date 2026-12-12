@@ -3291,16 +3291,25 @@ static void test_foreign_udp_question(int *sv) {
     sh.kind = D2K_EV_SHAPE;
     sh.transport = 17;
     sh.family = 6;
+    sh.low_port = htons(43017);
+    sh.high_port = htons(40000);
+    CHECK(inet_pton(AF_INET6, "::1", sh.low_ip) == 1, "стенд: адрес цели");
+    CHECK(inet_pton(AF_INET6, "2001:db8::9", sh.high_ip) == 1, "стенд: адрес клиента");
     memcpy(sh.shape, foreign_bytes, sizeof foreign_bytes);
     sh.shape_len = sizeof foreign_bytes;
     snprintf(sh.name, sizeof sh.name, "%s", "::1");
     d2k_sched_event(s, &sh);
     CHECK(said("снят вход чужого UDP"), "чужой UDP: вход клиента не снят");
+    /* ВОПРОС ЗАДАЁТСЯ ПО СНЯТЫМ БАЙТАМ, а не по догадке о молчании: задача
+       заводится на ближайшем тике, без отдельного подозрения. */
+    spin(s, 4);
+    settle(s);
+    CHECK(udp_asks >= 1, "по снятым байтам вопрос не задан");
     /* 2) Подозрение по адресной цели: вопрос обязан уйти байтами клиента. */
     d2k_ev su = addr_quic_suspect(43017);
     d2k_sched_event(s, &su);
     settle(s);
-    CHECK(udp_asks == 1, "чужой UDP: вопрос про байты клиента не задан");
+    CHECK(udp_asks >= 1, "чужой UDP: вопрос про байты клиента не задан");
     CHECK(udp_seen_len == sizeof foreign_bytes &&
           !memcmp(udp_seen, foreign_bytes, sizeof foreign_bytes),
           "чужой UDP: вопрос задан не байтами клиента (подменён своим Initial)");
