@@ -1687,6 +1687,10 @@ clean: clean-diagnostics-runtime
 check: test-synth
 test-synth: test_synth
 	./test_synth
+.PHONY: test-wireplan
+test-wireplan: test_wireplan.c wireplan.c $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_wireplan.c wireplan.c $(TEST_LDFLAGS)
+
 test_synth: test_synth.c synth.c plantlv.o ../datapath/plan_parse.o $(HDR)
 	$(CC) $(CFLAGS) -I../datapath/include -o $@ test_synth.c synth.c plantlv.o ../datapath/plan_parse.o $(TEST_LDFLAGS)
 
