@@ -13777,7 +13777,20 @@ static int named_tls_unconfirmed(d2k_sched *s, task *t, int64_t now_ms) {
     } else if (!(v->level == D2K_VER_APPLICATION && v->negotiated_tls) &&
                !(v->level == D2K_VER_HANDSHAKE && v->handshake_proof)) {
         outcome = "stream-only";
-        why = "поток прошёл, TLS-сессия не подтверждена";
+        /* Разные факты — разные диагнозы: сервер молчал вовсе (до рукопожатия
+           дело не дошло) или ответил и оборвался дальше. Для полевого случая
+           12.12.2026 (клиент WARP) первое означает, что режут на приветствии,
+           второе — что дальше по рукопожатию. */
+        static __thread char whybuf[192];
+        if (v->server_records == 0) {
+            snprintf(whybuf, sizeof whybuf,
+                     "поток прошёл, сервер не прислал ни байта TLS (приветствие не принято)");
+        } else {
+            snprintf(whybuf, sizeof whybuf,
+                     "поток прошёл, сервер ответил %llu байт TLS, сессия не сложилась",
+                     (unsigned long long)v->server_records);
+        }
+        why = whybuf;
     } else return 0;
     search_report(s, t, now_ms, outcome, NULL, why);
     trial_retire(s, t);

@@ -590,6 +590,7 @@ static unsigned ver_good_split; /* stage-3 matrix: only this sent program reache
 static int sent_first_split_index(unsigned wanted_offset);
 
 static int quic_stall_fixture, quic_complete_fixture;
+static uint64_t ver_server_records;   /* сколько байт TLS «прислал» сервер в стенде */
 static d2k_ver_result stub_ver(int use_fd, const char *ip, uint16_t port, uint8_t transport,
                                const char *sni, int deadline_ms, size_t hello_wire,
                                uint8_t client_shape) {
@@ -643,6 +644,7 @@ static d2k_ver_result stub_ver(int use_fd, const char *ip, uint16_t port, uint8_
     if (transport == 6 && r.level == D2K_VER_APPLICATION) {
         r.name_ok = ver_name_ok;
         r.negotiated_tls = ver_tls_version;
+        r.server_records = ver_server_records;
     }
     r.status = (r.level == D2K_VER_APPLICATION) ? 200 : 0;
     if (transport == 17 && r.level == D2K_VER_APPLICATION)
@@ -16823,7 +16825,7 @@ tls_session_test: ;
         const char *outcome, *reason;
     } tls_cases[] = {
         {D2K_VER_TRANSPORT, 0, -1, "stream-only", "TLS-сессия не состоялась"},
-        {D2K_VER_APPLICATION, 0, 1, "stream-only", "TLS-сессия не подтверждена"},
+        {D2K_VER_APPLICATION, 0, 1, "stream-only", "приветствие не принято"},
         {D2K_VER_APPLICATION, 0x0304, 0, "inconclusive", "сертификат не совпал"},
         {D2K_VER_APPLICATION, 0x0304, -1, "inconclusive", "имя в сертификате не проверено"},
         {D2K_VER_APPLICATION, 0x0303, 1, "probe-confirmed", NULL},

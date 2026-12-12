@@ -90,6 +90,12 @@ typedef struct {
     d2k_ver_level level;
     int      status;        /* код состояния HTTP, 0 — не разобран */
     uint16_t negotiated_tls; /* 0x0303 TLS1.2, 0x0304 TLS1.3; zero without handshake */
+    /* СКОЛЬКО БАЙТ СЕРВЕР ВООБЩЕ ПРИСЛАЛ В TLS-ЗАПИСЯХ (12.12.2026).
+     * Нужно, чтобы «TLS-сессия не состоялась» перестало быть одной кучей: ноль
+     * байт значит «до рукопожатия дело не дошло» (ClientHello проглочен или
+     * путь мёртв), а ненулевое — «сервер начал отвечать, оборвалось дальше».
+     * Для WARP это разные диагнозы, и обход у них разный. */
+    uint64_t server_records;
     uint8_t  http_version;   /* 1 or 2, from authenticated ALPN */
     uint64_t rx_tls_wire_bytes; /* actual TLS recv bytes after handshake, incl. record headers */
     uint32_t rx_tls_record_missing; /* missing declared record body; not plaintext */
