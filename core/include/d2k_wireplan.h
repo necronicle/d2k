@@ -83,4 +83,13 @@ const uint8_t *d2k_wire_bytes(const d2k_wire_program *p, size_t i,
 int d2k_wire_coverage(const d2k_wire_program *p, size_t stream_len,
                       size_t *covered, size_t *overlapped);
 
+/* ЧТО ВИДИТ СТОРОНА, ЧИТАЮЩАЯ ПО ПОРЯДКУ ПРИХОДА.
+ *
+ * Собирает байты программы в том порядке, в каком они лягут на провод. Это НЕ
+ * то же, что собирает сторона по номерам: там литерал-приставка отбрасывается
+ * как повтор. Отсюда видно, чего программа достигает на самом деле: подставила
+ * байты ВМЕСТО участка или ВСТАВИЛА их перед участком. */
+size_t d2k_wire_arrival(const d2k_wire_program *p, const uint8_t *stream,
+                        size_t stream_len, uint8_t *dst, size_t cap);
+
 #endif /* D2K_WIREPLAN_H */

@@ -151,3 +151,23 @@ int d2k_wire_coverage(const d2k_wire_program *p, size_t stream_len,
     if (gap) { return 0; }
     return ordered ? 1 : -1;
 }
+
+size_t d2k_wire_arrival(const d2k_wire_program *p, const uint8_t *stream,
+                        size_t stream_len, uint8_t *dst, size_t cap) {
+    if (!p || !stream || !dst) { return 0; }
+    size_t n = 0;
+    for (size_t i = 0; i < p->n; i++) {
+        const d2k_wire_seg *g = &p->seg[i];
+        const uint8_t *src = NULL;
+        size_t len = 0;
+        if (g->src == D2K_WIRE_LITERAL) { src = g->literal; len = g->len; }
+        else {
+            if (g->off < 0 || (size_t)g->off + g->len > stream_len) { return 0; }
+            src = stream + g->off; len = g->len;
+        }
+        if (n + len > cap) { return 0; }
+        memcpy(dst + n, src, len);
+        n += len;
+    }
+    return n;
+}

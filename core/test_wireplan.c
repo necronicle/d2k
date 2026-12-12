@@ -112,6 +112,34 @@ static void test_headers_per_segment(void) {
     CHECK(p.seg[0].bad_checksum == 0 && p.seg[1].bad_checksum == 1, "сумма задела соседний");
 }
 
+/* ЧЕГО ПРОГРАММА НЕ ДЕЛАЕТ: ОНА ВСТАВЛЯЕТ, А НЕ ЗАМЕНЯЕТ.
+ *
+ * Проверка выразимости на живом описании: читающая по порядку прихода сторона
+ * получает литерал, а СЛЕДОМ — настоящий участок. Значит подстановка участок не
+ * вытесняет. Этот тест закрепляет фактическое поведение, чтобы его нельзя было
+ * снова назвать заменой без нового примитива в исполнителе. */
+static void test_arrival_is_insertion_not_replacement(void) {
+    uint8_t stream[64];
+    for (size_t i = 0; i < sizeof stream; i++) { stream[i] = (uint8_t)('a' + i % 26); }
+    const uint8_t decoy[] = "XYZ";
+    const size_t dl = sizeof decoy;
+    d2k_wire_program p;
+    d2k_wire_reset(&p, "проверка выразимости");
+    d2k_wire_stream(&p, 0, 40, 0);
+    d2k_wire_literal(&p, decoy, (uint16_t)dl, 0);
+    d2k_wire_stream(&p, 40, 24, 0);
+
+    static uint8_t seen[256];
+    const size_t n = d2k_wire_arrival(&p, stream, sizeof stream, seen, sizeof seen);
+    CHECK(n == 40 + dl + 24, "порядок прихода собран неверно");
+    CHECK(!memcmp(seen, stream, 40), "до подстановки байты не те");
+    CHECK(!memcmp(seen + 40, decoy, dl), "подстановки не видно на своём месте");
+    /* Вот оно: настоящий участок приходит СРАЗУ ЗА подстановкой. */
+    CHECK(!memcmp(seen + 40 + dl, stream + 40, 24),
+          "настоящий участок не пришёл вслед за подстановкой — значит замена возможна");
+    CHECK(memcmp(seen + 40, stream + 40, dl) != 0, "подстановка не отличается от настоящих байтов");
+}
+
 int main(void) {
     test_literal_exact();
     test_stream_bounds();
@@ -119,6 +147,7 @@ int main(void) {
     test_order_named();
     test_gap_named();
     test_headers_per_segment();
+    test_arrival_is_insertion_not_replacement();
     if (fails) { fprintf(stderr, "ПРОВАЛОВ: %d\n", fails); return 1; }
     printf("программа отправки: все проверки прошли\n");
     return 0;
