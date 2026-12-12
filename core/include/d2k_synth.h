@@ -118,4 +118,15 @@ int d2k_syn_compose(const d2k_syn_in *in, d2k_syn_plan *out);
 /* Значение поля вектора по опоре; D2K_PROP_UNKNOWN, если опоры нет. */
 int d2k_syn_basis_value(const d2k_box_props *box, d2k_syn_basis basis);
 
+/* ПЕРЕВОД ПЛАНА В ТЕКСТ ДЛЯ ИСПОЛНИТЕЛЯ (plantlv.c).
+ *
+ * Синтез обязан выдать НЕ описание намерения, а план, который датапат
+ * применит. Пока у приёма нет точной формы текста (нужен якорь и смещение,
+ * которых у синтеза нет), план не выдаётся ВОВСЕ: Half-emitted план опаснее
+ * отсутствующего — он выглядит рабочим.
+ *
+ * Возврат: 0 — текст собран; <0 — приём без формы, причина в err. */
+int d2k_syn_emit(const d2k_syn_plan *plan, char *buf, size_t cap,
+                 char *err, size_t errcap);
+
 #endif /* D2K_SYNTH_H */

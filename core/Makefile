@@ -1687,8 +1687,8 @@ clean: clean-diagnostics-runtime
 check: test-synth
 test-synth: test_synth
 	./test_synth
-test_synth: test_synth.c synth.c $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_synth.c synth.c $(TEST_LDFLAGS)
+test_synth: test_synth.c synth.c plantlv.o $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_synth.c synth.c plantlv.o $(TEST_LDFLAGS)
 
 .PHONY: test-udpreplay
 check: test-udpreplay

@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "d2k_plantlv.h"
 #include "d2k_synth.h"
 
 static int fails;
@@ -169,6 +170,52 @@ static void test_new_bases(void) {
     CHECK(find_step(&plan, "oob-urgent") == NULL, "срочный байт применён при «учитывает»");
 }
 
+
+/* (9) СИНТЕЗ НЕ ВЫДАЁТ ПЛАН, КОТОРЫЙ ИСПОЛНИТЕЛЬ НЕ ПРИМЕТ.
+ *
+ * Разбор показал, зачем: план исполнителя — это заголовок d2k-plan, разрезы по
+ * ЯКОРЮ и порядок. Знания «коробка не держит порядок» мало: где резать
+ * относительно якоря, синтез не знает, а подставить константу значит вернуть
+ * перебор. Поэтому отказ обязателен и обязан называть недостающее. */
+static void test_no_emit_without_geometry(void) {
+    d2k_box_props box;
+    memset(&box, 0, sizeof box);
+    box.tolerates_reorder = D2K_PROP_NO;      /* приём разрешён замером */
+    d2k_syn_in in = {&box, 300, 0, 6};
+    d2k_syn_plan plan;
+    CHECK(d2k_syn_compose(&in, &plan) == 0, "план перестановки не собран");
+    char text[256], err[240];
+    CHECK(d2k_syn_emit(&plan, text, sizeof text, err, sizeof err) < 0,
+          "синтез выдал план без геометрии разреза");
+    CHECK(text[0] == '\0', "выдана половина плана");
+    CHECK(strstr(err, "геометрия") != NULL, "причина отказа не названа");
+
+    /* Пустой план — тоже отказ, а не пустая строка «успеха». */
+    d2k_syn_plan empty;
+    memset(&empty, 0, sizeof empty);
+    CHECK(d2k_syn_emit(&empty, text, sizeof text, err, sizeof err) < 0,
+          "пустой план выдан как готовый");
+    CHECK(text[0] == '\0', "из пустого плана получился текст");
+}
+
+/* (10) Исполнитель принимает план, собранный ПО ЯКОРЯМ, — это проверка того,
+ * что форма текста существует; синтез пока её не заполняет (блок 9). */
+static void test_executor_accepts_anchor_plan(void) {
+    const char *text =
+        "d2k-plan 1 1\n"
+        "id 00000000000000000000000000000000\n"
+        "proto tcp tls\n"
+        "split payload_start +1\n"
+        "split sni_middle +0\n"
+        "order reverse\n";
+    static uint8_t tlv[D2K_PLAN_TLV_MAX];
+    size_t tlv_len = 0;
+    char err[240];
+    int rc = d2k_plan_text_to_tlv(text, tlv, sizeof tlv, &tlv_len, err, sizeof err);
+    CHECK(rc == 0, "исполнитель не принял план по якорям");
+    CHECK(tlv_len > 0, "план по якорям разобрался в пустой TLV");
+}
+
 int main(void) {
     test_table_invariants();
     test_unknown_vector_gives_nothing();
@@ -178,6 +225,8 @@ int main(void) {
     test_form_cut_follows_bytes();
     test_rules_use_own_basis();
     test_new_bases();
+    test_no_emit_without_geometry();
+    test_executor_accepts_anchor_plan();
     if (fails) { fprintf(stderr, "ПРОВАЛОВ: %d\n", fails); return 1; }
     printf("синтез по замеру: все проверки прошли\n");
     return 0;
