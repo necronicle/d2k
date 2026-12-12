@@ -100,12 +100,17 @@ int d2k_wire_coverage(const d2k_wire_program *p, size_t stream_len,
     size_t m = 0;
     size_t total = 0;
     long prev_end = -1;
+    long prev_start_prev = -1;
     size_t ordered = 1;
     for (size_t i = 0; i < p->n; i++) {
         if (p->seg[i].src != D2K_WIRE_FROM_STREAM) { continue; }
         const long off = (long)p->seg[i].off;
         const long end = off + (long)p->seg[i].len;
-        if (off < prev_end) { ordered = 0; }   /* в программе порядок иной */
+        /* Порядок нарушен, только если НАЧАЛО ушло назад. Перекрытие при
+           возрастающих началах — не нарушение: именно им и описывается
+           подстановка, ради которой всё заведено. */
+        if (off < prev_start_prev) { ordered = 0; }
+        prev_start_prev = off;
         if (end > prev_end) { prev_end = end; }
         a[m] = off; b[m] = end; m++;
         total += (size_t)p->seg[i].len;
@@ -134,8 +139,15 @@ int d2k_wire_coverage(const d2k_wire_program *p, size_t stream_len,
     const size_t cov = (size_t)union_len;
     if (covered) { *covered = cov; }
     if (overlapped) { *overlapped = total > cov ? total - cov : 0; }
-    /* Дыра — если покрытие меньше потока или поток начинается не с нуля. */
-    const int gap = (cov < stream_len || a[0] > 0) ? 1 : 0;
+    /* ДЫРА ИЩЕТСЯ ПО ИНТЕРВАЛАМ, а не по сумме длин: сумма не отличает
+       «покрыто всё» от «покрыто столько же, но с пропуском внутри». */
+    long pos = 0;
+    int gap = 0;
+    for (size_t k = 0; k < m; k++) {
+        if (a[k] > pos) { gap = 1; break; }
+        if (b[k] > pos) { pos = b[k]; }
+    }
+    if (pos < (long)stream_len) { gap = 1; }
     if (gap) { return 0; }
     return ordered ? 1 : -1;
 }

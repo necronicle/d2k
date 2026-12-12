@@ -39,6 +39,17 @@ d2k_ovl_res d2k_overlap_probe(const uint8_t *hello, size_t hello_len,
         }
         return D2K_OVL_UNMEASURED;
     }
+    /* Подстановка ложится приставкой ПЕРЕД нагрузкой, то есть в начало
+       потока. Значит опыт осмыслен только когда диапазон решения начинается с
+       нуля; иначе он измерил бы не тот участок. Врать «измерено» нельзя. */
+    if (name_off != 0) {
+        if (why && whycap) {
+            snprintf(why, whycap,
+                     "не измерено: диапазон решения начинается с %zu, а подстановка "
+                     "пока выражается только с начала потока", name_off);
+        }
+        return D2K_OVL_UNMEASURED;
+    }
     d2k_syn_in in;
     memset(&in, 0, sizeof in);
     static d2k_box_props box;                 /* для синтеза нужен вектор; здесь он не источник чисел */

@@ -66,9 +66,24 @@ static void test_overlap_expressible(void) {
     CHECK(d2k_wire_stream(&p, 40, 60, 1000) == 0, "перекрывающий сегмент не добавился");
     size_t cov = 0, ovl = 0;
     int rc = d2k_wire_coverage(&p, sizeof stream, &cov, &ovl);
-    CHECK(rc == 0 || rc == -1, "покрытие посчитано не как дыра/порядок");
+    /* Перекрытие при возрастающих началах — НЕ нарушение порядка: это и есть
+       подстановка. Полное покрытие обязано дать ровно 1. */
+    CHECK(rc == 1, "перекрытие при возрастающих началах принято за нарушение порядка");
     CHECK(cov == sizeof stream, "покрытие при перекрытии посчитано неверно");
     CHECK(ovl == 20, "перекрытие не названо числом (ждали 20)");
+}
+
+/* (3b) Обратный порядок назван отдельно от дыры. */
+static void test_order_named(void) {
+    static const uint8_t stream[100] = {0};
+    d2k_wire_program p;
+    d2k_wire_reset(&p, "обратный порядок");
+    d2k_wire_stream(&p, 50, 50, 0);
+    d2k_wire_stream(&p, 0, 50, 0);
+    size_t cov = 0, ovl = 0;
+    CHECK(d2k_wire_coverage(&p, sizeof stream, &cov, &ovl) == -1,
+          "обратный порядок не назван отдельно");
+    CHECK(cov == sizeof stream, "покрытие при обратном порядке посчитано неверно");
 }
 
 /* (4) Дыра — это дыра: программа, не покрывающая поток, не выдаётся за полную. */
@@ -101,6 +116,7 @@ int main(void) {
     test_literal_exact();
     test_stream_bounds();
     test_overlap_expressible();
+    test_order_named();
     test_gap_named();
     test_headers_per_segment();
     if (fails) { fprintf(stderr, "ПРОВАЛОВ: %d\n", fails); return 1; }

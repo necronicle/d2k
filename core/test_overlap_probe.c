@@ -36,7 +36,7 @@ int main(void) {
     uint8_t hello[200];
     memset(hello, 0x41, sizeof hello);
     const uint8_t decoy[] = "benign.example";
-    const size_t name_off = 40, name_len = sizeof decoy;   /* имя ровно этой длины */
+    const size_t name_off = 0, name_len = sizeof decoy;   /* имя ровно этой длины */
     char why[256];
 
     /* (1) Ответ сервера — перекрытие измерено как допустимое. */
@@ -71,7 +71,14 @@ int main(void) {
           "подстановка другой длины принята");
     CHECK(strstr(why, "длины полей поедут") != NULL, "причина отказа не названа");
 
-    /* (5) Имени нет — мерить нечего. */
+    /* (5) Диапазон не с начала потока — опыт пока не выражается: честное
+       «не измерено», а не ложное измерение не того участка. */
+    CHECK(d2k_overlap_probe(hello, sizeof hello, 40, name_len, decoy, sizeof decoy,
+                            stub_send, NULL, why, sizeof why) == D2K_OVL_UNMEASURED,
+          "опыт со смещением записан как измерение");
+    CHECK(strstr(why, "с начала потока") != NULL, "причина отказа не названа");
+
+    /* (6) Имени нет — мерить нечего. */
     CHECK(d2k_overlap_probe(hello, sizeof hello, 0, 0, decoy, sizeof decoy,
                             stub_send, NULL, why, sizeof why) == D2K_OVL_UNMEASURED,
           "опыт без имени записан как измерение");
