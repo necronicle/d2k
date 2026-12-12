@@ -242,6 +242,41 @@ static void test_wire_program(void) {
     check_no_technique_names(p.why, "координаты");
 }
 
+/* ПОДСТАНОВКА ИДЁТ В ИЗМЕРЕННЫЙ ДИАПАЗОН, А НЕ В НАЧАЛО.
+ * Ревью нашло блокер: decision_off проверялся и назывался в обосновании, но не
+ * влиял на программу — при любом смещении получались одинаковые сегменты, то
+ * есть опыт измерил бы не тот участок. Утверждаем обратное: разные смещения —
+ * разные программы, и литерал стоит ровно перед диапазоном. */
+static void test_decoy_at_measured_offset(void) {
+    uint8_t hello[300]; memset(hello, 0x16, sizeof hello);
+    d2k_box_props box; memset(&box, 0, sizeof box);
+    d2k_syn_in in; memset(&in, 0, sizeof in);
+    in.box = &box; in.bytes_len = sizeof hello; in.transport = 6;
+    const uint8_t decoy[] = "same-length-name";
+    const size_t dl = sizeof decoy;
+    d2k_syn_model a, b;
+    memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
+    a.tolerates_overlap = b.tolerates_overlap = 1;
+    a.decision_off = 40; a.decision_len = (long)dl;
+    b.decision_off = 90; b.decision_len = (long)dl;
+    d2k_wire_program pa, pb;
+    CHECK(d2k_syn_program_replace(&in, &a, decoy, dl, &pa) == 0, "программа со смещением 40 не собрана");
+    CHECK(d2k_syn_program_replace(&in, &b, decoy, dl, &pb) == 0, "программа со смещением 90 не собрана");
+    /* Литерал — второй сегмент, и перед ним ровно измеренный срез. */
+    CHECK(pa.n == 3 && pa.seg[0].src == D2K_WIRE_FROM_STREAM && pa.seg[0].len == 40,
+          "перед подстановкой нет среза до диапазона");
+    CHECK(pa.seg[1].src == D2K_WIRE_LITERAL && pa.seg[1].len == dl,
+          "подстановка не в измеренном диапазоне");
+    CHECK(pa.seg[2].src == D2K_WIRE_FROM_STREAM && pa.seg[2].off == 40,
+          "поток после подстановки начинается не с конца диапазона");
+    CHECK(pb.seg[2].off == 90 && pb.seg[0].len == 90,
+          "смещение не влияет на программу — подстановка легла не туда");
+    /* Покрытие тем же объёмом: до диапазона + остаток = весь поток. */
+    size_t cov = 0, ovl = 0;
+    CHECK(d2k_wire_coverage(&pa, sizeof hello, &cov, &ovl) == 1 && cov == sizeof hello,
+          "программа с подстановкой не покрывает поток целиком");
+}
+
 int main(void) {
     test_missing_geometry();
     test_wire_program();
@@ -253,6 +288,7 @@ int main(void) {
     test_emit_from_layout();
     test_emit_refused_without_anchor();
     test_executor_accepts_anchor_plan();
+    test_decoy_at_measured_offset();
     if (fails) { fprintf(stderr, "ПРОВАЛОВ: %d\n", fails); return 1; }
     printf("синтез по замеру: все проверки прошли\n");
     return 0;

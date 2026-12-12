@@ -755,10 +755,13 @@ int d2k_plan_from_stream(const d2k_wire_program *program,
                 fail(err, errlen, "литерал длиннее своего буфера");
                 return -1;
             }
-            /* До нагрузки номер задаёт начало пакета. Для литерала внутри
-             * потока программа не задаёт позицию, а угадывать её нельзя. */
-            if (covered || s->off != -1) {
-                fail(err, errlen, "нужен начальный литерал без смещения");
+            /* У литерала своего места в потоке нет (off == -1): он ложится
+             * приставкой к следующему срезу. Требуем, чтобы такой срез
+             * существовал и начинался ровно с текущего покрытия. */
+            if (s->off != -1 || i + 1 >= program->n ||
+                program->seg[i + 1].src != D2K_WIRE_FROM_STREAM ||
+                (size_t)program->seg[i + 1].off != covered) {
+                fail(err, errlen, "литерал без последующего среза на его месте");
                 return -1;
             }
             literals += s->len;
@@ -786,61 +789,73 @@ int d2k_plan_from_stream(const d2k_wire_program *program,
         return -1;
     }
     p->transport = 6;
-    /* ЛИТЕРАЛ ВПЕРЁД ИДЁТ ПРИСТАВКОЙ, А НЕ ОТДЕЛЬНОЙ ПОСЫЛКОЙ.
+    /* ПРИСТАВКА — ЭТО ЛИТЕРАЛ ПЕРЕД СРЕЗОМ. Мост понимает две формы, и обе
+     * выражают одно: литерал ложится перед началом некоторого среза потока.
+     *   1) литерал первым, затем срез с нуля;
+     *   2) срез [0..N), затем литерал, затем срез [N..M).
+     * Во второй форме подстановка попадает В СЕРЕДИНУ потока — ровно туда, где
+     * измеренный диапазон решения и находится.
      *
-     * Смысл приставки: сегмент выходит с номером на длину приставки МЕНЬШЕ
-     * начала нагрузки (d2k_plan.h, поле pre). Дальняя сторона эти байты уже
-     * «получала» и выбрасывает их как повтор, а сторона, складывающая поток по
-     * порядку прихода, кладёт их в начало и дальше читает не то, что соберёт
-     * сервер. Отдельной посылкой тот же литерал ушёл бы с чужим номером и был
-     * бы просто отброшен обеими сторонами — то есть не сделал бы ничего.
-     *
-     * Условие узкое и проверяемое: приставка — только ведущий литерал, за
-     * которым идёт срез ровно с начала потока. Всё остальное остаётся как было
-     * (или отвергается выше). */
-    size_t first = 0;
-    const d2k_wire_seg *pre_seg = NULL;
-    if (program->n >= 2 && program->seg[0].src == D2K_WIRE_LITERAL &&
-        program->seg[1].src == D2K_WIRE_FROM_STREAM && program->seg[1].off == 0) {
-        pre_seg = &program->seg[0];
-        first = 1;
+     * Смысл приставки не меняется от формы: сегмент выходит с номером на её
+     * длину МЕНЬШЕ начала нагрузки (d2k_plan.h, поле pre), поэтому сторона,
+     * собирающая по номерам, эти байты выбрасывает, а читающая по порядку
+     * прихода кладёт их в поток. */
+    size_t n_stream = 0;
+    for (size_t i = 0; i < program->n; i++) {
+        if (program->seg[i].src == D2K_WIRE_FROM_STREAM) { n_stream++; }
+    }
+    if (!n_stream) {
+        fail(err, errlen, "в программе нет ни одного среза потока");
+        return -1;
     }
     struct d2k_stream_plan *x = p->exact;
-    x->n = program->n - first;
+    x->n = n_stream;
     x->len = len;
     memcpy(x->data, stream, len);
     uint8_t *dst = x->data + len;
-    if (pre_seg) {
-        /* Байты приставки живут в том же блоке: плана владеет копией. */
-        memcpy(dst, pre_seg->literal, pre_seg->len);
-        dst += pre_seg->len;
-    }
-    for (size_t i = 0; i < x->n; i++) {
-        const d2k_wire_seg *s = &program->seg[i + first];
-        d2k_emit *e = &x->v[i];
+    size_t cov2 = 0, n = 0;
+    const d2k_wire_seg *pre_seg = NULL;
+    for (size_t i = 0; i < program->n; i++) {
+        const d2k_wire_seg *s = &program->seg[i];
+        if (s->src == D2K_WIRE_LITERAL) {
+            /* Литерал обязан стоять ПЕРЕД срезом, который начинается ровно
+               там, где кончилось покрытие: иначе приставке некуда лечь. */
+            if (pre_seg || i + 1 >= program->n ||
+                program->seg[i + 1].src != D2K_WIRE_FROM_STREAM ||
+                (size_t)program->seg[i + 1].off != cov2) {
+                fail(err, errlen, "литерал без последующего среза на его месте");
+                return -1;
+            }
+            pre_seg = s;
+            continue;
+        }
+        d2k_emit *e = &x->v[n];
         e->len = s->len;
         e->delay_us = s->delay_us;
         e->ttl = s->ttl;
         e->urgent = s->urg != 0;
         e->urgent_ptr = s->urg;
         e->poison = s->bad_checksum ? D2K_POISON_BADSUM : 0;
-        x->poison |= e->poison;
-        if (s->src == D2K_WIRE_LITERAL) {
-            e->kind = D2K_EMIT_FAKE;
-            e->bytes = memcpy(dst, s->literal, s->len);
-            dst += s->len;
-        } else {
-            e->kind = D2K_EMIT_PAYLOAD;
-            e->seq = (uint32_t)s->off;
-            if (i == 0 && pre_seg) {
-                e->pre = x->data + len;      /* приставка того же блока */
-                e->pre_len = pre_seg->len;
-                e->delay_us = pre_seg->delay_us;  /* пауза приставки — перед посылкой */
-                if (pre_seg->ttl) { e->ttl = pre_seg->ttl; }
-                if (pre_seg->urg) { e->urgent = 1; e->urgent_ptr = pre_seg->urg; }
-                if (pre_seg->bad_checksum) { e->poison |= D2K_POISON_BADSUM; }
-            }
+        e->kind = D2K_EMIT_PAYLOAD;
+        e->seq = (uint32_t)s->off;
+        if (pre_seg) {
+            e->pre = memcpy(dst, pre_seg->literal, pre_seg->len);
+            e->pre_len = pre_seg->len;
+            dst += pre_seg->len;
+            /* Пауза приставки — это пауза ПЕРЕД этой посылкой; поля заголовка
+               приставки принадлежат тому же сегменту, поэтому переносятся. */
+            e->delay_us = pre_seg->delay_us;
+            if (pre_seg->ttl) { e->ttl = pre_seg->ttl; }
+            if (pre_seg->urg) { e->urgent = 1; e->urgent_ptr = pre_seg->urg; }
+            if (pre_seg->bad_checksum) { e->poison |= D2K_POISON_BADSUM; }
+            pre_seg = NULL;
         }
+        cov2 += s->len;
+        n++;
+    }
+    if (pre_seg) {
+        fail(err, errlen, "литерал остался без среза — приставке некуда лечь");
+        return -1;
     }
     /* Сводный признак порчи считается по ГОТОВЫМ посылкам: приставка и
        нагрузка могли добавить биты уже после первичного расчёта, и решение,

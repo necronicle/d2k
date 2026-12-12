@@ -71,12 +71,12 @@ int main(void) {
           "подстановка другой длины принята");
     CHECK(strstr(why, "длины полей поедут") != NULL, "причина отказа не названа");
 
-    /* (5) Диапазон не с начала потока — опыт пока не выражается: честное
-       «не измерено», а не ложное измерение не того участка. */
+    /* (5) Диапазон НЕ с начала потока — опыт обязан работать на реальных
+       координатах имени, а не отказывать: иначе мерить нечего. */
+    answer = 1;
     CHECK(d2k_overlap_probe(hello, sizeof hello, 40, name_len, decoy, sizeof decoy,
-                            stub_send, NULL, why, sizeof why) == D2K_OVL_UNMEASURED,
-          "опыт со смещением записан как измерение");
-    CHECK(strstr(why, "с начала потока") != NULL, "причина отказа не названа");
+                            stub_send, NULL, why, sizeof why) == D2K_OVL_YES,
+          "опыт со смещением отказал вместо измерения");
 
     /* (6) Имени нет — мерить нечего. */
     CHECK(d2k_overlap_probe(hello, sizeof hello, 0, 0, decoy, sizeof decoy,

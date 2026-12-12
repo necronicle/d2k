@@ -68,6 +68,32 @@ int main(void) {
     w.seg[0].len = D2K_WIRE_LITERAL_MAX + 1;
     assert(d2k_plan_from_stream(&w, stream, sizeof stream, &p, err, sizeof err) < 0);
     assert(!p && strstr(err, "литерал"));
+    /* ЛИТЕРАЛ В СЕРЕДИНЕ ПОТОКА: срез до диапазона, затем приставка ко
+       второму срезу. Так подстановка попадает в измеренный диапазон, а не в
+       начало — иначе опыт измерит не тот участок. */
+    {
+        static uint8_t buf[128];
+        memset(buf, 7, sizeof buf);
+        d2k_wire_program mid;
+        d2k_wire_reset(&mid, "подстановка в диапазоне");
+        assert(!d2k_wire_stream(&mid, 0, 100, 0));
+        assert(!d2k_wire_literal(&mid, bytes, (uint16_t)sizeof bytes, 0));
+        assert(!d2k_wire_stream(&mid, 100, (uint16_t)(sizeof buf - 100), 0));
+        d2k_plan *b = NULL; char err2[160] = "";
+        assert(!d2k_plan_from_stream(&mid, buf, sizeof buf, &b, err2, sizeof err2) && b);
+        d2k_pkt in2 = pkt;
+        in2.payload = buf;
+        in2.payload_len = (uint32_t)sizeof buf;
+        d2k_actions a2; memset(&a2, 0, sizeof a2);
+        assert(!d2k_plan_apply(b, NULL, &in2, &a2));
+        assert(a2.n == 2);
+        assert(a2.v[0].bytes == buf && a2.v[0].seq == pkt.seq);
+        assert(a2.v[1].bytes == buf + 100);
+        assert(a2.v[1].seq == pkt.seq + 100 - (uint32_t)sizeof bytes);
+        d2k_actions_free(&a2);
+        d2k_plan_free(b);
+    }
+
     puts("wire_bridge: OK");
     return 0;
 }
