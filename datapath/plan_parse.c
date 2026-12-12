@@ -786,13 +786,37 @@ int d2k_plan_from_stream(const d2k_wire_program *program,
         return -1;
     }
     p->transport = 6;
+    /* ЛИТЕРАЛ ВПЕРЁД ИДЁТ ПРИСТАВКОЙ, А НЕ ОТДЕЛЬНОЙ ПОСЫЛКОЙ.
+     *
+     * Смысл приставки: сегмент выходит с номером на длину приставки МЕНЬШЕ
+     * начала нагрузки (d2k_plan.h, поле pre). Дальняя сторона эти байты уже
+     * «получала» и выбрасывает их как повтор, а сторона, складывающая поток по
+     * порядку прихода, кладёт их в начало и дальше читает не то, что соберёт
+     * сервер. Отдельной посылкой тот же литерал ушёл бы с чужим номером и был
+     * бы просто отброшен обеими сторонами — то есть не сделал бы ничего.
+     *
+     * Условие узкое и проверяемое: приставка — только ведущий литерал, за
+     * которым идёт срез ровно с начала потока. Всё остальное остаётся как было
+     * (или отвергается выше). */
+    size_t first = 0;
+    const d2k_wire_seg *pre_seg = NULL;
+    if (program->n >= 2 && program->seg[0].src == D2K_WIRE_LITERAL &&
+        program->seg[1].src == D2K_WIRE_FROM_STREAM && program->seg[1].off == 0) {
+        pre_seg = &program->seg[0];
+        first = 1;
+    }
     struct d2k_stream_plan *x = p->exact;
-    x->n = program->n;
+    x->n = program->n - first;
     x->len = len;
     memcpy(x->data, stream, len);
     uint8_t *dst = x->data + len;
+    if (pre_seg) {
+        /* Байты приставки живут в том же блоке: плана владеет копией. */
+        memcpy(dst, pre_seg->literal, pre_seg->len);
+        dst += pre_seg->len;
+    }
     for (size_t i = 0; i < x->n; i++) {
-        const d2k_wire_seg *s = &program->seg[i];
+        const d2k_wire_seg *s = &program->seg[i + first];
         d2k_emit *e = &x->v[i];
         e->len = s->len;
         e->delay_us = s->delay_us;
@@ -808,6 +832,14 @@ int d2k_plan_from_stream(const d2k_wire_program *program,
         } else {
             e->kind = D2K_EMIT_PAYLOAD;
             e->seq = (uint32_t)s->off;
+            if (i == 0 && pre_seg) {
+                e->pre = x->data + len;      /* приставка того же блока */
+                e->pre_len = pre_seg->len;
+                e->delay_us = pre_seg->delay_us;  /* пауза приставки — перед посылкой */
+                if (pre_seg->ttl) { e->ttl = pre_seg->ttl; }
+                if (pre_seg->urg) { e->urgent = 1; e->urgent_ptr = pre_seg->urg; }
+                if (pre_seg->bad_checksum) { e->poison |= D2K_POISON_BADSUM; }
+            }
         }
     }
     *out = p;

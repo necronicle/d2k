@@ -407,7 +407,19 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
             d2k_emit *e = &out->v[i];
             *e = x->v[i];
             if (e->kind == D2K_EMIT_PAYLOAD) e->bytes = in->payload + e->seq;
-            e->seq += in->seq;
+            /* ПРИСТАВКА СДВИГАЕТ НОМЕР НАЗАД (d2k_plan.h, поле pre): сегмент
+               обязан выйти с номером на её длину меньше начала нагрузки, иначе
+               дальняя сторона не сочтёт её повтором, а положит в поток — и
+               получит не то, что мы описали. */
+            if (e->pre_len) {
+                if (in->seq < (uint32_t)e->pre_len) {
+                    out->refuse_why = "приставка длиннее доступного номера потока";
+                    return -1;
+                }
+                e->seq += in->seq - (uint32_t)e->pre_len;
+            } else {
+                e->seq += in->seq;
+            }
         }
         out->n = x->n;
         out->fate = D2K_ORIG_DROP;

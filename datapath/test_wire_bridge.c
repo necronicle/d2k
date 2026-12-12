@@ -30,12 +30,17 @@ int main(void) {
     /* Синтез вправе сразу использовать буфер для следующего опыта. */
     memset(&w, 0, sizeof w);
     assert(!d2k_plan_apply(p, NULL, &pkt, &a));
-    assert(a.n == 2 && a.fate == D2K_ORIG_DROP);
-    assert(a.v[0].kind == D2K_EMIT_FAKE && a.v[0].len == sizeof bytes);
-    assert(!memcmp(a.v[0].bytes, bytes, sizeof bytes));
-    assert(a.v[1].kind == D2K_EMIT_PAYLOAD && a.v[1].bytes == stream);
-    assert(a.v[0].seq == pkt.seq && a.v[1].seq == pkt.seq);
-    assert(a.v[1].len == sizeof stream && a.v[0].len + a.v[1].len == total);
+    /* ЛИТЕРАЛ СТАЛ ПРИСТАВКОЙ ПЕРВОГО СЕГМЕНТА НАГРУЗКИ, а не отдельной
+       посылкой: так дальняя сторона сочтёт его повтором, а сторона, читающая
+       по порядку прихода, положит его в начало потока. */
+    assert(a.n == 1 && a.fate == D2K_ORIG_DROP);
+    assert(a.v[0].kind == D2K_EMIT_PAYLOAD && a.v[0].bytes == stream);
+    assert(a.v[0].len == sizeof stream);
+    assert(a.v[0].pre_len == sizeof bytes && a.v[0].pre != NULL);
+    assert(!memcmp(a.v[0].pre, bytes, sizeof bytes));
+    assert(a.v[0].pre_len + a.v[0].len == total);
+    /* Номер сдвинут на длину приставки назад — иначе приставка не повтор. */
+    assert(a.v[0].seq == pkt.seq - (uint32_t)sizeof bytes);
     d2k_actions_free(&a);
     d2k_plan_free(p);
 
