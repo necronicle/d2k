@@ -3309,6 +3309,59 @@ static void test_foreign_udp_question(int *sv) {
     d2k_sched_free(s);
 }
 
+/* ПЛАН СИНТЕЗА — ПЕРВЫМ КАНДИДАТОМ (12.12.2026).
+ *
+ * Вектор коробки известен и даёт исполнимый план: не собирает поток
+ * (reassembles=NO) и порог пересборки измерен (517) — значит резать надо на
+ * байте 516, что переводится в якорь payload_start. Проверяется, что
+ * планировщик ставит этот план ПЕРВЫМ кандидатом, а не перебирает каталог.
+ */
+static void test_synth_first(int *sv) {
+    d2k_catalog cS;
+    memset(&cS, 0, sizeof cS);
+    cS.boxes = calloc(1, sizeof *cS.boxes);
+    CHECK(cS.boxes != NULL, "синтез-первым: не удалось создать коробку");
+    if (!cS.boxes) { return; }
+    cS.n_boxes = 1;
+    d2k_cat_box *b = &cS.boxes[0];
+    snprintf(b->id, sizeof b->id, "box-synth-first");
+    b->fp.method = D2K_FP_METHOD;
+    b->fp.n_sig = 1;
+    snprintf(b->fp.sig[0].kind, sizeof b->fp.sig[0].kind, "rst");
+    b->fp.sig[0].ttl = 127;
+    b->fp.sig[0].tos = 0x88;
+    b->fp.sig[0].ipid = 54321;
+    b->n_props = 1;
+    b->props[0].p.reassembles = D2K_PROP_NO;
+    b->props[0].p.reasm_boundary = 517;
+    b->props[0].p.client_shape = 0;
+    b->props[0].measured_at = 1790000000;
+
+    d2k_sched *s = d2k_sched_new(&cS, sv[0], 0x2d);
+    CHECK(s != NULL, "синтез-первым: планировщик не поднялся");
+    if (s) {
+        saidbuf[0] = '\0';
+        d2k_sched_set_say(s, collect_say, NULL);
+        tcp_answer = D2K_V_PREFIX;
+        tcp_owns_search = 0;
+        tcp_found_arm = 0;
+        tcp_calls = 0;
+        tcp_wait_until_stop = 0;
+        tcp_release_waiters = 0;
+        d2k_ev h = ev_hello(6, 43011, "synth-first.test");
+        d2k_sched_event(s, &h);
+        d2k_ev su = ev_suspect(6, 43011);
+        d2k_sched_event(s, &su);
+        for (int i = 0; i < 60 && !said("ставлю план синтеза"); i++) { spin(s, 20); drain(); }
+        CHECK(said("ставлю план синтеза"),
+              "план синтеза не встал первым кандидатом");
+        CHECK(said("порог из замера"), "выбор синтеза не назван в журнале");
+        if (fails) { fprintf(stderr, "%s\n", saidbuf); }
+        d2k_sched_free(s);
+    }
+    d2k_catalog_free(&cS);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--rst-diagnostics-only")) return test_rst_diagnostics();
     if (test_rst_diagnostics()) return 1;
@@ -3366,6 +3419,7 @@ int main(int argc, char **argv) {
     int recheck_only = argc == 2 && strcmp(argv[1], "--recheck-only") == 0;
     int lifecycle_only = argc == 2 && strcmp(argv[1], "--lifecycle-only") == 0;
     int foreign_udp_only = argc == 2 && strcmp(argv[1], "--foreign-udp-only") == 0;
+    int synth_first_only = argc == 2 && strcmp(argv[1], "--synth-first-only") == 0;
     int own_first_only = argc == 2 && strcmp(argv[1], "--own-first-only") == 0;
     int measured_only = argc == 2 && strcmp(argv[1], "--measured-only") == 0;
     int unfit_only = argc == 2 && strcmp(argv[1], "--unfit-only") == 0;
@@ -3373,7 +3427,7 @@ int main(int argc, char **argv) {
     int ech_only = argc == 2 && strcmp(argv[1], "--ech-only") == 0;
     int measure_only = argc == 2 && strcmp(argv[1], "--measure-only") == 0; /* этап 23: оркестрация замера */
     int record_only = argc == 2 && strcmp(argv[1], "--record-candidate-only") == 0;
-    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !lifecycle_only && !foreign_udp_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
+    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !lifecycle_only && !foreign_udp_only && !synth_first_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
         fprintf(stderr, "usage: test_sched [--voice-only|--rst-only|--admission-only|--question-only|--retire-only|--recheck-only|--lifecycle-only|--own-first-only|--measured-only|--ech-only|--addr-only|--measure-only]\n");
         return 2;
     }
@@ -3438,6 +3492,11 @@ int main(int argc, char **argv) {
     }
     /* Полевое окно 30.11.2026: подтверждение обязано ставить привязку сразу. */
     test_confirm_installs_name_now(sv);
+    if (synth_first_only) {
+        test_synth_first(sv);
+        printf(fails ? "ПРОВАЛОВ: %d\n" : "план синтеза первым: все проверки прошли\n", fails);
+        close(sv[0]); close(sv[1]); return fails ? 1 : 0;
+    }
     if (foreign_udp_only) {
         test_foreign_udp_question(sv);
         printf(fails ? "ПРОВАЛОВ: %d\n" : "вопрос к чужому UDP: все проверки прошли\n", fails);

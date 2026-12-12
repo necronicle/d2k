@@ -7902,6 +7902,50 @@ static const char *probes_word(int n) {
  * находит конкретное воздействие (перенесённый «Поиск по домену», detect/),
  * приносит его тут же, в d2k_vres.arm. Раньше здесь стоял только класс, и
  * найденное плечо было девать некуда. */
+/* ПЛАН СИНТЕЗА — ПЕРВЫМ КАНДИДАТОМ (12.12.2026).
+ *
+ * Когда коробка уже измерена, план выводится, а не перебирается. Встаёт он
+ * перед прочими кандидатами, но ПОСЛЕ найденного замером плеча: плечо — это
+ * измеренный ответ, и тратить бюджет зондов на вывод, имея его, незачем.
+ *
+ * Текст синтеза попадает в обычный список кандидатов, поэтому дальше он идёт
+ * ТЕМ ЖЕ путём, что все: установка по имени с привязкой к порту, подтверждение
+ * зондом, запись в каталог только после подтверждения (§10). Отдельного
+ * «доверенного» пути у синтеза нет и быть не должно.
+ *
+ * Возврат: 1 — кандидат поставлен, 0 — синтез ничего не дал (нет опоры, нет
+ * геометрии или нечем переводить). */
+static int synth_first_candidate(d2k_sched *s, task *t, const d2k_vres *r) {
+    if (t->transport != 6 || (r && r->have_arm)) { return 0; }
+    known_snapshot(s, t);
+    if (!t->known_valid || t->trig_len == 0) { return 0; }
+    d2k_syn_in in;
+    memset(&in, 0, sizeof in);
+    in.box = &t->known_props;
+    in.bytes_len = t->trig_len;
+    in.payload_start_off = t->trig[0] == 0x16 && t->trig_len > 5 ? 5 : 0;
+    in.transport = t->transport;
+    d2k_syn_plan plan;
+    if (d2k_syn_compose(&in, &plan) != 0) { return 0; }
+    char text[512], err[240];
+    if (d2k_syn_emit(&in, &plan, text, sizeof text, err, sizeof err) != 0) {
+        (void)err;
+        return 0;
+    }
+    size_t cap = sizeof t->plans / sizeof t->plans[0];
+    if (t->n_plans >= cap) { return 0; }
+    for (size_t i = t->n_plans; i > 0; i--) {
+        memcpy(t->plans[i], t->plans[i - 1], sizeof t->plans[0]);
+        memcpy(t->plan_boxes[i], t->plan_boxes[i - 1], sizeof t->plan_boxes[0]);
+    }
+    snprintf(t->plans[0], sizeof t->plans[0], "%s", text);
+    snprintf(t->plan_boxes[0], sizeof t->plan_boxes[0], "synth");
+    t->n_plans++;
+    say(s, "по %s первым кандидатом ставлю план синтеза (порог из замера): %s",
+        t->name, plan.why);
+    return 1;
+}
+
 static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
     d2k_verdict v = t->doh_trial && r->verdict==D2K_V_CLEAR ? D2K_V_INCONCLUSIVE : r->verdict;
     t->next_plan = 0;
@@ -8196,6 +8240,7 @@ static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
        сколько задано повторами, и засчитал только при единогласии. Ставить
        перед ним кандидатов, выведенных из вектора свойств, значило бы тратить
        бюджет зондов на догадки, имея на руках измеренный ответ. */
+    (void)synth_first_candidate(s, t, r);
     if (r->have_arm && t->n_plans < cap) {
         char text[sizeof t->plans[0]];
         int rc = d2k_arm_plan_measured_cap(&r->arm, &r->arm_input, s->send_cap,
