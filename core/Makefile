@@ -1687,6 +1687,10 @@ clean: clean-diagnostics-runtime
 check: test-synth
 test-synth: test_synth
 	./test_synth
+.PHONY: test-overlap-probe
+test-overlap-probe: test_overlap_probe.c overlap_probe.c synth.c wireplan.c $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_overlap_probe.c overlap_probe.c synth.c wireplan.c $(TEST_LDFLAGS)
+
 .PHONY: test-wireplan
 test-wireplan: test_wireplan.c wireplan.c $(HDR)
 	$(CC) $(CFLAGS) -o $@ test_wireplan.c wireplan.c $(TEST_LDFLAGS)
