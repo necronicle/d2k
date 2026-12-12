@@ -18269,7 +18269,14 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                            гадать: длина приветствия, есть ли имя и ECH, какой
                            ALPN клиент просит. Всё это уже разбирается по
                            координатам (hello.c), а не поиском подстрок. */
-                        char form[160] = "форма приветствия: снятых байтов нет";
+                        /* Режим называем рядом с формой: без имени МЕРЯТЬ
+                           НОРМАЛЬНО (игры и вообще обращения к IP:порт так и
+                           живут), и путать «поток без имени» с «именованная
+                           цель, у которой имя потерялось» нельзя. */
+                        const char *mode = t->by_addr ? "адресный" : "по имени";
+                        char form[200];
+                        snprintf(form, sizeof form, "форма приветствия (режим: %s): "
+                                 "снятых байтов нет", mode);
                         if (t->trig_len > 0) {
                             size_t so = 0, sl = 0, al = 0;
                             uint8_t alpn[96], ech_id = 0;
@@ -18278,8 +18285,8 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                             int ap = d2k_hello_alpn(t->trig, t->trig_len, alpn, sizeof alpn, &al);
                             int ah = ap ? d2k_alpn_is_http(alpn, al) : 0;
                             snprintf(form, sizeof form,
-                                     "форма приветствия: %zu байт, имя %s%s, ECH %s, "
-                                     "ALPN %s%s", t->trig_len,
+                                     "форма приветствия (режим: %s): %zu байт, имя %s%s, ECH %s, "
+                                     "ALPN %s%s", mode, t->trig_len,
                                      hs ? "есть" : "нет", hs ? "" : " (пустое)",
                                      ea ? "есть" : "нет",
                                      ap ? (ah ? "http" : "не http") : "нет",
