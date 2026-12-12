@@ -396,7 +396,12 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
             return -1;
         }
         for (size_t i = 0; i < x->n; i++) {
-            if (in->segment_cap && x->v[i].len > in->segment_cap) {
+            /* Ограничение полезной части сегмента считается по ВСЕМУ, что
+               реально уйдёт на провод: приставка идёт перед нагрузкой в том же
+               сегменте, поэтому сравнение только по длине нагрузки пропускало бы
+               сегмент толще предела. */
+            if (in->segment_cap &&
+                (size_t)x->v[i].pre_len + x->v[i].len > in->segment_cap) {
                 out->refuse_why = "дробление изменило бы границы сегмента";
                 return -1;
             }
@@ -833,6 +838,13 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
             if (i == 0 && ovl && ovl->len > 0) {
                 e->pre = ovl->bytes;
                 e->pre_len = ovl->len;
+                /* Переход через ноль номера — тот же отказ, что в пути по
+                   программе отправки: одинаковое отношение seq и приставки
+                   обязано давать одинаковое решение в обоих исполнителях. */
+                if (in->seq < (uint32_t)ovl->len) {
+                    out->refuse_why = "приставка длиннее доступного номера потока";
+                    return -1;
+                }
                 e->seq = in->seq - (uint32_t)ovl->len;
                 if (ovl_po) {
                     e->ttl = ovl_po->ttl;
