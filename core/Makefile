@@ -273,7 +273,7 @@ check: test-ech d2kfetch
 
 .PHONY: all check san gcc-warn cross clean d2kask-aarch64 d2kc-linux-arm64 d2kvoice-linux-arm64 test-meas test-verdict test-crypto test-quicwire test-h3 test-quic test-quichello test-quicprobe test-quic-fresh-repeats test-quic-arm-data test-quic-arms test-ipfrag test-quic-original-arms test-quic-run-order test-hello test-catalog test-match test-compose test-link test-d2kask test-plantlv test-sched test-rst-trigger test-voice-sched test-verify FORCE
 
-all: boxprops.o meas.o verdict.o crypto.o quic.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o plantlv.o x25519.o tls13.o suite.o mlkem.o keccak.o tls13core.o volume.o synth.o sched.o stunprobe.o udpreplay.o synth.o udpreplay.o stuntrial.o quichello.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o d2kask d2kc d2kvoice
+all: boxprops.o meas.o verdict.o crypto.o quic.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o plantlv.o x25519.o tls13.o suite.o mlkem.o keccak.o tls13core.o volume.o synth.o wireplan.o sched.o stunprobe.o udpreplay.o synth.o wireplan.o udpreplay.o stuntrial.o quichello.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o d2kask d2kc d2kvoice
 
 
 meas.o: meas.c $(HDR)
@@ -1239,27 +1239,27 @@ check: test-model-plan
 test-model-plan: test_model_plan
 	./test_model_plan
 
-test-sched: test_sched sched.o stunprobe.o udpreplay.o synth.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o
+test-sched: test_sched sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o
 	./test_sched
 
-test-rst-trigger: test_sched sched.o stunprobe.o udpreplay.o synth.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o
+test-rst-trigger: test_sched sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o
 	./test_sched --rst-only
 
-test-voice-sched: test_sched sched.o stunprobe.o udpreplay.o synth.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o
+test-voice-sched: test_sched sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o
 	./test_sched --voice-only
 
 # Все режимы test_sched входят в check (задача 44, раунд 1): режим --groups-only
 # месяц стоял красным, потому что check его не запускал.
 SCHED_MODES = --voice-only --rst-only --rx-volume-only --admission-only --question-only --shape-only --groups-only --retire-only --recheck-only --lifecycle-only --own-first-only --measured-only --ech-only --measure-only --record-candidate-only
 .PHONY: test-sched-modes
-test-sched-modes: test_sched sched.o stunprobe.o udpreplay.o synth.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o
+test-sched-modes: test_sched sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o
 	@for m in $(SCHED_MODES); do echo "== test_sched $$m =="; ./test_sched $$m || exit 1; done
 
 # verify.o tls12.o quicconn.o quicwire.o h3.o — с 12.09 планировщик испытывает кандидата САМ (d2k_sched_ver_hook,
 # умолчание verify_default зовёт d2k_verify_probe). Тест зонд подменяет, но
 # умолчание всё равно линкуется: крючок — точка подмены, а не условная сборка.
 HTTP_SYNTH_OBJ = ../synthesis/http_props.o ../synthesis/http_compose.o
-SCHED_TEST_OBJ = dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) boxprops.o ../synthesis/verification.o $(HTTP_SYNTH_OBJ) httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o \
+SCHED_TEST_OBJ = dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) boxprops.o ../synthesis/verification.o $(HTTP_SYNTH_OBJ) httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o \
     quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o \
     hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o \
     x25519.o verify.o tls12.o p256.o quicconn.o h3.o
@@ -1425,10 +1425,10 @@ DETECT_OBJ = ../detect/bridge.o ../detect/classify.o ../detect/poison.o \
 $(DETECT_OBJ): FORCE
 	$(MAKE) -C $(dir $@) $(notdir $@)
 
-d2kc: d2kc.c $(DOH_TLS_SRC) $(DOH_TLS_HDR) dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o udpplan.o udpruntime.o \
+d2kc: d2kc.c $(DOH_TLS_SRC) $(DOH_TLS_HDR) dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o udpplan.o udpruntime.o \
       hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o verify.o tls12.o p256.o quicconn.o h3.o \
       $(DETECT_OBJ) $(HDR) $(D2KC_CT_SRC) ../datapath/wire_udp.c
-	$(CC) $(CFLAGS) $(OPENSSL_CFLAGS) -DD2K_TRUSTED_DOH -o $@ $< $(DOH_TLS_SRC) dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o \
+	$(CC) $(CFLAGS) $(OPENSSL_CFLAGS) -DD2K_TRUSTED_DOH -o $@ $< $(DOH_TLS_SRC) dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o \
 		voice.o voice_discovery.o stun.o udpplan.o udpruntime.o hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o verify.o tls12.o p256.o quicconn.o h3.o \
 		$(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c ../datapath/wire_udp.c \
 		$(D2KC_CT_SRC) $(OPENSSL_LIBS) $(TEST_LDFLAGS)
@@ -1691,8 +1691,8 @@ test-synth: test_synth
 test-wireplan: test_wireplan.c wireplan.c $(HDR)
 	$(CC) $(CFLAGS) -o $@ test_wireplan.c wireplan.c $(TEST_LDFLAGS)
 
-test_synth: test_synth.c synth.c plantlv.o ../datapath/plan_parse.o $(HDR)
-	$(CC) $(CFLAGS) -I../datapath/include -o $@ test_synth.c synth.c plantlv.o ../datapath/plan_parse.o $(TEST_LDFLAGS)
+test_synth: test_synth.c synth.c wireplan.c plantlv.o ../datapath/plan_parse.o $(HDR)
+	$(CC) $(CFLAGS) -I../datapath/include -o $@ test_synth.c synth.c wireplan.c plantlv.o ../datapath/plan_parse.o $(TEST_LDFLAGS)
 
 .PHONY: test-udpreplay
 check: test-udpreplay
@@ -1715,6 +1715,9 @@ stunprobe.o: stunprobe.c $(HDR)
 # где sched.o, — иначе линковка продукта упадёт на крючке вопроса.
 udpreplay.o: udpreplay.c $(HDR)
 	$(CC) $(CFLAGS) -c -o $@ udpreplay.c
+
+wireplan.o: wireplan.c $(HDR)
+	$(CC) $(CFLAGS) -c -o $@ wireplan.c
 
 synth.o: synth.c $(HDR)
 	$(CC) $(CFLAGS) -c -o $@ synth.c

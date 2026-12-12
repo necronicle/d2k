@@ -27,12 +27,13 @@
  * назначается только из измеренной задержки; её у движка пока нет, поэтому
  * пауза не выдумывается и об этом сказано вслух.
  */
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "d2k_synth.h"
 
-static void why_append(d2k_syn_plan *out, const char *line) {
+static void why_append(d2k_wire_program *out, const char *line) {
     size_t used = strlen(out->why);
     if (used && used + 2 < sizeof out->why) {
         out->why[used++] = ';';
@@ -43,24 +44,7 @@ static void why_append(d2k_syn_plan *out, const char *line) {
     snprintf(out->why + used, sizeof out->why - used, "%s", line);
 }
 
-/* Раскладка из двух сегментов по точке разреза. Числа только те, что дали
- * замер и форма байтов. */
-static int layout_two(d2k_syn_plan *out, long start, long bytes_len, long cut) {
-    long first = cut - start;
-    long second = bytes_len - cut;
-    if (first <= 0 || second <= 0) { return -1; }
-    out->seg[0].off = 0;
-    out->seg[0].len = first;
-    out->seg[0].gap_us = 0;
-    out->seg[1].off = first;
-    out->seg[1].len = second;
-    out->seg[1].gap_us = 0;
-    out->n = 2;
-    out->cut_abs = cut;
-    return 0;
-}
-
-int d2k_syn_compose(const d2k_syn_in *in, d2k_syn_plan *out) {
+int d2k_syn_program(const d2k_syn_in *in, d2k_wire_program *out) {
     if (!out) { return -1; }
     memset(out, 0, sizeof *out);
     if (!in || !in->box) {
@@ -69,6 +53,10 @@ int d2k_syn_compose(const d2k_syn_in *in, d2k_syn_plan *out) {
     }
     if (in->bytes_len == 0) {
         why_append(out, "формы байтов нет: снятых байтов клиента нет");
+        return -1;
+    }
+    if (in->bytes_len > LONG_MAX || in->payload_start_off >= in->bytes_len) {
+        why_append(out, "длина или начало нагрузки вне снятых байтов");
         return -1;
     }
     const long start = (long)in->payload_start_off;
@@ -88,43 +76,62 @@ int d2k_syn_compose(const d2k_syn_in *in, d2k_syn_plan *out) {
         if (b > start + 1 && b <= total) {
             cut = b - 1;              /* проходящая точка: на байт левее порога */
             snprintf(line, sizeof line,
-                     "порог пересборки %ld (первая непроходящая позиция) → "
-                     "режу перед байтом %ld, т.е. через %ld байт от начала нагрузки",
+                     "порог пересборки %ld, граница %ld, от начала нагрузки %ld",
                      b, cut, cut - start);
             why_append(out, line);
         } else {
-            snprintf(line, sizeof line,
-                     "порог пересборки %ld вне снятых байтов (%ld..%ld) — по нему "
-                     "не разрезать", b, start, total);
+            snprintf(line, sizeof line, "порог %ld вне снятых байтов", b);
             why_append(out, line);
         }
     }
 
     /* (2) Форма байтов: сигнатура известна — режем по середине остатка. */
     if (cut < 0 && in->signature_off > (size_t)start &&
-        (long)in->signature_off < total) {
+        in->signature_off < in->bytes_len) {
         const long off = (long)in->signature_off;
         const long rest = total - off;
         if (rest >= 2) {
             cut = off + rest / 2;
             snprintf(line, sizeof line,
-                     "сигнатура с байта %ld, остаток %ld → середина остатка %ld "
-                     "(арифметика по снятым байтам)", off, rest, cut);
+                     "сигнатура %ld, остаток %ld, середина остатка %ld", off, rest, cut);
             why_append(out, line);
         }
     }
 
     if (cut < 0) {
-        why_append(out, "числа для разреза нет: порог пересборки не измерен и "
-                        "сигнатура в снятых байтах не найдена");
+        why_append(out, "числа для разреза нет: нужен применимый порог пересборки "
+                        "или положение сигнатуры с остатком от двух байт");
         return -1;
     }
 
-    if (layout_two(out, start, total, cut) < 0) {
-        why_append(out, "разрез попал на край нагрузки — раскладки нет");
+    /* До сужения проверяем обе длины: полпрограммы нельзя отдавать как целую. */
+    if (cut > UINT16_MAX || total - cut > UINT16_MAX) {
+        why_append(out, "длина сегмента не помещается в программу");
         return -1;
     }
-    why_append(out, "пауза не назначалась: измеренной задержки между сегментами нет");
+    out->seg[0] = (d2k_wire_seg){.src = D2K_WIRE_FROM_STREAM, .len = (uint16_t)cut};
+    out->seg[1] = (d2k_wire_seg){.src = D2K_WIRE_FROM_STREAM, .off = (int32_t)cut,
+                                 .len = (uint16_t)(total - cut)};
+    out->n = 2;
+    why_append(out, "пауза не назначалась: задержка не измерена");
+    return 0;
+}
+
+/* Временный переходник: старый исполнитель отсчитывает координаты от
+   нагрузки, поэтому только здесь исключаем заголовок первой записи. */
+int d2k_syn_compose(const d2k_syn_in *in, d2k_syn_plan *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof *out);
+    d2k_wire_program p;
+    int rc = d2k_syn_program(in, &p);
+    snprintf(out->why, sizeof out->why, "%s", p.why);
+    if (rc != 0) return -1;
+    const long first = p.seg[1].off - (long)in->payload_start_off;
+    out->cut_abs = p.seg[1].off;
+    out->seg[0].len = first;
+    out->seg[1].off = first;
+    out->seg[1].len = p.seg[1].len;
+    out->n = p.n;
     return 0;
 }
 
@@ -176,6 +183,59 @@ int d2k_syn_emit(const d2k_syn_in *in, const d2k_syn_plan *plan,
             return -1;
         }
         memcpy(buf + used, line, (size_t)n); used += (size_t)n; buf[used] = '\0';
+    }
+    return 0;
+}
+
+/* ПРОГРАММА ОТПРАВКИ, ВЫЧИСЛЕННАЯ ИЗ ЧИСЕЛ (второй слой).
+ *
+ * Ни одного имени действия: есть два числа (где коробка смотрит и сколько байт
+ * читает) и признак того, что перекрытие на этом пути допустимо. Из них
+ * считается поток: сначала байты, которые увидит коробка, затем настоящие байты
+ * клиента поверх них. Сервер собирает последнее, читающий первое — ровно то,
+ * что нужно, когда решение принимается по диапазону внутри записи.
+ */
+int d2k_syn_program_replace(const d2k_syn_in *in, const d2k_syn_model *m,
+                    const uint8_t *decoy, size_t decoy_len,
+                    d2k_wire_program *out) {
+    if (!out) { return -1; }
+    d2k_wire_reset(out, "");
+    if (!in || !m || !in->box) { d2k_wire_reset(out, "числа модели не переданы"); return -1; }
+    if (in->bytes_len == 0) { d2k_wire_reset(out, "формы байтов нет"); return -1; }
+    if (m->decision_off < 0 || m->decision_len <= 0) {
+        d2k_wire_reset(out, "не измерено: где коробка принимает решение и сколько "
+                            "байт при этом читает");
+        return -1;
+    }
+    if (m->tolerates_overlap != 1) {
+        d2k_wire_reset(out, m->tolerates_overlap == 0
+            ? "не вычисляется: перекрытие на этом пути не проходит (измерено)"
+            : "не измерено: терпит ли путь перекрытие");
+        return -1;
+    }
+    if ((size_t)m->decision_off + (size_t)m->decision_len > in->bytes_len) {
+        d2k_wire_reset(out, "решение коробки выходит за снятые байты — подстановку "
+                            "не с чем совместить");
+        return -1;
+    }
+    if (!decoy || decoy_len != (size_t)m->decision_len) {
+        d2k_wire_reset(out, "длина подстановки не равна измеренному диапазону: "
+                            "длины полей записи поедут");
+        return -1;
+    }
+    char line[240];
+    snprintf(line, sizeof line,
+             "решение коробки: байты %ld..%ld (%ld шт.), перекрытие допустимо → "
+             "подставляю %zu байт и отдаю настоящие %zu байт потока поверх",
+             m->decision_off, m->decision_off + m->decision_len, m->decision_len,
+             decoy_len, in->bytes_len);
+    d2k_wire_reset(out, line);
+    /* Сначала то, что увидит коробка, затем настоящие байты поверх. */
+    if (d2k_wire_literal(out, decoy, (uint16_t)decoy_len, 0) != 0) {
+        d2k_wire_reset(out, "подстановка не помещается в программу"); return -1;
+    }
+    if (d2k_wire_stream(out, 0, (uint16_t)in->bytes_len, 0) != 0) {
+        d2k_wire_reset(out, "поток клиента не помещается в программу"); return -1;
     }
     return 0;
 }

@@ -29,12 +29,12 @@ static int fails;
  * что синтез снова выбирает из готового набора, а не считает. */
 static const char *const kForbidden[] = {
     "split", "overlap", "reorder", "garbage", "fake", "syndata", "oob", "md5",
-    "duplicate", "wssize", "autottl", "tlsrec", "ipfrag",
+    "duplicate", "wssize", "autottl", "tlsrec", "ipfrag", "reverse", "disorder", "fooling",
 };
 
-static void check_no_technique_names(const d2k_syn_plan *p, const char *where) {
+static void check_no_technique_names(const char *why, const char *where) {
     for (size_t i = 0; i < sizeof kForbidden / sizeof kForbidden[0]; i++) {
-        if (strstr(p->why, kForbidden[i])) {
+        if (strstr(why, kForbidden[i])) {
             fprintf(stderr, "FAIL: в раскладке (%s) назван приём «%s»\n", where, kForbidden[i]);
             fails++;
         }
@@ -77,7 +77,7 @@ static void test_layout_from_measured_boundary(void) {
     CHECK(plan.seg[0].gap_us == 0, "пауза назначена без измерения задержки");
     CHECK(strstr(plan.why, "517") != NULL, "число, из которого выведена раскладка, не названо");
     CHECK(strstr(plan.why, "507") != NULL, "вывод в байтах от начала нагрузки не назван");
-    check_no_technique_names(&plan, "порог");
+    check_no_technique_names(plan.why, "порог");
 
     /* Порог вне снятых байтов — резать по нему нечего. */
     box.reasm_boundary = 5000;
@@ -112,7 +112,7 @@ static void test_layout_from_bytes_shape(void) {
     d2k_syn_in b = {.box = &box, .bytes_len = 500, .signature_off = 100, .transport = 6};
     CHECK(d2k_syn_compose(&b, &plan) == 0, "вторая форма не дала раскладки");
     CHECK(plan.cut_abs == 300, "точка разреза не следует за формой");
-    check_no_technique_names(&plan, "форма");
+    check_no_technique_names(plan.why, "форма");
 
     d2k_syn_in c = {.box = &box, .bytes_len = 0, .signature_off = 0, .transport = 6};
     CHECK(d2k_syn_compose(&c, &plan) < 0, "раскладка собрана без формы байтов");
@@ -186,8 +186,67 @@ static void test_executor_accepts_anchor_plan(void) {
     CHECK(tlv_len > 0, "план по якорям разобрался в пустой TLV");
 }
 
+/* Усечение длины при переходе к проводу оставило бы хвост потока за программой. */
+static void test_wire_limits(void) {
+    d2k_box_props box = {.reassembles = D2K_PROP_NO, .reasm_boundary = 517};
+    d2k_syn_in in = {.box = &box, .bytes_len = 516u + UINT16_MAX, .transport = 6};
+    d2k_syn_plan plan;
+    CHECK(d2k_syn_compose(&in, &plan) == 0, "допустимая длина потеряна");
+    in.bytes_len++;
+    CHECK(d2k_syn_compose(&in, &plan) < 0 && plan.n == 0 && strstr(plan.why, "длин"),
+          "непредставимая длина выдана как готовый план");
+}
+
+/* Наблюдение зависимости от имени не измеряет ни порог, ни координаты.
+ * Нельзя выдавать сохранённую программу предыдущего опыта за новый вывод. */
+static void test_missing_geometry(void) {
+    d2k_box_props box = {0};
+    d2k_syn_in in = {.box = &box, .bytes_len = 269, .transport = 6};
+    d2k_wire_program p = {.n = 1};
+    CHECK(d2k_syn_program(&in, &p) < 0 && !p.n && strstr(p.why, "порог") &&
+          strstr(p.why, "сигнатур"), "не названы недостающие координаты");
+    check_no_technique_names(p.why, "нет измерений");
+    in.signature_off = SIZE_MAX;
+    CHECK(d2k_syn_program(&in, &p) < 0 && !p.n, "координата вне снимка принята");
+}
+
+/* Сравниваем байты из интерфейса провода, а не текст переходника:
+ * потеря заголовка не видна в смещениях от начала нагрузки. */
+static void test_wire_program(void) {
+    uint8_t bytes[1200];
+    for (size_t i = 0; i < sizeof bytes; i++) bytes[i] = (uint8_t)i;
+    d2k_box_props box = {.reassembles = D2K_PROP_NO, .reasm_boundary = 517};
+    d2k_syn_in in = {.box = &box, .bytes_len = sizeof bytes,
+                     .payload_start_off = 9, .transport = 6};
+    d2k_wire_program p;
+    CHECK(d2k_syn_program(&in, &p) == 0 && p.n == 2, "нет программы по измеренной границе");
+    CHECK(p.seg[0].off == 0 && p.seg[0].len == 516 && p.seg[1].off == 516 &&
+          p.seg[1].len == sizeof bytes - 516, "смещения провода не от начала потока");
+    CHECK(!p.seg[0].delay_us && !p.seg[1].delay_us && strstr(p.why, "не измерена"),
+          "задержка не измерялась");
+    check_no_technique_names(p.why, "программа");
+    size_t covered, repeated;
+    CHECK(d2k_wire_coverage(&p, sizeof bytes, &covered, &repeated) == 1 &&
+          covered == sizeof bytes && !repeated, "поток покрыт не ровно один раз");
+    for (size_t i = 0; i < 2; i++) {
+        size_t n;
+        int32_t off;
+        const uint8_t *b = d2k_wire_bytes(&p, i, bytes, sizeof bytes, &n, &off);
+        CHECK(b && off == p.seg[i].off && n == p.seg[i].len &&
+              b == bytes + off, "исполнитель получил не исходные байты");
+    }
+    box.reasm_boundary = 0;
+    in.signature_off = 100;
+    CHECK(d2k_syn_program(&in, &p) == 0 && p.seg[1].off == 650,
+          "не учтена форма снятого потока");
+    check_no_technique_names(p.why, "координаты");
+}
+
 int main(void) {
+    test_missing_geometry();
+    test_wire_program();
     test_no_measure_no_layout();
+    test_wire_limits();
     test_layout_from_measured_boundary();
     test_boundary_ignored_when_reassembles();
     test_layout_from_bytes_shape();
