@@ -23,8 +23,8 @@ d2k_ovl_res d2k_overlap_probe(const uint8_t *hello, size_t hello_len,
         if (why && whycap) { snprintf(why, whycap, "опыт не состоялся: нет байтов, подстановки или отправки"); }
         return D2K_OVL_UNMEASURED;
     }
-    /* Диапазон решения — координаты имени в снятых байтах. Это факт байтов:
-       имя найдено разбором, а не назначено нами. */
+    /* Диапазон решения — координаты имени в снятых байтах: имя найдено
+       разбором, а не назначено нами. Смещение при этом может быть любым. */
     if (!name_len || name_off + name_len > hello_len) {
         if (why && whycap) { snprintf(why, whycap, "не измерено: имени в снятых байтах нет"); }
         return D2K_OVL_UNMEASURED;

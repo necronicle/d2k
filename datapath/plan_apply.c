@@ -842,7 +842,12 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
                    программе отправки: одинаковое отношение seq и приставки
                    обязано давать одинаковое решение в обоих исполнителях. */
                 if (in->seq < (uint32_t)ovl->len) {
+                    /* Отказ обязан освободить всё, что уже выделено: вызывающий
+                       при отказе ничего не чистит и ждёт пустой результат. */
                     out->refuse_why = "приставка длиннее доступного номера потока";
+                    for (size_t k = 0; k < i; k++) { free(v[k].owned_bytes); }
+                    free(v); free(pts);
+                    out->v = NULL; out->n = 0;
                     return -1;
                 }
                 e->seq = in->seq - (uint32_t)ovl->len;
