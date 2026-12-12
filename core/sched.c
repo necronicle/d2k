@@ -18256,9 +18256,18 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     /* Не закрываем весь поиск: это исход только того кандидата,
                        чьё применение к потоку зонда удалось подтвердить. */
                     if (touched && named_tls_probe(t) && t->ver.level == D2K_VER_TRANSPORT &&
-                        !t->ver.local_limit && s->dropped_seen == t->ver_dropped0)
-                        say(s, "по %s план %zu: outcome=stream-only TCP установлен, TLS-сессия не состоялась (%s)",
-                            t->name, t->next_plan, t->ver.reason);
+                        !t->ver.local_limit && s->dropped_seen == t->ver_dropped0) {
+                        /* Здесь же называем МЕСТО: без контроля без плана одна
+                           строка «TCP установлен» не отличает «режут содержимое»
+                           от «на этом пути не отвечает никто» (поле WARP). */
+                        const int plain = d2k_sched_plain_tcp_hook
+                            ? d2k_sched_plain_tcp_hook(t->ip, t->port, t->family) : -1;
+                        const char *where = plain == 0 ? "режут до TLS: соединения нет и без плана"
+                            : plain == 1 ? "режут приветствие TLS: TCP есть, ответа нет"
+                            : "место блокировки не определить: контроль не спрашивался";
+                        say(s, "по %s план %zu: outcome=stream-only TCP установлен, TLS-сессия не "
+                               "состоялась (%s); %s", t->name, t->next_plan, t->ver.reason, where);
+                    }
                     /* ТОЛЬКО ПРИ D2K_VER_TRANSPORT, а не при любой неудаче.
                        Это подпись голого зонда: соединение встало, а приложение
                        молчит — ровно так выглядит зонд, которого коробка
