@@ -3247,6 +3247,68 @@ static void test_voice_watch(int fd, int answered) {
     d2k_catalog_free(&cU);
 }
 
+
+/* --- ВОПРОС К ЧУЖОМУ UDP (12.12.2026) -------------------------------------
+   Поток, чей протокол движок не знает (WireGuard/WARP), не имеет снимка
+   QUIC: разбор Initial отвергает его байты. Проверяется, что такие байты
+   СНИМАЮТСЯ отдельным слотом и что вопрос по адресной цели задаётся ИМИ, а
+   не выдуманным Initial. */
+static int udp_asks;
+static uint8_t udp_seen[2048];
+static size_t udp_seen_len;
+static d2k_udpreplay_res stub_udpreplay(const d2k_udpreplay_opt *o) {
+    d2k_udpreplay_res r;
+    memset(&r, 0, sizeof r);
+    udp_asks++;
+    if (o && o->bytes && o->len) {
+        udp_seen_len = o->len;
+        memcpy(udp_seen, o->bytes, o->len);
+        r.status = D2K_UDPREPLAY_ANSWERED;
+        r.attempted = 1;
+        r.answered = 1;
+        r.reply_len = 6;
+    } else {
+        r.status = D2K_UDPREPLAY_NOTASK;
+    }
+    return r;
+}
+
+static void test_foreign_udp_question(int *sv) {
+    static const uint8_t foreign_bytes[16] = {0x01, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef,
+                                              0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    d2k_catalog c = {0};
+    d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+    CHECK(s != NULL, "чужой UDP: планировщик не поднялся");
+    if (!s) return;
+    saidbuf[0] = '\0';
+    d2k_sched_set_say(s, collect_say, NULL);
+    udp_asks = 0; udp_seen_len = 0;
+    d2k_sched_udpreplay_hook = stub_udpreplay;
+    /* 1) Датепат отдаёт первый пакет потока: он не QUIC, но это байты
+          клиента — их и надо сохранить. */
+    d2k_ev sh;
+    memset(&sh, 0, sizeof sh);
+    sh.kind = D2K_EV_SHAPE;
+    sh.transport = 17;
+    sh.family = 6;
+    memcpy(sh.shape, foreign_bytes, sizeof foreign_bytes);
+    sh.shape_len = sizeof foreign_bytes;
+    snprintf(sh.name, sizeof sh.name, "%s", "::1");
+    d2k_sched_event(s, &sh);
+    CHECK(said("снят вход чужого UDP"), "чужой UDP: вход клиента не снят");
+    /* 2) Подозрение по адресной цели: вопрос обязан уйти байтами клиента. */
+    d2k_ev su = addr_quic_suspect(43017);
+    d2k_sched_event(s, &su);
+    settle(s);
+    CHECK(udp_asks == 1, "чужой UDP: вопрос про байты клиента не задан");
+    CHECK(udp_seen_len == sizeof foreign_bytes &&
+          !memcmp(udp_seen, foreign_bytes, sizeof foreign_bytes),
+          "чужой UDP: вопрос задан не байтами клиента (подменён своим Initial)");
+    CHECK(said("мерю байтами клиента"), "чужой UDP: подмена входа не названа");
+    d2k_sched_udpreplay_hook = d2k_udpreplay;
+    d2k_sched_free(s);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--rst-diagnostics-only")) return test_rst_diagnostics();
     if (test_rst_diagnostics()) return 1;
@@ -3303,6 +3365,7 @@ int main(int argc, char **argv) {
     int retire_only = argc == 2 && strcmp(argv[1], "--retire-only") == 0;
     int recheck_only = argc == 2 && strcmp(argv[1], "--recheck-only") == 0;
     int lifecycle_only = argc == 2 && strcmp(argv[1], "--lifecycle-only") == 0;
+    int foreign_udp_only = argc == 2 && strcmp(argv[1], "--foreign-udp-only") == 0;
     int own_first_only = argc == 2 && strcmp(argv[1], "--own-first-only") == 0;
     int measured_only = argc == 2 && strcmp(argv[1], "--measured-only") == 0;
     int unfit_only = argc == 2 && strcmp(argv[1], "--unfit-only") == 0;
@@ -3310,7 +3373,7 @@ int main(int argc, char **argv) {
     int ech_only = argc == 2 && strcmp(argv[1], "--ech-only") == 0;
     int measure_only = argc == 2 && strcmp(argv[1], "--measure-only") == 0; /* этап 23: оркестрация замера */
     int record_only = argc == 2 && strcmp(argv[1], "--record-candidate-only") == 0;
-    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !lifecycle_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
+    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !lifecycle_only && !foreign_udp_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
         fprintf(stderr, "usage: test_sched [--voice-only|--rst-only|--admission-only|--question-only|--retire-only|--recheck-only|--lifecycle-only|--own-first-only|--measured-only|--ech-only|--addr-only|--measure-only]\n");
         return 2;
     }
@@ -3375,6 +3438,11 @@ int main(int argc, char **argv) {
     }
     /* Полевое окно 30.11.2026: подтверждение обязано ставить привязку сразу. */
     test_confirm_installs_name_now(sv);
+    if (foreign_udp_only) {
+        test_foreign_udp_question(sv);
+        printf(fails ? "ПРОВАЛОВ: %d\n" : "вопрос к чужому UDP: все проверки прошли\n", fails);
+        close(sv[0]); close(sv[1]); return fails ? 1 : 0;
+    }
 
     if (measure_only) { stage23_measurement_tests(sv); printf(fails ? "ПРОВАЛОВ: %d\n" : "этап 23: все проверки прошли\n", fails); close(sv[0]); close(sv[1]); return fails ? 1 : 0; }
     if (record_only) {

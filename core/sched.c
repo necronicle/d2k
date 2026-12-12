@@ -642,6 +642,8 @@ static d2k_voice_res voice_default(const d2k_voice_opt *opt) {
 }
 d2k_sched_voice_fn d2k_sched_voice_hook = voice_default;
 d2k_sched_stun_fn d2k_sched_stun_hook = d2k_stun_probe;
+/* Вопрос к UDP-потоку чужого протокола: по умолчанию настоящий прибор. */
+d2k_sched_udpreplay_fn d2k_sched_udpreplay_hook = d2k_udpreplay;
 d2k_sched_stun_run_fn d2k_sched_stun_run_hook = d2k_stun_probe_run;
 d2k_sched_spawn_fn d2k_sched_spawn_hook = NULL;
 
@@ -2066,6 +2068,18 @@ struct d2k_sched {
     size_t       quic_shape_len[2];
     char         quic_shape_name[2][256];
     uint64_t     quic_shape_seq[2];
+    /* ВХОД ЧУЖОГО UDP — БАЙТЫ КЛИЕНТА КАК ЕСТЬ (12.12.2026).
+     *
+     * У потока, чей протокол движок не знает (поле: рукопожатие WireGuard,
+     * так работает клиент WARP), снимок QUIC не снимается: разбор Initial
+     * отвергает чужие байты первым шагом, и до сих пор такой поток уходил в
+     * QUIC-лестницу со СВОИМ Initial — то есть мерил не то, что шлёт клиент.
+     * Здесь лежит датаграмма клиента целиком (первая на поток, по семейству),
+     * и вопрос задаётся именно ею. Имя — адрес цели: у безымянного трафика
+     * другого имени нет и выдумывать его нельзя. */
+    uint8_t      udp_foreign[2][SCHED_TRIG_MAX];
+    size_t       udp_foreign_len[2];
+    char         udp_foreign_name[2][256];
     /* ПОСЛЕДНЯЯ СНЯТАЯ ФОРМА TCP — С ИМЕНЕМ, ЧЬЯ ОНА.
      *
      * Снимок приходит РАНЬШЕ подозрения: датапат сперва видит приветствие, а
@@ -3701,7 +3715,18 @@ static int fill_hellos(d2k_sched *s, task *t) {
            PROFILE, а не CLIENT. Контроль пересобирается из того же входа
            с другим именем (core/quichello.c). */
         if (t->trig_len == 0) {
-            if (t->by_addr) {
+            if (t->by_addr && s->udp_foreign_len[t->family == 6] > 0 &&
+                !strcmp(s->udp_foreign_name[t->family == 6], t->name)) {
+                /* БАЙТЫ КЛИЕНТА У АДРЕСНОЙ ЦЕЛИ (12.12.2026). Свой Initial
+                   здесь был бы подменой вопроса: клиент спрашивает одно, мы
+                   спрашивали бы другое. Гадать имя тоже нельзя — его нет. */
+                memcpy(t->trig, s->udp_foreign[t->family == 6],
+                       s->udp_foreign_len[t->family == 6]);
+                t->trig_len = s->udp_foreign_len[t->family == 6];
+                t->trig_snapped = 1;
+                say(s, "по %s (UDP) мерю байтами клиента (%zu байт): своего протокола "
+                       "движок не знает, подменять вопрос нечем", t->name, t->trig_len);
+            } else if (t->by_addr) {
                 /* Точный донорский режим для буквального IP: crypto/tls
                    создаёт новый ClientHello без SNI. Чужой снимок/его имя
                    сюда переносить нельзя, а IP нельзя кодировать как SNI. */
@@ -4413,6 +4438,22 @@ static int plain_trial_allowed(void *context) {
     return allowed;
 }
 
+/* ПОХОЖ ЛИ ВХОД КЛИЕНТА НА QUIC ВООБЩЕ.
+ *
+ * До 12.12.2026 любой UDP-поток шёл в QUIC-лестницу: у движка не было другого
+ * вопроса для UDP. На потоке чужого протокола (поле: рукопожатие WireGuard —
+ * так работает клиент WARP) лестница не могла спросить ничего по делу и
+ * заканчивалась «не измерено». Признак здесь ровно тот, который отличает QUIC
+ * на проводе (RFC 9000 §17.2), и ничего больше: пачка Initial из снимка
+ * (d2k_qsnap_is) либо датаграмма с длинным заголовком и ненулевой версией. */
+static int udp_input_is_quic(const uint8_t *p, size_t n) {
+    if (d2k_qsnap_is(p, n)) return 1;
+    if (!p || n < 7 || (p[0] & 0x80) == 0) return 0;
+    d2k_qw_hdr h;
+    if (d2k_qw_hdr_parse(p, n, 0, &h)) return 0;
+    return h.long_hdr && h.version != 0;
+}
+
 static void *worker_run(void *vp) {
     /* Квота процессора: расход считается по всему процессу, поэтому держать её
        обязан каждый поток, который работает, а не только главный круг. */
@@ -5020,6 +5061,63 @@ static void *worker_run(void *vp) {
     /* Ответ базового вопроса (задача 32) — только тем же входом. */
     const d2k_base_seed *seed = t->seed_use && (t->seed.valid || t->seed.props_valid) &&
         t->seed_input == seed_input_of(trig.bytes, trig.len, t->ip, t->port) ? &t->seed : NULL;
+    if (t->transport == 17 && !udp_input_is_quic(trig.bytes, trig.len)) {
+        /* ЧУЖОЙ ПРОТОКОЛ НА UDP (12.12.2026). Вопрос один и он про то же,
+           что спросил клиент: уходят ли ЕГО байты и приходит ли на них
+           ответ. Ни протокола, ни плана здесь не выдумывается — у движка
+           для такого класса планов нет, и молчание не превращается в
+           «режут адрес»: контроля на имени у адресной цели по ТЗ нет, а
+           без контроля этот класс не доказывается. */
+        d2k_udpreplay_opt o;
+        memset(&o, 0, sizeof o);
+        o.ip = t->ip;
+        o.port = t->port;
+        o.bytes = trig.bytes;
+        o.len = trig.len;
+        o.mark = s->measure_mark;
+        o.wait_ms = 1500;
+        o.repeats = 3;
+        o.gap_ms = 250;
+        o.stop = &t->stop;
+        d2k_udpreplay_res rr = d2k_sched_udpreplay_hook(&o);
+        say(s, "по %s (UDP) вопрос для чужого протокола: отдаю байты клиента "
+               "как есть (%zu байт) на %s:%u, жду любой ответ, повторов %d",
+            t->name, trig.len, t->ip, (unsigned)t->port,
+            (int)(rr.attempted ? rr.attempted : 0));
+        pthread_mutex_lock(&s->mu);
+        memset(&t->res, 0, sizeof t->res);
+        if (rr.status == D2K_UDPREPLAY_ANSWERED) {
+            t->res.verdict = D2K_V_CLEAR;
+            snprintf(t->res.reason, sizeof t->res.reason,
+                     "чужой UDP: конец отвечает на байты клиента (ответ %zu байт); "
+                     "обходить нечего", rr.reply_len);
+            say(s, "по %s (UDP) ответ есть: %zu байт, обходить нечего",
+                t->name, rr.reply_len);
+        } else if (rr.status == D2K_UDPREPLAY_SILENT) {
+            t->res.verdict = D2K_V_INCONCLUSIVE;
+            snprintf(t->res.reason, sizeof t->res.reason,
+                     "чужой UDP: на байты клиента ответа нет ни на одном повторе "
+                     "(%d из %d); планов для этого класса у движка нет, «режут "
+                     "адрес» без контроля не утверждается",
+                     rr.answered, rr.attempted);
+            say(s, "по %s (UDP) на байты клиента молчит (%d из %d); плана для "
+                   "этого класса нет, вопрос остаётся свидетельством линии",
+                t->name, rr.answered, rr.attempted);
+        } else {
+            t->res.verdict = D2K_V_FLAKY;
+            snprintf(t->res.reason, sizeof t->res.reason,
+                     "чужой UDP: вопрос не состоялся (%s), ответа не спрашивали",
+                     rr.status == D2K_UDPREPLAY_NOTASK ? "негодный вход" : "сокет/метка/порт");
+            say(s, "по %s (UDP) вопрос не состоялся: %s", t->name,
+                rr.status == D2K_UDPREPLAY_NOTASK ? "негодный вход" : "сокет, метка или порт");
+        }
+        t->res_ready = 1;
+        pthread_mutex_unlock(&s->mu);
+        ssize_t ign = write(s->wake[1], "w", 1);
+        (void)ign;
+        return NULL;
+    }
+
     if (t->transport == 17) {
         /* Original Run owns both diagnosis and askArms, BEFORE properties,
            with one residual-aware address pool. Never restart search here. */
@@ -13204,6 +13302,21 @@ static void on_shape(d2k_sched *s, const d2k_ev *ev) {
        ARM_SHAPE в ctlsrv.c), и приветствие QUIC — это Initial, а не запись
        TLS: разбор TLS на нём возвращает отказ, и снимок молча пропадал. */
     char name[256];
+    if (ev->transport == 17 && !udp_input_is_quic(ev->shape, ev->shape_len)) {
+        /* ЧУЖОЙ ПРОТОКОЛ: снимка QUIC тут нет и быть не может, но байты
+           клиента — есть, и вопрос задаётся ими. Класть их в слот QUIC
+           нельзя (тот слот читают QUIC-задачи), поэтому свой. */
+        int f = ev->family == 6;
+        if (ev->shape_len > 0 && ev->shape_len <= sizeof s->udp_foreign[f]) {
+            memcpy(s->udp_foreign[f], ev->shape, ev->shape_len);
+            s->udp_foreign_len[f] = ev->shape_len;
+            snprintf(s->udp_foreign_name[f], sizeof s->udp_foreign_name[f], "%s", ev->name);
+            say(s, "снят вход чужого UDP: %zu байт клиента%s — этому потоку будет задан "
+                   "вопрос его байтами", ev->shape_len,
+                ev->name[0] ? "" : " (без имени, по адресу)");
+        }
+        return;
+    }
     if (ev->transport == 17) {
         /* ПАЧКА — ВЕСЬ ПОЛЁТ КЛИЕНТА (задача 66). Приветствие Chrome с
            постквантовым key_share едет двумя Initial, и датапат отдаёт их

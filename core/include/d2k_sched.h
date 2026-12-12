@@ -74,6 +74,7 @@
 #include "d2k_volprops.h"
 #include "d2k_voice.h"
 #include "d2k_stunprobe.h"
+#include "d2k_udpreplay.h"
 
 #include "d2k_diagnostics.h"
 typedef struct d2k_sched d2k_sched;
@@ -359,6 +360,13 @@ typedef d2k_voice_res (*d2k_sched_voice_fn)(const d2k_voice_opt *opt);
 extern d2k_sched_voice_fn d2k_sched_voice_hook;
 typedef d2k_stun_probe_res (*d2k_sched_stun_fn)(const d2k_stun_probe_opt *opt);
 extern d2k_sched_stun_fn d2k_sched_stun_hook;
+/* ВОПРОС К UDP-ПОТОКУ ЧУЖОГО ПРОТОКОЛА (12.12.2026). У движка были вопросы
+ * только для известных классов (QUIC 443, STUN, голос Discord), и любой другой
+ * UDP-поток шёл в QUIC-лестницу, где спрашивать было нечего. Крючком по той же
+ * причине, что и остальные оракулы: тест обязан утверждать выбор вопроса, не
+ * выходя в сеть. NULL — вопроса нет, поток идёт прежним путём. */
+typedef d2k_udpreplay_res (*d2k_sched_udpreplay_fn)(const d2k_udpreplay_opt *opt);
+extern d2k_sched_udpreplay_fn d2k_sched_udpreplay_hook;
 typedef d2k_stun_probe_res (*d2k_sched_stun_run_fn)(d2k_stun_socket *socket);
 extern d2k_sched_stun_run_fn d2k_sched_stun_run_hook;
 
