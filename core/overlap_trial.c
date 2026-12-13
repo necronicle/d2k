@@ -151,6 +151,14 @@ struct wire_ctx {
     const d2k_wire_program *p;
 };
 
+enum {
+    RC_NOTRUN = -1,     /* прогон не состоялся: отмена, ошибка прибора */
+    RC_NOCONN = 0,      /* соединение не поднялось: тайм-аут или отказ */
+    RC_NOREPLY = 1,     /* данные ушли, ответа нет */
+    RC_NOHANDSHAKE = 2, /* ответ есть, но рукопожатия в нём нет */
+    RC_TLS = 3          /* разобрано рукопожатие */
+};
+
 static int run_program(const d2k_wire_program *p, const d2k_trial_wire_opt *o) {
     d2k_tcpreplay_opt t;
     memset(&t, 0, sizeof t);
@@ -173,9 +181,13 @@ static int run_program(const d2k_wire_program *p, const d2k_trial_wire_opt *o) {
         fprintf(stderr, "  прогон: статус=%d ошибка=%d отправлено=%u ответов=%u байт=%zu tls=%d %uмс\n",
                 (int)r.status, r.err, r.sent, r.replies, r.reply_bytes, r.tls, r.elapsed_ms);
     }
-    if (r.status == D2K_TCPREPLAY_ANSWERED) { return r.tls ? 1 : 0; }
-    if (r.status == D2K_TCPREPLAY_SILENT) { return 0; }
-    return -1;
+    /* Классы раздельные: «соединение не поднялось», «ответ без рукопожатия» и
+       «ответ с рукопожатием» — разные вещи, и сводить их в один ноль значит
+       делать вывод из разного. */
+    if (r.status == D2K_TCPREPLAY_ANSWERED) { return r.tls ? RC_TLS : RC_NOHANDSHAKE; }
+    if (r.status == D2K_TCPREPLAY_SILENT) { return RC_NOREPLY; }
+    if (r.status == D2K_TCPREPLAY_NOSEND) { return RC_NOCONN; }
+    return RC_NOTRUN;
 }
 
 d2k_trial_res d2k_trial_wire(const d2k_trial_wire_opt *o, char *why, size_t whycap) {
@@ -193,61 +205,62 @@ d2k_trial_res d2k_trial_wire(const d2k_trial_wire_opt *o, char *why, size_t whyc
         }
         return D2K_TRIAL_NO_DATA;
     }
-    const int a = run_program(&t.once, o);
-    /* Пауза между прогонами: без неё конец видит серию соединений подряд и
-       начинает отказывать сам, а разница исходов перестаёт принадлежать
-       содержимому. Пауза не влияет на вывод — она только разводит опыты. */
-    {
-        const char *g = getenv("D2K_TRIAL_GAP_MS");
-        const unsigned gap = g ? (unsigned)atoi(g) : 800u;
-        if (gap) { struct timespec ts = { (time_t)(gap / 1000u), (long)(gap % 1000u) * 1000000L };
-                   nanosleep(&ts, NULL); }
-    }
-    const int b = run_program(&t.same, o);
-    {
-        const char *g = getenv("D2K_TRIAL_GAP_MS");
-        const unsigned gap = g ? (unsigned)atoi(g) : 800u;
-        if (gap) { struct timespec ts = { (time_t)(gap / 1000u), (long)(gap % 1000u) * 1000000L };
-                   nanosleep(&ts, NULL); }
-    }
-    const int c = run_program(&t.differ, o);
-    d2k_trial_res res;
-    if (a < 0 || b < 0 || c < 0) {
-        res = D2K_TRIAL_NO_DATA;
-        if (why && whycap) {
-            snprintf(why, whycap,
-                     "недостаточно данных: прогоны %d/%d/%d (один раз/дважды "
-                     "одинаково/дважды разное)", a, b, c);
+    /* БЛОКИ С ПЕРЕМЕШАННЫМ ПОРЯДКОМ: позиция прогона перестаёт совпадать с
+       содержимым, а реакция конца на серию соединений видна как неустойчивость,
+       а не как свойство содержимого. */
+    const char *bg = getenv("D2K_TRIAL_BLOCKS");
+    const unsigned blocks = bg ? (unsigned)atoi(bg) : 3u;
+    const char *gg = getenv("D2K_TRIAL_GAP_MS");
+    const unsigned gap = gg ? (unsigned)atoi(gg) : 800u;
+    /* 0 — не состоялся, 1 — нет соединения, 2 — нет ответа, 3 — ответ без
+       рукопожатия, 4 — рукопожатие. */
+    unsigned cnt[3][5];
+    memset(cnt, 0, sizeof cnt);
+    const d2k_wire_program *arms[3] = { &t.once, &t.same, &t.differ };
+    static const char *arm_name[3] = { "как есть", "дважды то же", "дважды другое" };
+    srand((unsigned)(getenv("D2K_TRIAL_SEED") ? atoi(getenv("D2K_TRIAL_SEED")) : 1));
+    unsigned order[3] = { 0, 1, 2 };
+    for (unsigned blk = 0; blk < blocks; blk++) {
+        /* Перемешивание Фишера — Йетса: каждая перестановка равновероятна. */
+        for (unsigned i = 2; i > 0; i--) {
+            const unsigned j = (unsigned)(rand() % (int)(i + 1));
+            const unsigned tmp = order[i]; order[i] = order[j]; order[j] = tmp;
         }
-        return res;
-    }
-    if (b != a) {
-        if (why && whycap) {
-            snprintf(why, whycap,
-                     "недостаточно данных: повтор с одинаковым содержимым уже меняет "
-                     "успех (%d против %d)", b, a);
+        if (getenv("D2K_TRACE")) {
+            fprintf(stderr, "блок %u: порядок %s, %s, %s\n", blk + 1,
+                    arm_name[order[0]], arm_name[order[1]], arm_name[order[2]]);
         }
-        return D2K_TRIAL_NO_DATA;
-    }
-    if (c == b) {
-        if (why && whycap) {
-            snprintf(why, whycap,
-                     "различие содержимого не изменило успех (%d в обоих прогонах): "
-                     "участок %zu..%zu", c, o->name_off, o->name_off + o->name_len);
+        for (unsigned i = 0; i < 3; i++) {
+            const unsigned arm = order[i];
+            if (o->stop && *o->stop) { return D2K_TRIAL_NO_DATA; }
+            const int rc = run_program(arms[arm], o);
+            cnt[arm][(unsigned)(rc + 1)]++;
+            if (getenv("D2K_TRACE")) {
+                fprintf(stderr, "  %s -> %s\n", arm_name[arm],
+                        rc == RC_TLS ? "рукопожатие"
+                        : rc == RC_NOHANDSHAKE ? "ответ без рукопожатия"
+                        : rc == RC_NOREPLY ? "нет ответа"
+                        : rc == RC_NOCONN ? "нет соединения" : "не состоялся");
+            }
+            if (gap) {
+                struct timespec ts = { (time_t)(gap / 1000u), (long)(gap % 1000u) * 1000000L };
+                nanosleep(&ts, NULL);
+            }
         }
-        return D2K_TRIAL_UNCHANGED;
     }
-    if (c > b) {
-        if (why && whycap) {
-            snprintf(why, whycap,
-                     "различие содержимого дало ответ там, где без него его не было "
-                     "(%d против %d): участок %zu..%zu", c, b, o->name_off,
-                     o->name_off + o->name_len);
-        }
-        return D2K_TRIAL_CHANGED;
-    }
+    const unsigned once_tls = cnt[0][RC_TLS + 1], same_tls = cnt[1][RC_TLS + 1], diff_tls = cnt[2][RC_TLS + 1];
+    /* Соединение поднялось — это не только рукопожатие: считаем и ответы без
+       него, иначе «цель не пускает вообще» не отличить от «цель молчит». */
+    const unsigned once_conn = blocks - cnt[0][RC_NOCONN + 1] - cnt[0][RC_NOTRUN + 1];
     if (why && whycap) {
-        snprintf(why, whycap, "различие содержимого ухудшило исход (%d против %d)", c, b);
+        snprintf(why, whycap,
+                 "блоков %u: рукопожатий как есть %u, дважды то же %u, дважды другое %u"
+                 " (соединений в исходном %u из %u)",
+                 blocks, once_tls, same_tls, diff_tls, once_conn, blocks);
     }
-    return D2K_TRIAL_HURT;
+    if (once_tls != blocks) { return D2K_TRIAL_NO_DATA; }
+    if (same_tls != blocks) { return D2K_TRIAL_NO_DATA; }
+    if (diff_tls == blocks) { return D2K_TRIAL_UNCHANGED; }
+    if (diff_tls == 0) { return D2K_TRIAL_HURT; }
+    return D2K_TRIAL_NO_DATA;
 }
