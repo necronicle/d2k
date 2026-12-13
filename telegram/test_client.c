@@ -162,7 +162,11 @@ static void test_general_publish(void) {
         {.id=2,.family=AF_INET,.address={149,154,167,41},.port=443},
         {.id=2,.family=AF_INET,.address={149,154,167,41},.port=443,.media_only=1},
         {.id=2,.family=AF_INET,.address={149,154,167,151},.port=443,.cdn=1},
-        {.id=4,.family=AF_INET,.address={149,154,167,91},.port=80,.this_port_only=1}
+        {.id=4,.family=AF_INET,.address={149,154,167,91},.port=80,.this_port_only=1},
+        {.id=1,.family=AF_INET,.address={149,154,175,54},.port=443,.media_only=1},
+        {.id=1,.family=AF_INET,.address={149,154,175,56},.port=443,.media_only=1,.tcpo_only=1},
+        {.id=1,.family=AF_INET,.address={149,154,175,57},.port=443,.media_only=1,.secret_len=1},
+        {.id=2,.family=AF_INET,.address={149,154,167,152},.port=443,.media_only=1}
     };
     tg_dc_snapshot snapshot={.config_expires=now+600,.endpoints=options,
         .endpoint_count=sizeof(options)/sizeof(*options)};
@@ -172,9 +176,88 @@ static void test_general_publish(void) {
     FILE *map=fopen(path,"r");assert(map);
     size_t got=fread(actual,1,sizeof(actual)-1,map);assert(!ferror(map));
     actual[got]=0;assert(fclose(map)==0);
-    snprintf(expected,sizeof(expected),"%lld\n149.154.175.52\n149.154.167.50\n",(long long)(now+600));
+    snprintf(expected,sizeof(expected),"%lld\n149.154.175.52\n149.154.167.50\nM 149.154.175.54 149.154.175.52\n",(long long)(now+600));
     assert(!strcmp(actual,expected));
     assert(unlink(path)==0);
+}
+
+static void test_ipv6_routes(void) {
+    char path[512];
+    snprintf(path,sizeof path,"%s/v6",fixture_dir);
+    time_t now=time(NULL);
+    tg_dc_endpoint ep[6]={0};
+    for (unsigned i=0;i<6;i++) {
+        ep[i].id=2; ep[i].family=AF_INET6; ep[i].port=443;
+        ep[i].address[0]=0x20; ep[i].address[1]=1; ep[i].address[15]=(uint8_t)(i+1);
+    }
+    ep[1].media_only=1;
+    ep[2].media_only=1; ep[2].id=4;
+    ep[3].this_port_only=1;
+    ep[4].port=5222;
+    ep[5].secret_len=1;
+    tg_dc_snapshot snapshot={.config_expires=now+600,.endpoints=ep,.endpoint_count=6};
+    assert(tg_general_map_publish(path,&snapshot,now)==0);
+    general_map_path=path;
+    general_lane lane={0};
+    uint8_t alt[16];
+    assert(port6(&lane,ep[0].address)==443);
+    assert(port6(&lane,ep[1].address)==443);
+    assert(port6(&lane,ep[3].address)==0);
+    assert(port6(&lane,ep[4].address)==5222);
+    assert(port6(&lane,ep[5].address)==0);
+    assert(media_alternative(&lane,ep[1].address,alt,16)==1 && !memcmp(alt,ep[0].address,16));
+    assert(!media_alternative(&lane,ep[2].address,alt,16));
+    media_result(&lane,ep[1].address,ep[0].address,1,16);
+    assert(media_alternative(&lane,ep[1].address,alt,16)==2);
+    lane.expires=now-1;
+    assert(!port6(&lane,ep[1].address) && !media_alternative(&lane,ep[1].address,alt,16));
+    general_map_path=NULL;
+    assert(!unlink(path));
+}
+
+static void test_media_rotation(void) {
+    char path[512];
+    snprintf(path,sizeof path,"%s/rotation",fixture_dir);
+    general_map_path=path;
+    time_t now=time(NULL);
+    tg_dc_endpoint ep[]={
+        {.id=2,.family=AF_INET,.address={149,154,167,41},.port=443},
+        {.id=2,.family=AF_INET,.address={149,154,167,151},.port=443,.media_only=1},
+        {.id=4,.family=AF_INET,.address={149,154,166,111},.port=443,.media_only=1},
+        {.id=4,.family=AF_INET,.address={149,154,162,123},.port=443,.cdn=1},
+    };
+    tg_dc_snapshot map={.config_expires=now+600,.endpoints=ep,.endpoint_count=3};
+    general_lane lane={0};
+    uint8_t old[4]={149,154,162,123},prev[4]={149,154,167,151},dst[16],alt[16];
+    assert(!tg_general_map_publish(path,&map,now));
+    assert(media_alternative(&lane,old,dst,4)==1 && !memcmp(dst,prev,4));
+    assert(media_alternative(&lane,dst,alt,4)==1 && !memcmp(alt,ep[0].address,4));
+    ep[1].address[3]=152;
+    for (int i=0;i<3;i++) {
+        assert(!tg_general_map_publish(path,&map,now));
+        lane.reload_at=0;
+        assert(!media_alternative(&lane,prev,dst,4));
+        assert(media_alternative(&lane,old,dst,4)==1 && !memcmp(dst,ep[1].address,4));
+    }
+    char marker[1024];
+    snprintf(marker,sizeof marker,"%s.refresh",path);
+    observe_destination(&lane,old,4);
+    assert(access(marker,F_OK)!=0);
+    observe_destination(&lane,prev,4);
+    assert(!unlink(marker));
+    map.endpoint_count=4;
+    assert(!tg_general_map_publish(path,&map,now));
+    lane.reload_at=0;
+    assert(!media_alternative(&lane,old,dst,4));
+    lane.expires=now-1;
+    assert(!media_alternative(&lane,ep[1].address,dst,4));
+    ep[1].this_port_only=1;
+    map.endpoint_count=3;
+    lane.reload_at=0;
+    assert(!tg_general_map_publish(path,&map,now));
+    assert(!media_alternative(&lane,old,dst,4));
+    assert(!unlink(path));
+    general_map_path=NULL;
 }
 
 static void test_general_handoff(void) {
@@ -187,11 +270,22 @@ static void test_general_handoff(void) {
     assert(!general_destination(&lane,fallback));
     assert(!general_destination(&lane,ordinary));
     FILE *out=fopen(map,"w");assert(out);
-    fprintf(out,"%lld\n149.154.167.41\n",(long long)time(NULL)+600);
+    fprintf(out,"%lld\n149.154.167.41\nM 149.154.162.123 149.154.167.41\n",(long long)time(NULL)+600);
     assert(fclose(out)==0);
     lane.reload_at=0;
     assert(general_destination(&lane,ordinary));
     assert(!general_destination(&lane,media));
+    uint8_t dst[4];
+    assert(media_alternative(&lane,media,dst,4)==1 && !memcmp(dst,ordinary,4));
+    media_result(&lane,media,ordinary,1,4);
+    assert(media_alternative(&lane,media,dst,4)==2);
+    media_result(&lane,media,fallback,0,4);
+    assert(media_alternative(&lane,media,dst,4)==2);
+    media_result(&lane,media,ordinary,0,4);
+    assert(media_alternative(&lane,media,dst,4)==1);
+    media_result(&lane,media,ordinary,1,4);
+    lane.pairs[0].until=time(NULL)-1;
+    assert(media_alternative(&lane,media,dst,4)==1);
     int client[2],queue[2];
     assert(socketpair(AF_UNIX,SOCK_STREAM,0,client)==0);
     assert(socketpair(AF_UNIX,SOCK_DGRAM,0,queue)==0);
@@ -218,6 +312,8 @@ int main(void) {
     char path[512],observer[512];assert(mkdtemp(fixture_dir));
     snprintf(observer,sizeof(observer),"%s/health",fixture_dir);health_path=observer;
     test_general_publish();
+    test_ipv6_routes();
+    test_media_rotation();
     test_general_handoff();
     run(FRESH,1,2,1,1);
     run(PERSISTED,1,0,1,1);

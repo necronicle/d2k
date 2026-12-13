@@ -17,6 +17,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <inttypes.h>
 #include <netinet/tcp.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -25,6 +27,7 @@
 #include <time.h>
 #include <unistd.h>
 
+enum { MUX_DIAL_FAILED=5 }; /* v2 CONNECT_FAIL reason, not the frame type */
 enum { MUX_CONNECT=1,MUX_DATA=2,MUX_CLOSE=3,MUX_CONNECT_OK=4,MUX_CONNECT_FAIL=5,
        MUX_WINDOW=9,MUX_INFO=10 };
 enum { INFO_RETRY_AFTER=1,INFO_GOODBYE=4 };
@@ -50,10 +53,107 @@ static int queue_mux(tg_ws_pump *pump,uint16_t id,uint8_t type,const uint8_t *pa
     int rc=n?tg_ws_pump_queue_binary(pump,frame,n):-1;free(frame);return rc;
 }
 
+/* No payload or client identifiers. One bounded history for both lanes. */
+enum { HISTORY = 24 };
+static pthread_mutex_t history_lock = PTHREAD_MUTEX_INITIALIZER;
+static tg_progress history[HISTORY];
+static unsigned next_record, dirty;
+
+static void track_up(tg_stream *s, uint64_t now, size_t n) {
+    if (!s->stats.up) s->stats.first_up = now;
+    s->stats.up += n;
+}
+
+static void track_down(tg_stream *s, uint64_t now, size_t n) {
+    tg_progress *p = &s->stats;
+    if (!n) return;
+    if (!p->down && p->up) p->first_ms = now - p->first_up;
+    p->down += n;
+    if (p->down - p->delivered > p->peak) p->peak = p->down - p->delivered;
+}
+
+static void remember(tg_stream *s, const char *reason) {
+    pthread_mutex_lock(&history_lock);
+    history[next_record] = s->stats;
+    history[next_record].reason = reason;
+    next_record = (next_record + 1) % HISTORY;
+    dirty = 1;
+    pthread_mutex_unlock(&history_lock);
+}
+
+void tg_progress_publish(const char *health_path) {
+    tg_progress copy[HISTORY];
+    pthread_mutex_lock(&history_lock);
+    if (!dirty) { pthread_mutex_unlock(&history_lock); return; }
+    for (unsigned i=0; i<HISTORY; i++) copy[i]=history[(next_record+i)%HISTORY];
+    dirty=0;
+    pthread_mutex_unlock(&history_lock);
+    char path[1024], tmp[1040];
+    int n=snprintf(path,sizeof path,"%s.streams",health_path);
+    if (n<=0 || (size_t)n>=sizeof path) return;
+    snprintf(tmp,sizeof tmp,"%s.XXXXXX",path);
+    int fd=mkstemp(tmp);
+    if (fd<0) return;
+    FILE *out=fdopen(fd,"w");
+    if (!out) { close(fd); unlink(tmp); return; }
+    fprintf(out,"opened_ms connect_ms first_byte_ms up down delivered peak reason destination port\n");
+    for (unsigned i=0; i<HISTORY; i++) {
+        const tg_progress *p=&copy[i];
+        if (p->reason) {
+            char addr[INET6_ADDRSTRLEN]="-";
+            if (p->port)
+                (void)inet_ntop(p->ipv6 ? AF_INET6 : AF_INET,p->destination,addr,sizeof addr);
+            fprintf(out,"%"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %s %s %u\n",
+                    p->opened,p->connect_ms,p->first_ms,p->up,p->down,p->delivered,p->peak,p->reason,addr,(unsigned)p->port);
+        }
+    }
+    int ok=!ferror(out);
+    if (fclose(out) || !ok || rename(tmp,path)) unlink(tmp);
+}
+
 static void close_local_stream(tg_stream_table *table,tg_stream *s,int notify_relay,tg_ws_pump *pump) {
     if(!s)return;
+    remember(s,s->stats.reason ? s->stats.reason : (s->local_eof ? "eof" : "io"));
     if(notify_relay)(void)queue_mux(pump,s->id,MUX_CLOSE,NULL,0);
     tg_stream_remove(table,s);
+}
+
+static int send_connect(tg_stream *,tg_stream_table *,tg_ws_pump *);
+
+/* Retry only a refused OPEN. Nobody has read application data from fd yet.
+ * A new stream ID isolates late frames. Keep the original absolute deadline. */
+static int retry_open(relay_ctx *ctx,tg_stream *old) {
+    const tg_tunnel_config *cfg=ctx->config;
+    uint8_t alt[16];
+    int v6=old->target_ipv6[0]!=0;
+    size_t width=v6?16:4;
+    const uint8_t *target=v6?old->target_ipv6:old->target_ipv4;
+    const uint8_t *original=old->via_alt ? old->original : target;
+    if (!old->connect_pending || old->connected || old->local_eof || old->retried ||
+        old->target_port!=443 || !cfg->alternative || old->stats.up || old->stats.down ||
+        !cfg->alternative(cfg->lane_ctx,original,alt,width)) return 0;
+    if (old->via_alt) {
+        if (memcmp(alt,target,width)) return 0;
+        memcpy(alt,original,width);
+    }
+    if (!memcmp(alt,target,width) || (v6 ? (alt[0]&0xe0)!=0x20 : tg_listener_is_self_dial(alt,443,NULL,0)) ||
+        monotonic_ms()>=old->connect_deadline_ms) return 0;
+    tg_stream *s=tg_stream_open(ctx->streams);
+    if (!s) return 0;
+    s->fd=old->fd; old->fd=-1;
+    s->stats.opened=old->stats.opened;
+    s->last_activity_ms=old->last_activity_ms;
+    s->connect_deadline_ms=old->connect_deadline_ms;
+    s->target_port=443;
+    memcpy(v6?s->target_ipv6:s->target_ipv4,alt,width);
+    s->retried=1;
+    s->via_alt=!old->via_alt;
+    memcpy(s->original,original,width);
+    remember(old,"retry");
+    tg_stream_remove(ctx->streams,old);
+    if (send_connect(s,ctx->streams,ctx->pump)!=0)
+        close_local_stream(ctx->streams,s,0,ctx->pump);
+    return 1;
 }
 
 static int relay_message(void *opaque,const uint8_t *bytes,size_t len) {
@@ -75,19 +175,27 @@ static int relay_message(void *opaque,const uint8_t *bytes,size_t len) {
         uint32_t credit=UINT32_MAX;
         if(ctx->config->protocol_v2 && tg_window_decode(f.payload,f.payload_len,&credit)!=0)return -1;
         if(tg_stream_connect_ok(ctx->streams,s,credit)!=0)return -1;
+        s->stats.connect_ms=monotonic_ms()-s->stats.opened;
         return 0;
     }
     case MUX_CONNECT_FAIL:
-        tg_stream_connect_fail(ctx->streams,s);tg_stream_remove(ctx->streams,s);return 0;
+        if (ctx->config->protocol_v2 && f.payload_len && f.payload[0]==MUX_DIAL_FAILED) {
+            if (s->via_alt && ctx->config->media_result && s->connect_pending)
+                ctx->config->media_result(ctx->config->lane_ctx,s->original,
+                    s->target_ipv6[0]?s->target_ipv6:s->target_ipv4,0,s->target_ipv6[0]?16:4);
+            if (retry_open(ctx,s)) return 0;
+        }
+        remember(s,"refused");tg_stream_connect_fail(ctx->streams,s);tg_stream_remove(ctx->streams,s);return 0;
     case MUX_DATA:
         if(!s->connected || tg_stream_queue_remote_data(s,f.payload,f.payload_len)!=0) {
             close_local_stream(ctx->streams,s,1,ctx->pump);return 0;
         }
         s->last_activity_ms=monotonic_ms();
+        track_down(s,s->last_activity_ms,f.payload_len);
         return 0;
     case MUX_CLOSE:
         if(tg_stream_remote_close(s)!=0)return -1;
-        if(tg_stream_ready_to_close(s)&&s->local_pending_len==0)tg_stream_remove(ctx->streams,s);
+        if(tg_stream_ready_to_close(s)&&s->local_pending_len==0){remember(s,"remote");tg_stream_remove(ctx->streams,s);}
         return 0;
     case MUX_WINDOW: {
         uint32_t credit;if(!ctx->config->protocol_v2||tg_window_decode(f.payload,f.payload_len,&credit)!=0)return -1;
@@ -104,16 +212,21 @@ static int set_nonblocking(int fd) {
 static int send_connect(tg_stream *s,tg_stream_table *table,tg_ws_pump *pump) {
     int rc=tg_stream_connect_begin(table,s);if(rc!=0)return rc;
     uint8_t payload[19];size_t len=0;
-    if(tg_connect_encode(payload,sizeof(payload),AF_INET,s->target_ipv4,s->target_port,&len)!=0 ||
+    int v6=s->target_ipv6[0]!=0;
+    s->stats.ipv6=v6;
+    s->stats.port=s->target_port;
+    memcpy(s->stats.destination,v6?s->target_ipv6:s->target_ipv4,v6?16:4);
+    if(tg_connect_encode(payload,sizeof(payload),v6?AF_INET6:AF_INET,
+                         v6?s->target_ipv6:s->target_ipv4,s->target_port,&len)!=0 ||
        queue_mux(pump,s->id,MUX_CONNECT,payload,len)!=0) {
         tg_stream_connect_fail(table,s);return -1;
     }
     return 0;
 }
 
-static void accept_clients(const tg_tunnel_config *cfg,tg_stream_table *table,tg_ws_pump *pump) {
+static void accept_clients(const tg_tunnel_config *cfg,tg_stream_table *table,tg_ws_pump *pump,int v6) {
     for(;;) {
-        int fd=cfg->take_client ? cfg->take_client(cfg->listener_fd) : accept(cfg->listener_fd,NULL,NULL);
+        int fd=cfg->take_client ? cfg->take_client(cfg->listener_fd) : accept(v6?cfg->listener6:cfg->listener_fd,NULL,NULL);
         if(fd<0){if(errno==EINTR)continue;if(errno==EAGAIN||errno==EWOULDBLOCK)return;return;}
         if(set_nonblocking(fd)!=0) { close(fd);continue; }
         int one=1;(void)setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&one,sizeof(one));
@@ -124,14 +237,36 @@ static void accept_clients(const tg_tunnel_config *cfg,tg_stream_table *table,tg
 #ifdef SO_NOSIGPIPE
         (void)setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));
 #endif
-        uint8_t ip[4];uint16_t port;
-        int dst_rc=cfg->resolve_dst?cfg->resolve_dst(fd,ip,&port,cfg->resolve_dst_ctx)
-                                  :tg_listener_get_original_dst(fd,&port,ip);
-        uint16_t ports[]={cfg->listen_port};
-        if(dst_rc!=0 || tg_listener_is_self_dial(ip,port,ports,1)) { close(fd);continue; }
-        if(cfg->offer_client && cfg->offer_client(cfg->lane_ctx,fd,ip,port)) continue;
+        uint8_t ip[4]={0},ip6[16]={0};uint16_t port=443;
+        if (v6) {
+            if (tg_listener_original6(fd,&port,ip6)!=0) {close(fd);continue;}
+            if (cfg->observe_destination) cfg->observe_destination(cfg->lane_ctx,ip6,16);
+            if (port==5222) {
+                port=cfg->port6 ? cfg->port6(cfg->lane_ctx,ip6) : 0;
+                if (!port) { close(fd); continue; }
+            }
+        } else {
+            int dst_rc=cfg->resolve_dst?cfg->resolve_dst(fd,ip,&port,cfg->resolve_dst_ctx)
+                                      :tg_listener_get_original_dst(fd,&port,ip);
+            uint16_t ports[]={cfg->listen_port};
+            if(dst_rc!=0 || tg_listener_is_self_dial(ip,port,ports,1)) { close(fd);continue; }
+            if (cfg->observe_destination) cfg->observe_destination(cfg->lane_ctx,ip,4);
+            if(cfg->offer_client && cfg->offer_client(cfg->lane_ctx,fd,ip,port)) continue;
+        }
         tg_stream *s=tg_stream_open(table);if(!s){close(fd);continue;}
-        s->fd=fd;memcpy(s->target_ipv4,ip,4);s->target_port=port;s->connect_deadline_ms=monotonic_ms()+10000u;s->last_activity_ms=monotonic_ms();
+        if (v6) memcpy(s->target_ipv6,ip6,16);
+        s->stats.opened=monotonic_ms();s->fd=fd;memcpy(s->target_ipv4,ip,4);s->target_port=port;s->connect_deadline_ms=monotonic_ms()+10000u;s->last_activity_ms=monotonic_ms();
+        uint8_t alt[16];
+        size_t width=v6?16:4;
+        const uint8_t *original=v6?ip6:ip;
+        if (port==443 && cfg->alternative &&
+            cfg->alternative(cfg->lane_ctx,original,alt,width)==2 &&
+            memcmp(original,alt,width) &&
+            (v6 ? (alt[0]&0xe0)==0x20 : !tg_listener_is_self_dial(alt,port,NULL,0))) {
+            memcpy(s->original,original,width);
+            memcpy(v6?s->target_ipv6:s->target_ipv4,alt,width);
+            s->via_alt=1;
+        }
         int rc=send_connect(s,table,pump);
         if(rc<0&&rc!=TG_STREAM_CONNECT_LIMITED){tg_stream_remove(table,s);continue;}
     }
@@ -140,7 +275,7 @@ static void accept_clients(const tg_tunnel_config *cfg,tg_stream_table *table,tg
 static void start_waiting_connects(tg_stream_table *table,tg_ws_pump *pump,uint64_t now) {
     for(size_t i=0;i<table->capacity;i++) {
         tg_stream *s=table->items[i];if(!s||s->connected||s->connect_pending)continue;
-        if(now>=s->connect_deadline_ms){close_local_stream(table,s,1,pump);continue;}
+        if(now>=s->connect_deadline_ms){s->stats.reason="connect_timeout";close_local_stream(table,s,1,pump);continue;}
         int rc=send_connect(s,table,pump);if(rc<0&&rc!=TG_STREAM_CONNECT_LIMITED)close_local_stream(table,s,0,pump);
         if(table->connecting>=TG_STREAM_CONNECT_LIMIT)return;
     }
@@ -172,7 +307,12 @@ static void service_local_fd(const tg_tunnel_config *cfg,tg_stream_table *table,
 #endif
             ssize_t n=send(s->fd,s->local_pending+s->local_pending_offset,
                            s->local_pending_len-s->local_pending_offset,send_flags);
-            if(n>0){s->last_activity_ms=monotonic_ms();s->local_pending_offset+=(size_t)n;
+            if(n>0){s->last_activity_ms=monotonic_ms();s->stats.delivered+=(size_t)n;s->local_pending_offset+=(size_t)n;
+                /* Transport preference only. A short ACK by itself is insufficient. */
+                if (s->via_alt && s->stats.up && s->stats.delivered>4 &&
+                    s->stats.delivered-(uint64_t)n<=4 && cfg->media_result)
+                    cfg->media_result(cfg->lane_ctx,s->original,
+                s->target_ipv6[0]?s->target_ipv6:s->target_ipv4,1,s->target_ipv6[0]?16:4);
                 if(s->local_pending_offset==s->local_pending_len){uint32_t sent=(uint32_t)s->local_pending_len;
                     s->local_pending_len=0;s->local_pending_offset=0;send_window_if_due(cfg,pump,s,sent);}}
             else if(n<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR){close_local_stream(table,s,1,pump);return;}
@@ -188,6 +328,7 @@ static void service_local_fd(const tg_tunnel_config *cfg,tg_stream_table *table,
                 if(tg_stream_send_data(s,data,(size_t)n)!=0 || queue_mux(pump,s->id,MUX_DATA,data,(size_t)n)!=0) {
                     close_local_stream(table,s,1,pump);return;
                 }
+                track_up(s,s->last_activity_ms,(size_t)n);
             } else if(n==0){
                 tg_stream_local_eof(s);
                 s->last_activity_ms=monotonic_ms();
@@ -199,7 +340,7 @@ static void service_local_fd(const tg_tunnel_config *cfg,tg_stream_table *table,
         uint8_t data[1];ssize_t n=recv(s->fd,data,sizeof(data),MSG_PEEK);
         if(n==0){tg_stream_local_eof(s);s->last_activity_ms=monotonic_ms();}
     }
-    if(s->remote_closed&&tg_stream_ready_to_close(s)&&s->local_pending_len==0)tg_stream_remove(table,s);
+    if(s->remote_closed&&tg_stream_ready_to_close(s)&&s->local_pending_len==0){remember(s,"remote");tg_stream_remove(table,s);}
 }
 
 int tg_tunnel_run(const tg_tunnel_config *cfg) {
@@ -225,6 +366,7 @@ int tg_tunnel_run(const tg_tunnel_config *cfg) {
                     stamp,(unsigned)s->id,(unsigned long long)(loop_now-s->last_activity_ms),
                     s->to_local.bytes,s->local_pending_len-s->local_pending_offset);
                 fflush(stderr);
+                s->stats.reason="idle";
                 close_local_stream(&streams,s,1,&pump);
             } else if (s->recv_ack_pending && !s->remote_closed) {
                 /* Retry before polling, including peers waiting for credit
@@ -232,7 +374,8 @@ int tg_tunnel_run(const tg_tunnel_config *cfg) {
                 send_window_if_due(cfg,&pump,s,0);
             }
         }
-        struct pollfd fds[TG_STREAM_MAX+2];tg_stream *map[TG_STREAM_MAX];nfds_t count=2;
+        struct pollfd fds[TG_STREAM_MAX+3];tg_stream *map[TG_STREAM_MAX];nfds_t count=3;
+        fds[2]=(struct pollfd){.fd=cfg->listener6>0 && !cfg->take_client ? cfg->listener6 : -1,.events=POLLIN};
         fds[0]=(struct pollfd){.fd=cfg->listener_fd,.events=POLLIN};
         fds[1]=(struct pollfd){.fd=tg_ws_pump_fd(&pump),.events=tg_ws_pump_events(&pump)};
         for(size_t i=0;i<streams.capacity;i++) {
@@ -240,7 +383,7 @@ int tg_tunnel_run(const tg_tunnel_config *cfg) {
             short events=0;
             if(s->connected&&!s->remote_closed&&!s->local_eof&&(!cfg->protocol_v2||s->send_credit))events|=POLLIN;
             if(s->local_pending_len||s->to_local.bytes)events|=POLLOUT;
-            if(events){fds[count]=(struct pollfd){.fd=s->fd,.events=events};map[count-2]=s;count++;}
+            if(events){fds[count]=(struct pollfd){.fd=s->fd,.events=events};map[count-3]=s;count++;}
         }
         int timeout=1000;uint64_t now=monotonic_ms();
         if(tg_session_read_expired(last_rx,now)){result=-1;break;}
@@ -256,7 +399,7 @@ int tg_tunnel_run(const tg_tunnel_config *cfg) {
         for(size_t i=0;i<streams.capacity;i++) {
             tg_stream *s=streams.items[i];
             if(s&&!s->connected) {
-                if(now>=s->connect_deadline_ms){close_local_stream(&streams,s,1,&pump);continue;}
+                if(now>=s->connect_deadline_ms){s->stats.reason="connect_timeout";close_local_stream(&streams,s,1,&pump);continue;}
                 uint64_t left=s->connect_deadline_ms-now;if(left<(uint64_t)timeout)timeout=(int)left;
             } else if(s&&s->connected&&now>=s->last_activity_ms) {
                 uint64_t idle=now-s->last_activity_ms;
@@ -267,8 +410,9 @@ int tg_tunnel_run(const tg_tunnel_config *cfg) {
         }
         int ready=poll(fds,count,timeout);
         if(ready<0){if(errno==EINTR)continue;result=-1;break;}
-        if(fds[0].revents&POLLIN)accept_clients(cfg,&streams,&pump);
-        for(nfds_t i=2;i<count;i++)service_local_fd(cfg,&streams,&pump,map[i-2],fds[i].revents);
+        if(fds[0].revents&POLLIN)accept_clients(cfg,&streams,&pump,0);
+        if(fds[2].revents&POLLIN)accept_clients(cfg,&streams,&pump,1);
+        for(nfds_t i=3;i<count;i++)service_local_fd(cfg,&streams,&pump,map[i-3],fds[i].revents);
         if(fds[1].revents||SSL_pending(cfg->relay_ssl)>0) {
             if((fds[1].revents&POLLIN)||SSL_pending(cfg->relay_ssl)>0)last_rx=monotonic_ms();
             if(tg_ws_pump_process(&pump,fds[1].revents,relay_message,&relay)!=0){result=-1;break;}
@@ -278,6 +422,7 @@ int tg_tunnel_run(const tg_tunnel_config *cfg) {
     }
     if(pump.failed)result=-1;
     if(pump.protocol_error)result=TG_TUNNEL_DENIED;
+    for(size_t i=0;i<streams.capacity;i++)if(streams.items[i])remember(streams.items[i],"tunnel");
     tg_stream_table_destroy(&streams);tg_ws_pump_destroy(&pump);
     return result;
 }

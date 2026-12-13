@@ -5,7 +5,7 @@
 # When copying or porting substantial portions of this code,
 # retain the copyright notice and the full MIT license text.
 
-# Resolve Instagram/fbcdn/WhatsApp Web A records through d2k's own C resolver
+# Resolve Instagram/fbcdn A records through d2k's own C resolver
 # on the VPS (d2k-enroll POST /resolve) and reconcile IPv4 pins during a full refresh.
 # Removal on uninstall is restricted to D2K-owned pairs.
 set -eu
@@ -22,7 +22,7 @@ INSTAGRAM_VERIFIED=$(dirname "$MANIFEST")/instagram-dns-verified.tsv
 LOG=${D2K_INSTAGRAM_LOG:-$DIR/log/instagram-dns.log}
 RELAY_URL=${D2K_RELAY_URL:-https://109.120.146.246.nip.io:9443/resolve}
 # Keep these names in sync with runtime/d2k_meta_names.h.
-HOSTS='instagram.com www.instagram.com graph.instagram.com api.instagram.com i.instagram.com instagram.c10r.instagram.com static.cdninstagram.com scontent.cdninstagram.com static.xx.fbcdn.net scontent.xx.fbcdn.net web.whatsapp.com www.whatsapp.com scontent.whatsapp.net graph.whatsapp.com v.whatsapp.com static.whatsapp.net mmg.whatsapp.net pps.whatsapp.net'
+HOSTS='instagram.com www.instagram.com graph.instagram.com api.instagram.com i.instagram.com instagram.c10r.instagram.com static.cdninstagram.com scontent.cdninstagram.com static.xx.fbcdn.net scontent.xx.fbcdn.net'
 mkdir -p "$(dirname "$LOG")" "$(dirname "$MANIFEST")" 2>/dev/null || true
 log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >>"$LOG"; }
 mark_refresh_success() {
@@ -45,7 +45,7 @@ observed_meta_names() {
     # Same DNS label and zone boundaries as d2k_meta_observed_name().
     awk -v fixed="$BUILTIN_HOSTS" -v uninstall="${1:-0}" '
     BEGIN {n=split(fixed,h," ");for(i=1;i<=n;i++) base[h[i]]=1}
-    !uninstall && /-netseer-ipaddr-assoc\./ {next}
+    !uninstall && (/-netseer-ipaddr-assoc\./ || /(^|[.])whatsapp[.](com|net)$/) {next}
     /(^|\.)(instagram\.com|cdninstagram\.com|fbcdn\.net|whatsapp\.(com|net))$/ && length<=253 {
         n=split($0, labels, ".");
         for(i=1;i<=n;i++) if(length(labels[i])>63 || labels[i]!~/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/) next;
@@ -96,7 +96,7 @@ record_exists() {
         '$1=="ip"&&$2=="host"&&$3==h&&$4==ip {f=1} END{exit !f}'
 }
 remove_owned() {
-    [ -s "$MANIFEST" ] || { rm -f "$MANIFEST" "$INSTAGRAM_VERIFIED"; log 'нет D2K-owned DNS-записей Instagram/WhatsApp'; return 0; }
+    [ -s "$MANIFEST" ] || { rm -f "$MANIFEST" "$INSTAGRAM_VERIFIED"; log 'нет D2K-owned DNS-записей Instagram/fbcdn'; return 0; }
     command -v ndmc >/dev/null 2>&1 || { log 'ndmc отсутствует; manifest оставлен'; return 1; }
     while read -r host ip _extra; do
         if [ -f "$FOREIGN" ] && awk -v h="$host" -v ip="$ip" '$1==h && $2==ip{ok=1} END{exit !ok}' "$FOREIGN"; then continue; fi
@@ -146,19 +146,11 @@ reconcile() {
         awk 'FILENAME==ARGV[1]{seen[$0]=1;next} ($1 FS $2) in seen {print $1,$2}' \
             "$work/before" "$MANIFEST" > "$work/owned"
     fi
-    printf '%s\n' "$filtered" | awk -v wa="$WA_RELAY" -v fixed="$BUILTIN_HOSTS" '
-        BEGIN {
-            n=split(wa,h," ");for(i=1;i<=n;i++) relay[h[i]]=1
-            n=split(fixed,h," ");for(i=1;i<=n;i++) base[h[i]]=1
-        }
-        FILENAME==ARGV[1] {
-            if(($1 in relay) && ($2=="109.120.146.246" || $2=="85.192.60.175")) routed[$1]=$2
-            next
-        }
-        $1 in routed {if(!count[$1]++) print $1,routed[$1];next}
+    printf '%s\n' "$filtered" | awk -v fixed="$BUILTIN_HOSTS" '
+        BEGIN {n=split(fixed,h," ");for(i=1;i<=n;i++) base[h[i]]=1}
         !($1 in base) && $1~/^(scontent|video|static)[.-]/ && ++count[$1]>2 {next}
         NF==2 {print}
-    ' "$work/before" - > "$work/target"
+    ' > "$work/target"
     awk 'FILENAME==ARGV[1]{seen[$0]=1;next} !($0 in seen)' "$work/before" "$work/target" > "$work/add"
     if [ -s "$work/add" ]; then
         # Repeated rejections must not accumulate speculative claims.
@@ -189,6 +181,11 @@ reconcile() {
         FILENAME==ARGV[3]{fresh[$1]=1;target[$0]=1;next}
         ($0 in foreign) || ($0 in target) {next}
         ($1 in relay) && ($2=="109.120.146.246" || $2=="85.192.60.175") {next}
+        # Retire only exact legacy D2K pairs. Never manage WhatsApp again.
+        $1 ~ /(^|[.])whatsapp[.](com|net)$/ {
+            if(full=="refresh" && ($0 in owned))print
+            next
+        }
         full=="refresh" ? (($1 in fresh) || !($1 in active)) : (($1 in fresh) && ($0 in owned)) {print}
     ' "$work/foreign" "$work/owned" "$work/target" "$work/before" > "$work/drop"
     while read -r host ip; do
@@ -206,6 +203,7 @@ reconcile() {
     ndm_save_if_changed || return 1
     awk 'FILENAME==ARGV[1]{foreign[$0]=1;next}
          FILENAME==ARGV[2]{owned[$0]=1;next}
+         $1 ~ /(^|[.])whatsapp[.](com|net)$/ {next}
          ($0 in owned) && !($0 in foreign)' "$work/foreign" "$work/owned" "$work/current" | sort -u > "$work/next"
     if ! cmp -s "$work/next" "$MANIFEST"; then
         cp "$work/next" "$MANIFEST.new.$$" && mv -f "$MANIFEST.new.$$" "$MANIFEST"
@@ -317,7 +315,7 @@ refresh() {
     fi
     reconcile
     rm -f "$INSTAGRAM_VERIFIED"
-    log 'обновление DNS Instagram/WhatsApp завершено'
+    log 'обновление DNS Instagram/fbcdn завершено'
     update_pending || { log 'не удалось сохранить список имён для повтора'; return 1; }
     if [ "$action" = refresh ]; then mark_refresh_success; fi
 }

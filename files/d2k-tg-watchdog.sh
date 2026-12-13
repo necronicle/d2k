@@ -27,12 +27,13 @@ refresh_general_map() {
     map=${D2K_RUNTIME_DIR:-/tmp/d2k}/tg-general.map
     [ -d "$(dirname "$map")" ] || return 0
     now=$(date +%s)
-    if [ -s "$map" ]; then
+    if [ -s "$map" ] && [ ! -f "$map.refresh" ]; then
         read -r expiry < "$map" || expiry=0
         case "$expiry" in ''|*[!0-9]*) expiry=0 ;; esac
         [ "$expiry" -le "$((now + 120))" ] || return 0
     fi
-    /opt/sbin/d2ktg --refresh-dc-map "$map"
+    /opt/sbin/d2ktg --refresh-dc-map "$map" || return 1
+    rm -f "$map.refresh"
 }
 
 failures=0

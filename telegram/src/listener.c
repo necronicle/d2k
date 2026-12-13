@@ -41,3 +41,25 @@ int tg_listener_get_original_dst(int fd,uint16_t *port,uint8_t ipv4[4]) {
     (void)fd;(void)port;(void)ipv4;return -1;
 #endif
 }
+
+int tg_listener_decode6(const void *raw,size_t len,uint8_t ip[16]) {
+    struct sockaddr_in6 dst;
+    if (!raw || !ip || len<sizeof dst) return -1;
+    memcpy(&dst,raw,sizeof dst);
+    if (dst.sin6_family!=AF_INET6 || (ntohs(dst.sin6_port)!=443 && ntohs(dst.sin6_port)!=5222) ||
+        (dst.sin6_addr.s6_addr[0]&0xe0)!=0x20) return -1;
+    memcpy(ip,&dst.sin6_addr,16);
+    return 0;
+}
+
+int tg_listener_original6(int fd,uint16_t *port,uint8_t ip[16]) {
+#ifdef __linux__
+    struct sockaddr_in6 dst={0};
+    socklen_t len=sizeof dst;
+    if (getsockopt(fd,IPPROTO_IPV6,TG_SO_ORIGINAL_DST,&dst,&len)!=0) return -1;
+    *port=ntohs(dst.sin6_port);
+    return tg_listener_decode6(&dst,len,ip);
+#else
+    (void)fd; (void)port; (void)ip; return -1;
+#endif
+}

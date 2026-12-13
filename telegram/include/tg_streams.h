@@ -31,12 +31,22 @@ typedef struct {
     size_t memory_bytes,memory_cap;
 } tg_stream_table;
 
+typedef struct {
+    uint64_t opened, connect_ms, first_up, first_ms, up, down, delivered, peak;
+    const char *reason;
+    uint8_t destination[16],ipv6;
+    uint16_t port;
+} tg_progress;
+
 struct tg_stream {
+    tg_progress stats;
+    unsigned retried, via_alt;
+    uint8_t original[16];
     tg_stream_table *table;
     uint16_t id; int connect_pending,connected,remote_closed,local_eof,session_lost;
     uint64_t send_credit,recv_unacked,recv_ack_pending,last_activity_ms;
     uint32_t window;
-    int fd; uint8_t target_ipv4[4]; uint16_t target_port; uint64_t connect_deadline_ms;
+    int fd; uint8_t target_ipv4[4],target_ipv6[16]; uint16_t target_port; uint64_t connect_deadline_ms;
     uint8_t local_pending[16384]; size_t local_pending_len,local_pending_offset;
     tg_byte_queue to_local;
 };

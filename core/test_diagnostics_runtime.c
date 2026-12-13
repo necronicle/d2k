@@ -395,8 +395,8 @@ static void test_meta_observation(void) {
     assert(strstr(names,"api-v2.instagram.com\n"));
     assert(strstr(names,"edge-new.cdninstagram.com\n"));
     assert(strstr(names,"assets-new.xx.fbcdn.net\n"));
-    assert(strstr(names,"media-new.whatsapp.net\n"));
-    assert(strstr(names,"chat-new.whatsapp.com\n"));
+    assert(!strstr(names,"media-new.whatsapp.net\n"));
+    assert(!strstr(names,"chat-new.whatsapp.com\n"));
     assert(!strstr(names,"www.instagram.com\n"));
     assert(!strstr(names,"notinstagram.com\n")&&!strstr(names,"broken..instagram.com\n"));
     assert(!unlink(path)&&!rmdir(directory));

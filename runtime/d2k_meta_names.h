@@ -15,9 +15,12 @@ static const char *const d2k_meta_builtin_hosts[]={
     "instagram.com","www.instagram.com","graph.instagram.com","api.instagram.com",
     "i.instagram.com","instagram.c10r.instagram.com","static.cdninstagram.com",
     "scontent.cdninstagram.com","static.xx.fbcdn.net","scontent.xx.fbcdn.net",
+    /* META_HOSTS_END */
+#ifdef D2K_RESOLVER_LEGACY_CLIENTS
+    /* Older routers still send these alongside Instagram. */
     "web.whatsapp.com","www.whatsapp.com","scontent.whatsapp.net","graph.whatsapp.com",
     "v.whatsapp.com","static.whatsapp.net","mmg.whatsapp.net","pps.whatsapp.net"
-    /* META_HOSTS_END */
+#endif
 };
 #define D2K_META_BUILTIN_NAMES (sizeof d2k_meta_builtin_hosts / sizeof d2k_meta_builtin_hosts[0])
 
@@ -42,7 +45,10 @@ static inline int d2k_meta_app_slot(const char *name) {
 
 static inline int d2k_meta_observed_name(const char *name) {
     static const char *const zones[]={
-        "instagram.com", "cdninstagram.com", "fbcdn.net", "whatsapp.com", "whatsapp.net"
+        "instagram.com", "cdninstagram.com", "fbcdn.net",
+#ifdef D2K_RESOLVER_LEGACY_CLIENTS
+        "whatsapp.com", "whatsapp.net"
+#endif
     };
     size_t len=strlen(name), label=0;
     if(len>D2K_META_NAME_MAX || strstr(name,"-netseer-ipaddr-assoc."))return 0;

@@ -13,6 +13,7 @@
 #define _DEFAULT_SOURCE /* MAP_ANONYMOUS on glibc */
 #define _POSIX_C_SOURCE 200809L
 #include "tg_identity.h"
+#define D2K_RESOLVER_LEGACY_CLIENTS 1
 #include "../runtime/d2k_meta_names.h"
 #include "tg_net.h"
 #include <arpa/inet.h>

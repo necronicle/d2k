@@ -48,7 +48,9 @@ static atomic_int health_running, external_available;
 typedef struct { int listener; } health_local;
 static void *health_thread(void *arg) {
     const health_local *local=arg;
+    unsigned tick=0;
     while(atomic_load(&health_running)) {
+        if(++tick==10){tg_progress_publish(health_path);tick=0;}
         int ready=d2k_runtime_listener_ready(local->listener);
         (void)d2k_runtime_heartbeat(health_path,NULL,0,ready,atomic_load(&external_available));
         struct timespec delay={.tv_nsec=100000000L};(void)nanosleep(&delay,NULL);
@@ -81,6 +83,21 @@ static int create_listener(uint16_t port) {
     if(flags<0||fcntl(fd,F_SETFL,flags|O_NONBLOCK)!=0||
        setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one))!=0||
        bind(fd,(struct sockaddr *)&addr,sizeof(addr))!=0||listen(fd,256)!=0){close(fd);return -1;}
+    return fd;
+}
+
+static int create_listener6(uint16_t port) {
+    int fd=socket(AF_INET6,SOCK_STREAM,0),one=1;
+    if (fd<0) return -1;
+    struct sockaddr_in6 a={.sin6_family=AF_INET6,.sin6_port=htons(port)};
+    int flags=fcntl(fd,F_GETFL,0);
+    if (flags<0 || fcntl(fd,F_SETFL,flags|O_NONBLOCK)!=0 ||
+        setsockopt(fd,IPPROTO_IPV6,IPV6_V6ONLY,&one,sizeof one)!=0 ||
+        setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one)!=0 ||
+        bind(fd,(struct sockaddr *)&a,sizeof a)!=0 || listen(fd,256)!=0) {
+        close(fd);
+        return -1;
+    }
     return fd;
 }
 
@@ -136,6 +153,9 @@ static void close_ws(SSL **ssl,int *fd) {
     if(*ssl){SSL_free(*ssl);*ssl=NULL;}if(*fd>=0){close(*fd);*fd=-1;}
 }
 
+
+typedef struct { uint8_t media[16],regular[16]; unsigned width,port; time_t until; } media_pair;
+
 /* Both sessions use the already registered identity. The primary remains the
  * owner of the transparent listener and handles new flows during reconnects. */
 typedef struct {
@@ -149,13 +169,14 @@ typedef struct {
     int queue;
     atomic_int cancel;
     uint32_t addresses[128];
-    size_t count;
+    media_pair pairs[128];
+    size_t pair_count,count;
     time_t reload_at, expires;
 } general_lane;
 
 static const char *general_map_path;
 
-static int general_destination(general_lane *lane,const uint8_t ip[4]) {
+static void refresh_routes(general_lane *lane) {
     time_t now=time(NULL);
     if(now>=lane->reload_at) {
         lane->reload_at=now+5;
@@ -164,10 +185,32 @@ static int general_destination(general_lane *lane,const uint8_t ip[4]) {
             long long expiry=0;
             char addr[32];
             uint32_t addresses[128];
-            size_t count=0;
+            media_pair pairs[128]={0};
+            size_t count=0, pair_count=0;
             if(fscanf(file,"%lld",&expiry)==1 && expiry>now && expiry-now<=86400) {
                 int valid=1;
                 while(fscanf(file,"%31s",addr)==1) {
+                    if (!strcmp(addr,"H") || !strcmp(addr,"A")) {
+                        char rest[128];
+                        if (!fgets(rest,sizeof rest,file)) { valid=0; break; }
+                        continue;
+                    }
+                    if (!strcmp(addr,"M") || !strcmp(addr,"V") || !strcmp(addr,"P")) {
+                        char a[46], b[46];
+                        if (pair_count>=128 || fscanf(file,"%45s%45s",a,b)!=2) {
+                            valid=0; break;
+                        }
+                        media_pair *p=&pairs[pair_count];
+                        int family=addr[0]=='M'?AF_INET:AF_INET6;
+                        p->width=family==AF_INET?4:16;
+                        p->port=addr[0]=='P'?5222:443;
+                        if (inet_pton(family,a,p->media)!=1 ||
+                            (strcmp(b,"-") && inet_pton(family,b,p->regular)!=1)) {
+                            valid=0; break;
+                        }
+                        pair_count++;
+                        continue;
+                    }
                     if(count==sizeof(addresses)/sizeof(addresses[0]) ||
                        inet_pton(AF_INET,addr,&addresses[count])!=1) {
                         valid=0;
@@ -177,6 +220,15 @@ static int general_destination(general_lane *lane,const uint8_t ip[4]) {
                 }
                 if(valid && feof(file) && !ferror(file)) {
                     memcpy(lane->addresses,addresses,count*sizeof(*addresses));
+                    if (lane->expires==(time_t)expiry && lane->pair_count==pair_count) {
+                        for (size_t i=0;i<pair_count;i++)
+                            if (lane->pairs[i].width==pairs[i].width && lane->pairs[i].port==pairs[i].port &&
+                                !memcmp(lane->pairs[i].media,pairs[i].media,16) &&
+                                !memcmp(lane->pairs[i].regular,pairs[i].regular,16))
+                                pairs[i].until=lane->pairs[i].until;
+                    }
+                    memcpy(lane->pairs,pairs,pair_count*sizeof(*pairs));
+                    lane->pair_count=pair_count;
                     lane->count=count;
                     lane->expires=(time_t)expiry;
                 }
@@ -184,9 +236,87 @@ static int general_destination(general_lane *lane,const uint8_t ip[4]) {
             fclose(file);
         }
     }
-    if(now>=lane->expires) return 0;
+}
+
+static int general_destination(general_lane *lane,const uint8_t ip[4]) {
+    refresh_routes(lane);
+    if(time(NULL)>=lane->expires) return 0;
     for(size_t i=0;i<lane->count;i++) if(!memcmp(ip,&lane->addresses[i],4)) return 1;
     return 0;
+}
+
+/* Coalesce misses on the primary loop. The watchdog does discovery, so
+ * network I/O never waits for the map and the current map stays usable. */
+static void request_map_refresh(const uint8_t *ip,size_t width) {
+    static time_t next;
+    static const uint8_t health_ip[4]={149,154,167,99};
+    time_t now=time(NULL);
+    if (now<next || (width==4 && !memcmp(ip,health_ip,4))) return;
+    char file[1024];
+    int n=snprintf(file,sizeof file,"%s.refresh",general_map_path);
+    if (n<=0 || (size_t)n>=sizeof file) return;
+    int fd=open(file,O_WRONLY|O_CREAT|O_EXCL,0600);
+    if (fd>=0) close(fd);
+    next=now+300;
+}
+
+static void observe_destination(void *ctx,const uint8_t *ip,size_t width) {
+    general_lane *lane=ctx;
+    refresh_routes(lane);
+    if (time(NULL)>=lane->expires) return;
+    if (width==4 && general_destination(lane,ip)) return;
+    for (size_t i=0;i<lane->pair_count;i++)
+        if (width==lane->pairs[i].width && !memcmp(ip,lane->pairs[i].media,width)) return;
+    request_map_refresh(ip,width);
+}
+
+/* A published exact port takes precedence over unrestricted 443.
+ * Missing or expired records retain fast failure on IPv6:5222. */
+static uint16_t port6(void *ctx,const uint8_t *ip) {
+    general_lane *lane=ctx;
+    refresh_routes(lane);
+    if (time(NULL)>=lane->expires) return 0;
+    uint16_t port=0;
+    for (size_t i=0;i<lane->pair_count;i++) {
+        media_pair *p=&lane->pairs[i];
+        if (p->width!=16 || memcmp(ip,p->media,16)) continue;
+        if (p->port==5222) return 5222;
+        port=443;
+    }
+    return port;
+}
+
+static int media_alternative(void *ctx,const uint8_t *ip,uint8_t *out,size_t width) {
+    general_lane *lane=ctx;
+    refresh_routes(lane);
+    if (time(NULL)>=lane->expires || (width==4 && general_destination(lane,ip))) return 0;
+    for (size_t i=0;i<lane->pair_count;i++) {
+        media_pair *p=&lane->pairs[i];
+        if (width!=p->width || memcmp(ip,p->media,width) || !p->regular[0]) continue;
+        memcpy(out,p->regular,width);
+        if (width==4 && !general_destination(lane,out)) {
+            /* A retired endpoint may fall back to a published media node. */
+            size_t j=0;
+            for (;j<lane->pair_count;j++) {
+                const media_pair *q=&lane->pairs[j];
+                if (q->width==4 && !memcmp(q->media,out,4) &&
+                    general_destination(lane,q->regular)) break;
+            }
+            if (j==lane->pair_count) return 0;
+        }
+        return p->until>time(NULL) ? 2 : 1;
+    }
+    return 0;
+}
+
+/* Only the primary event loop updates the preference for this pair. */
+static void media_result(void *ctx,const uint8_t *src,const uint8_t *dst,int ok,size_t width) {
+    general_lane *lane=ctx;
+    for (size_t i=0;i<lane->pair_count;i++) {
+        media_pair *p=&lane->pairs[i];
+        if (width==p->width && !memcmp(p->media,src,width) && !memcmp(p->regular,dst,width))
+            p->until=ok ? time(NULL)+60 : 0;
+    }
 }
 
 static int offer_general_client(void *ctx,int fd,const uint8_t ip[4],uint16_t port) {
@@ -277,7 +407,7 @@ static double random_unit(void) {
 }
 
 static int run_daemon(const char *config_path) {
-    tg_config cfg;tg_relay_url url;tg_identity identity={0};SSL_CTX *ctx=NULL;int listener=-1,rc=1;pthread_t observer;int observer_started=0;health_local local={0};
+    tg_config cfg;tg_relay_url url;tg_identity identity={0};SSL_CTX *ctx=NULL;int listener=-1,listener6=-1,rc=1;pthread_t observer;int observer_started=0;health_local local={0};
     if(tg_config_read(config_path,&cfg)!=0){log_msg("cannot read configuration");return 1;}
     if(!cfg.enabled||!cfg.relay_url[0]||(!cfg.relay_secret[0]&&!cfg.enroll_port)){
         (void)write_status(cfg.status_path,"not_configured\n");tg_config_clean(&cfg);return 0;
@@ -288,6 +418,7 @@ static int run_daemon(const char *config_path) {
     int fresh_identity=access(cfg.identity_path,F_OK)!=0 && errno==ENOENT;
     if(tg_identity_load_or_mint(cfg.identity_path,&identity)!=0){log_msg("cannot load or create the per-install relay identity");(void)write_status(cfg.status_path,"error\n");goto done;}
     listener=create_listener(cfg.listen_port);if(listener<0){log_msg("cannot bind the Telegram redirect listener");(void)write_status(cfg.status_path,"error\n");goto done;}
+    if (is_official(&cfg,&url)) listener6=create_listener6(cfg.listen_port);
     struct sigaction sa;memset(&sa,0,sizeof(sa));sa.sa_handler=on_signal;sigemptyset(&sa.sa_mask);
     (void)sigaction(SIGINT,&sa,NULL);(void)sigaction(SIGTERM,&sa,NULL);(void)signal(SIGPIPE,SIG_IGN);
 
@@ -375,7 +506,7 @@ static int run_daemon(const char *config_path) {
         if(eligible)log_route(ip,mode,"authenticated");
         atomic_store(&external_available,1);
         (void)write_status(cfg.status_path,"connected\n");log_msg(protocol_v2?"relay session authenticated (mux v2)":"relay session authenticated (mux v1)");
-        tg_tunnel_config tunnel={.relay_ssl=ssl,.listener_fd=listener,.listen_port=cfg.listen_port,
+        tg_tunnel_config tunnel={.relay_ssl=ssl,.listener_fd=listener,.listener6=listener6,.listen_port=cfg.listen_port,
             .protocol_v2=protocol_v2,.window=window,.stop=&stop_requested};
         general_lane lane={.ctx=ctx,.url=&url,.identity=&identity,.ip=ip,.ca=cfg.ca_bundle,
             .mode=mode,.tunnel=tunnel,.queue=-1};
@@ -389,6 +520,13 @@ static int run_daemon(const char *config_path) {
             started=pthread_create(&worker,NULL,serve_general_lane,&lane)==0;
             if(started) { tunnel.offer_client=offer_general_client;tunnel.lane_ctx=&lane; }
             else pthread_mutex_destroy(&lane.lock);
+        }
+        if (general_map_path && eligible && protocol_v2) {
+            tunnel.lane_ctx=&lane;
+            tunnel.port6=port6;
+            tunnel.observe_destination=observe_destination;
+            tunnel.alternative=media_alternative;
+            tunnel.media_result=media_result;
         }
         int tunnel_rc=tg_tunnel_run(&tunnel);
         if(started) {
@@ -416,6 +554,7 @@ static int run_daemon(const char *config_path) {
     (void)write_status(cfg.status_path,"stopped\n");rc=0;
 done:
     atomic_store(&health_running,0);if(observer_started)(void)pthread_join(observer,NULL);
+    if(listener6>=0)close(listener6);
     if(listener>=0)close(listener);
     if(ctx)SSL_CTX_free(ctx);
     tg_identity_cleanup(&identity);tg_config_clean(&cfg);return rc;

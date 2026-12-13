@@ -34,5 +34,9 @@ for rc in 127 126 60 0 28; do
     if [ "$rc" = 28 ]; then [ "$(wc -l < "$root/calls")" -eq 1 ]; else [ ! -s "$root/calls" ]; fi
 done
 [ "$(wc -l < "$root/map-calls")" -eq 1 ]
+touch "$D2K_RUNTIME_DIR/tg-general.map.refresh"
+PROBE_RC=0 sh "$root/watch"
+[ "$(wc -l < "$root/map-calls")" -eq 2 ]
+[ ! -e "$D2K_RUNTIME_DIR/tg-general.map.refresh" ]
 echo 'Telegram watchdog refreshes the expired map through the local client'
 echo 'Telegram watchdog: unavailable probe leaves the tunnel up; three timeouts trigger recovery'

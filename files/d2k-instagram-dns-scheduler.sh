@@ -5,7 +5,7 @@
 # When copying or porting substantial portions of this code,
 # retain the copyright notice and the full MIT license text.
 
-# Local-time daily Instagram/WhatsApp DNS refresh in the 01:00-04:59 router-time
+# Local-time daily Instagram/fbcdn DNS refresh in the 01:00-04:59 router-time
 # window: 01:00 plus a stable per-install offset of 0-239 minutes.
 # Without any recorded success (fresh install, or the installer cleared an old
 # mark) the first refresh runs right away, in the background of the service,
@@ -135,9 +135,9 @@ tick() {
     # Counted as failed until the helper says otherwise (a kill mid-run too).
     write_attempt "$now" "$today" $((fails + 1))
     if [ "$action" = retry ]; then
-        log 'DNS Instagram/WhatsApp: повтор для имён без рабочего адреса'
+        log 'DNS Instagram/fbcdn: повтор для имён без рабочего адреса'
     else
-        log 'обновление DNS Instagram/WhatsApp: старт'
+        log 'обновление DNS Instagram/fbcdn: старт'
     fi
     "$HELPER" "$action" &
     child_pid=$!
@@ -152,9 +152,9 @@ tick() {
         tmp="$STATE.new.$$"
         if printf '%s\n%s\n' "$today" "$now" > "$tmp" && mv -f "$tmp" "$STATE"; then
             if [ -s "$PENDING" ]; then
-                log 'DNS Instagram/WhatsApp обновлён частично; запланирован повтор для оставшихся имён'
+                log 'DNS Instagram/fbcdn обновлён частично; запланирован повтор для оставшихся имён'
             else
-                log "DNS Instagram/WhatsApp обновлён; следующий запуск после $at завтра"
+                log "DNS Instagram/fbcdn обновлён; следующий запуск после $at завтра"
             fi
         else
             rm -f "$tmp"

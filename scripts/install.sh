@@ -888,8 +888,8 @@ if [ "$TG_INSTALL_URL" = wss://85.192.60.175.nip.io/ws ] &&
    ! grep -q '^TG_RELAY_IP=' "$DIR/config"; then
     printf 'TG_RELAY_IP=109.120.146.246\n' >> "$DIR/config"
 fi
-# Instagram/WhatsApp DNS pins come from d2k's own C resolver on the VPS.
-# Checking 18 names can wait on silent edges, so the installer does not run it.
+# Instagram/fbcdn DNS pins come from d2k's own C resolver on the VPS.
+# Checking the names can wait on silent edges, so the installer does not run it.
 # A new release refreshes in the background even after a recent success.
 # Reinstalling the same release keeps a success younger than a day.
 DNS_MARK="$DIR/state/instagram-dns-last-success"
@@ -902,10 +902,10 @@ if [ -n "$previous_release" ] && [ "$previous_release" != "${controller% wire=*}
     dns_mark_at=
 fi
 if [ -n "$dns_mark_at" ] && [ "$dns_mark_at" -le "$dns_now" ] && [ $((dns_now - dns_mark_at)) -lt 86400 ]; then
-    say "DNS Instagram/WhatsApp обновлялся меньше суток назад — следующее обновление по расписанию"
+    say "DNS Instagram/fbcdn обновлялся меньше суток назад — следующее обновление по расписанию"
 else
     rm -f "$DNS_MARK" /tmp/d2k-instagram-dns-last-attempt
-    say "DNS Instagram/WhatsApp обновляется в фоне после запуска: результат в $DIR/log/instagram-dns.log; прежние записи сохраняются"
+    say "DNS Instagram/fbcdn обновляется в фоне после запуска: результат в $DIR/log/instagram-dns.log; при недоступности VPS прежние записи сохраняются"
 fi
 say "далее — ежедневно в 01:00–04:59 (своя минута у каждой установки), при неудаче повтор с нарастающей паузой"
 # Записываем новый выпуск после сброса расписания. Если установка прервётся

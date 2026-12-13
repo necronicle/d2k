@@ -48,6 +48,60 @@ static int general_address(const tg_dc_snapshot *snapshot, size_t index)
     return 1;
 }
 
+/* Only unambiguous, unrestricted, published same-family pairs. */
+static int candidate(const tg_dc_snapshot *map, size_t index, int media)
+{
+    const tg_dc_endpoint *e=&map->endpoints[index];
+    if (!e->id || (e->family!=AF_INET && e->family!=AF_INET6) || e->port!=443 || e->media_only!=media)
+        return 0;
+    for (size_t i=0; i<map->endpoint_count; i++) {
+        const tg_dc_endpoint *v=&map->endpoints[i];
+        if (v->family!=e->family || v->port!=443 || memcmp(v->address,e->address,e->family==AF_INET?4:16)) continue;
+        if (i<index || v->id!=e->id || v->media_only!=media || v->cdn ||
+            v->tcpo_only || v->this_port_only || v->secret_len) return 0;
+    }
+    return 1;
+}
+
+static int write_media(FILE *out,const tg_dc_snapshot *map)
+{
+    unsigned pairs=0;
+    /* Former DC2 media endpoint. Never override a published role. */
+    const uint8_t legacy[4]={149,154,162,123};
+    char backup[INET_ADDRSTRLEN]={0};
+    int ambiguous=0;
+    for (size_t i=0; i<map->endpoint_count; i++) {
+        const tg_dc_endpoint *m=&map->endpoints[i];
+        int v6=m->family==AF_INET6;
+        if (!v6 && !memcmp(m->address,legacy,4)) ambiguous=1;
+        char src[INET6_ADDRSTRLEN], dst[INET6_ADDRSTRLEN]="-";
+        if (v6 && m->port==5222) {
+            if (!inet_ntop(AF_INET6,m->address,src,sizeof src) ||
+                ++pairs>GENERAL_MAP_MAX || fprintf(out,"P %s -\n",src)<0) return 0;
+            continue;
+        }
+        if ((!v6 && !m->media_only) || !candidate(map,i,m->media_only)) continue;
+        if (m->media_only) {
+            for (size_t j=0; j<map->endpoint_count; j++) {
+                const tg_dc_endpoint *g=&map->endpoints[j];
+                if (m->id!=g->id || m->family!=g->family || !candidate(map,j,0)) continue;
+                if (!inet_ntop(g->family,g->address,dst,sizeof dst)) return 0;
+                break;
+            }
+        }
+        if (!v6 && dst[0]=='-') continue;
+        if (++pairs>GENERAL_MAP_MAX || !inet_ntop(m->family,m->address,src,sizeof src) ||
+            fprintf(out,"%c %s %s\n",v6?'V':'M',src,dst)<0) return 0;
+        if (!v6 && m->id==2) {
+            if (*backup) ambiguous=1;
+            else strcpy(backup,src);
+        }
+    }
+    if (!ambiguous && *backup && pairs<GENERAL_MAP_MAX &&
+        fprintf(out,"M 149.154.162.123 %s\n",backup)<0) return 0;
+    return 1;
+}
+
 int tg_general_map_publish(const char *path, const tg_dc_snapshot *snapshot, int64_t now)
 {
     if (!path || !*path || !snapshot || !snapshot->endpoints ||
@@ -90,7 +144,7 @@ int tg_general_map_publish(const char *path, const tg_dc_snapshot *snapshot, int
     if (ok && !listed)
         ok = ++count <= GENERAL_MAP_MAX && fprintf(out, "%s\n", fallback_dc) > 0;
     if (ok)
-        ok = fflush(out) == 0;
+        ok = write_media(out,snapshot) && fflush(out) == 0;
     if (fclose(out) != 0)
         ok = 0;
     if (ok && rename(tmp, path) == 0)

@@ -21,4 +21,7 @@ int tg_listener_is_self_dial(const uint8_t ipv4[4], uint16_t port,
                              const uint16_t *listen_ports, size_t port_count);
 int tg_listener_get_original_dst(int fd, uint16_t *port, uint8_t ipv4[4]);
 
+int tg_listener_decode6(const void *raw,size_t len,uint8_t ip[16]);
+int tg_listener_original6(int fd,uint16_t *port,uint8_t ip[16]);
+
 #endif

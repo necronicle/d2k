@@ -114,6 +114,14 @@ ok "Entware-era iptables rules are cleared by start and stop under nft"
 : > "$TMP/nft/calls"
 tg "$TMP/both" D2K_OPENWRT_RELEASE="$TMP/none" sh "$TGFW" stop || fail "Keenetic stop"
 [ ! -s "$TMP/nft/calls" ] || fail "Keenetic path called nft"
+for family in iptables ip6tables; do
+    for chain in PREROUTING OUTPUT; do
+        for port in 443 5222; do
+            grep -q "^$family -w -t nat -C $chain -p tcp --dport $port " "$TMP/ipt.log" ||
+                fail "missing cleanup $family $chain $port"
+        done
+    done
+done
 ok "Keenetic keeps the iptables path"
 
 echo "d2k-tg-firewall nftables (stub): all checks passed"

@@ -112,7 +112,102 @@ static void test_window_after_backpressure(void) {
     tg_stream_table_destroy(&table);
 }
 
+static int alternate(void *unused,const uint8_t *ip,uint8_t *out,size_t width) {
+    (void)unused;
+    memcpy(out,ip,width);
+    out[width-1]++;
+    return 1;
+}
+
+static void test_retry_open(int v6) {
+    int fd[2]; assert(socketpair(AF_UNIX,SOCK_STREAM,0,fd)==0);
+    tg_stream_table t;
+    tg_stream_table_init(&t,4,65536,1024);
+    tg_ws_pump pump={0};
+    tg_tunnel_config cfg={.alternative=alternate,.protocol_v2=1};
+    relay_ctx ctx={.streams=&t,.config=&cfg,.pump=&pump};
+    tg_stream *s=tg_stream_open(&t);
+    assert(s && tg_stream_connect_begin(&t,s)==0);
+    uint16_t id=s->id;
+    s->fd=fd[0];
+    if (v6) s->target_ipv6[0]=0x20;
+    s->target_ipv4[0]=192;
+    s->target_ipv4[2]=2;
+    s->target_port=443;
+    assert(!retry_open(&ctx,s));
+    uint64_t deadline=monotonic_ms()+10000;
+    s->connect_deadline_ms=deadline;
+    s->stats.up=1;
+    assert(!retry_open(&ctx,s));
+    s->stats.up=0;
+    assert(write(fd[1],"x",1)==1);
+    uint8_t frame[8];
+    uint8_t failure=5;
+    size_t n=tg_mux_encode(frame,sizeof frame,id,MUX_CONNECT_FAIL,&failure,1);
+    assert(n && relay_message(&ctx,frame,n)==0);
+    assert(!tg_stream_find(&t,id) && t.count==1 && t.connecting==1);
+    assert(relay_message(&ctx,frame,n)==0);
+    tg_stream *next=tg_stream_find(&t,t.next_id);
+    assert(next && next->retried && next->connect_deadline_ms==deadline);
+    assert((v6?next->target_ipv6[15]:next->target_ipv4[3])==1 && !retry_open(&ctx,next));
+    char c; assert(read(next->fd,&c,1)==1 && c=='x');
+    n=tg_mux_encode(frame,sizeof frame,next->id,MUX_CONNECT_FAIL,NULL,0);
+    assert(relay_message(&ctx,frame,n)==0 && !t.count && !t.connecting);
+    close(fd[1]); tg_stream_table_destroy(&t); tg_ws_pump_destroy(&pump);
+}
+
+static void test_throttle_no_retry(void) {
+    tg_stream_table t;
+    tg_stream_table_init(&t,4,65536,1024);
+    tg_ws_pump pump={0};
+    tg_tunnel_config cfg={.alternative=alternate,.protocol_v2=1};
+    relay_ctx ctx={.streams=&t,.config=&cfg,.pump=&pump};
+    tg_stream *s=tg_stream_open(&t);
+    assert(s && !tg_stream_connect_begin(&t,s));
+    s->target_port=443;
+    s->target_ipv4[0]=192;
+    s->connect_deadline_ms=monotonic_ms()+10000;
+    uint8_t frame[8],reason=6;
+    size_t n=tg_mux_encode(frame,sizeof frame,s->id,MUX_CONNECT_FAIL,&reason,1);
+    assert(n && !relay_message(&ctx,frame,n));
+    assert(!t.count && !pump.tx_bytes);
+    tg_stream_table_destroy(&t);
+    tg_ws_pump_destroy(&pump);
+}
+
+static void test_open_budget(void) {
+    tg_stream_table t;
+    tg_stream_table_init(&t,2,65536,1024);
+    tg_ws_pump pump={0};
+    tg_stream *s=tg_stream_open(&t);
+    s->target_port=443;
+
+    s->connect_deadline_ms=monotonic_ms()+10000;
+    uint64_t deadline=s->connect_deadline_ms;
+    assert(send_connect(s,&t,&pump)==0);
+    assert(s->connect_deadline_ms==deadline);
+    tg_stream_table_destroy(&t);
+    tg_ws_pump_destroy(&pump);
+}
+
+static void test_progress(void) {
+    tg_stream s = {0};
+    s.stats.opened = 100;
+    track_up(&s, 110, 64);
+    track_up(&s, 120, 32);
+    track_down(&s, 140, 4);
+    track_down(&s, 145, 12);
+    assert(s.stats.first_ms == 30 && s.stats.up == 96 && s.stats.down == 16);
+    assert(!s.stats.delivered);
+    assert(s.stats.peak==16);
+}
+
 int main(void) {
+    test_retry_open(0);
+    test_retry_open(1);
+    test_throttle_no_retry();
+    test_open_budget();
+    test_progress();
     test_window_after_backpressure();
     test_close(POLLHUP, 0, 1);
     test_close(POLLIN | POLLHUP, 1, 1);

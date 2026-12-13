@@ -19,6 +19,18 @@
 #include <sys/socket.h>
 
 static void test_original_dst_and_self_dial(void) {
+    struct sockaddr_in6 dst={.sin6_family=AF_INET6,.sin6_port=htons(443)};
+    uint8_t addr[16];
+    assert(inet_pton(AF_INET6,"2001:67c:4e8:f002::b",&dst.sin6_addr)==1);
+    assert(tg_listener_decode6(&dst,sizeof dst,addr)==0 && !memcmp(addr,&dst.sin6_addr,16));
+    assert(tg_listener_decode6(&dst,sizeof dst-1,addr)!=0);
+    dst.sin6_port=htons(5222);
+    assert(tg_listener_decode6(&dst,sizeof dst,addr)==0);
+    dst.sin6_port=htons(1443);
+    assert(tg_listener_decode6(&dst,sizeof dst,addr)!=0);
+    dst.sin6_port=htons(443);
+    dst.sin6_addr=in6addr_loopback;
+    assert(tg_listener_decode6(&dst,sizeof dst,addr)!=0);
     uint8_t raw[16]={0}; uint8_t ip[4]; uint16_t port;
     uint16_t family=AF_INET, net_port=htons(443);
     memcpy(raw,&family,sizeof(family)); memcpy(raw+2,&net_port,sizeof(net_port));

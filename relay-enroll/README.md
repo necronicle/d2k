@@ -23,7 +23,9 @@ revocation still apply. The Telegram router redirect remains Telegram-only.
 The same service, port 9443 and TLS also answer d2k's own resolver, used by
 `files/d2k-instagram-dns.sh` instead of the z2k relay's `/resolve`. Body (at most
 2048 bytes, one `Content-Length`, no `Transfer-Encoding`): `{"hosts":["…",…]}`,
-at most 32 names. Built-in names:
+at most 32 names. Current D2K routers send Instagram, cdninstagram and fbcdn
+names only. The service still accepts WhatsApp names for compatibility with
+older routers that send mixed requests. Server-side built-in names:
 
 `instagram.com www.instagram.com graph.instagram.com api.instagram.com i.instagram.com
 instagram.c10r.instagram.com static.cdninstagram.com scontent.cdninstagram.com
@@ -31,7 +33,7 @@ static.xx.fbcdn.net scontent.xx.fbcdn.net web.whatsapp.com www.whatsapp.com
 scontent.whatsapp.net graph.whatsapp.com v.whatsapp.com static.whatsapp.net
 mmg.whatsapp.net pps.whatsapp.net`
 
-The router can add exact names observed under `instagram.com`, `cdninstagram.com`,
+The server accepts valid observed names under `instagram.com`, `cdninstagram.com`,
 `fbcdn.net`, `whatsapp.com` and `whatsapp.net`. DNS labels must be valid and the
 zone must match at a label boundary. Other names, escapes, extra keys or
 trailing data → 400. Rejected requests are not resolved.

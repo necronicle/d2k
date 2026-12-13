@@ -85,10 +85,38 @@ ensure4() {
     command -v ipset >/dev/null 2>&1 || return 1
     ipset create "$SET4" hash:net -exist 2>/dev/null || return 1
     for c in $CIDRS4; do ipset add "$SET4" "$c" -exist 2>/dev/null || return 1; done
-    for chain in PREROUTING OUTPUT; do
-        ipt -t nat -C "$chain" -p tcp --dport 443 -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT" ||
-            ipt -t nat -I "$chain" 1 -p tcp --dport 443 -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT" || return 1
-        ipt -t nat -C "$chain" -p tcp --dport 443 -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT" || return 1
+    for dport in 443 5222; do
+        for chain in PREROUTING OUTPUT; do
+            ipt -t nat -C "$chain" -p tcp --dport "$dport" -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT" ||
+                ipt -t nat -I "$chain" 1 -p tcp --dport "$dport" -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT" || return 1
+            ipt -t nat -C "$chain" -p tcp --dport "$dport" -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT" || return 1
+        done
+    done
+}
+
+# Keep fast failure if the official client has no IPv6 listener or
+# the kernel lacks IPv6 NAT. Never redirect to another process.
+listener6() {
+    read -r pid < /opt/d2k/run/d2ktg.pid || return 1
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -r /proc/net/tcp6 ] || return 1
+    inode=$(awk -v port="$(printf '%04X' "$PORT")" '$2 == "00000000000000000000000000000000:" port && $4 == "0A" {print $10; exit}' /proc/net/tcp6)
+    [ -n "$inode" ] || return 1
+    for fd in /proc/"$pid"/fd/*; do
+        [ "$(readlink "$fd" 2>/dev/null)" != "socket:[$inode]" ] || return 0
+    done
+    return 1
+}
+
+redirect6() {
+    ip6t -t nat "$1" "$2" -p tcp --dport "$3" -m set --match-set "$SET6" dst -j REDIRECT --to-ports "$PORT"
+}
+
+clear6() {
+    for hook in PREROUTING OUTPUT; do
+        for dport in 443 5222; do
+            while redirect6 -C "$hook" "$dport"; do redirect6 -D "$hook" "$dport" || break; done
+        done
     done
 }
 
@@ -96,6 +124,16 @@ ensure6() {
     command -v ip6tables >/dev/null 2>&1 || return 0
     ipset create "$SET6" hash:net family inet6 -exist 2>/dev/null || return 0
     for c in $CIDRS6; do ipset add "$SET6" "$c" -exist 2>/dev/null || return 0; done
+    if listener6 2>/dev/null; then
+        for hook in PREROUTING OUTPUT; do
+            # The client resolves 5222 against the current DC map before opening.
+            for dport in 443 5222; do
+                redirect6 -C "$hook" "$dport" || redirect6 -I "$hook" "$dport" || { clear6; break 2; }
+            done
+        done
+    else
+        clear6
+    fi
     for chain in FORWARD OUTPUT; do
         ip6t -C "$chain" -p tcp -m set --match-set "$SET6" dst -j REJECT --reject-with tcp-reset ||
             ip6t -I "$chain" 1 -p tcp -m set --match-set "$SET6" dst -j REJECT --reject-with tcp-reset || continue
@@ -128,12 +166,15 @@ heal() {
 # времён Entware. Без iptables здесь нечего делать.
 ipt_stop() {
     command -v iptables >/dev/null 2>&1 || return 0
-    for chain in PREROUTING OUTPUT; do
-        while ipt -t nat -C "$chain" -p tcp --dport 443 -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT"; do
-            ipt -t nat -D "$chain" -p tcp --dport 443 -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT" || break
+    for dport in 443 5222; do
+        for chain in PREROUTING OUTPUT; do
+            while ipt -t nat -C "$chain" -p tcp --dport "$dport" -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT"; do
+                ipt -t nat -D "$chain" -p tcp --dport "$dport" -m set --match-set "$SET4" dst -j REDIRECT --to-port "$PORT" || break
+            done
         done
     done
     if command -v ip6tables >/dev/null 2>&1; then
+        clear6
         for chain in FORWARD OUTPUT; do
             while ip6t -C "$chain" -p tcp -m set --match-set "$SET6" dst -j REJECT --reject-with tcp-reset; do
                 ip6t -D "$chain" -p tcp -m set --match-set "$SET6" dst -j REJECT --reject-with tcp-reset || break
