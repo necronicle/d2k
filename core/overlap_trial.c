@@ -115,10 +115,16 @@ int d2k_trial_build(const uint8_t *stream, size_t stream_len, size_t off, size_t
     /* Общая часть всех трёх программ: срез до участка и срез после участка.
        Одинакова до последнего байта — иначе разница успеха не будет следствием
        различия содержимого. */
-    if (off > 0) {
-        if (d2k_wire_stream(&out->once, 0, (uint16_t)off, 0) ||
-            d2k_wire_stream(&out->same, 0, (uint16_t)off, 0) ||
-            d2k_wire_stream(&out->differ, 0, (uint16_t)off, 0)) {
+    /* ГРАНИЦА МЕЖДУ КУСКАМИ — КОНЕЦ УЧАСТКА, А НЕ НАЧАЛО. Тогда литерал с
+       прежним сдвигом встаёт ровно на уже отправленные номера участка: конец
+       видит ПОВТОР того, что у него уже есть, а не новые байты впереди. Иначе
+       подмена уходит в чужие позиции, конец её не видит, и опыт ничего не
+       проверяет. */
+    const size_t cut = off + len;
+    if (cut > 0) {
+        if (d2k_wire_stream(&out->once, 0, (uint16_t)cut, 0) ||
+            d2k_wire_stream(&out->same, 0, (uint16_t)cut, 0) ||
+            d2k_wire_stream(&out->differ, 0, (uint16_t)cut, 0)) {
             if (why && whycap) { snprintf(why, whycap, "срез до участка не собран"); }
             return -1;
         }
@@ -135,9 +141,10 @@ int d2k_trial_build(const uint8_t *stream, size_t stream_len, size_t off, size_t
         if (why && whycap) { snprintf(why, whycap, "подстановка не собрана"); }
         return -1;
     }
-    if (d2k_wire_stream(&out->same, (int32_t)off, (uint16_t)(stream_len - off), 0) ||
-        d2k_wire_stream(&out->differ, (int32_t)off, (uint16_t)(stream_len - off), 0) ||
-        d2k_wire_stream(&out->once, (int32_t)off, (uint16_t)(stream_len - off), 0)) {
+    if (cut < stream_len &&
+        (d2k_wire_stream(&out->same, (int32_t)cut, (uint16_t)(stream_len - cut), 0) ||
+         d2k_wire_stream(&out->differ, (int32_t)cut, (uint16_t)(stream_len - cut), 0) ||
+         d2k_wire_stream(&out->once, (int32_t)cut, (uint16_t)(stream_len - cut), 0))) {
         if (why && whycap) { snprintf(why, whycap, "срез после участка не собран"); }
         return -1;
     }

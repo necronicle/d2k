@@ -536,6 +536,12 @@ static char meta_names[D2K_META_RECENT_NAMES][D2K_META_NAME_MAX+1];
 static unsigned meta_app_seen;
 static int meta_dirty=1;
 
+static int meta_media(const char *s) {
+    size_t n=strcspn(s,".-");
+    return (n==8&&!strncmp(s,"scontent",8)) || (n==5&&!strncmp(s,"video",5)) ||
+           (n==6&&!strncmp(s,"static",6));
+}
+
 static void observe_meta_name(const char *name) {
     size_t len=strlen(name);
     if(len>D2K_META_NAME_MAX)return;
@@ -553,7 +559,13 @@ static void observe_meta_name(const char *name) {
     }
     for(size_t i=0;i<D2K_META_RECENT_NAMES;i++)
         if(!strcmp(meta_names[i],lower))return;
-    memmove(meta_names+1,meta_names,sizeof meta_names-sizeof meta_names[0]);
+    size_t last=D2K_META_RECENT_NAMES-1;
+    if(meta_media(lower)){
+        unsigned count=0;
+        for(size_t i=0;i<=last;i++)
+            if(meta_media(meta_names[i]) && ++count==4){last=i;break;}
+    }
+    memmove(meta_names+1,meta_names,last*sizeof meta_names[0]);
     memcpy(meta_names[0],lower,len+1);
     meta_dirty=1;
 }

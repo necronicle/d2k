@@ -38,15 +38,15 @@ static int public_ip(const char *s) {
 
 /* curl checks the server certificate for HOST even with --resolve. Keep the
  * final JPEG marker separate from curl's HTTP status. No image on flash. */
-static int jpeg(const char *ip) {
+static int jpeg_tls(const char *ip, const char *tls) {
     char cmd[512], resolve[80] = "";
     if (ip) {
         if (!public_ip(ip)) return 0;
         snprintf(resolve, sizeof resolve, "--resolve " HOST ":443:%s", ip);
     }
     snprintf(cmd, sizeof cmd, "curl -q -4 --noproxy '*' -s --connect-timeout 3 "
-             "--max-time 7 --max-filesize 524288 %s -w '%%{http_code}' "
-             "https://" HOST "/vi/dQw4w9WgXcQ/hqdefault.jpg", resolve);
+             "--max-time 7 --max-filesize 524288 --tlsv%s --tls-max %s %s -w '%%{http_code}' "
+             "https://" HOST "/vi/dQw4w9WgXcQ/hqdefault.jpg", tls, tls, resolve);
     FILE *fp = popen(cmd, "r");
     if (!fp) return 0;
     unsigned char first[3], tail[5] = {0}, buf[4096];
@@ -216,21 +216,26 @@ static int save(void) {
     return system("LD_LIBRARY_PATH='' ndmc -c 'system configuration save' >/dev/null") == 0;
 }
 
+static int jpeg(const char *ip) {
+    return jpeg_tls(ip, "1.2") && jpeg_tls(ip, "1.3");
+}
+
 static int finish(const struct ownership *o, int remove) {
     struct records r;
     if (!records(o, &r)) return 0;
     if (!remove && strcmp(o->old, NONE) && strcmp(o->next, NONE) && !r.old && !r.next)
         return write_owner(MANUAL, MANUAL);
     int install = !remove && !r.manual && strcmp(o->next, NONE);
-    if (install && !r.next) {
+    if (install && (!r.next || r.old)) {
         if (!jpeg(o->next)) {
             /* An interrupted addition may be retried after its candidate
              * has died. Retain the old record and allow a fresh choice. */
+            if (r.next && !change("no ", o->next)) return 0;
             const char *prior = r.old ? o->old : NONE;
             return save() && write_owner(prior, prior);
         }
         if (!records(o, &r) || r.manual || (strcmp(o->old, NONE) && !r.old)) return 0;
-        if (!change("", o->next) || !records(o, &r) || !r.next)
+        if ((!r.next && !change("", o->next)) || !records(o, &r) || !r.next)
             return 0;
     }
     if (!install && r.next && strcmp(o->old, o->next) && !change("no ", o->next)) return 0;
@@ -247,7 +252,7 @@ static int refresh(int remove) {
     if (!strcmp(o.old, MANUAL)) return 1;
     if (strcmp(o.old, o.next)) return finish(&o, remove);
     int owned = strcmp(o.old, NONE) != 0;
-    if (!owned && (remove || jpeg(NULL) || jpeg(NULL))) return 1;
+    if (!owned && (remove || jpeg(NULL))) return 1;
     if (!records(&o, &r)) return 0;
     if (owned && !r.old) return write_owner(MANUAL, MANUAL);
     if (!owned && r.manual) return 1;
@@ -258,19 +263,19 @@ static int refresh(int remove) {
         int ordinary_ok = upstream_answers(&set);
         /* Every A from every applicable resolver must pass to release a pin. */
         for (size_t i = 0; i < set.count; ++i) {
-            if (jpeg(set.ip[i]) && jpeg(set.ip[i])) {
+            if (jpeg(set.ip[i])) {
                 if (!strcmp(chosen, NONE)) strcpy(chosen, set.ip[i]);
             } else ordinary_ok = 0;
         }
         if (owned && ordinary_ok) strcpy(chosen, NONE);
         else {
-            if (owned && (jpeg(o.old) || jpeg(o.old))) return 1;
+            if (owned && jpeg(o.old)) return 1;
             if (!strcmp(chosen, NONE)) {
                 /* Field observations published with Z2K p-88.30 (ytimg refresh).
                  * They have no standing without a local HTTPS measurement. */
                 const char *edges[] = {"142.251.154.13", "142.251.147.6"};
                 for (size_t i = 0; i < sizeof edges / sizeof edges[0]; ++i)
-                    if (jpeg(edges[i]) && jpeg(edges[i])) { strcpy(chosen, edges[i]); break; }
+                    if (jpeg(edges[i])) { strcpy(chosen, edges[i]); break; }
             }
             if (!strcmp(chosen, NONE)) return 1;
         }

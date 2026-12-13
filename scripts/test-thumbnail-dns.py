@@ -47,11 +47,17 @@ esac
 ''')
     command("curl", r'''
 ip=default
+case "$*" in
+    *"--tlsv1.2 --tls-max 1.2"*) tls=12 ;;
+    *"--tlsv1.3 --tls-max 1.3"*) tls=13 ;;
+    *) tls=auto ;;
+esac
 while [ "$#" -gt 0 ]; do
     if [ "$1" = --resolve ]; then shift; ip=${1##*:}; fi
     shift
 done
-echo "$ip" >> probes
+echo "$ip:$tls" >> probes
+[ ! -e "fail-$ip-$tls" ] || exit 35
 if [ -f interrupt ] && [ "$ip" = 142.251.147.6 ]; then
     kill -KILL "$(cat interrupt)"
     exit 28
@@ -73,7 +79,7 @@ printf '\377\330\377test\377\331200'
     put("running", "")
     put("ok-default", "")
     run()
-    assert (root/"probes").read_text() == "default\n"
+    assert (root/"probes").read_text() == "default:12\ndefault:13\n"
     assert not (root/"saved").exists()
     (root/"ok-default").unlink()
     # Neither a truncated HTTP 200 JPEG nor an image on an HTTP error qualifies.
@@ -97,6 +103,11 @@ printf '\377\330\377test\377\331200'
     for name in ("running", "saved"):
         assert (root/name).read_text() == record(edge)
     put("ok-" + other, "")
+    for tls in ("12", "13"):
+        put(f"fail-{other}-{tls}", "")
+        run()
+        assert (root/"running").read_text() == record(edge)
+        (root/f"fail-{other}-{tls}").unlink()
     run()
     assert (root/"saved").read_text() == ""
     put("running", record("9.9.9.9"))
@@ -133,7 +144,7 @@ printf '\377\330\377test\377\331200'
     run()
     assert (root/"running").read_text() == ""
     # Fresh install through the real service scheduler. A healthy check costs
-    # one GET even when the daily Meta job has already completed.
+    # one GET per TLS version even when the daily Meta job has already completed.
     (root / "thumbnail-dns.owner").unlink()
     put("ok-default", "")
     put("probes", "")
@@ -152,7 +163,7 @@ printf '\377\330\377test\377\331200'
             if (root/"probes").read_text(): break
             time.sleep(0.1)
         time.sleep(1.2)
-        assert (root/"probes").read_text() == "default\n"
+        assert (root/"probes").read_text() == "default:12\ndefault:13\n"
     finally:
         worker.terminate()
         worker.wait(timeout=5)

@@ -35,7 +35,7 @@ printf 'D2K_RESOLVE_SECRET="test-secret"\nZ2K_RESOLVE_SECRET="old-secret"\n' > "
 printf '157.240.0.0/16\n57.144.0.0/14\n' > "$TMP/d2k/files/meta-ranges.txt"
 cat > "$TMP/ndmc-state" <<'EOF'
 ip host www.instagram.com 157.240.9.175
-ip host instagram.com 203.0.113.10
+ip host notinstagram.com 203.0.113.10
 ip host unrelated.example 192.0.2.7
 EOF
 
@@ -51,6 +51,7 @@ case "$*" in
             printf 'ip host %s %s\n' "$(echo "$2" | awk '{print $3}')" "$(echo "$2" | awk '{print $4}')" >> "$NDMC_STATE"
             exit 0
         fi
+        [ "${NDMC_SILENT:-0}" = 1 ] && exit 0
         [ "${NDMC_FAIL_ADD:-0}" = 1 ] && exit 6
         printf '%s\n' "$*" >> "$NDMC_CALLS"
         printf 'ip host %s %s\n' "$(echo "$2" | awk '{print $3}')" "$(echo "$2" | awk '{print $4}')" >> "$NDMC_STATE"
@@ -95,6 +96,66 @@ printf '%s\n' "$*" >> "$CURL_CALLS"
 exit 2
 EOF
 chmod +x "$TMP/bin/ndmc" "$TMP/bin/curl" "$TMP/bin/openssl" "$TMP/bin/d2ktg"
+export D2K_Z2K_PINS="$TMP/foreign"
+printf 'old.facebook.com 192.0.2.1\n' > "$D2K_Z2K_PINS"
+(
+    export D2K_DIR="$TMP/full" D2K_RUNTIME_DIR="$TMP/full" D2K_STUB_PATH="$TMP/bin"
+    export NDMC_STATE="$TMP/full/state.txt" NDMC_CALLS="$TMP/full/calls" CURL_CALLS="$TMP/full/curl"
+    export D2K_META_RANGES="$TMP/d2k/files/meta-ranges.txt" D2K_RESOLVE_ATTEMPTS=1
+    mkdir -p "$D2K_DIR/state"
+    awk 'BEGIN {for(i=1;i<=45;i++) print "ip host " i "-netseer-ipaddr-assoc.x.fbcdn.net 192.0.2." i}' > "$NDMC_STATE"
+    cat >> "$NDMC_STATE" <<'EOS'
+ip host old.facebook.com 192.0.2.1
+ip host old.facebook.com 192.0.2.2
+ip host static.whatsapp.net 109.120.146.246
+ip host instagram.com 203.0.113.9
+ip host notinstagram.com 192.0.2.2
+ip host a.instagram.com.example 192.0.2.3
+ip host abc.instagram.com 2001:db8::1
+EOS
+    cp "$NDMC_STATE" "$TMP/before"
+    export RESOLVE_BODY='{"results":{"instagram.com":["157.240.9.1"],"static.whatsapp.net":["57.144.245.32"]}}'
+    D2K_INSTA_IP_REFRESH=0 sh "$SCRIPT" refresh
+    cmp "$TMP/before" "$NDMC_STATE"
+    if RESOLVE_FAIL=1 sh "$SCRIPT" refresh; then fail "offline"; fi
+    cmp "$TMP/before" "$NDMC_STATE"
+    if RESOLVE_BODY='{"results":{"instagram.com":["157.240.9.1"]' sh "$SCRIPT" refresh; then fail "partial response"; fi
+    cmp "$TMP/before" "$NDMC_STATE"
+    if NDMC_SILENT=1 sh "$SCRIPT" refresh; then fail "silent rejection"; fi
+    cmp "$TMP/before" "$NDMC_STATE"
+    for round in 1 2 3; do
+        echo 'abc-netseer-ipaddr-assoc.x.fbcdn.net' > "$D2K_DIR/live.json.meta-hosts"
+        body='{"results":{"instagram.com":["157.240.9.1"],"static.whatsapp.net":["57.144.245.32"]'
+        for prefix in video-1 scontent-2 static-3 video-4 scontent-5; do
+            h="$prefix-$round.xx.fbcdn.net"
+            echo "$h" >> "$D2K_DIR/live.json.meta-hosts"
+            body="$body,"'"'"$h"'":["157.240.9.1","157.240.9.2","157.240.9.3"]'
+        done
+        RESOLVE_BODY="$body}}"
+        sh "$SCRIPT" refresh
+        [ "$(grep -c 'xx.fbcdn.net ' "$NDMC_STATE")" = 8 ] || fail "media cap"
+        ! grep -Eq 'netseer|scontent-5|203.0.113.9|old.facebook.com 192.0.2.2|57.144' "$NDMC_STATE" || fail "stale pins"
+        [ "$(wc -l < "$NDMC_STATE")" -eq 14 ] || fail "unexpected pin count"
+        tail -7 "$TMP/before" | grep -Ev '203.0.113.9|old.facebook.com 192.0.2.2' | while read -r line; do grep -Fxq "$line" "$NDMC_STATE" || fail "protected $line"; done
+    done
+    : > "$NDMC_CALLS"
+    sh "$SCRIPT" refresh
+    [ ! -s "$NDMC_CALLS" ] || fail "repeat wrote config"
+    printf 'abc-netseer-ipaddr-assoc.x.fbcdn.net\nvideo-1-1.xx.fbcdn.net\n' > "$D2K_DIR/state/instagram-dns-pending"
+    : > "$CURL_CALLS"
+    sh "$SCRIPT" retry
+    [ ! -s "$CURL_CALLS" ] || fail "obsolete retry"
+    printf 'ip host old.facebook.com 192.0.2.11\n' >> "$NDMC_STATE"
+    if NDMC_FAIL_SAVE=1 sh "$SCRIPT" refresh; then fail "failed save accepted"; fi
+    : > "$NDMC_CALLS"
+    sh "$SCRIPT" refresh
+    [ "$(grep -c 'system configuration save' "$NDMC_CALLS")" = 1 ] || fail "save not retried"
+    : > "$NDMC_CALLS"
+    sh "$SCRIPT" refresh
+    [ ! -s "$NDMC_CALLS" ] || fail "repeated save"
+)
+ok "45 orphan pins, silent NDM failure, relay, rotation, boundary, retry"
+
 
 env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$TMP/d2k" D2K_CONFIG="$TMP/d2k/config" \
     D2K_META_RANGES="$TMP/d2k/files/meta-ranges.txt" \
@@ -108,7 +169,7 @@ grep -q '^ip host instagram.com 157.240.9.176$' "$TMP/ndmc-state" || fail "secon
 for ip in 157.240.9.177 157.240.9.178; do
     grep -q "^ip host instagram.com $ip$" "$TMP/ndmc-state" || fail "working direct address was lost: $ip"
 done
-grep -q '^ip host instagram.com 203.0.113.10$' "$TMP/ndmc-state" || fail "pre-existing user mapping was changed"
+grep -q '^ip host notinstagram.com 203.0.113.10$' "$TMP/ndmc-state" || fail "pre-existing user mapping was changed"
 grep -q '^ip host www.instagram.com 157.240.9.175$' "$TMP/ndmc-state" || fail "identical pre-existing mapping was lost"
 ! grep -q '8.8.8.8\|not-instagram.example' "$TMP/ndmc-calls" || fail "untrusted or non-Instagram answer reached ndmc"
 grep -q '^instagram.com 157.240.9.174$' "$TMP/d2k/state/instagram-ip-hosts.tsv" || fail "ownership manifest omitted added address"
@@ -156,7 +217,7 @@ env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$TMP/d2k" D2K_CONFIG="$TMP/d2k/config" \
 grep -q '^ip host instagram.com 157.240.9.180$' "$TMP/ndmc-state" || fail "new edge was not installed"
 grep -q '^ip host instagram.com 157.240.9.181$' "$TMP/ndmc-state" || fail "second new edge was not installed"
 ! grep -q '^ip host instagram.com 157.240.9.174$\|^ip host instagram.com 157.240.9.176$' "$TMP/ndmc-state" || fail "stale D2K-owned edges survived replacement"
-grep -q '^ip host instagram.com 203.0.113.10$' "$TMP/ndmc-state" || fail "replacement removed a user-owned record"
+grep -q '^ip host notinstagram.com 203.0.113.10$' "$TMP/ndmc-state" || fail "replacement removed a user-owned record"
 grep -q '^instagram.com 157.240.9.180$' "$TMP/d2k/state/instagram-ip-hosts.tsv" || fail "manifest lacks the refreshed edge"
 ! grep -q '^instagram.com 157.240.9.174$\|^instagram.com 157.240.9.176$' "$TMP/d2k/state/instagram-ip-hosts.tsv" || fail "manifest retained stale edges"
 ok "successful refresh replaces stale D2K-owned pairs without touching user DNS"
@@ -178,7 +239,7 @@ env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$TMP/d2k" D2K_CONFIG="$TMP/d2k/config" \
 
 ! grep -q '^ip host instagram.com 157.240.9.180$\|^ip host instagram.com 157.240.9.181$' "$TMP/ndmc-state" || fail "D2K-owned mappings survived removal"
 ! grep -q 'whatsapp\|fbcdn\|i.instagram.com' "$TMP/ndmc-state" || fail "D2K-owned WhatsApp/fbcdn/i.instagram pins survived removal"
-grep -q '^ip host instagram.com 203.0.113.10$' "$TMP/ndmc-state" || fail "removal deleted a user-owned mapping"
+grep -q '^ip host notinstagram.com 203.0.113.10$' "$TMP/ndmc-state" || fail "removal deleted a user-owned mapping"
 grep -q '^ip host www.instagram.com 157.240.9.175$' "$TMP/ndmc-state" || fail "removal deleted a pre-existing identical mapping"
 [ ! -e "$TMP/d2k/state/instagram-ip-hosts.tsv" ] || fail "ownership manifest survived removal"
 ok "remove deletes exact D2K-owned pairs and preserves user mappings"
