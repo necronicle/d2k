@@ -2703,6 +2703,11 @@ spawn_datapath() {
 spawn_controller() {
     # Controller, datapath and firewall share the same response-probe switch.
     export D2K_PREFLIGHT D2K_PREFLIGHT_V6 D2K_RECORD_SHIFT
+    # Списки владельца для подбора (core/sched.c): файлы с суффиксами имён,
+    # перечитываются при изменении без перезапуска. Нет файла — нет списка.
+    D2K_SKIP_FILE=${D2K_SKIP_FILE:-$DIR/skip-domains.txt}
+    D2K_KEEP_FILE=${D2K_KEEP_FILE:-$DIR/keep-domains.txt}
+    export D2K_SKIP_FILE D2K_KEEP_FILE
     rm -f "$CT_PID.start"
     if [ "${NEWCHAIN:-0}" = 1 ] && { [ "${SHADOW:-0}" != 1 ] || [ "${EXP_CONTROL:-0}" != 1 ]; }; then
         svc_log "контроллер не запущен: NEWCHAIN=1 требует SHADOW=1 и EXP_CONTROL=1"

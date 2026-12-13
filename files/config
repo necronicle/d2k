@@ -22,6 +22,18 @@ D2K_PPE_DEOFFLOAD=1
 # Сузить, если окно в 30 пакетов
 # на каждый поток слишком дорого процессору:
 # D2K_PPE_TCP_PORTS=80,443
+# Подбор обхода не идёт по .ru, vk и Яндексу (встроено). Свои списки — два
+# необязательных файла рядом с config, по одному суффиксу имени на строке
+# (можно несколько через пробел или запятую), «#» — комментарий. Файлы
+# перечитываются при изменении, перезапуск не нужен:
+#   skip-domains.txt — по этим именам подбор тоже не нужен (российские CDN
+#                      вне .ru, например avito.st, ozonusercontent.com);
+#   keep-domains.txt — исключения: подбирать всё равно (заблокированный сайт
+#                      в российской зоне, например seasonvar.ru). Сильнее
+#                      встроенного списка и skip-domains.txt.
+# Другое место файлов:
+# D2K_SKIP_FILE=/opt/d2k/skip-domains.txt
+# D2K_KEEP_FILE=/opt/d2k/keep-domains.txt
 MARK=0x2d
 # Each router creates its own private identity and registers its public key.
 TG_ENABLED=1

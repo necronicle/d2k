@@ -52,7 +52,7 @@ async function main() {
   const shipped = fs.readFileSync(path.join(__dirname, '../files/config'), 'utf8');
   fs.writeFileSync(configPath, shipped +
     `MODE=apply\nPANEL_LISTEN=0.0.0.0:${port}\nSTATE_DIR=${stateDir}\nQUEUE_NUM=4321\n` +
-    'AUTOUPDATE=0\nD2K_PREFLIGHT=0\nFUTURE_OPTION=preserve-me\n');
+    'AUTOUPDATE=0\nD2K_PREFLIGHT=0\nD2K_SKIP_FILE=/tmp/skip-domains.txt\nD2K_KEEP_FILE=/tmp/keep-domains.txt\nFUTURE_OPTION=preserve-me\n');
   const child = spawn(exe, [
     'serve', '--config', configPath,
     '--live', '/tmp/d2k-panel-no-live-file',
