@@ -8,7 +8,12 @@
 
 /* tcpreplay.c — сборка сегментов и отправка. */
 #define _POSIX_C_SOURCE 200809L
+#include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -75,15 +80,92 @@ size_t d2k_tcpreplay_build(const d2k_wire_program *p, const uint8_t *stream,
     return n;
 }
 
-/* Настоящая отправка: сырой сокет, по сегменту за раз. Пока не реализована
- * полностью — честно возвращает отказ, чтобы прибор не выдавал ложную тишину
- * там, где ничего не ушло. */
+/* НАСТОЯЩАЯ ОТПРАВКА ЧЕРЕЗ ОБЫЧНОЕ СОЕДИНЕНИЕ.
+ *
+ * Что это даёт и чего не даёт. Соединение само назначает номера, поэтому
+ * НОМЕРА здесь не наши: прибор воспроизводит ГРАНИЦЫ и ПОРЯДОК отправки
+ * (что и когда уходит), а не подмену нумерации. Всё, что зависит от номеров,
+ * этим путём не измеряется — и не должно: иначе прибор выдал бы за замер то,
+ * чего не отправлял.
+ *
+ * Метка ставится ДО соединения: без неё наш собственный обработчик увидел бы
+ * измерительный поток как рабочий. */
 static int real_send(const d2k_tcpreplay_seg *seg, const char *ip, uint16_t port,
                      int family, uint32_t mark, void *ctx) {
-    (void)seg; (void)ip; (void)port; (void)family; (void)mark; (void)ctx;
-    return -ENOTSUP;
+    const int fd = *(const int *)ctx;
+    (void)ip; (void)port; (void)family; (void)mark;
+    if (fd < 0) { return -EBADF; }
+    if (seg->pre_len) {
+        const ssize_t w = write(fd, seg->pre_bytes, seg->pre_len);
+        if (w != (ssize_t)seg->pre_len) { return -(w < 0 ? errno : EIO); }
+    }
+    size_t off = 0;
+    while (off < seg->len) {
+        const ssize_t w = write(fd, seg->bytes + off, seg->len - off);
+        if (w <= 0) { return -(w == 0 ? EIO : errno); }
+        off += (size_t)w;
+        /* Граница важна: без неё две «отдельные отправки» склеятся в одну и
+           опыт измерит не то, что описано. */
+        if (off < seg->len) { usleep(200); }
+    }
+    return 0;
 }
-d2k_tcpreplay_send_fn d2k_tcpreplay_send_hook = real_send;
+/* По умолчанию подмены НЕТ: пустой указатель означает штатную отправку.
+   Иначе прибор считал бы, что отправку подменили, и не открывал соединение. */
+d2k_tcpreplay_send_fn d2k_tcpreplay_send_hook = NULL;
+
+/* Соединение с меткой и окном: метка ставится ДО подключения, иначе наш
+   обработчик увидит измерительный поток как рабочий и вмешается в него. */
+static int connect_marked(const char *ip, uint16_t port, int family, uint32_t mark,
+                          uint32_t wait_ms, int *err) {
+    const int af = family == 6 ? AF_INET6 : AF_INET;
+    int fd = socket(af, SOCK_STREAM, 0);
+    if (fd < 0) { *err = errno; return -1; }
+    if (mark) {
+#ifdef SO_MARK
+        const int one = (int)mark;
+        if (setsockopt(fd, SOL_SOCKET, SO_MARK, &one, sizeof one) != 0) {
+            *err = errno; close(fd); return -1;
+        }
+#else
+        /* Нет метки — опыт не тот, который описан: отказ честнее, чем запуск
+           без изоляции от собственного обработчика. */
+        *err = ENOTSUP; close(fd); return -1;
+#endif
+    }
+    struct sockaddr_storage sa;
+    socklen_t sl = 0;
+    if (af == AF_INET) {
+        struct sockaddr_in *a = (struct sockaddr_in *)&sa;
+        memset(a, 0, sizeof *a);
+        a->sin_family = AF_INET;
+        a->sin_port = htons(port);
+        if (inet_pton(AF_INET, ip, &a->sin_addr) != 1) { *err = EINVAL; close(fd); return -1; }
+        sl = sizeof *a;
+    } else {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&sa;
+        memset(a, 0, sizeof *a);
+        a->sin6_family = AF_INET6;
+        a->sin6_port = htons(port);
+        if (inet_pton(AF_INET6, ip, &a->sin6_addr) != 1) { *err = EINVAL; close(fd); return -1; }
+        sl = sizeof *a;
+    }
+    const int fl = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int rc = connect(fd, (struct sockaddr *)&sa, sl);
+    if (rc != 0 && errno == EINPROGRESS) {
+        struct pollfd p = {fd, POLLOUT, 0};
+        rc = poll(&p, 1, (int)(wait_ms ? wait_ms : 1000));
+        if (rc > 0) {
+            int so = 0; socklen_t l = sizeof so;
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so, &l) == 0 && so == 0) { rc = 0; }
+            else { *err = so ? so : EIO; rc = -1; }
+        } else { *err = ETIMEDOUT; rc = -1; }
+    } else if (rc != 0) { *err = errno; rc = -1; }
+    if (rc == 0) { fcntl(fd, F_SETFL, fl); }
+    if (rc != 0) { close(fd); return -1; }
+    return fd;
+}
 
 static uint32_t now_ms(void) {
     struct timespec ts;
@@ -105,7 +187,22 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt) {
     if (!n) { r.status = D2K_TCPREPLAY_NOSEND; r.err = EINVAL; return r; }
 
     const uint32_t t0 = now_ms();
+    /* Заглушка (тесты) обходится без соединения; штатный путь соединяется. */
+    int fd = -1;
+    if (!d2k_tcpreplay_send_hook) {
+        int cerr = 0;
+        fd = connect_marked(opt->ip, opt->port, opt->family, opt->mark,
+                            opt->wait_ms ? opt->wait_ms : 1000, &cerr);
+        if (fd < 0) {
+            r.status = D2K_TCPREPLAY_NOSEND;
+            r.err = cerr;
+            r.elapsed_ms = now_ms() - t0;
+            return r;
+        }
+        d2k_tcpreplay_listen_ready = 1;
+    }
     d2k_tcpreplay_send_fn send = d2k_tcpreplay_send_hook ? d2k_tcpreplay_send_hook : real_send;
+    void *sctx = d2k_tcpreplay_send_hook ? NULL : &fd;
     size_t done = 0;
     int interrupted = 0;
     for (size_t i = 0; i < n; i++) {
@@ -122,7 +219,7 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt) {
             }
             if (interrupted) { break; }
         }
-        const int rc = send(&segs[i], opt->ip, opt->port, opt->family, opt->mark, NULL);
+        const int rc = send(&segs[i], opt->ip, opt->port, opt->family, opt->mark, sctx);
         if (rc < 0) {
             /* Не удалось отправить — это НЕ тишина: исход отдельный. */
             r.status = D2K_TCPREPLAY_NOSEND;
@@ -133,6 +230,34 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt) {
         r.sent++;
         done++;
     }
+    /* СЛУШАЕМ ОТВЕТ. Пришло хоть что-то — значит конец принял наши сегменты и
+       ответил; молчание засчитывается только после полного окна ожидания. */
+    if (fd >= 0 && done == n && !interrupted) {
+        uint32_t left = opt->wait_ms ? opt->wait_ms : 1000;
+        uint8_t buf[4096];
+        while (left) {
+            if (opt->stop && *opt->stop) { interrupted = 1; break; }
+            struct pollfd p = {fd, POLLIN, 0};
+            const int pr = poll(&p, 1, (int)(left > 50 ? 50 : left));
+            if (pr > 0) {
+                const ssize_t got = recv(fd, buf, sizeof buf, 0);
+                if (got > 0) {
+                    r.replies++;
+                    if (!r.reply_bytes) { r.reply_bytes = (size_t)got; }
+                    break;
+                }
+                if (got == 0) { break; }        /* конец закрыл соединение */
+                if (errno == EAGAIN || errno == EINTR) { continue; }
+                break;
+            }
+            left = left > 50 ? left - 50 : 0;
+        }
+    }
+    /* Был ли кому слушать — решается ДО закрытия: тишину можно утверждать
+       только если ответа действительно ждали. */
+    const int observed = (fd >= 0) || d2k_tcpreplay_listen_ready;
+    if (fd >= 0) { close(fd); }
+
     /* ЧЕСТНЫЙ ИСХОД. «Промолчали» можно утверждать только если был слушатель,
        отправлено ВСЁ и окно ожидания истекло. Иначе: неполная отправка или
        отсутствие наблюдения называются отдельно — недомер не становится
@@ -147,7 +272,9 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt) {
     } else if (interrupted || done < n) {
         r.status = D2K_TCPREPLAY_UNOBSERVED;
         r.err = ECANCELED;
-    } else if (!d2k_tcpreplay_listen_ready) {
+    } else if (r.replies) {
+        r.status = D2K_TCPREPLAY_ANSWERED;
+    } else if (!observed) {
         r.status = D2K_TCPREPLAY_UNOBSERVED;
     } else {
         r.status = D2K_TCPREPLAY_SILENT;
