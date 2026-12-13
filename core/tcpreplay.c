@@ -195,6 +195,19 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt) {
     const size_t n = d2k_tcpreplay_build(opt->program, opt->stream, opt->stream_len,
                                          isn, segs, MAXSEG);
     if (!n) { r.status = D2K_TCPREPLAY_NOSEND; r.err = EINVAL; return r; }
+    /* ПУТЬ ЧЕРЕЗ СОЕДИНЕНИЕ НЕ ВЫРАЖАЕТ ПРИСТАВКУ. Обычный поток пишет байты
+       подряд: приставка станет ВСТАВКОЙ в прикладной поток, а не повтором
+       занятых номеров TCP. Молча отправить такое — значит выдать один опыт за
+       другой, поэтому отказ с причиной, пока нет сырой отправки с номерами. */
+    if (!d2k_tcpreplay_send_hook) {
+        for (size_t i = 0; i < n; i++) {
+            if (segs[i].pre_len) {
+                r.status = D2K_TCPREPLAY_NOSEND;
+                r.err = ENOTSUP;
+                return r;
+            }
+        }
+    }
 
     const uint32_t t0 = now_ms();
     /* Заглушка (тесты) обходится без соединения; штатный путь соединяется. */
@@ -257,7 +270,15 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt) {
                         r.reply_bytes = (size_t)got;
                         /* 0x16 — запись рукопожатия TLS: значит конец принял
                            приветствие и ответил по протоколу, а не мусором. */
-                        if ((uint8_t)buf[0] == 0x16) { r.tls = 1; }
+                        /* Разбираем ЗАПИСЬ и тип рукопожатия: один байт 0x16
+                           согласием не считается — ни запись может быть
+                           обрезанной, ни внутри может быть Alert. */
+                        if (got >= 6 && (uint8_t)buf[0] == 0x16 &&
+                            (uint8_t)buf[1] == 0x03 &&
+                            ((size_t)got >= 5 + (((size_t)buf[3] << 8) | buf[4])) &&
+                            (uint8_t)buf[5] == 0x02) {
+                            r.tls = 1;   /* ServerHello: конец принял приветствие */
+                        }
                     }
                     break;
                 }
