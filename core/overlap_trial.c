@@ -9,6 +9,8 @@
 /* overlap_trial.c — сравнение трёх прогонов. */
 #include <stdio.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include "d2k_overlap_trial.h"
 #include "d2k_wireplan.h"
@@ -83,7 +85,10 @@ int d2k_trial_build(const uint8_t *stream, size_t stream_len, size_t off, size_t
         if (why && whycap) { snprintf(why, whycap, "программы опыта не собраны: нет данных"); }
         return -1;
     }
-    if (!len || off + len > stream_len) {
+    /* Пустой участок — законный контроль: прибор ничего не подменяет, и поток
+       уходит как есть. Три программы тогда совпадают, и опыт не может сказать
+       ничего о различии содержимого — но он обязан поднимать соединение. */
+    if (off + len > stream_len) {
         if (why && whycap) { snprintf(why, whycap, "участок выходит за снятые байты"); }
         return -1;
     }
@@ -117,11 +122,11 @@ int d2k_trial_build(const uint8_t *stream, size_t stream_len, size_t off, size_t
        байтами самого потока — это и есть «одинаково». */
     /* Контроль берёт БАЙТЫ САМОГО ПОТОКА на участке: только так «одинаково»
        значит «то же содержимое», а не «какие-то байты той же длины». */
-    if (d2k_wire_literal(&out->same, stream + off, (uint16_t)len, 0)) {
+    if (len && d2k_wire_literal(&out->same, stream + off, (uint16_t)len, 0)) {
         if (why && whycap) { snprintf(why, whycap, "контрольный литерал не собран"); }
         return -1;
     }
-    if (d2k_wire_literal(&out->differ, decoy, (uint16_t)decoy_len, 0)) {
+    if (len && d2k_wire_literal(&out->differ, decoy, (uint16_t)decoy_len, 0)) {
         if (why && whycap) { snprintf(why, whycap, "подстановка не собрана"); }
         return -1;
     }
@@ -159,6 +164,10 @@ static int run_program(const d2k_wire_program *p, const d2k_trial_wire_opt *o) {
        наблюдали) — прогон не состоялся, и это не «нет». */
     /* Успех — пришёл ответ TLS, а не просто байты: иначе «коробка ответила и
        оборвала рукопожатие» выглядит как успех. */
+    if (getenv("D2K_TRACE")) {
+        fprintf(stderr, "  прогон: статус=%d ошибка=%d отправлено=%u ответов=%u байт=%zu tls=%d %uмс\n",
+                (int)r.status, r.err, r.sent, r.replies, r.reply_bytes, r.tls, r.elapsed_ms);
+    }
     if (r.status == D2K_TCPREPLAY_ANSWERED) { return r.tls ? 1 : 0; }
     if (r.status == D2K_TCPREPLAY_SILENT) { return 0; }
     return -1;

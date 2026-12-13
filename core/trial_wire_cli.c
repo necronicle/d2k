@@ -37,6 +37,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) { port = (uint16_t)atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--file") && i + 1 < argc) { file = argv[++i]; }
         else if (!strcmp(argv[i], "--off") && i + 1 < argc) { off = (size_t)atoi(argv[++i]); }
+        /* --len 0 — законное значение: «без подстановки». Это нужно контролю:
+           без участка штатный путь ничего не меняет и обязан работать. */
         else if (!strcmp(argv[i], "--len") && i + 1 < argc) { len = (size_t)atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--decoy") && i + 1 < argc) { decoy_byte = argv[++i][0]; }
         else if (!strcmp(argv[i], "--wait") && i + 1 < argc) { wait_ms = (uint32_t)atoi(argv[++i]); }
@@ -44,7 +46,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--family") && i + 1 < argc) { family = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--raw")) { raw = 1; }
     }
-    if (!ip || !port || !file || !len) {
+    if (!ip || !port || !file) {
         fprintf(stderr, "нужны --ip --port --file --off --len\n");
         return 2;
     }

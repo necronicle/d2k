@@ -30,10 +30,12 @@ while True:
     except OSError: break
     try:
         t = ctx.wrap_socket(c, server_side=True)
-        t.recv(4096); t.close()
-    except Exception:
-        pass
-PY
+        data = t.recv(8192)
+        print("СЕРВЕР: получил", len(data), "байт", flush=True)
+        t.close()
+    except Exception as e:
+        print("СЕРВЕР: отказ:", type(e).__name__, e, flush=True)
+PY >/tmp/srv.log 2>&1 &
 srv=$!
 # Ядро ответит RST на SYN-ACK чужого соединения и оборвёт опыт: гасим на время.
 iptables -A OUTPUT -p tcp --tcp-flags RST RST -j DROP || true
@@ -48,6 +50,7 @@ open("/tmp/hello.bin","wb").write(out.read())
 print("приветствие:", len(out.read() or b""))
 PY
 ls -l /tmp/hello.bin
-core/d2k-trial-wire --ip 127.0.0.1 --port 8443 --file /tmp/hello.bin --off 0 --len 3 --wait 1500 --raw || true
+D2K_TRACE=1 core/d2k-trial-wire --ip 127.0.0.1 --port 8443 --file /tmp/hello.bin --off 0 --len 3 --wait 1500 --raw || true
 kill $srv 2>/dev/null || true
+echo "--- сервер:"; cat /tmp/srv.log 2>/dev/null || true
 '

@@ -196,7 +196,9 @@ static int connect_marked(const char *ip, uint16_t port, int family, uint32_t ma
  * firewall пользователя молча. */
 #include <linux/if.h>
 #include <netinet/ip.h>
+#include <stdio.h>
 #include <netinet/tcp.h>
+#include <stdlib.h>
 
 static uint32_t rnd32(void) {
     struct timespec ts;
@@ -294,10 +296,14 @@ static d2k_tcpreplay_res raw_run(const d2k_tcpreplay_opt *opt, const d2k_tcprepl
     const uint32_t base = opt->isn ? opt->isn : rnd32();
 
     const int sfd = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
-    if (sfd < 0) { r.status = D2K_TCPREPLAY_NOSEND; r.err = errno; return r; }
+    if (sfd < 0) { r.status = D2K_TCPREPLAY_NOSEND; r.err = errno;
+                   if (getenv("D2K_TRACE")) { fprintf(stderr, "ОТКАЗ: сырой сокет errno=%d\n", errno); }
+                   return r; }
     const int one = 1;
     if (setsockopt(sfd, IPPROTO_IP, IP_HDRINCL, &one, sizeof one) != 0) {
-        r.status = D2K_TCPREPLAY_NOSEND; r.err = errno; close(sfd); return r;
+        r.status = D2K_TCPREPLAY_NOSEND; r.err = errno;
+        if (getenv("D2K_TRACE")) { fprintf(stderr, "ОТКАЗ: IP_HDRINCL errno=%d\n", errno); }
+        close(sfd); return r;
     }
     if (opt->mark) {
 #ifdef SO_MARK
@@ -306,7 +312,9 @@ static d2k_tcpreplay_res raw_run(const d2k_tcpreplay_opt *opt, const d2k_tcprepl
 #endif
     }
     const int rfd = raw_listen(lport, opt->port);
-    if (rfd < 0) { r.status = D2K_TCPREPLAY_NOSEND; r.err = errno; close(sfd); return r; }
+    if (rfd < 0) { r.status = D2K_TCPREPLAY_NOSEND; r.err = errno;
+                   if (getenv("D2K_TRACE")) { fprintf(stderr, "ОТКАЗ: приёмник errno=%d\n", errno); }
+                   close(sfd); return r; }
 
     uint8_t pkt[2048];
     d2k_tcpreplay_seg bare; memset(&bare, 0, sizeof bare);
@@ -318,24 +326,28 @@ static d2k_tcpreplay_res raw_run(const d2k_tcpreplay_opt *opt, const d2k_tcprepl
         close(rfd); close(sfd); return r;
     }
     r.sent = 1;
+    if (getenv("D2K_TRACE")) { fprintf(stderr, "SYN  seq=%u -> %s:%u спорт=%u\n", base, opt->ip, opt->port, lport); }
     uint32_t their = 0;
     const uint32_t wait = opt->wait_ms ? opt->wait_ms : 1000;
     if (wait_synack(rfd, lport, opt->port, base, dst_ip, &their, wait) != 0) {
+        if (getenv("D2K_TRACE")) { fprintf(stderr, "ОТКАЗ: SYN-ACK не пришёл за %uмс\n", wait); }
         /* Соединение не поднялось: это НЕ тишина сервера в ответ на программу,
            а несостоявшийся опыт. */
         r.status = D2K_TCPREPLAY_NOSEND; r.err = ETIMEDOUT;
         r.elapsed_ms = now_ms() - t0;
         close(rfd); close(sfd); return r;
     }
+    if (getenv("D2K_TRACE")) { fprintf(stderr, "SYN-ACK их-seq=%u; начало данных=%u\n", their, base + 1); }
     /* Данные: у каждого сегмента свой номер (он уже посчитан сборщиком от
        начала потока), подтверждение — номер конца плюс единица. */
     for (size_t i = 0; i < n; i++) {
         if (opt->stop && *opt->stop) { r.status = D2K_TCPREPLAY_UNOBSERVED; r.err = ECANCELED;
                                        close(rfd); close(sfd); r.elapsed_ms = now_ms() - t0; return r; }
         d2k_tcpreplay_seg g = segs[i];
-        /* SYN занял один номер: данные начинаются со следующего, иначе конец
-           отбросит их как уже принятые. */
-        g.seq += 1;
+        /* Сегменты собраны от условного начала потока (сборщик берёт своё
+           значение, когда начало не задано). Здесь номер переводится в наш
+           номер потока: SYN занял один номер, данные начинаются со следующего. */
+        g.seq += (uint32_t)((base + 1) - (opt->isn ? opt->isn : 0x10000000u));
         len = d2k_tcpreplay_packet(&g, src_ip, dst_ip, lport, opt->port, their + 1, 0x18, 64,
                                    pkt, sizeof pkt);
         if (!len) { r.status = D2K_TCPREPLAY_NOSEND; r.err = EMSGSIZE;
@@ -344,6 +356,7 @@ static d2k_tcpreplay_res raw_run(const d2k_tcpreplay_opt *opt, const d2k_tcprepl
         if (rc != 0) { r.status = D2K_TCPREPLAY_NOSEND; r.err = -rc;
                        close(rfd); close(sfd); return r; }
         r.sent++;
+        if (getenv("D2K_TRACE")) { fprintf(stderr, "ДАННЫЕ seq=%u len=%zu pre=%zu\n", g.seq, g.len + g.pre_len, g.pre_len); }
         if (g.delay_us) { sleep_us(g.delay_us); }
     }
     /* Слушаем ответ конца: только сегмент с данными от него считается ответом. */
@@ -403,7 +416,7 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt) {
        подряд: приставка станет ВСТАВКОЙ в прикладной поток, а не повтором
        занятых номеров TCP. Молча отправить такое — значит выдать один опыт за
        другой, поэтому отказ с причиной, пока нет сырой отправки с номерами. */
-    if (!d2k_tcpreplay_send_hook) {
+    if (!d2k_tcpreplay_send_hook && !opt->raw) {
         for (size_t i = 0; i < n; i++) {
             if (segs[i].pre_len) {
                 r.status = D2K_TCPREPLAY_NOSEND;
