@@ -31,6 +31,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "d2k_wireplan.h"
+
 typedef enum {
     D2K_TRIAL_UNCHANGED = 0,   /* различие содержимого не изменило успех */
     D2K_TRIAL_CHANGED = 1,     /* изменило: успех есть только с различием */
@@ -49,5 +51,27 @@ d2k_trial_res d2k_overlap_trial(d2k_trial_run_fn single,
                                 d2k_trial_run_fn same_twice,
                                 d2k_trial_run_fn diff_twice,
                                 void *ctx, char *why, size_t whycap);
+
+/* ТРИ ПРОГРАММЫ ОПЫТА — ОДНОГО УСТРОЙСТВА, РАЗЛИЧАЮЩИЕСЯ ОДНИМ.
+ *
+ * Опыт имеет смысл, только если прогоны различаются РОВНО в одном: в
+ * содержимом второго отправления участка. Тогда любая разница в успехе
+ * приложения принадлежит этому различию, а не длине, смещению или порядку.
+ *
+ *   once    — участок отправляется один раз;
+ *   same    — участок дважды, содержимое одинаково (контроль);
+ *   differ  — участок дважды, содержимое разное (наблюдение).
+ *
+ * Во всех трёх: срез до участка, срез после участка — одинаковы. Возвращает 0
+ * или -1 с причиной (длина подстановки не совпадает с участком и т.п.). */
+typedef struct {
+    d2k_wire_program once;
+    d2k_wire_program same;
+    d2k_wire_program differ;
+} d2k_trial_programs;
+
+int d2k_trial_build(const uint8_t *stream, size_t stream_len, size_t off, size_t len,
+                    const uint8_t *decoy, size_t decoy_len,
+                    d2k_trial_programs *out, char *why, size_t whycap);
 
 #endif /* D2K_OVERLAP_TRIAL_H */
