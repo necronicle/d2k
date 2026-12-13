@@ -92,6 +92,7 @@ typedef struct {
     uint32_t    mark;
     uint32_t    wait_ms;
     const volatile sig_atomic_t *stop;
+    int         raw;           /* 1 — сырая отправка с номерами (Linux) */
 } d2k_trial_wire_opt;
 
 d2k_trial_res d2k_trial_wire(const d2k_trial_wire_opt *o, char *why, size_t whycap);

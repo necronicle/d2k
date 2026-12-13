@@ -153,6 +153,7 @@ static int run_program(const d2k_wire_program *p, const d2k_trial_wire_opt *o) {
     t.mark = o->mark;
     t.wait_ms = o->wait_ms;
     t.stop = o->stop;
+    t.raw = o->raw;
     const d2k_tcpreplay_res r = d2k_tcpreplay(&t);
     /* Ответ — успех; тишина — неуспех; всё остальное (не отправлено, не
        наблюдали) — прогон не состоялся, и это не «нет». */

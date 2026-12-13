@@ -12,7 +12,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <string.h>
@@ -22,6 +21,7 @@
 int d2k_tcpreplay_listen_ready;
 
 static void sleep_us(uint32_t us);
+static uint32_t now_ms(void);
 
 #include "d2k_tcpreplay.h"
 
@@ -172,12 +172,214 @@ static int connect_marked(const char *ip, uint16_t port, int family, uint32_t ma
     if (rc == 0) {
         fcntl(fd, F_SETFL, fl);
         /* Сразу отправляем: иначе первая «отдельная» часть уедет вместе со второй. */
+#ifdef TCP_NODELAY
         const int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+#endif
     }
     if (rc != 0) { close(fd); return -1; }
     return fd;
 }
+
+
+#ifdef __linux__
+/* СЫРАЯ ОТПРАВКА С СОСТОЯНИЕМ СОЕДИНЕНИЯ.
+ *
+ * Зачем именно так: обычное соединение назначает номера само, поэтому опыт с
+ * приставкой на нём невозможен (приставка стала бы вставкой в поток). Здесь
+ * номера наши, а состояние соединения повторяется явно: SYN, ожидание
+ * SYN-ACK, затем сегменты программы с подтверждением на номер конца.
+ *
+ * ЧЕГО ТРЕБУЕТ ВЫЗЫВАЮЩИЙ: гашения локальных сбросов на время опыта (ядро
+ * ответит RST на SYN-ACK для чужого соединения и оборвёт опыт) и освобождения
+ * правил после. Прибор этого не делает сам: он не имеет права менять
+ * firewall пользователя молча. */
+#include <linux/if.h>
+#include <netinet/ip.h>
+#include <netinet/tcp.h>
+
+static uint32_t rnd32(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint32_t x = (uint32_t)ts.tv_nsec ^ (uint32_t)(ts.tv_sec * 2654435761u);
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    return x ? x : 1;
+}
+
+/* Открыть сырой приёмник TCP: в него попадают все TCP-сегменты, включая
+   ответы конца. Фильтр — по портам, чтобы не спутать чужой опыт со своим. */
+static int raw_listen(uint16_t lport, uint16_t rport) {
+    const int fd = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
+    (void)lport; (void)rport;
+    return fd;
+}
+
+static int raw_send_packet(int fd, const uint8_t *pkt, size_t len) {
+    struct sockaddr_in to;
+    memset(&to, 0, sizeof to);
+    to.sin_family = AF_INET;
+    memcpy(&to.sin_addr, pkt + 16, 4);
+    return sendto(fd, pkt, len, 0, (struct sockaddr *)&to, sizeof to) == (ssize_t)len ? 0 : -errno;
+}
+
+/* Дождаться SYN-ACK: берём только сегмент с флагами SYN+ACK, нашими портами и
+   подтверждением нашего SYN. Всё остальное — не наш ответ. */
+static int wait_synack(int rfd, uint16_t lport, uint16_t rport, uint32_t our_seq,
+                       const uint8_t *dst_ip, uint32_t *their_seq, uint32_t wait_ms) {
+    const uint32_t t0 = now_ms();
+    uint8_t buf[2048];
+    while (now_ms() - t0 < wait_ms) {
+        struct pollfd p = {rfd, POLLIN, 0};
+        if (poll(&p, 1, 20) <= 0) { continue; }
+        const ssize_t n = recv(rfd, buf, sizeof buf, 0);
+        if (n < 40) { continue; }
+        const struct iphdr *ip = (const struct iphdr *)buf;
+        if (ip->protocol != 6) { continue; }
+        const size_t ihl = (size_t)ip->ihl * 4;
+        if ((size_t)n < ihl + 20) { continue; }
+        /* Заголовок разбирается побайтово: своя структура тут не нужна, а
+           системная может отсутствовать или расходиться по сборкам. */
+        const uint8_t *t = buf + ihl;
+        const uint16_t sport = (uint16_t)((t[0] << 8) | t[1]);
+        const uint16_t dport = (uint16_t)((t[2] << 8) | t[3]);
+        const uint32_t ack = ((uint32_t)t[8] << 24) | ((uint32_t)t[9] << 16) |
+                             ((uint32_t)t[10] << 8) | t[11];
+        const uint8_t flags = t[13];
+        if (sport != rport || dport != lport) { continue; }
+        if (!((flags & 0x02) && (flags & 0x10))) { continue; }
+        if (ack != our_seq + 1) { continue; }
+        if (memcmp(buf + 12, dst_ip, 4) != 0) { continue; }
+        *their_seq = ((uint32_t)t[4] << 24) | ((uint32_t)t[5] << 16) |
+                     ((uint32_t)t[6] << 8) | t[7];
+        return 0;
+    }
+    return -1;
+}
+#endif /* __linux__ */
+
+
+#ifdef __linux__
+/* ОДИН ОПЫТ ЦЕЛИКОМ: SYN, ожидание ответа, сегменты программы, ответ конца. */
+static d2k_tcpreplay_res raw_run(const d2k_tcpreplay_opt *opt, const d2k_tcpreplay_seg *segs,
+                                 size_t n) {
+    d2k_tcpreplay_res r;
+    memset(&r, 0, sizeof r);
+    const uint32_t t0 = now_ms();
+    struct in_addr dst;
+    if (inet_pton(AF_INET, opt->ip, &dst) != 1) {
+        r.status = D2K_TCPREPLAY_NOSEND; r.err = EINVAL; return r;
+    }
+    uint8_t dst_ip[4];
+    memcpy(dst_ip, &dst.s_addr, 4);
+    uint8_t src_ip[4] = {0};
+    /* Свой адрес для источника: маршрут к цели подсказывает, какой брать. */
+    {
+        const int probe = socket(AF_INET, SOCK_DGRAM, 0);
+        if (probe >= 0) {
+            struct sockaddr_in a; memset(&a, 0, sizeof a);
+            a.sin_family = AF_INET; a.sin_port = htons(53); a.sin_addr = dst;
+            if (connect(probe, (struct sockaddr *)&a, sizeof a) == 0) {
+                struct sockaddr_in me; socklen_t l = sizeof me;
+                if (getsockname(probe, (struct sockaddr *)&me, &l) == 0) {
+                    memcpy(src_ip, &me.sin_addr.s_addr, 4);
+                }
+            }
+            close(probe);
+        }
+    }
+    if (!src_ip[0]) {
+        r.status = D2K_TCPREPLAY_NOSEND; r.err = EADDRNOTAVAIL; return r;
+    }
+    const uint16_t lport = (uint16_t)(40000 + (rnd32() % 20000));
+    const uint32_t base = opt->isn ? opt->isn : rnd32();
+
+    const int sfd = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+    if (sfd < 0) { r.status = D2K_TCPREPLAY_NOSEND; r.err = errno; return r; }
+    const int one = 1;
+    if (setsockopt(sfd, IPPROTO_IP, IP_HDRINCL, &one, sizeof one) != 0) {
+        r.status = D2K_TCPREPLAY_NOSEND; r.err = errno; close(sfd); return r;
+    }
+    if (opt->mark) {
+#ifdef SO_MARK
+        const int m = (int)opt->mark;
+        setsockopt(sfd, SOL_SOCKET, SO_MARK, &m, sizeof m);
+#endif
+    }
+    const int rfd = raw_listen(lport, opt->port);
+    if (rfd < 0) { r.status = D2K_TCPREPLAY_NOSEND; r.err = errno; close(sfd); return r; }
+
+    uint8_t pkt[2048];
+    d2k_tcpreplay_seg bare; memset(&bare, 0, sizeof bare);
+    bare.seq = base;
+    size_t len = d2k_tcpreplay_packet(&bare, src_ip, dst_ip, lport, opt->port, 0, 0x02, 64,
+                                      pkt, sizeof pkt);
+    if (!len || raw_send_packet(sfd, pkt, len) != 0) {
+        r.status = D2K_TCPREPLAY_NOSEND; r.err = errno ? errno : EIO;
+        close(rfd); close(sfd); return r;
+    }
+    r.sent = 1;
+    uint32_t their = 0;
+    const uint32_t wait = opt->wait_ms ? opt->wait_ms : 1000;
+    if (wait_synack(rfd, lport, opt->port, base, dst_ip, &their, wait) != 0) {
+        /* Соединение не поднялось: это НЕ тишина сервера в ответ на программу,
+           а несостоявшийся опыт. */
+        r.status = D2K_TCPREPLAY_NOSEND; r.err = ETIMEDOUT;
+        r.elapsed_ms = now_ms() - t0;
+        close(rfd); close(sfd); return r;
+    }
+    /* Данные: у каждого сегмента свой номер (он уже посчитан сборщиком от
+       начала потока), подтверждение — номер конца плюс единица. */
+    for (size_t i = 0; i < n; i++) {
+        if (opt->stop && *opt->stop) { r.status = D2K_TCPREPLAY_UNOBSERVED; r.err = ECANCELED;
+                                       close(rfd); close(sfd); r.elapsed_ms = now_ms() - t0; return r; }
+        d2k_tcpreplay_seg g = segs[i];
+        /* SYN занял один номер: данные начинаются со следующего, иначе конец
+           отбросит их как уже принятые. */
+        g.seq += 1;
+        len = d2k_tcpreplay_packet(&g, src_ip, dst_ip, lport, opt->port, their + 1, 0x18, 64,
+                                   pkt, sizeof pkt);
+        if (!len) { r.status = D2K_TCPREPLAY_NOSEND; r.err = EMSGSIZE;
+                    close(rfd); close(sfd); return r; }
+        const int rc = raw_send_packet(sfd, pkt, len);
+        if (rc != 0) { r.status = D2K_TCPREPLAY_NOSEND; r.err = -rc;
+                       close(rfd); close(sfd); return r; }
+        r.sent++;
+        if (g.delay_us) { sleep_us(g.delay_us); }
+    }
+    /* Слушаем ответ конца: только сегмент с данными от него считается ответом. */
+    const uint32_t tw = now_ms();
+    while (now_ms() - tw < wait) {
+        struct pollfd p = {rfd, POLLIN, 0};
+        if (poll(&p, 1, 50) <= 0) { continue; }
+        const ssize_t got = recv(rfd, pkt, sizeof pkt, 0);
+        if (got < 40) { continue; }
+        const struct iphdr *ip = (const struct iphdr *)pkt;
+        const size_t ihl = (size_t)ip->ihl * 4;
+        if (ip->protocol != 6 || (size_t)got < ihl + 20) { continue; }
+        const uint8_t *t = pkt + ihl;
+        const uint16_t sport = (uint16_t)((t[0] << 8) | t[1]);
+        const uint16_t dport = (uint16_t)((t[2] << 8) | t[3]);
+        const size_t doff = (size_t)(t[12] >> 4) * 4;
+        if (sport != opt->port || dport != lport) { continue; }
+        const size_t dlen = (size_t)got - ihl - doff;
+        if (dlen == 0) { continue; }
+        r.replies++;
+        if (!r.reply_bytes) {
+            r.reply_bytes = dlen;
+            const uint8_t *b = pkt + ihl + doff;
+            if (dlen >= 6 && b[0] == 0x16 && b[1] == 0x03 &&
+                dlen >= 5 + (size_t)((b[3] << 8) | b[4]) && b[5] == 0x02) {
+                r.tls = 1;
+            }
+        }
+        break;
+    }
+    close(rfd); close(sfd);
+    r.elapsed_ms = now_ms() - t0;
+    r.status = r.replies ? D2K_TCPREPLAY_ANSWERED : D2K_TCPREPLAY_SILENT;
+    return r;
+}
+#endif /* __linux__ */
 
 static uint32_t now_ms(void) {
     struct timespec ts;
@@ -211,6 +413,14 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt) {
         }
     }
 
+#ifdef __linux__
+    if (opt->raw && !d2k_tcpreplay_send_hook) { return raw_run(opt, segs, n); }
+#else
+    if (opt->raw) {
+        /* Нет сырых сокетов с нашими номерами — опыт не выражается. */
+        r.status = D2K_TCPREPLAY_NOSEND; r.err = ENOTSUP; return r;
+    }
+#endif
     const uint32_t t0 = now_ms();
     /* Заглушка (тесты) обходится без соединения; штатный путь соединяется. */
     int fd = -1;
