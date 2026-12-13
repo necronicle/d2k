@@ -338,6 +338,17 @@ static d2k_tcpreplay_res raw_run(const d2k_tcpreplay_opt *opt, const d2k_tcprepl
         close(rfd); close(sfd); return r;
     }
     if (getenv("D2K_TRACE")) { fprintf(stderr, "SYN-ACK их-seq=%u; начало данных=%u\n", their, base + 1); }
+    /* Подтверждение рукопожатия отдельным сегментом: без него данные уходят
+       раньше, чем конец увидел подтверждение своего SYN-ACK, и часть стеков
+       такой сегмент не принимает. Номер не растёт — данных в нём нет. */
+    {
+        d2k_tcpreplay_seg a; memset(&a, 0, sizeof a);
+        a.seq = base + 1;
+        len = d2k_tcpreplay_packet(&a, src_ip, dst_ip, lport, opt->port, their + 1, 0x10, 64,
+                                   pkt, sizeof pkt);
+        if (len) { (void)raw_send_packet(sfd, pkt, len); r.sent++; }
+        sleep_us(2000);
+    }
     /* Данные: у каждого сегмента свой номер (он уже посчитан сборщиком от
        начала потока), подтверждение — номер конца плюс единица. */
     for (size_t i = 0; i < n; i++) {
@@ -359,7 +370,10 @@ static d2k_tcpreplay_res raw_run(const d2k_tcpreplay_opt *opt, const d2k_tcprepl
         if (getenv("D2K_TRACE")) { fprintf(stderr, "ДАННЫЕ seq=%u len=%zu pre=%zu\n", g.seq, g.len + g.pre_len, g.pre_len); }
         if (g.delay_us) { sleep_us(g.delay_us); }
     }
-    /* Слушаем ответ конца: только сегмент с данными от него считается ответом. */
+    /* Слушаем ответ конца. Ответом считается любой байт данных от него; запись
+       рукопожатия может прийти несколькими сегментами, поэтому признак
+       рукопожатия ставится по началу записи, а не по её полноте в одном
+       сегменте — иначе разрезанный ServerHello выглядит как «не ответили». */
     const uint32_t tw = now_ms();
     while (now_ms() - tw < wait) {
         struct pollfd p = {rfd, POLLIN, 0};
@@ -376,16 +390,17 @@ static d2k_tcpreplay_res raw_run(const d2k_tcpreplay_opt *opt, const d2k_tcprepl
         if (sport != opt->port || dport != lport) { continue; }
         const size_t dlen = (size_t)got - ihl - doff;
         if (dlen == 0) { continue; }
-        r.replies++;
-        if (!r.reply_bytes) {
-            r.reply_bytes = dlen;
-            const uint8_t *b = pkt + ihl + doff;
-            if (dlen >= 6 && b[0] == 0x16 && b[1] == 0x03 &&
-                dlen >= 5 + (size_t)((b[3] << 8) | b[4]) && b[5] == 0x02) {
-                r.tls = 1;
-            }
+        const uint8_t *b = pkt + ihl + doff;
+        if (getenv("D2K_TRACE")) {
+            fprintf(stderr, "ПРИНЯТО флаги=%02x данные=%zu первый=%02x\n", t[13], dlen, b[0]);
         }
-        break;
+        r.replies++;
+        r.reply_bytes += dlen;
+        if (!r.tls && dlen >= 6 && b[0] == 0x16 && b[1] == 0x03 && b[5] == 0x02) {
+            r.tls = 1;
+        }
+        /* Как только рукопожатие началось, ждать дальше нечего. */
+        if (r.tls) { break; }
     }
     close(rfd); close(sfd);
     r.elapsed_ms = now_ms() - t0;

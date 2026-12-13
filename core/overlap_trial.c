@@ -7,10 +7,15 @@
  */
 
 /* overlap_trial.c — сравнение трёх прогонов. */
+/* Объявление nanosleep зависит от выбранного стандарта: без этого при строгом
+   -std=c99 на musl сборка с -Werror падает. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdio.h>
 #include <string.h>
-#include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include "d2k_overlap_trial.h"
 #include "d2k_wireplan.h"
@@ -189,7 +194,22 @@ d2k_trial_res d2k_trial_wire(const d2k_trial_wire_opt *o, char *why, size_t whyc
         return D2K_TRIAL_NO_DATA;
     }
     const int a = run_program(&t.once, o);
+    /* Пауза между прогонами: без неё конец видит серию соединений подряд и
+       начинает отказывать сам, а разница исходов перестаёт принадлежать
+       содержимому. Пауза не влияет на вывод — она только разводит опыты. */
+    {
+        const char *g = getenv("D2K_TRIAL_GAP_MS");
+        const unsigned gap = g ? (unsigned)atoi(g) : 800u;
+        if (gap) { struct timespec ts = { (time_t)(gap / 1000u), (long)(gap % 1000u) * 1000000L };
+                   nanosleep(&ts, NULL); }
+    }
     const int b = run_program(&t.same, o);
+    {
+        const char *g = getenv("D2K_TRIAL_GAP_MS");
+        const unsigned gap = g ? (unsigned)atoi(g) : 800u;
+        if (gap) { struct timespec ts = { (time_t)(gap / 1000u), (long)(gap % 1000u) * 1000000L };
+                   nanosleep(&ts, NULL); }
+    }
     const int c = run_program(&t.differ, o);
     d2k_trial_res res;
     if (a < 0 || b < 0 || c < 0) {
