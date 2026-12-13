@@ -465,7 +465,7 @@ int d2k_session_set_preflight(d2k_session *s, int enabled) {
     return 0;
 }
 int d2k_session_provider_ips_load(d2k_session *s,const char *path,uint64_t now_seconds) {
-    return s?d2k_provider_ips_load(&s->provider_ips,path,now_seconds):-1;
+    return s?d2k_provider_ips_refresh(&s->provider_ips,path,now_seconds):-1;
 }
 int d2k_session_set_preflight_lease(d2k_session *s,const d2k_pf_scope *scope,uint64_t now,
     uint64_t expires,const uint8_t id[16],d2k_plan *plan) {
@@ -489,22 +489,22 @@ static void preflight_event(d2k_session *s, preflight_context *c, uint64_t now, 
         now >= c->started_ns ? now - c->started_ns : 0, c->client_side,
         c->plan_id, c->trial_id, &c->binding);
 }
-/* Scan only after a tick or the affected flow's packet; stored original is a
- * lookup witness, not another packet fed to the FSM. Terminal contexts release
- * their metadata slot; FSM terminal entries still suppress repeat same-ISN SYN. */
+static preflight_context *preflight_context_for(d2k_session *s,const d2k_key *key) {
+    unsigned slot;
+    if (!d2k_pf_slot(&s->preflight,key,&slot)) return NULL;
+    preflight_context *c=&s->preflight_contexts[slot];
+    return c->used && d2k_key_equal(&c->key,key) ? c : NULL;
+}
 static void preflight_progress(d2k_session *s, const d2k_key *key, uint64_t now) {
-    for (unsigned i = 0; i < s->preflight_context_extent; i++) {
-        preflight_context *c = &s->preflight_contexts[i];
-        if (!c->used || (key && !d2k_key_equal(&c->key, key))) continue;
-        d2k_pkt p = {0}; p.wire = c->syn; p.wire_len = c->syn_len;
-        d2k_pf_stage stage;
-        if (!d2k_pf_get_stage(&s->preflight, &p, &stage)) { c->used = 0; continue; }
-        if (stage != c->stage) {
-            if (stage == PF_GAVE_UP) preflight_event(s, c, now, D2K_JRN_PREFLIGHT_GAVE_UP);
-            c->stage = stage;
-        }
-        if (stage == PF_DONE || stage == PF_GAVE_UP) c->used = 0;
-    }
+    preflight_context *c=preflight_context_for(s,key);
+    if(!c)return;
+    d2k_pkt p={0}; p.wire=c->syn; p.wire_len=c->syn_len;
+    d2k_pf_stage stage;
+    if(!d2k_pf_get_stage(&s->preflight,&p,&stage)){ c->used=0; return; }
+    if(stage==PF_GAVE_UP && c->stage!=stage)
+        preflight_event(s,c,now,D2K_JRN_PREFLIGHT_GAVE_UP);
+    c->stage=stage;
+    if(stage==PF_DONE || stage==PF_GAVE_UP)c->used=0;
 }
 void d2k_session_preflight_output_sent(d2k_session *s,const uint8_t *p,size_t n,unsigned clear) {
     if (!s || !s->preflight_enabled) return;
@@ -513,13 +513,6 @@ void d2k_session_preflight_output_sent(d2k_session *s,const uint8_t *p,size_t n,
 }
 void d2k_session_preflight_send_cap(d2k_session *s,size_t cap) {
     if (s) s->preflight_send_cap=cap;
-}
-static preflight_context *preflight_context_for(d2k_session *s, const d2k_key *key) {
-    for (unsigned i = 0; i < s->preflight_context_extent; i++) {
-        preflight_context *c = &s->preflight_contexts[i];
-        if (c->used && d2k_key_equal(&c->key, key)) return c;
-    }
-    return NULL;
 }
 static int preflight_program_identity(d2k_session *s,const d2k_plan *p,
     d2k_binding_context *binding,uint8_t trial[16]) {
@@ -561,7 +554,7 @@ void d2k_session_preflight_complete_on(d2k_session *s,const uint8_t *p,size_t n,
     if (!fl || !fl->hello_capture_done) return;
     d2k_pkt pkt={0}; pkt.wire=p; pkt.wire_len=n;
     d2k_pf_complete(&s->preflight,&pkt,out);
-    preflight_progress(s,NULL,now);
+    preflight_progress(s,&v.key,now);
 }
 void d2k_session_preflight_complete(d2k_session *s,const uint8_t *p,size_t n,
                                     uint64_t now,d2k_pf_out *out) {
@@ -569,14 +562,13 @@ void d2k_session_preflight_complete(d2k_session *s,const uint8_t *p,size_t n,
 }
 void d2k_session_preflight_original_sent(d2k_session *s,const uint8_t *p,size_t n,uint64_t now) {
     if (!s || !s->preflight_enabled) return;
-    for (unsigned i=0;i<s->preflight_context_extent;i++) {
-        preflight_context *c=&s->preflight_contexts[i];
-        if (!c->used || c->stage!=PF_RESYN || c->handover_reported ||
-            c->syn_len!=n || memcmp(c->syn,p,n)) continue;
-        c->handover_reported=1;
-        preflight_event(s,c,now,D2K_JRN_PREFLIGHT_HANDOVER);
-        break;
-    }
+    d2k_hold_info v;
+    if(!d2k_hold_parse(p,n,&v))return;
+    preflight_context *c=preflight_context_for(s,&v.key);
+    if(!c || c->stage!=PF_RESYN || c->handover_reported ||
+       c->syn_len!=n || memcmp(c->syn,p,n))return;
+    c->handover_reported=1;
+    preflight_event(s,c,now,D2K_JRN_PREFLIGHT_HANDOVER);
 }
 void d2k_session_preflight_flush(d2k_session *s,uint64_t now,d2k_pf_out *out) {
     out->count=0;
@@ -599,15 +591,12 @@ void d2k_session_preflight_abort(d2k_session *s, const uint8_t *p, size_t n,
     if (!s || !s->preflight_enabled) return;
     d2k_hold_info v;
     if (!d2k_hold_parse(p, n, &v)) return;
-    for (unsigned i=0;i<s->preflight_context_extent;i++) {
-        preflight_context *c=&s->preflight_contexts[i];
-        if (!c->used || !d2k_key_equal(&c->key,&v.key)) continue;
-        d2k_pkt original={0};original.wire=c->syn;original.wire_len=c->syn_len;
-        s->preflight_calls++;
-        d2k_pf_abort(&s->preflight,&original,out);
-        preflight_progress(s,&v.key,now);
-        break;
-    }
+    preflight_context *c=preflight_context_for(s,&v.key);
+    if(!c)return;
+    d2k_pkt original={0};original.wire=c->syn;original.wire_len=c->syn_len;
+    s->preflight_calls++;
+    d2k_pf_abort(&s->preflight,&original,out);
+    preflight_progress(s,&v.key,now);
 }
 uint64_t d2k_session_preflight_calls(const d2k_session *s) { return s ? s->preflight_calls : 0; }
 uint64_t d2k_session_preflight_next_ns(const d2k_session *s) {
@@ -618,7 +607,11 @@ void d2k_session_preflight_tick(d2k_session *s, uint64_t now, d2k_pf_out *out) {
     if (!s || !s->preflight_enabled) return;
     s->preflight_calls++;
     d2k_pf_tick(&s->preflight, now, out);
-    preflight_progress(s, NULL, now);
+    /* Every timeout emits a release or cleanup packet for its own tuple. */
+    for(size_t i=0;i<out->count;i++) {
+        d2k_hold_info v;
+        if(d2k_hold_parse(out->packet[i],out->len[i],&v))preflight_progress(s,&v.key,now);
+    }
 }
 int d2k_session_preflight_packet_path(d2k_session *s, const uint8_t *bytes, size_t n,
                                   uint64_t now, d2k_pf_out *out, uint32_t path) {
@@ -670,11 +663,6 @@ int d2k_session_preflight_packet_path(d2k_session *s, const uint8_t *bytes, size
     int provider_ip=!use && dport==htons(443) &&
         d2k_provider_ips_has(&s->provider_ips,v.dst.bytes,v.dst.family,(uint64_t)time(NULL));
     if (!provider_ip && (!use || !use->binding_temporary || !use->pf_hello || !use->pf_hello_len)) return 0;
-    for (unsigned i = 0; i < s->preflight_context_extent; i++)
-        if (!s->preflight_contexts[i].used) { context = &s->preflight_contexts[i]; break; }
-    if (!context && s->preflight_context_extent < s->preflight.cap)
-        context = &s->preflight_contexts[s->preflight_context_extent++];
-    if (!context) return 0;
     d2k_pf_params params = provider_ip ? (d2k_pf_params){
         .window=1,.wscale=1,.pieces=1,.reference_hello=1,
         .timeout_ms=4000,.resyn_delay_ms=60,.resyn_sends=6,
@@ -689,6 +677,10 @@ int d2k_session_preflight_packet_path(d2k_session *s, const uint8_t *bytes, size
         .hello=use->pf_hello, .hello_len=use->pf_hello_len, .send_cap=s->preflight_send_cap };
     s->preflight_calls++;
     if (d2k_pf_client_syn(&s->preflight, &p, &params, now, out) != PF_ACT_DROP) return 0;
+    unsigned slot;
+    if(!d2k_pf_slot(&s->preflight,&v.key,&slot))return 0;
+    context=&s->preflight_contexts[slot];
+    if(slot>=s->preflight_context_extent)s->preflight_context_extent=slot+1;
     memset(context, 0, sizeof *context);
     context->used = 1; context->key = v.key; context->path = path;
     memcpy(context->syn, bytes, v.total); context->syn_len = v.total;

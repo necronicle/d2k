@@ -2326,8 +2326,7 @@ int main(int argc, char **argv) {
     if (sess && preflight && mode == MODE_APPLY &&
         d2k_session_set_preflight(sess, 1) != 0)
         fprintf(stderr, "d2kd: preflight выключен: не удалось создать таблицу\n");
-    if (sess && preflight && mode == MODE_APPLY && provider_ips_path)
-        (void)d2k_session_provider_ips_load(sess,provider_ips_path,(uint64_t)time(NULL));
+
     http80 = d2k_http80_new();
     if (!http80) {
         fprintf(stderr, "d2kd: нет памяти для разбора HTTP — вставка провайдера не узнаётся\n");
@@ -2592,8 +2591,6 @@ int main(int argc, char **argv) {
     uint64_t next_stats = stats_s ? start + (uint64_t)stats_s * NS_PER_S : 0;
     uint64_t next_expire = start + NS_PER_S;
     uint64_t next_provider_reload = start;
-    ino_t provider_file_inode=0;
-    struct timespec provider_file_mtime={0};
     /* Счётчики связи уезжают контроллеру раз в секунду: реже — и он узнавал бы
        о своей слепоте позже, чем успел бы выбросить рабочий план. */
     uint64_t next_ctl_stats = start + NS_PER_S;
@@ -2608,17 +2605,8 @@ int main(int argc, char **argv) {
     while (!stop_flag) {
         (void)d2k_runtime_heartbeat(health_path, NULL, ctl && d2k_ctl_peer_fd(ctl) >= 0, 1, 1);
         uint64_t t = now_ns();
-        if(preflight && provider_ips_path && t>=next_provider_reload) {
-            struct stat st;
-            if(!stat(provider_ips_path,&st) &&
-               (st.st_ino!=provider_file_inode ||
-                st.st_mtim.tv_sec!=provider_file_mtime.tv_sec ||
-                st.st_mtim.tv_nsec!=provider_file_mtime.tv_nsec)) {
-                if(!d2k_session_provider_ips_load(sess,provider_ips_path,(uint64_t)time(NULL))) {
-                    provider_file_inode=st.st_ino;
-                    provider_file_mtime=st.st_mtim;
-                }
-            }
+        if(sess && mode==MODE_APPLY && preflight && provider_ips_path && t>=next_provider_reload) {
+            (void)d2k_session_provider_ips_load(sess,provider_ips_path,(uint64_t)time(NULL));
             next_provider_reload=t+100*NS_PER_MS;
         }
         /* Часы для вытеснения в таблице планов (d2k_plantab_set_name/set_addr,
@@ -2633,7 +2621,7 @@ int main(int argc, char **argv) {
            уборки таблицы. Не до фиксированного тика — иначе задержки плана
            округлялись бы вверх на его величину. */
         uint64_t wake = t + 200 * NS_PER_MS;      /* потолок ожидания: 200 мс */
-        if(preflight && provider_ips_path && next_provider_reload<wake)
+        if(sess && mode==MODE_APPLY && preflight && provider_ips_path && next_provider_reload<wake)
             wake=next_provider_reload;
         uint64_t due = d2k_sched_next_ns(sched);
         if (due && due < wake) { wake = due; }

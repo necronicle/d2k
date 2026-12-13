@@ -44,20 +44,21 @@ typedef struct {
     /* ЗАПИСИ УДЕРЖАНИЯ — ПО ТРЕБОВАНИЮ, А НЕ НА ВСЮ ЁМКОСТЬ. Раньше здесь был
      * массив из cap записей по ~4.2 КБ (orig[120] + hello[4096] на каждую):
      * при cap 2048 это 8.2 МБ резидентной памяти, занятых сразу и навсегда, а
-     * держится одновременно единицы. Теперь массив — указатели (16 КБ на
+     * держится одновременно единицы. Теперь массив — указатели (48 КБ на
      * 2048), а запись выделяется при впуске потока.
      *
      * Освобождается запись только вместе с таблицей: после выхода потока она
-     * остаётся в таблице и достаётся следующему впуску (обход слотов идёт до
-     * достигнутого extent). Экономия — не «ноль в покое», а «по пику
+     * остаётся в таблице и достаётся следующему впуску. Экономия — не «ноль в покое», а «по пику
      * одновременных удержаний»: пик 8 потоков стоит ~34 КБ вместо 8.2 МБ.
      * Покрытие не меняется: отказ возможен только по нехватке памяти, и он
      * честный — PF_ACT_PASS, без вытеснения чужого удержания. */
-    d2k_pf_flow **flows;
+    d2k_pf_flow **flows, **buckets, **heap, *available;
+    unsigned timers;
     unsigned cap;
     unsigned extent; /* Slots ever admitted, including retained terminal entries. */
     uint64_t full_passes;
 } d2k_pf_table;
+int d2k_pf_slot(const d2k_pf_table *, const d2k_key *, unsigned *);
 
 /* init on a fresh table, free before re-init. Allocation only at init.
  * Inputs use pkt.wire/wire_len; payload fields keep their Plan semantics.

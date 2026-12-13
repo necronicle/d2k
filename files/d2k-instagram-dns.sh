@@ -6,8 +6,8 @@
 # retain the copyright notice and the full MIT license text.
 
 # Resolve Instagram/fbcdn/WhatsApp Web A records through d2k's own C resolver
-# on the VPS (d2k-enroll POST /resolve) and manage only the exact static DNS
-# pairs owned by this D2K installation.
+# on the VPS (d2k-enroll POST /resolve) and reconcile IPv4 pins during a full refresh.
+# Removal on uninstall is restricted to D2K-owned pairs.
 set -eu
 # A stop request (service stop, uninstall) takes effect only after the
 # current command: an in-flight ndmc add finishes and stays owned, and no
@@ -38,16 +38,23 @@ mark_refresh_success() {
     fi
 }
 BUILTIN_HOSTS=$HOSTS
+FOREIGN=${D2K_Z2K_PINS:-/opt/zapret2/.z2k-meta-media-owned}
+WA_RELAY='whatsapp.com whatsapp.net g.whatsapp.net static.whatsapp.net mmg.whatsapp.net pps.whatsapp.net dit.whatsapp.net v.whatsapp.net crashlogs.whatsapp.net'
 builtin_host() { case " $BUILTIN_HOSTS " in *" $1 "*) return 0;; *) return 1;; esac; }
 observed_meta_names() {
     # Same DNS label and zone boundaries as d2k_meta_observed_name().
-    awk '/(^|\.)(instagram\.com|cdninstagram\.com|fbcdn\.net|whatsapp\.(com|net))$/ && length<=253 {
+    awk -v fixed="$BUILTIN_HOSTS" -v uninstall="${1:-0}" '
+    BEGIN {n=split(fixed,h," ");for(i=1;i<=n;i++) base[h[i]]=1}
+    !uninstall && /-netseer-ipaddr-assoc\./ {next}
+    /(^|\.)(instagram\.com|cdninstagram\.com|fbcdn\.net|whatsapp\.(com|net))$/ && length<=253 {
         n=split($0, labels, ".");
         for(i=1;i<=n;i++) if(length(labels[i])>63 || labels[i]!~/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/) next;
-        if(!seen[$0]++) print;
+        if(seen[$0]++) next
+        if(!($0 in base) && /^(scontent|video|static)[.-]/ && ++media>4) next
+        print
     }'
 }
-managed_host() { builtin_host "$1" || [ -n "$(printf '%s\n' "$1" | observed_meta_names)" ]; }
+managed_host() { builtin_host "$1" || [ -n "$(printf '%s\n' "$1" | observed_meta_names 1)" ]; }
 valid_ipv4() {
     case "$1" in *[!0-9.]*|*..*|.*|*.) return 1;; esac
     awk -F. 'NF==4 {for(i=1;i<=4;i++) if($i !~ /^[0-9]+$/ || $i>255) exit 1; exit 0} {exit 1}' <<EOF_IP
@@ -67,6 +74,7 @@ running_config() {
 ndm_cfg=
 ndm_cfg_ok=0
 ndm_changed=0
+save_pending="$MANIFEST.save-pending"
 ndm_config() {
     [ "$ndm_cfg_ok" = 1 ] && return 0
     ndm_cfg=$(running_config) || return 1
@@ -75,8 +83,12 @@ ndm_config() {
 ndm_touched() { ndm_cfg_ok=0; ndm_changed=1; }
 # Saving writes the router's flash: only after an add or a removal.
 ndm_save_if_changed() {
-    [ "$ndm_changed" = 1 ] || return 0
-    LD_LIBRARY_PATH='' ndmc -c 'system configuration save' >/dev/null 2>&1
+    [ "$ndm_changed" = 1 ] || [ -f "$save_pending" ] || return 0
+    if ! LD_LIBRARY_PATH='' ndmc -c 'system configuration save' >/dev/null 2>&1; then
+        : > "$save_pending"
+        return 1
+    fi
+    rm -f "$save_pending"
 }
 record_exists() {
     ndm_config || return 2
@@ -87,6 +99,8 @@ remove_owned() {
     [ -s "$MANIFEST" ] || { rm -f "$MANIFEST" "$INSTAGRAM_VERIFIED"; log 'нет D2K-owned DNS-записей Instagram/WhatsApp'; return 0; }
     command -v ndmc >/dev/null 2>&1 || { log 'ndmc отсутствует; manifest оставлен'; return 1; }
     while read -r host ip _extra; do
+        if [ -f "$FOREIGN" ] && awk -v h="$host" -v ip="$ip" '$1==h && $2==ip{ok=1} END{exit !ok}' "$FOREIGN"; then continue; fi
+        case " $WA_RELAY " in *" $host "*) case "$ip" in 109.120.146.246|85.192.60.175) continue;; esac;; esac
         { [ -n "${host:-}" ] && [ -n "${ip:-}" ]; } || continue
         if ! managed_host "$host" || ! valid_ipv4 "$ip"; then
             log 'игнорирую некорректную строку manifest'
@@ -107,10 +121,95 @@ remove_owned() {
     fi
     rm -f "$MANIFEST" "$INSTAGRAM_VERIFIED"
 }
-retired_observed_host() {
-    [ "$retire_observed" = yes ] && ! builtin_host "$1" || return 1
-    for name in $observed_hosts; do [ "$name" != "$1" ] || return 1; done
-    return 0
+# Read only validated, exact IPv4 pairs. Never interpolate raw NDM text.
+snapshot() {
+    ndm_config || return 1
+    printf '%s\n' "$ndm_cfg" | awk '
+        $1=="ip" && $2=="host" && NF==4 {
+            h=tolower($3); sub(/[.]$/,"",h)
+            if(h !~ /(^|[.])(instagram[.]com|cdninstagram[.]com|facebook[.]com|fbcdn[.]net|whatsapp[.](com|net))$/ ||
+               h !~ /^[a-z0-9.-]+$/ || h ~ /^[-.]|[.][.]|[.]-|-[.]/ || length(h)>253) next
+            n=split($4,a,"."); if(n!=4) next
+            for(i=1;i<=4;i++) if(a[i]!~/^[0-9]+$/ || a[i]>255) next
+            if(!seen[h FS $4]++) print h,$4
+        }' > "$work/current"
+}
+reconcile() {
+    work=$(mktemp -d /tmp/d2k-meta.XXXXXX) || return 1
+    trap 'rm -rf "$work"' EXIT
+    snapshot || return 1
+    cp "$work/current" "$work/before"
+    : > "$work/foreign"
+    if [ -e "$FOREIGN" ]; then awk 'NF==2{print $1,$2}' "$FOREIGN" > "$work/foreign" || return 1; fi
+    : > "$work/owned"
+    if [ -f "$MANIFEST" ]; then
+        awk 'FILENAME==ARGV[1]{seen[$0]=1;next} ($1 FS $2) in seen {print $1,$2}' \
+            "$work/before" "$MANIFEST" > "$work/owned"
+    fi
+    printf '%s\n' "$filtered" | awk -v wa="$WA_RELAY" -v fixed="$BUILTIN_HOSTS" '
+        BEGIN {
+            n=split(wa,h," ");for(i=1;i<=n;i++) relay[h[i]]=1
+            n=split(fixed,h," ");for(i=1;i<=n;i++) base[h[i]]=1
+        }
+        FILENAME==ARGV[1] {
+            if(($1 in relay) && ($2=="109.120.146.246" || $2=="85.192.60.175")) routed[$1]=$2
+            next
+        }
+        $1 in routed {if(!count[$1]++) print $1,routed[$1];next}
+        !($1 in base) && $1~/^(scontent|video|static)[.-]/ && ++count[$1]>2 {next}
+        NF==2 {print}
+    ' "$work/before" - > "$work/target"
+    awk 'FILENAME==ARGV[1]{seen[$0]=1;next} !($0 in seen)' "$work/before" "$work/target" > "$work/add"
+    if [ -s "$work/add" ]; then
+        # Repeated rejections must not accumulate speculative claims.
+        cp "$work/owned" "$MANIFEST.new.$$"
+        mv -f "$MANIFEST.new.$$" "$MANIFEST"
+    fi
+    while read -r host ip; do
+        printf '%s %s\n' "$host" "$ip" >> "$MANIFEST"
+        if ! LD_LIBRARY_PATH='' ndmc -c "ip host $host $ip" >/dev/null 2>&1; then
+            ndm_save_if_changed || true
+            log "ошибка добавления $host $ip"; return 1
+        fi
+        ndm_touched
+        printf '%s %s\n' "$host" "$ip" >> "$work/owned"
+    done < "$work/add"
+    # ndmc can exit successfully without applying the requested change.
+    snapshot || return 1
+    if ! awk 'FILENAME==ARGV[1]{seen[$0]=1;next} !($0 in seen){exit 1}' "$work/current" "$work/target"; then
+        log 'NDM не подтвердил новые адреса, прежние сохранены'; return 1
+    fi
+    awk -v full="$action" -v keep="$BUILTIN_HOSTS $observed_hosts" -v wa="$WA_RELAY" '
+        BEGIN {
+            n=split(keep,h,/[[:space:]]+/);for(i=1;i<=n;i++) active[h[i]]=1
+            n=split(wa,h," ");for(i=1;i<=n;i++) relay[h[i]]=1
+        }
+        FILENAME==ARGV[1]{foreign[$0]=1;next}
+        FILENAME==ARGV[2]{owned[$0]=1;next}
+        FILENAME==ARGV[3]{fresh[$1]=1;target[$0]=1;next}
+        ($0 in foreign) || ($0 in target) {next}
+        ($1 in relay) && ($2=="109.120.146.246" || $2=="85.192.60.175") {next}
+        full=="refresh" ? (($1 in fresh) || !($1 in active)) : (($1 in fresh) && ($0 in owned)) {print}
+    ' "$work/foreign" "$work/owned" "$work/target" "$work/before" > "$work/drop"
+    while read -r host ip; do
+        if ! LD_LIBRARY_PATH='' ndmc -c "no ip host $host $ip" >/dev/null 2>&1; then
+            log "ошибка удаления $host $ip"; return 1
+        fi
+        ndm_touched
+    done < "$work/drop"
+    if [ -s "$work/drop" ]; then
+        snapshot || return 1
+        awk 'FILENAME==ARGV[1]{seen[$0]=1;next}
+             FILENAME==ARGV[2]{if($0 in seen) exit 1;next}
+             !($0 in seen){exit 1}' "$work/current" "$work/drop" "$work/target" || return 1
+    fi
+    ndm_save_if_changed || return 1
+    awk 'FILENAME==ARGV[1]{foreign[$0]=1;next}
+         FILENAME==ARGV[2]{owned[$0]=1;next}
+         ($0 in owned) && !($0 in foreign)' "$work/foreign" "$work/owned" "$work/current" | sort -u > "$work/next"
+    if ! cmp -s "$work/next" "$MANIFEST"; then
+        cp "$work/next" "$MANIFEST.new.$$" && mv -f "$MANIFEST.new.$$" "$MANIFEST"
+    fi
 }
 update_pending() {
     unresolved=$(printf '%s\n' "$filtered" | awk -v hosts="$HOSTS" '
@@ -128,24 +227,24 @@ update_pending() {
 }
 refresh() {
     action=$1
+    [ "${D2K_INSTA_IP_REFRESH:-1}" != 0 ] && [ "${D2K_INSTA_DNS:-1}" != 0 ] || return 0
     observed="${D2K_RUNTIME_DIR:-/tmp/d2k}/live.json.meta-hosts"
     if [ -r "$observed" ]; then
-        observed_hosts=$(observed_meta_names < "$observed")
+        observed_hosts=$(observed_meta_names < "$observed" | tr '\n' ' ')
     else
         observed_hosts=
     fi
     if [ "$action" = retry ]; then
         [ -s "$PENDING" ] || return 0
-        requested=
-        while read -r name; do
-            if managed_host "$name"; then requested="$requested $name"; fi
-        done < "$PENDING"
-        [ -n "$requested" ] || return 0
+        requested=$(observed_meta_names < "$PENDING" | awk -v keep="$BUILTIN_HOSTS $observed_hosts" '
+            BEGIN{n=split(keep,h,/[[:space:]]+/);for(i=1;i<=n;i++) active[h[i]]=1}
+            $0 in active {printf "%s ",$0}')
+        if [ -z "$requested" ]; then rm -f "$PENDING"; return 0; fi
         HOSTS=$requested
     else
         # Keep the full observations for expiry. Pack only the names that fit
         # the VPS request limits, prioritizing them in publisher order.
-        requested=$(printf '%s\n' "$observed_hosts" | awk -v builtins="$BUILTIN_HOSTS" '
+        requested=$(printf '%s\n' "$observed_hosts" | tr ' ' '\n' | awk -v builtins="$BUILTIN_HOSTS" '
             BEGIN {
                 bytes=11
                 count=split(builtins, names, " ")
@@ -189,12 +288,15 @@ refresh() {
         attempt=$((attempt + 1))
         [ "$attempt" -le "$attempts" ] && sleep "${D2K_RESOLVE_RETRY_DELAY:-3}"
     done
-    if [ -z "$response" ]; then
+    if [ "$attempt" -gt "$attempts" ] || [ -z "$response" ]; then
         log 'VPS /resolve не ответил после повторов; текущие DNS-записи не изменены'
         return 1
     fi
     log "VPS /resolve ответил (попытка $attempt/$attempts)"
-    printf '%s' "$response" | grep -q '"results"' || { log 'ответ VPS не содержит results'; return 1; }
+    case "$response" in
+        '{"results":{'*'}}') ;;
+        *) log 'неполный ответ VPS'; return 1 ;;
+    esac
     parsed=$(printf '%s' "$response" | sed -e 's/.*"results":{//' -e 's/}}$//' -e 's/\],/\n/g' -e 's/\]$//' | awk '{n1=index($0,"\"");if(!n1)next;r=substr($0,n1+1);n2=index(r,"\"");if(!n2)next;h=substr(r,1,n2-1);ips=substr(r,n2+1);gsub(/[^0-9.,]/,"",ips);n=split(ips,a,",");for(i=1;i<=n;i++)if(a[i]~/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)print h" "a[i]}')
     [ -n "$parsed" ] || { log 'не удалось разобрать ответ VPS'; return 1; }
     filtered=$(printf '%s\n' "$parsed" | awk -v hosts="$HOSTS" '
@@ -213,102 +315,7 @@ refresh() {
         log 'VPS ответил, но нет подходящих адресов Meta для записи'
         return 1
     fi
-    next="$MANIFEST.new.$$"; : > "$next"
-    if [ -f "$MANIFEST" ]; then
-        # Keep owning only pairs NDM actually has: a claim written by a refresh
-        # that died before its add (or a pin the user deleted) is dropped, so
-        # it can never cover the user's own later identical pin.
-        ndm_config || { rm -f "$next"; log 'не удалось прочитать NDM перед обновлением'; return 1; }
-        while read -r host ip _extra; do
-            { [ -n "${host:-}" ] && [ -n "${ip:-}" ]; } || continue
-            if ! managed_host "$host" || ! valid_ipv4 "$ip"; then continue; fi
-            if printf '%s\n' "$ndm_cfg" | awk -v h="$host" -v ip="$ip" '$1=="ip"&&$2=="host"&&$3==h&&$4==ip {f=1} END{exit !f}'; then
-                printf '%s %s\n' "$host" "$ip" >> "$next"
-            else
-                log "владение снято: записи $host $ip нет в NDM"
-            fi
-        done < "$MANIFEST"
-    fi
-    add_failed=0
-    for host in $HOSTS; do
-        for ip in $(printf '%s\n' "$filtered" | awk -v h="$host" '$1==h{print $2}' | sort -u); do
-            # Existing records remain user-owned unless our manifest already claims them.
-            if record_exists "$host" "$ip"; then
-                continue
-            else
-                rc=$?
-                [ "$rc" = 1 ] || { rm -f "$next"; log "не удалось проверить NDM перед добавлением $host $ip"; return 1; }
-            fi
-            # Claim the absent pair before adding it: a refresh stopped at any
-            # point (service stop, uninstall) still leaves it removable, and
-            # remove skips a claimed pair that NDM never received.
-            printf '%s %s\n' "$host" "$ip" >> "$MANIFEST"
-            if LD_LIBRARY_PATH='' ndmc -c "ip host $host $ip" >/dev/null 2>&1; then
-                ndm_touched
-                printf '%s %s\n' "$host" "$ip" >> "$next"; log "добавлена D2K-запись $host $ip"
-            else ndm_touched; add_failed=1; log "ошибка добавления $host $ip"; fi
-        done
-    done
-    if [ "$add_failed" = 1 ]; then
-        # Remember any partial additions so uninstall still owns them, but
-        # never retire previous pins when replacement failed.
-        sort -u "$next" > "$MANIFEST"; rm -f "$next"
-        ndm_save_if_changed || true
-        log 'NDM не принял новые записи; прежние адреса сохранены, обновление не завершено'
-        return 1
-    fi
-    # Replace an owned pair only after installing a fresh answer for its name.
-    # Full refreshes also retire names that left the observed-name list.
-    retire_observed=no
-    if [ "$action" = refresh ] && [ -n "$observed_hosts" ]; then
-        for name in $observed_hosts; do
-            if printf '%s\n' "$filtered" | awk -v h="$name" '$1==h {ok=1} END{exit !ok}'; then
-                retire_observed=yes
-                break
-            fi
-        done
-    fi
-    if [ -f "$MANIFEST" ]; then
-        stale_removed=0
-        while read -r host ip _extra; do
-            { [ -n "${host:-}" ] && [ -n "${ip:-}" ]; } || continue
-            if ! managed_host "$host"; then continue; fi
-            if ! valid_ipv4 "$ip"; then continue; fi
-            fresh=$(printf '%s\n' "$filtered" | awk -v h="$host" '$1==h{print $2}' | tr '\n' ' ')
-            [ -n "$fresh" ] || retired_observed_host "$host" || continue
-            case " $fresh " in *" $ip "*) continue;; esac
-            if record_exists "$host" "$ip"; then
-                if LD_LIBRARY_PATH='' ndmc -c "no ip host $host $ip" >/dev/null 2>&1; then
-                    ndm_touched
-                    log "удалена устаревшая D2K-запись $host $ip"
-                    stale_removed=1
-                else
-                    rm -f "$next"; log "ошибка удаления устаревшей записи $host $ip"; return 1
-                fi
-            else
-                rc=$?
-                [ "$rc" = 1 ] || { rm -f "$next"; log "не удалось проверить NDM перед заменой $host $ip"; return 1; }
-                stale_removed=1
-            fi
-        done < "$MANIFEST"
-        if [ "$stale_removed" = 1 ]; then
-            kept="$next.kept"
-            : > "$kept"
-            while read -r host ip _extra; do
-                { [ -n "${host:-}" ] && [ -n "${ip:-}" ]; } || continue
-                fresh=$(printf '%s\n' "$filtered" | awk -v h="$host" '$1==h{print $2}' | tr '\n' ' ')
-                if [ -n "$fresh" ]; then case " $fresh " in *" $ip "*) :;; *) continue;; esac; fi
-                retired_observed_host "$host" && continue
-                printf '%s %s\n' "$host" "$ip" >> "$kept"
-            done < "$next"
-            mv -f "$kept" "$next"
-        fi
-    fi
-    sort -u "$next" > "$next.sorted"; mv -f "$next.sorted" "$MANIFEST"; rm -f "$next"
-    if ! ndm_save_if_changed; then
-        log 'не удалось сохранить конфигурацию NDM'
-        return 1
-    fi
+    reconcile
     rm -f "$INSTAGRAM_VERIFIED"
     log 'обновление DNS Instagram/WhatsApp завершено'
     update_pending || { log 'не удалось сохранить список имён для повтора'; return 1; }

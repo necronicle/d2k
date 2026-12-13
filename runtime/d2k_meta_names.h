@@ -45,7 +45,7 @@ static inline int d2k_meta_observed_name(const char *name) {
         "instagram.com", "cdninstagram.com", "fbcdn.net", "whatsapp.com", "whatsapp.net"
     };
     size_t len=strlen(name), label=0;
-    if(len>D2K_META_NAME_MAX)return 0;
+    if(len>D2K_META_NAME_MAX || strstr(name,"-netseer-ipaddr-assoc."))return 0;
     int zone=0;
     for(size_t i=0;i<sizeof zones/sizeof zones[0];i++){
         size_t n=strlen(zones[i]);
