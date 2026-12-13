@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <string.h>
@@ -98,6 +99,10 @@ static int real_send(const d2k_tcpreplay_seg *seg, const char *ip, uint16_t port
     if (seg->pre_len) {
         const ssize_t w = write(fd, seg->pre_bytes, seg->pre_len);
         if (w != (ssize_t)seg->pre_len) { return -(w < 0 ? errno : EIO); }
+        /* ГРАНИЦА ОТПРАВКИ. Без паузы ядро склеит приставку с нагрузкой в один
+           сегмент, и опыт измерит одну отправку вместо двух — то есть не то,
+           что описано в программе. */
+        usleep(2000);
     }
     size_t off = 0;
     while (off < seg->len) {
@@ -162,7 +167,12 @@ static int connect_marked(const char *ip, uint16_t port, int family, uint32_t ma
             else { *err = so ? so : EIO; rc = -1; }
         } else { *err = ETIMEDOUT; rc = -1; }
     } else if (rc != 0) { *err = errno; rc = -1; }
-    if (rc == 0) { fcntl(fd, F_SETFL, fl); }
+    if (rc == 0) {
+        fcntl(fd, F_SETFL, fl);
+        /* Сразу отправляем: иначе первая «отдельная» часть уедет вместе со второй. */
+        const int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    }
     if (rc != 0) { close(fd); return -1; }
     return fd;
 }

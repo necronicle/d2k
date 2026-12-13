@@ -32,6 +32,7 @@
 #include <stdint.h>
 
 #include "d2k_wireplan.h"
+#include "d2k_tcpreplay.h"
 
 typedef enum {
     D2K_TRIAL_UNCHANGED = 0,   /* различие содержимого не изменило успех */
@@ -73,5 +74,26 @@ typedef struct {
 int d2k_trial_build(const uint8_t *stream, size_t stream_len, size_t off, size_t len,
                     const uint8_t *decoy, size_t decoy_len,
                     d2k_trial_programs *out, char *why, size_t whycap);
+
+/* СВЯЗКА: ОПЫТ НА ПРОВОДЕ. Одна точка входа, чтобы не собирать это заново в
+ * каждом месте: дай адрес, порт и снятые байты клиента с координатами участка —
+ * получишь исход опыта и обоснование с числами.
+ *
+ * Успех приложения здесь — «пришёл ответ»; большего на этом слое не утверждаем. */
+typedef struct {
+    const char *ip;
+    uint16_t    port;
+    int         family;
+    const uint8_t *hello;      /* снятые байты клиента как есть */
+    size_t      hello_len;
+    size_t      name_off;      /* измеренный участок */
+    size_t      name_len;
+    const uint8_t *decoy;      /* подстановка той же длины */
+    uint32_t    mark;
+    uint32_t    wait_ms;
+    const volatile sig_atomic_t *stop;
+} d2k_trial_wire_opt;
+
+d2k_trial_res d2k_trial_wire(const d2k_trial_wire_opt *o, char *why, size_t whycap);
 
 #endif /* D2K_OVERLAP_TRIAL_H */

@@ -8,9 +8,11 @@
 
 /* overlap_trial.c — сравнение трёх прогонов. */
 #include <stdio.h>
+#include <string.h>
 
 #include "d2k_overlap_trial.h"
 #include "d2k_wireplan.h"
+#include "d2k_tcpreplay.h"
 
 static const char *name(int rc) {
     return rc < 0 ? "не состоялся" : rc ? "успех" : "нет";
@@ -130,4 +132,90 @@ int d2k_trial_build(const uint8_t *stream, size_t stream_len, size_t off, size_t
         return -1;
     }
     return 0;
+}
+
+/* ТРИ ПРОГОНА НА ОДНОМ ПУТИ. Программы различаются только содержимым участка
+   (это проверено для сборщика), поэтому и исход принадлежит этому различию. */
+struct wire_ctx {
+    const d2k_trial_wire_opt *o;
+    const d2k_wire_program *p;
+};
+
+static int run_program(const d2k_wire_program *p, const d2k_trial_wire_opt *o) {
+    d2k_tcpreplay_opt t;
+    memset(&t, 0, sizeof t);
+    t.ip = o->ip;
+    t.port = o->port;
+    t.family = o->family;
+    t.program = p;
+    t.stream = o->hello;
+    t.stream_len = o->hello_len;
+    t.mark = o->mark;
+    t.wait_ms = o->wait_ms;
+    t.stop = o->stop;
+    const d2k_tcpreplay_res r = d2k_tcpreplay(&t);
+    /* Ответ — успех; тишина — неуспех; всё остальное (не отправлено, не
+       наблюдали) — прогон не состоялся, и это не «нет». */
+    if (r.status == D2K_TCPREPLAY_ANSWERED) { return 1; }
+    if (r.status == D2K_TCPREPLAY_SILENT) { return 0; }
+    return -1;
+}
+
+d2k_trial_res d2k_trial_wire(const d2k_trial_wire_opt *o, char *why, size_t whycap) {
+    if (why && whycap) { why[0] = '\0'; }
+    if (!o || !o->ip || !o->port || !o->hello || !o->hello_len || !o->decoy) {
+        if (why && whycap) { snprintf(why, whycap, "опыт не состоялся: нет адреса или байтов"); }
+        return D2K_TRIAL_NO_DATA;
+    }
+    d2k_trial_programs t;
+    char build_why[192];
+    if (d2k_trial_build(o->hello, o->hello_len, o->name_off, o->name_len,
+                        o->decoy, o->name_len, &t, build_why, sizeof build_why) != 0) {
+        if (why && whycap) {
+            snprintf(why, whycap, "опыт не состоялся: %s", build_why);
+        }
+        return D2K_TRIAL_NO_DATA;
+    }
+    const int a = run_program(&t.once, o);
+    const int b = run_program(&t.same, o);
+    const int c = run_program(&t.differ, o);
+    d2k_trial_res res;
+    if (a < 0 || b < 0 || c < 0) {
+        res = D2K_TRIAL_NO_DATA;
+        if (why && whycap) {
+            snprintf(why, whycap,
+                     "недостаточно данных: прогоны %d/%d/%d (один раз/дважды "
+                     "одинаково/дважды разное)", a, b, c);
+        }
+        return res;
+    }
+    if (b != a) {
+        if (why && whycap) {
+            snprintf(why, whycap,
+                     "недостаточно данных: повтор с одинаковым содержимым уже меняет "
+                     "успех (%d против %d)", b, a);
+        }
+        return D2K_TRIAL_NO_DATA;
+    }
+    if (c == b) {
+        if (why && whycap) {
+            snprintf(why, whycap,
+                     "различие содержимого не изменило успех (%d в обоих прогонах): "
+                     "участок %zu..%zu", c, o->name_off, o->name_off + o->name_len);
+        }
+        return D2K_TRIAL_UNCHANGED;
+    }
+    if (c > b) {
+        if (why && whycap) {
+            snprintf(why, whycap,
+                     "различие содержимого дало ответ там, где без него его не было "
+                     "(%d против %d): участок %zu..%zu", c, b, o->name_off,
+                     o->name_off + o->name_len);
+        }
+        return D2K_TRIAL_CHANGED;
+    }
+    if (why && whycap) {
+        snprintf(why, whycap, "различие содержимого ухудшило исход (%d против %d)", c, b);
+    }
+    return D2K_TRIAL_HURT;
 }
