@@ -113,4 +113,15 @@ extern d2k_tcpreplay_send_fn d2k_tcpreplay_send_hook;
    «отправлено, но не наблюдали», а не «промолчали». */
 extern int d2k_tcpreplay_listen_ready;
 
+/* ПАКЕТ ИЗ ПРОГРАММЫ: чистая сборка, без сокета.
+ *
+ * Зачем отдельно: сырая отправка проверяется только на роутере, а ЗАГОЛОВОК и
+ * НОМЕР проверить можно везде — и должны, иначе первый полевой запуск станет
+ * отладкой сборщика. Флаги: 0x02 SYN, 0x10 ACK, 0x08 PSH, 0x04 RST.
+ * Возвращает длину пакета или 0, если не помещается в buf. */
+size_t d2k_tcpreplay_packet(const d2k_tcpreplay_seg *seg, const uint8_t *src_ip,
+                            const uint8_t *dst_ip, uint16_t src_port, uint16_t dst_port,
+                            uint32_t ack, uint8_t flags, uint8_t ttl,
+                            uint8_t *buf, size_t cap);
+
 #endif /* D2K_TCPREPLAY_H */

@@ -318,3 +318,63 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt) {
     r.elapsed_ms = now_ms() - t0;
     return r;
 }
+
+static uint32_t csum(const uint8_t *b, size_t n, uint32_t sum) {
+    for (size_t i = 0; i + 1 < n; i += 2) { sum += ((uint32_t)b[i] << 8) | b[i + 1]; }
+    if (n & 1) { sum += (uint32_t)b[n - 1] << 8; }
+    return sum;
+}
+static uint16_t csum_fold(uint32_t s) {
+    while (s >> 16) { s = (s & 0xffff) + (s >> 16); }
+    return (uint16_t)~s;
+}
+
+size_t d2k_tcpreplay_packet(const d2k_tcpreplay_seg *seg, const uint8_t *src_ip,
+                            const uint8_t *dst_ip, uint16_t src_port, uint16_t dst_port,
+                            uint32_t ack, uint8_t flags, uint8_t ttl,
+                            uint8_t *buf, size_t cap) {
+    const size_t body = seg ? seg->pre_len + seg->len : 0;
+    const size_t need = 20 + 20 + body;
+    if (!buf || need > cap || need > 65535) { return 0; }
+    memset(buf, 0, need);
+    /* IP: версия 4, IHL 5, длина, TTL, протокол 6. Сумма считается по всему
+       заголовку — как и у любой дейтаграммы. */
+    buf[0] = 0x45;
+    buf[2] = (uint8_t)(need >> 8); buf[3] = (uint8_t)need;
+    buf[8] = seg ? (seg->ttl ? seg->ttl : ttl) : ttl;
+    buf[9] = 6;
+    memcpy(buf + 12, src_ip, 4);
+    memcpy(buf + 16, dst_ip, 4);
+    const uint16_t ipc = csum_fold(csum(buf, 20, 0));
+    buf[10] = (uint8_t)(ipc >> 8); buf[11] = (uint8_t)ipc;
+    /* TCP: порты, номер, подтверждение, смещение 5, флаги, окно. */
+    uint8_t *t = buf + 20;
+    t[0] = (uint8_t)(src_port >> 8); t[1] = (uint8_t)src_port;
+    t[2] = (uint8_t)(dst_port >> 8); t[3] = (uint8_t)dst_port;
+    const uint32_t seq = seg ? seg->seq : 0;
+    t[4] = (uint8_t)(seq >> 24); t[5] = (uint8_t)(seq >> 16);
+    t[6] = (uint8_t)(seq >> 8);  t[7] = (uint8_t)seq;
+    t[8] = (uint8_t)(ack >> 24); t[9] = (uint8_t)(ack >> 16);
+    t[10] = (uint8_t)(ack >> 8); t[11] = (uint8_t)ack;
+    t[12] = 5 << 4;
+    t[13] = flags;
+    t[14] = 0xff; t[15] = 0xff;
+    if (seg && body) {
+        /* Приставка идёт впереди нагрузки того же сегмента — ровно так, как
+           её описывает программа. */
+        uint8_t *p = t + 20;
+        if (seg->pre_len) { memcpy(p, seg->pre_bytes, seg->pre_len); p += seg->pre_len; }
+        memcpy(p, seg->bytes, seg->len);
+    }
+    /* Сумма TCP — по псевдозаголовку и сегменту. Неверная сумма ставится
+       НАМЕРЕННО, если программа это описывает: это часть опыта, а не ошибка. */
+    uint32_t s2 = 0;
+    s2 = csum(src_ip, 4, s2);
+    s2 = csum(dst_ip, 4, s2);
+    s2 += 6; s2 += (uint32_t)(20 + body);
+    s2 = csum(t, 20 + body, s2);
+    const uint16_t tc = (seg && seg->bad_checksum) ? (uint16_t)(csum_fold(s2) ^ 0x5a5a)
+                                                   : csum_fold(s2);
+    t[16] = (uint8_t)(tc >> 8); t[17] = (uint8_t)tc;
+    return need;
+}

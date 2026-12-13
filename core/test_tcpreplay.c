@@ -34,6 +34,45 @@ static int stub(const d2k_tcpreplay_seg *s, const char *ip, uint16_t port, int f
     return 0;
 }
 
+/* ПАКЕТ СОБИРАЕТСЯ ПРАВИЛЬНО — это проверяется здесь, а не на роутере: иначе
+ * первый полевой запуск станет отладкой сборщика заголовков. */
+static void test_packet(void) {
+    static const uint8_t src[4] = {192, 168, 1, 2}, dst[4] = {93, 184, 216, 34};
+    uint8_t hello[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    d2k_tcpreplay_seg g;
+    memset(&g, 0, sizeof g);
+    g.bytes = hello; g.len = 5; g.seq = 0x11223344; g.ttl = 64;
+    uint8_t buf[128];
+    const size_t n = d2k_tcpreplay_packet(&g, src, dst, 40000, 443, 0x55667788, 0x18, 64, buf, sizeof buf);
+    CHECK(n == 20 + 20 + 5, "длина пакета не та");
+    CHECK(buf[0] == 0x45 && buf[9] == 6, "заголовок IP не тот");
+    CHECK(buf[12] == 192 && buf[16] == 93, "адреса не те");
+    CHECK(buf[24] == 0x11 && buf[25] == 0x22 && buf[26] == 0x33 && buf[27] == 0x44,
+          "номер последовательности не тот");
+    CHECK(buf[33] == 0x18, "флаги не те");
+    CHECK(!memcmp(buf + 40, hello, 5), "нагрузка не та");
+    /* Сумма TCP должна сходиться: считаем её заново по тем же правилам. */
+    uint32_t sum = 0;
+    const uint8_t *t = buf + 20;
+    sum += 0xC0A8 + 0x0102;            /* 192.168.1.2 */
+    sum += 0x5DB8 + 0xD822;            /* 93.184.216.34 */
+    sum += 6 + (uint32_t)(20 + 5);     /* протокол и длина */
+    for (size_t i = 0; i + 1 < 20 + 5; i += 2) { sum += ((uint32_t)t[i] << 8) | t[i + 1]; }
+    if ((20 + 5) & 1) { sum += (uint32_t)t[24] << 8; }
+    while (sum >> 16) { sum = (sum & 0xffff) + (sum >> 16); }
+    CHECK((uint16_t)~sum == 0, "сумма TCP не сходится");
+    /* Неверная сумма — часть опыта, а не ошибка: должна отличаться. */
+    const uint16_t good = (uint16_t)((t[16] << 8) | t[17]);
+    g.bad_checksum = 1;
+    d2k_tcpreplay_packet(&g, src, dst, 40000, 443, 0, 0x18, 64, buf, sizeof buf);
+    CHECK((((buf + 20)[16] << 8) | (buf + 20)[17]) != good, "признак неверной суммы не применён");
+    /* Приставка идёт впереди нагрузки. */
+    g.bad_checksum = 0;
+    g.pre_bytes = hello + 5; g.pre_len = 3;
+    const size_t m = d2k_tcpreplay_packet(&g, src, dst, 40000, 443, 0, 0x18, 64, buf, sizeof buf);
+    CHECK(m == 20 + 20 + 8 && !memcmp(buf + 40, hello + 5, 3), "приставка не впереди");
+}
+
 int main(void) {
     static uint8_t stream[64];
     for (size_t i = 0; i < sizeof stream; i++) { stream[i] = (uint8_t)(i + 1); }
@@ -111,6 +150,7 @@ int main(void) {
     CHECK(d2k_tcpreplay(&o).status == D2K_TCPREPLAY_NOTASK, "пустой вход не назван");
 
     d2k_tcpreplay_send_hook = NULL;
+    test_packet();
     if (fails) { fprintf(stderr, "ПРОВАЛОВ: %d\n", fails); return 1; }
     printf("отправитель программы: все проверки прошли\n");
     return 0;
