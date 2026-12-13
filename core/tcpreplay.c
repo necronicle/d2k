@@ -13,6 +13,8 @@
 #include <time.h>
 #include <unistd.h>
 
+int d2k_tcpreplay_listen_ready;
+
 #include "d2k_tcpreplay.h"
 
 /* ПОРЯДОК И НОМЕРА. Сегмент выходит с номером на длину приставки МЕНЬШЕ начала
@@ -22,39 +24,51 @@ size_t d2k_tcpreplay_build(const d2k_wire_program *p, const uint8_t *stream,
                            size_t stream_len, uint32_t isn,
                            d2k_tcpreplay_seg *out, size_t cap) {
     if (!p || !stream || !out || !cap) { return 0; }
+    /* Число срезов проверяется ДО разбора: публичная структура могла прийти
+       испорченной, и чтение за её границей недопустимо. */
+    if (p->n > cap) { return 0; }
     size_t n = 0;
     const d2k_wire_seg *pre = NULL;
     for (size_t i = 0; i < p->n; i++) {
         const d2k_wire_seg *g = &p->seg[i];
         if (g->src == D2K_WIRE_LITERAL) {
             /* Литерал ложится приставкой к следующему срезу; иначе ему некуда. */
-            if (pre || i + 1 >= p->n) { return 0; }
+            if (pre || g->len == 0 || i + 1 >= p->n) { return 0; }
             pre = g;
             continue;
         }
+        if (g->src != D2K_WIRE_FROM_STREAM) { return 0; }
+        if (g->len == 0) { return 0; }
         if (g->off < 0 || (size_t)g->off + g->len > stream_len) { return 0; }
-        if (n >= cap) { return 0; }
-        d2k_tcpreplay_seg *s = &out[n++];
-        memset(s, 0, sizeof *s);
-        s->bytes = stream + g->off;
-        s->len = g->len;
-        s->delay_us = g->delay_us;
-        s->ttl = g->ttl;
-        s->urgent = g->urg != 0;
-        s->urgent_ptr = g->urg;
-        s->bad_checksum = g->bad_checksum;
+        if (pre && (size_t)pre->len > isn + (uint32_t)g->off) {
+            /* Тот же отказ, что у исполнителя: приставка не может уйти ниже
+               начала нумерации — иначе номер уйдёт в минус, а исполнитель такую
+               программу отвергает. Своё правило прибор не выдумывает. */
+            return 0;
+        }
+        d2k_tcpreplay_seg *sg = &out[n++];
+        memset(sg, 0, sizeof *sg);
+        sg->bytes = stream + g->off;
+        sg->len = g->len;
+        sg->delay_us = g->delay_us;
+        sg->ttl = g->ttl;
+        sg->urgent = g->urg != 0;
+        sg->urgent_ptr = g->urg;
+        sg->bad_checksum = g->bad_checksum;
         if (pre) {
             /* Приставка идёт впереди нагрузки того же сегмента, а номер
-               сдвигается назад ровно на неё. */
-            s->pre_len = pre->len;
-            s->seq = isn + (uint32_t)g->off - (uint32_t)pre->len;
-            if (pre->delay_us) { s->delay_us = pre->delay_us; }
-            if (pre->ttl) { s->ttl = pre->ttl; }
-            if (pre->urg) { s->urgent = 1; s->urgent_ptr = pre->urg; }
-            if (pre->bad_checksum) { s->bad_checksum = 1; }
+               сдвигается назад ровно на неё. Содержимое сохраняется: длина без
+               байтов не отличает один литерал от другого. */
+            sg->pre_bytes = pre->literal;
+            sg->pre_len = pre->len;
+            sg->seq = isn + (uint32_t)g->off - (uint32_t)pre->len;
+            if (pre->delay_us) { sg->delay_us = pre->delay_us; }
+            if (pre->ttl) { sg->ttl = pre->ttl; }
+            if (pre->urg) { sg->urgent = 1; sg->urgent_ptr = pre->urg; }
+            if (pre->bad_checksum) { sg->bad_checksum = 1; }
             pre = NULL;
         } else {
-            s->seq = isn + (uint32_t)g->off;
+            sg->seq = isn + (uint32_t)g->off;
         }
     }
     if (pre) { return 0; }
@@ -92,9 +106,22 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt) {
 
     const uint32_t t0 = now_ms();
     d2k_tcpreplay_send_fn send = d2k_tcpreplay_send_hook ? d2k_tcpreplay_send_hook : real_send;
+    size_t done = 0;
+    int interrupted = 0;
     for (size_t i = 0; i < n; i++) {
-        if (opt->stop && *opt->stop) { break; }
-        if (segs[i].delay_us) { usleep(segs[i].delay_us); }
+        if (opt->stop && *opt->stop) { interrupted = 1; break; }
+        if (segs[i].delay_us) {
+            /* Пауза не должна тянуться после команды остановки: она режется по
+               маленьким шагам, чтобы гашение было быстрым. */
+            uint32_t left = segs[i].delay_us;
+            while (left) {
+                if (opt->stop && *opt->stop) { interrupted = 1; break; }
+                const uint32_t step = left > 10000 ? 10000 : left;
+                usleep(step);
+                left -= step;
+            }
+            if (interrupted) { break; }
+        }
         const int rc = send(&segs[i], opt->ip, opt->port, opt->family, opt->mark, NULL);
         if (rc < 0) {
             /* Не удалось отправить — это НЕ тишина: исход отдельный. */
@@ -104,12 +131,27 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt) {
             return r;
         }
         r.sent++;
+        done++;
     }
-    /* Ответа пока не слушаем: прибор без слушателя обязан сказать «промолчали»,
-       а не придумывать ответ. Слушатель — следующий шаг, и он не должен
-       подменять счёт отправленного. */
-    r.status = r.sent ? D2K_TCPREPLAY_SILENT : D2K_TCPREPLAY_NOSEND;
-    if (!r.sent) { r.err = EIO; }
+    /* ЧЕСТНЫЙ ИСХОД. «Промолчали» можно утверждать только если был слушатель,
+       отправлено ВСЁ и окно ожидания истекло. Иначе: неполная отправка или
+       отсутствие наблюдения называются отдельно — недомер не становится
+       отрицательным свидетельством. */
+    if (interrupted && !r.sent) {
+        /* Остановили до первой отправки: это отмена опыта, а не отказ двери. */
+        r.status = D2K_TCPREPLAY_UNOBSERVED;
+        r.err = ECANCELED;
+    } else if (!r.sent) {
+        r.status = D2K_TCPREPLAY_NOSEND;
+        r.err = r.err ? r.err : EIO;
+    } else if (interrupted || done < n) {
+        r.status = D2K_TCPREPLAY_UNOBSERVED;
+        r.err = ECANCELED;
+    } else if (!d2k_tcpreplay_listen_ready) {
+        r.status = D2K_TCPREPLAY_UNOBSERVED;
+    } else {
+        r.status = D2K_TCPREPLAY_SILENT;
+    }
     r.elapsed_ms = now_ms() - t0;
     return r;
 }

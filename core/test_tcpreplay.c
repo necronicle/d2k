@@ -53,7 +53,13 @@ int main(void) {
     CHECK(d2k_wire_literal(&p, lit, 3, 0) == 0, "литерал не задан");
     CHECK(d2k_wire_stream(&p, 0, 5, 0) == 0, "срез не задан");
     CHECK(d2k_tcpreplay_build(&p, stream, sizeof stream, 1000, s, 8) == 1, "приставка не собрана");
-    CHECK(s[0].pre_len == 3 && s[0].seq == 1000 - 3 + 0, "номер не сдвинут назад на приставку");
+    CHECK(s[0].pre_len == 3 && s[0].seq == 1000 - 3, "номер не сдвинут назад на приставку");
+    /* Содержимое приставки обязано сохраниться: иначе два разных литерала одной
+       длины дают один и тот же сегмент. */
+    CHECK(s[0].pre_bytes && !memcmp(s[0].pre_bytes, lit, 3), "содержимое приставки потеряно");
+    /* Номер ниже начала нумерации — тот же отказ, что у исполнителя. */
+    CHECK(d2k_tcpreplay_build(&p, stream, sizeof stream, 1, s, 8) == 0,
+          "приставка ушла ниже начала нумерации");
 
     /* Литерал в конце программы — невыразимо. */
     d2k_wire_reset(&p, "прибор");
@@ -72,7 +78,14 @@ int main(void) {
     o.stream = stream; o.stream_len = sizeof stream; o.isn = 7000;
     nseen = 0; fail_at = -1;
     d2k_tcpreplay_res r = d2k_tcpreplay(&o);
-    CHECK(r.status == D2K_TCPREPLAY_SILENT, "без ответа прибор не сказал «промолчали»");
+    /* Без слушателя «промолчали» утверждать НЕЛЬЗЯ: исход — «не наблюдали». */
+    CHECK(r.status == D2K_TCPREPLAY_UNOBSERVED, "без слушателя заявлена тишина");
+    /* Слушатель есть, отправлено всё — вот теперь тишина законна. */
+    d2k_tcpreplay_listen_ready = 1;
+    nseen = 0;
+    r = d2k_tcpreplay(&o);
+    CHECK(r.status == D2K_TCPREPLAY_SILENT, "со слушателем тишина не названа");
+    d2k_tcpreplay_listen_ready = 0;
     CHECK(r.sent == 2 && nseen == 2, "отправлено не столько, сколько в программе");
     CHECK(seen[0].seq == 7000 && seen[1].seq == 7005, "номера отправленных сегментов не те");
 
@@ -81,6 +94,17 @@ int main(void) {
     r = d2k_tcpreplay(&o);
     CHECK(r.status == D2K_TCPREPLAY_NOSEND && r.sent == 1 && r.err == EAGAIN,
           "отказ отправки принят за тишину");
+
+    /* Остановка по флагу: неполная отправка — «не наблюдали», а не тишина. */
+    {
+        static volatile sig_atomic_t stop = 1;
+        d2k_tcpreplay_opt o2 = o;
+        o2.stop = &stop;
+        nseen = 0; fail_at = -1;
+        r = d2k_tcpreplay(&o2);
+        CHECK(r.status == D2K_TCPREPLAY_UNOBSERVED && r.sent == 0,
+              "остановка до отправки названа тишиной");
+    }
 
     /* Нет задания — отдельный исход. */
     o.stream_len = 0;

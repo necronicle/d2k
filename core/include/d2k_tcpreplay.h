@@ -40,7 +40,10 @@ typedef enum {
     D2K_TCPREPLAY_NOTASK = 0,   /* задания не было: пустой вход */
     D2K_TCPREPLAY_ANSWERED = 1, /* пришёл непустой ответ */
     D2K_TCPREPLAY_SILENT = 2,   /* ушло, ответа не было */
-    D2K_TCPREPLAY_NOSEND = 3    /* отправка не состоялась: сокет, метка, send */
+    D2K_TCPREPLAY_NOSEND = 3,   /* отправка не состоялась: сокет, метка, send */
+    /* Отправлено, но ответа НЕ НАБЛЮДАЛИ: слушателя нет или опыт прерван.
+       Это не «промолчали» — тишину нельзя утверждать, не слушая. */
+    D2K_TCPREPLAY_UNOBSERVED = 4
 } d2k_tcpreplay_status;
 
 /* Один сегмент на проводе. Собирается чистой функцией, чтобы это можно было
@@ -49,6 +52,8 @@ typedef struct {
     const uint8_t *bytes;
     size_t   len;
     uint32_t seq;        /* номер первого байта нагрузки */
+    const uint8_t *pre_bytes; /* содержимое приставки: без него два разных
+                                 литерала одной длины неразличимы */
     size_t   pre_len;    /* сколько байтов впереди — повтор для дальней стороны */
     uint32_t delay_us;
     uint8_t  ttl;
@@ -96,6 +101,12 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt);
  * или отрицательное errno. По умолчанию — настоящий сырой отправитель. */
 typedef int (*d2k_tcpreplay_send_fn)(const d2k_tcpreplay_seg *seg, const char *ip,
                                      uint16_t port, int family, uint32_t mark, void *ctx);
+/* По умолчанию — сырой отправитель; пока он не написан, штатная отправка
+   возвращает отказ, поэтому прибор говорит «не отправлено», а не «промолчали». */
 extern d2k_tcpreplay_send_fn d2k_tcpreplay_send_hook;
+
+/* Есть ли кому слушать ответ. Пока слушателя нет, прибор обязан называть исход
+   «отправлено, но не наблюдали», а не «промолчали». */
+extern int d2k_tcpreplay_listen_ready;
 
 #endif /* D2K_TCPREPLAY_H */

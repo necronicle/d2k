@@ -1688,7 +1688,10 @@ check: test-synth
 test-synth: test_synth
 	./test_synth
 .PHONY: test-tcpreplay
-test-tcpreplay: test_tcpreplay.c tcpreplay.c wireplan.c $(HDR)
+test-tcpreplay: tcpreplay_test
+	./tcpreplay_test
+
+tcpreplay_test: test_tcpreplay.c tcpreplay.c wireplan.c $(HDR)
 	$(CC) $(CFLAGS) -o $@ test_tcpreplay.c tcpreplay.c wireplan.c $(TEST_LDFLAGS)
 
 .PHONY: test-overlap-trial
