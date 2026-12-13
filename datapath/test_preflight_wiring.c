@@ -71,6 +71,11 @@ static void test_provider_ip_preflight(void){
     w16(p+22,443);
     CHECK(d2k_session_preflight_packet(s,p,n,10,&o));
     CHECK(o.count==1);
+    CHECK(o.packet[0][34]==0 && o.packet[0][35]==1);
+    int scale=0;
+    for(size_t i=40;i+2<o.len[0];i++)
+        if(o.packet[0][i]==3 && o.packet[0][i+1]==3 && o.packet[0][i+2]==1)scale=1;
+    CHECK(scale);
     n=packet(p,1,0x12,900,101,0);
     CHECK(d2k_session_preflight_packet(s,p,n,20,&o));
     CHECK(o.count==2);

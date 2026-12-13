@@ -349,6 +349,7 @@ static void test_meta_observation(void) {
     assert(mkdtemp(directory));
     snprintf(live,sizeof live,"%s/live.json",directory);
     snprintf(path,sizeof path,"%s.meta-hosts",live);
+    observe_meta_name("keep.instagram.com");
     observe_meta_name("scontent-FRA3-1.cdninstagram.com");
     observe_meta_name("scontent-fra3-1.cdninstagram.com");
     observe_meta_name("video-ams4-1.xx.fbcdn.net");
@@ -362,16 +363,19 @@ static void test_meta_observation(void) {
         snprintf(media,sizeof media,"scontent-test-%d.cdninstagram.com",i);
         observe_meta_name(media);
     }
+    observe_meta_name("abc-NETSEER-IPADDR-ASSOC.xx.fbcdn.net");
+    observe_meta_name("video-netseer-ipaddr-assoc.xx.fbcdn.net");
     assert(publish_meta_names(live)==0);
     FILE *fp=fopen(path,"r");assert(fp);
     assert(fgets(line,sizeof line,fp)&&!strcmp(line,"test-gateway.instagram.com\n"));
     assert(fgets(line,sizeof line,fp)&&!strcmp(line,"i-fallback.instagram.com\n"));
     assert(fgets(line,sizeof line,fp)&&!strcmp(line,"graph-fallback.instagram.com\n"));
-    for(int i=(int)D2K_META_RECENT_NAMES;i>=1;i--){
+    for(int i=(int)D2K_META_RECENT_NAMES;i>(int)D2K_META_RECENT_NAMES-4;i--){
         char expected[64];
         snprintf(expected,sizeof expected,"scontent-test-%d.cdninstagram.com\n",i);
         assert(fgets(line,sizeof line,fp)&&!strcmp(line,expected));
     }
+    assert(fgets(line,sizeof line,fp)&&!strcmp(line,"keep.instagram.com\n"));
     assert(!fgets(line,sizeof line,fp));
     assert(!fclose(fp));
     observe_meta_name("www.instagram.com");

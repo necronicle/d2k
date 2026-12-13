@@ -6,12 +6,16 @@
  * retain the copyright notice and the full MIT license text.
  */
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "d2k_provider_ips.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -189,4 +193,32 @@ int d2k_provider_ips_save(d2k_provider_ips *ips,const char *path,uint64_t now) {
     else ips->dirty=0;
     free(tmp);
     return ok?0:-1;
+}
+
+/* Single reader of the boot-local set. The writer publishes with rename.
+ * A failed read must not acknowledge the new generation. */
+int d2k_provider_ips_refresh(d2k_provider_ips *ips,const char *path,uint64_t now) {
+    struct stat st;
+    if(!ips || !path)return -1;
+    if(stat(path,&st)) {
+        if(errno!=ENOENT)return -1;
+        if(ips->cached || ips->entries)d2k_provider_ips_free(ips);
+        return 0;
+    }
+#ifdef __APPLE__
+    uint64_t ns=st.st_mtimespec.tv_nsec;
+#else
+    uint64_t ns=st.st_mtim.tv_nsec;
+#endif
+    if(ips->cached && ips->device==(uint64_t)st.st_dev && ips->inode==(uint64_t)st.st_ino &&
+       ips->size==(uint64_t)st.st_size && ips->mtime_sec==(uint64_t)st.st_mtime &&
+       ips->mtime_nsec==ns)return 0;
+    if(d2k_provider_ips_load(ips,path,now))return -1;
+    ips->device=st.st_dev;
+    ips->inode=st.st_ino;
+    ips->size=st.st_size;
+    ips->mtime_sec=st.st_mtime;
+    ips->mtime_nsec=ns;
+    ips->cached=1;
+    return 0;
 }

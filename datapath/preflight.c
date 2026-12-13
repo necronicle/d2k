@@ -17,6 +17,9 @@
 #include "d2k_raw.h"
 
 struct d2k_pf_flow {
+    d2k_pf_flow *chain, *next_free, **prev_free;
+    unsigned slot, timer;
+    uint64_t due;
     int used, client_low, have_ts, handshaken, cleanup_pending, handover_started;
     d2k_key key;
     d2k_pf_stage stage;
@@ -25,7 +28,7 @@ struct d2k_pf_flow {
     uint32_t first_syn_ts;
     uint16_t ip_id;
     unsigned pieces, resets, retries, dup_acks;
-    uint32_t srv_isn;
+    uint32_t srv_isn, probe_end;
     size_t hello_acked;
     d2k_pf_params params;
     size_t orig_len, ihl, hello_sent, segment_cap;
@@ -124,15 +127,75 @@ static int parse(const d2k_pkt *p, d2k_hold_info *v) {
 static int active(const d2k_pf_flow *f) {
     return f->stage <= PF_HANDOVER || f->cleanup_pending;
 }
+/* Stable slot numbers also index the session metadata. A retired flow
+ * stays searchable until reuse to suppress same-ISN retransmissions. */
+static d2k_pf_flow **bucket(const d2k_pf_table *t,const d2k_key *k) {
+    const unsigned char *b=(const unsigned char *)k;
+    uint32_t h=2166136261u;
+    for(size_t i=0;i<sizeof *k;i++) h=(h^b[i])*16777619u;
+    return &t->buckets[h%t->cap];
+}
+int d2k_pf_slot(const d2k_pf_table *t,const d2k_key *k,unsigned *slot) {
+    if(!t || !t->extent) return 0;
+    if(t->extent==1) {
+        *slot=0;
+        return t->flows[0]->used && d2k_key_equal(&t->flows[0]->key,k);
+    }
+    for(d2k_pf_flow *f=*bucket(t,k);f;f=f->chain)
+        if(f->used && d2k_key_equal(&f->key,k)){*slot=f->slot;return 1;}
+    return 0;
+}
 static d2k_pf_flow *find(const d2k_pf_table *t, const d2k_hold_info *v, int server) {
-    if (t && t->flows)
-        for (unsigned i = 0; i < t->extent; i++) {
-            d2k_pf_flow *f = t->flows[i];
-            if (f && f->used && d2k_key_equal(&f->key, &v->key) &&
-                (v->src_low != f->client_low) == server)
-                return f;
+    unsigned i;
+    if(!d2k_pf_slot(t,&v->key,&i)) return NULL;
+    d2k_pf_flow *f=t->flows[i];
+    return (v->src_low!=f->client_low)==server ? f : NULL;
+}
+static void detach_free(d2k_pf_flow *f) {
+    if(!f->prev_free)return;
+    *f->prev_free=f->next_free;
+    if(f->next_free)f->next_free->prev_free=f->prev_free;
+    f->prev_free=NULL;
+}
+/* One heap entry per active slot. Updating it in place leaves no queued
+ * callback that could fire after the tuple has been reassigned. */
+static void place(d2k_pf_table *t,unsigned i,d2k_pf_flow *f) {
+    t->heap[i]=f;
+    f->timer=i+1;
+}
+static void update_timer(d2k_pf_table *t,d2k_pf_flow *f) {
+    unsigned i=f->timer ? f->timer-1 : t->timers;
+    if(!f->used || !active(f)) {
+        if(!f->prev_free) {
+            f->next_free=t->available;
+            if(f->next_free) f->next_free->prev_free=&f->next_free;
+            t->available=f;
+            f->prev_free=&t->available;
         }
-    return NULL;
+        if(!f->timer)return;
+        f->timer=0;
+        if(i==--t->timers)return;
+        f=t->heap[t->timers];
+    } else {
+        detach_free(f);
+        if(!f->timer)t->timers++;
+        f->due=f->cleanup_pending ? f->cleanup_due :
+               f->stage<PF_RESYN ? f->probe_deadline : f->deadline;
+        if(f->stage==PF_PROBE_DATA && f->send_due && f->send_due<f->due)f->due=f->send_due;
+        if(f->stage==PF_RESYN && f->resyn_due && f->resyn_due<f->due)f->due=f->resyn_due;
+    }
+    while(i && t->heap[(i-1)/2]->due>f->due) {
+        place(t,i,t->heap[(i-1)/2]);
+        i=(i-1)/2;
+    }
+    while(i<t->timers/2) {
+        unsigned child=2*i+1;
+        if(child+1<t->timers && t->heap[child+1]->due<t->heap[child]->due)child++;
+        if(t->heap[child]->due>=f->due)break;
+        place(t,i,t->heap[child]);
+        i=child;
+    }
+    place(t,i,f);
 }
 int d2k_pf_table_init(d2k_pf_table *t, unsigned cap) {
     if (!t)
@@ -140,9 +203,11 @@ int d2k_pf_table_init(d2k_pf_table *t, unsigned cap) {
     memset(t, 0, sizeof *t);
     if (!cap)
         return 0;
-    t->flows = calloc(cap, sizeof *t->flows);
+    t->flows = calloc(cap, 3 * sizeof *t->flows);
     if (!t->flows)
         return 0;
+    t->buckets=t->flows+cap;
+    t->heap=t->buckets+cap;
     t->cap = cap;
     return 1;
 }
@@ -312,13 +377,14 @@ static void retry_hello(d2k_pf_flow *f, uint64_t now, d2k_pf_out *o, int synack)
     f->hello_sent=f->hello_acked;
     hello_batch(f,now,o);
 }
-d2k_pf_verdict d2k_pf_client_syn(d2k_pf_table *t, const d2k_pkt *pkt, const d2k_pf_params *p,
-                                 uint64_t now, d2k_pf_out *o) {
+static d2k_pf_verdict client_syn(d2k_pf_table *t, const d2k_pkt *pkt, const d2k_pf_params *p,
+                                 uint64_t now, d2k_pf_out *o, d2k_pf_flow **changed) {
     o->count = 0;
     d2k_hold_info v;
     if (!parse(pkt, &v) || (v.flags & 0x17) != 2)
         return PF_ACT_PASS;
     d2k_pf_flow *f = find(t, &v, 0);
+    *changed=f;
     if (f && f->isn == v.seq) {
         if (f->stage>=PF_DONE)
             return PF_ACT_PASS;
@@ -347,6 +413,17 @@ d2k_pf_verdict d2k_pf_client_syn(d2k_pf_table *t, const d2k_pkt *pkt, const d2k_
             retry_hello(f,now,o,0);
         return PF_ACT_DROP;
     }
+    /* A new client ISN supersedes every timer of the previous generation.
+     * Leave the new SYN alone when the caller supplied no admission. */
+    if (f && f->isn!=v.seq) {
+        f->send_due=f->resyn_due=0;
+        f->cleanup_pending=0;
+        f->stage=PF_DONE;
+        if (!p) {
+            clear_token(f,o);
+            return PF_ACT_PASS;
+        }
+    }
     if (!t || !t->flows || !p || !p->window || p->wscale > 14 || !p->pieces || p->hello_own > 1 ||
         (!p->resyn_delay_ms != !p->resyn_sends) ||
         p->resyn_delay_ms>=p->timeout_ms || p->resyn_timeout_ms>=p->timeout_ms ||
@@ -355,13 +432,7 @@ d2k_pf_verdict d2k_pf_client_syn(d2k_pf_table *t, const d2k_pkt *pkt, const d2k_
         now>UINT64_MAX-(uint64_t)p->timeout_ms*1000000 || !p->hello || !p->hello_len || p->hello_len > D2K_CAPTURE_BYTES ||
         v.payload || v.total > sizeof f->orig || pkt->wire_len != v.total)
         return PF_ACT_PASS;
-    if (!f)
-        for (unsigned i = 0; i < t->extent; i++) {
-            if (t->flows[i] && (!t->flows[i]->used || !active(t->flows[i]))) {
-                f = t->flows[i];
-                break;
-            }
-        }
+    if (!f) f=t->available;
     if (!f && t->extent < t->cap) {
         /* Запись выделяется на впуске потока и живёт до уничтожения таблицы:
          * после выхода потока она достаётся следующему впуску, поэтому память
@@ -371,13 +442,22 @@ d2k_pf_verdict d2k_pf_client_syn(d2k_pf_table *t, const d2k_pkt *pkt, const d2k_
             t->full_passes++;
             return PF_ACT_PASS;
         }
+        f->slot=t->extent;
         t->flows[t->extent++] = f;
     }
     if (!f) {
         t->full_passes++;
         return PF_ACT_PASS;
     }
+    if (f->used) {
+        d2k_pf_flow **link=bucket(t,&f->key);
+        while(*link && *link!=f) link=&(*link)->chain;
+        if(*link)*link=f->chain;
+    }
+    detach_free(f);
+    unsigned slot=f->slot,timer=f->timer;
     memset(f, 0, sizeof *f);
+    f->slot=slot; f->timer=timer;
     f->used = 1;
     f->key = v.key;
     f->client_low = v.src_low;
@@ -386,6 +466,7 @@ d2k_pf_verdict d2k_pf_client_syn(d2k_pf_table *t, const d2k_pkt *pkt, const d2k_
     memcpy(f->hello, p->hello, p->hello_len);
     if (p->reference_hello && !d2k_pf_randomize_hello(f->hello,p->hello_len)) {
         f->used = 0;
+        *changed=f;
         return PF_ACT_PASS;
     }
     f->params.hello = f->hello;
@@ -408,11 +489,22 @@ d2k_pf_verdict d2k_pf_client_syn(d2k_pf_table *t, const d2k_pkt *pkt, const d2k_
 
     if (!probe_syn(f, o, f->orig, f->orig_len)) {
         f->used = 0;
+        *changed=f;
         return PF_ACT_PASS;
     }
+    d2k_pf_flow **link=bucket(t,&f->key);
+    f->chain=*link; *link=f;
+    *changed=f;
     return PF_ACT_DROP;
 }
-d2k_pf_verdict d2k_pf_client_pkt(d2k_pf_table *t, const d2k_pkt *pkt, uint64_t now, d2k_pf_out *o) {
+d2k_pf_verdict d2k_pf_client_syn(d2k_pf_table *t, const d2k_pkt *pkt, const d2k_pf_params *p,
+                                 uint64_t now, d2k_pf_out *o) {
+    d2k_pf_flow *changed=NULL;
+    d2k_pf_verdict verdict=client_syn(t, pkt, p, now, o, &changed);
+    if(changed)update_timer(t,changed);
+    return verdict;
+}
+static d2k_pf_verdict client_pkt(d2k_pf_table *t, const d2k_pkt *pkt, uint64_t now, d2k_pf_out *o, d2k_pf_flow **changed) {
     o->count = 0;
     d2k_hold_info v;
     if (!parse(pkt, &v))
@@ -420,34 +512,58 @@ d2k_pf_verdict d2k_pf_client_pkt(d2k_pf_table *t, const d2k_pkt *pkt, uint64_t n
     if ((v.flags & 0x17) == 2)
         return d2k_pf_client_syn(t, pkt, NULL, now, o);
     d2k_pf_flow *f = find(t, &v, 0);
+    *changed=f;
     if (!f || f->stage>=PF_DONE)
         return PF_ACT_PASS;
     int handed_over=f->stage==PF_HANDOVER;
+    if ((v.flags & 5) && (v.seq==f->isn+1 || handed_over)) {
+        f->send_due=f->resyn_due=0;
+        f->stage=PF_DONE;
+        clear_token(f,o);
+        return handed_over || f->handover_started ? PF_ACT_PASS : PF_ACT_DROP;
+    }
     if (expired(f, now, o)) return handed_over ? PF_ACT_PASS : PF_ACT_DROP;
     return f->stage == PF_HANDOVER ? PF_ACT_PASS : PF_ACT_DROP;
 }
-d2k_pf_verdict d2k_pf_server_pkt(d2k_pf_table *t, const d2k_pkt *pkt, uint64_t now, d2k_pf_out *o) {
+d2k_pf_verdict d2k_pf_client_pkt(d2k_pf_table *t, const d2k_pkt *pkt, uint64_t now, d2k_pf_out *o) {
+    d2k_pf_flow *changed=NULL;
+    d2k_pf_verdict verdict=client_pkt(t, pkt, now, o, &changed);
+    if(changed)update_timer(t,changed);
+    return verdict;
+}
+static d2k_pf_verdict server_pkt(d2k_pf_table *t, const d2k_pkt *pkt, uint64_t now, d2k_pf_out *o, d2k_pf_flow **changed) {
     o->count = 0;
     d2k_hold_info v;
     if (!parse(pkt, &v))
         return PF_ACT_PASS;
     d2k_pf_flow *f = find(t, &v, 1);
+    *changed=f;
     if (!f || f->stage>=PF_DONE)
         return PF_ACT_PASS;
     int handed_over=f->stage==PF_HANDOVER;
     if (expired(f, now, o))
         return handed_over ? PF_ACT_PASS : PF_ACT_DROP;
     const uint8_t *tcp = pkt->wire + v.ihl;
-    if (f->stage == PF_HANDOVER) return PF_ACT_PASS;
+    if (f->stage == PF_HANDOVER) {
+        /* The probe used the same tuple. Compare its retired sequence space,
+         * not ACK alone, which can coincide with real client data. */
+        if (f->handshaken && v.seq-f->srv_isn <= f->probe_end-f->srv_isn &&
+            v.seq!=f->srv_next) return PF_ACT_DROP;
+        return PF_ACT_PASS;
+    }
     if (f->stage == PF_RESYN) {
         if ((v.flags & 0x17) == 0x12 && v.ack == f->isn + 1 &&
             v.seq != f->srv_isn && f->handover_started) {
             f->stage = PF_HANDOVER;
             f->resyn_due=0;
             f->cli_next=f->isn+1;
+            f->probe_end=f->srv_next;
             f->srv_next=v.seq+1;
             return PF_ACT_PASS;
         }
+        if (f->params.resyn_delay_ms && (!f->handover_started ||
+            (f->handshaken && v.seq-f->srv_isn <= f->srv_next-f->srv_isn)))
+            return PF_ACT_DROP;
         if (v.flags == 0x10 && !v.payload && f->resets < 5) {
             f->resets++;
             emit(f, o, 4, v.ack, 0, NULL, 0);
@@ -499,6 +615,12 @@ d2k_pf_verdict d2k_pf_server_pkt(d2k_pf_table *t, const d2k_pkt *pkt, uint64_t n
             retry_hello(f,now,o,1);
         return PF_ACT_DROP;
     }
+    if ((v.flags & 1) && v.seq==f->srv_next) {
+        f->srv_next+=(uint32_t)v.payload+1;
+        emit(f,o,4,f->cli_next,0,NULL,0);
+        schedule_resyn(f,now,o);
+        return PF_ACT_DROP;
+    }
     if (v.flags & 16) {
         uint32_t acked=v.ack-f->isn-1;
         if (acked>=f->hello_acked && acked<=(uint32_t)(f->cli_next-f->isn-1)) {
@@ -528,13 +650,18 @@ d2k_pf_verdict d2k_pf_server_pkt(d2k_pf_table *t, const d2k_pkt *pkt, uint64_t n
     }
     return PF_ACT_DROP;
 }
+d2k_pf_verdict d2k_pf_server_pkt(d2k_pf_table *t, const d2k_pkt *pkt, uint64_t now, d2k_pf_out *o) {
+    d2k_pf_flow *changed=NULL;
+    d2k_pf_verdict verdict=server_pkt(t, pkt, now, o, &changed);
+    if(changed)update_timer(t,changed);
+    return verdict;
+}
 void d2k_pf_tick(d2k_pf_table *t, uint64_t now, d2k_pf_out *o) {
     o->count = 0;
     if (!t || !t->flows)
         return;
-    for (unsigned i = 0; i < t->extent; i++) {
-        d2k_pf_flow *f = t->flows[i];
-        if (!f) continue;
+    while(t->timers && t->heap[0]->due<=now && o->count<D2K_PF_OUT_MAX) {
+        d2k_pf_flow *f=t->heap[0];
         if (f->used && f->cleanup_pending) {
             if(now>=f->cleanup_due) {
                 if(o->count==D2K_PF_OUT_MAX) break;
@@ -546,13 +673,14 @@ void d2k_pf_tick(d2k_pf_table *t, uint64_t now, d2k_pf_out *o) {
             if (o->count + (f->handshaken ? 2u : 1u) > D2K_PF_OUT_MAX)
                 break;
             give_up(f, o);
-        } else if (f->used && f->resyn_due && now>=f->resyn_due) {
+        } else if (f->used && f->stage==PF_RESYN && f->resyn_due && now>=f->resyn_due) {
             if (o->count==D2K_PF_OUT_MAX) break;
             original(f,o); resyn_attempt(f,now);
-        } else if (f->used && f->send_due && now>=f->send_due) {
+        } else if (f->used && f->stage==PF_PROBE_DATA && f->send_due && now>=f->send_due) {
             hello_batch(f,now,o);
-            if (o->count==D2K_PF_OUT_MAX) break;
         }
+        update_timer(t,f);
+        if(f->cleanup_pending && f->cleanup_due<=now)break;
     }
 }
 void d2k_pf_abort(d2k_pf_table *t, const d2k_pkt *pkt, d2k_pf_out *o) {
@@ -564,22 +692,11 @@ void d2k_pf_abort(d2k_pf_table *t, const d2k_pkt *pkt, d2k_pf_out *o) {
     if (f && active(f)) {
         if(f->cleanup_pending) clear_token(f,o);
         else give_up(f, o);
+        update_timer(t,f);
     }
 }
 uint64_t d2k_pf_next_ns(const d2k_pf_table *t) {
-    uint64_t n = 0;
-    if (t && t->flows)
-        for (unsigned i = 0; i < t->extent; i++) {
-            const d2k_pf_flow *f = t->flows[i];
-            if (!f) continue;
-            if (f->used && active(f)) {
-                uint64_t due=f->cleanup_pending ? f->cleanup_due :
-                    f->send_due && f->send_due<flow_deadline(f) ? f->send_due : flow_deadline(f);
-                if (f->resyn_due && f->resyn_due<due) due=f->resyn_due;
-                if (!n || due<n) n=due;
-            }
-        }
-    return n;
+    return t && t->timers ? t->heap[0]->due : 0;
 }
 int d2k_pf_get_stage(const d2k_pf_table *t, const d2k_pkt *pkt, d2k_pf_stage *s) {
     d2k_hold_info v;
@@ -599,12 +716,12 @@ void d2k_pf_complete(d2k_pf_table *t, const d2k_pkt *p, d2k_pf_out *o) {
     d2k_pf_flow *f=find(t,&v,0);
     if (!f || f->stage!=PF_HANDOVER) return;
     f->cli_next=v.seq+(uint32_t)v.payload; f->srv_next=v.ack;
-    clear_token(f,o); f->stage=PF_DONE;
+    clear_token(f,o); f->stage=PF_DONE; update_timer(t,f);
 }
 
 void d2k_pf_output_sent(d2k_pf_table *t,const d2k_pkt *p,unsigned clear) {
     d2k_hold_info v;
     if (clear!=2 || !parse(p,&v)) return;
     d2k_pf_flow *f=find(t,&v,0);
-    if(f) f->cleanup_pending=0;
+    if(f && f->cleanup_pending) { f->cleanup_pending=0; update_timer(t,f); }
 }

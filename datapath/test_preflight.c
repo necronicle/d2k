@@ -777,6 +777,8 @@ static int test_delayed_resyn_finite_stale_ack_budget(void) {
     }
     REQUIRE(d2k_pf_next_ns(&f.t)==138000000);
     REQUIRE(server(&f,16,701,175,0,0,30000000)==PF_ACT_DROP);
+    REQUIRE(!f.out.count && d2k_pf_next_ns(&f.t)==138000000);
+    REQUIRE(server(&f,16,950,175,0,0,30000000)==PF_ACT_DROP);
     REQUIRE(f.out.count==1 && emitted(&f,0,4,175,0,7,0));
     REQUIRE(d2k_pf_next_ns(&f.t)==138000000);
     d2k_pf_tick(&f.t,138000000,&f.out);
@@ -874,8 +876,66 @@ struct testcase {
     int (*fn)(void);
 };
 #define CASE(x) {#x, x}
+static int test_timer_reuse_and_collision(void) {
+    fixture f; REQUIRE(setup(&f,64,0));
+    /* Identical due times, reverse-order replacement, repeated slot reuse. */
+    for(unsigned round=0;round<16;round++) {
+        uint64_t base=(uint64_t)round*200000000+1;
+        for(unsigned i=0;i<64;i++) {
+            f.c.wire_len=packet(f.syn,0,40000+i,2,100+round,0,0,0);
+            REQUIRE(d2k_pf_client_syn(&f.t,&f.c,&f.p,base,&f.out)==PF_ACT_DROP);
+        }
+        for(unsigned i=64;i>0;i--) {
+            f.c.wire_len=packet(f.syn,0,39999+i,2,300+round,0,0,0);
+            REQUIRE(d2k_pf_client_syn(&f.t,&f.c,&f.p,base+i,&f.out)==PF_ACT_DROP);
+        }
+        d2k_pf_tick(&f.t,base+137000000,&f.out);
+        REQUIRE(!f.out.count && f.t.timers==64);
+        unsigned released=0;
+        while(d2k_pf_next_ns(&f.t)) {
+            d2k_pf_tick(&f.t,base+137000064,&f.out);
+            REQUIRE(f.out.count);
+            for(unsigned j=0;j<f.out.count;j++) {
+                REQUIRE(f.out.original[j] && r32(f.out.packet[j]+24)==300+round);
+                released++;
+            }
+        }
+        REQUIRE(released==64 && f.t.extent==64);
+    }
+    d2k_pf_table_free(&f.t);
+    return 1;
+}
+static int test_cancel_and_late_response(void) {
+    for (int mode=0;mode<3;mode++) {
+        fixture f; REQUIRE(setup(&f,1,0));
+        f.p.resyn_delay_ms=7; f.p.resyn_sends=3;
+        REQUIRE(handshake(&f,0));
+        REQUIRE(server(&f,17,701,175,0,0,3000000)==PF_ACT_DROP);
+        REQUIRE(stage(&f,PF_RESYN) && d2k_pf_next_ns(&f.t)==10000000);
+        REQUIRE(server(&f,16,702,175,0,0,4000000)==PF_ACT_DROP);
+        REQUIRE(!f.out.count && d2k_pf_next_ns(&f.t)==10000000);
+        if (mode==1) {
+            d2k_pf_tick(&f.t,10000000,&f.out);
+            REQUIRE(server(&f,18,900,101,0,0,11000000)==PF_ACT_PASS);
+            REQUIRE(server(&f,18,700,101,0,0,12000000)==PF_ACT_DROP);
+            REQUIRE(server(&f,24,701,175,0,1,12000000)==PF_ACT_DROP);
+            REQUIRE(server(&f,16,901,101,0,0,12000000)==PF_ACT_PASS);
+        }
+        f.c.wire_len=packet(f.syn,0,40000,mode==2?2:mode?17:4,mode==2?333:101,mode==1?901:0,0,0);
+        REQUIRE(d2k_pf_client_pkt(&f.t,&f.c,13000000,&f.out)==(mode?PF_ACT_PASS:PF_ACT_DROP));
+        REQUIRE(stage(&f,PF_DONE));
+        if (f.out.count) {
+            REQUIRE(f.out.count==1 && f.out.clear[0]==2);
+            d2k_pf_output_sent(&f.t,&f.c,2);
+        }
+        d2k_pf_tick(&f.t,200000000,&f.out);
+        REQUIRE(!f.out.count && !d2k_pf_next_ns(&f.t));
+        d2k_pf_table_free(&f.t);
+    }
+    return 1;
+}
 int main(int argc, char **argv) {
-    const struct testcase tests[] = {CASE(test_preflight_budget_refuses_overflow_and_resource_excess),CASE(test_late_pieces_preserve_reserved_handover_budget),CASE(test_probe_cannot_consume_reserved_handover_budget),CASE(test_delayed_resyn_coalesces_client_retransmission), CASE(test_delayed_resyn_drops_late_probe_synack), CASE(test_delayed_resyn_retries_cancel_on_handover), CASE(test_delayed_resyn_finite_stale_ack_budget), CASE(test_probe_partial_ack_retry), CASE(test_probe_synack_retry), CASE(test_probe_retry_shared_budget), CASE(test_handover_expired_packet_passes), CASE(test_hello_bounded_batches), CASE(test_handover_timeout_only_clears), CASE(test_response_needs_complete_hello_ack), CASE(test_reset_cancels_pending_hello), CASE(test_clear_mark_on_give_up), CASE(test_clear_mark_after_client_hello), CASE(test_hello_segmented_by_mss), CASE(test_hello_segmented_by_send_cap),
+    const struct testcase tests[] = {CASE(test_timer_reuse_and_collision), CASE(test_cancel_and_late_response), CASE(test_preflight_budget_refuses_overflow_and_resource_excess),CASE(test_late_pieces_preserve_reserved_handover_budget),CASE(test_probe_cannot_consume_reserved_handover_budget),CASE(test_delayed_resyn_coalesces_client_retransmission), CASE(test_delayed_resyn_drops_late_probe_synack), CASE(test_delayed_resyn_retries_cancel_on_handover), CASE(test_delayed_resyn_finite_stale_ack_budget), CASE(test_probe_partial_ack_retry), CASE(test_probe_synack_retry), CASE(test_probe_retry_shared_budget), CASE(test_handover_expired_packet_passes), CASE(test_hello_bounded_batches), CASE(test_handover_timeout_only_clears), CASE(test_response_needs_complete_hello_ack), CASE(test_reset_cancels_pending_hello), CASE(test_clear_mark_on_give_up), CASE(test_clear_mark_after_client_hello), CASE(test_hello_segmented_by_mss), CASE(test_hello_segmented_by_send_cap),
                                      CASE(test_hello_small_single_segment), CASE(test_happy_path),
                                      CASE(test_abort_returns_original),
                                      CASE(test_abort_done_emits_nothing),

@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <utime.h>
 #include "d2k_provider_ips.h"
 
 static int observe(d2k_provider_ips *ips, const char *q, const char *owner, const char *ip) {
@@ -51,6 +52,20 @@ int main(void) {
     assert(restored.count==2 && d2k_provider_ips_has(&restored,addr,4,999999));
     FILE *f=fopen(path,"w");assert(f);fputs("d2k-provider-ips 1\n99999999 4 0 192.0.2.22\n",f);fclose(f);
     assert(d2k_provider_ips_load(&restored,path,100)<0 && restored.count==2);
+    struct utimbuf stamp={123456789,123456789};
+    for(int i=1;i<=2;i++){
+        char tmp[]="/tmp/d2k-replace-XXXXXX";
+        int next=mkstemp(tmp);assert(next>=0);
+        FILE *out=fdopen(next,"w");assert(out);
+        fprintf(out,"d2k-provider-ips 2\n192.0.2.%d\n",i);
+        assert(!fclose(out) && !utime(tmp,&stamp) && !rename(tmp,path));
+        assert(!d2k_provider_ips_refresh(&restored,path,100));
+        assert(restored.count==1 && restored.entries[0].address[3]==i);
+        d2k_provider_ip *before=restored.entries;
+        assert(!d2k_provider_ips_refresh(&restored,path,100) && restored.entries==before);
+    }
+    assert(!unlink(path));
+    assert(!d2k_provider_ips_refresh(&restored,path,100) && !restored.count);
     d2k_provider_ips_free(&ips);d2k_provider_ips_free(&restored);
     unlink(path);
     puts("provider DNS admission, shared IP, direct caches, persistence and legacy rejection: OK");
