@@ -21,6 +21,8 @@
 
 int d2k_tcpreplay_listen_ready;
 
+static void sleep_us(uint32_t us);
+
 #include "d2k_tcpreplay.h"
 
 /* ПОРЯДОК И НОМЕРА. Сегмент выходит с номером на длину приставки МЕНЬШЕ начала
@@ -102,7 +104,7 @@ static int real_send(const d2k_tcpreplay_seg *seg, const char *ip, uint16_t port
         /* ГРАНИЦА ОТПРАВКИ. Без паузы ядро склеит приставку с нагрузкой в один
            сегмент, и опыт измерит одну отправку вместо двух — то есть не то,
            что описано в программе. */
-        usleep(2000);
+        sleep_us(2000);
     }
     size_t off = 0;
     while (off < seg->len) {
@@ -111,7 +113,7 @@ static int real_send(const d2k_tcpreplay_seg *seg, const char *ip, uint16_t port
         off += (size_t)w;
         /* Граница важна: без неё две «отдельные отправки» склеятся в одну и
            опыт измерит не то, что описано. */
-        if (off < seg->len) { usleep(200); }
+        if (off < seg->len) { sleep_us(200); }
     }
     return 0;
 }
@@ -237,7 +239,7 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt) {
             while (left) {
                 if (opt->stop && *opt->stop) { interrupted = 1; break; }
                 const uint32_t step = left > 10000 ? 10000 : left;
-                usleep(step);
+                sleep_us(step);
                 left -= step;
             }
             if (interrupted) { break; }
@@ -317,6 +319,16 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt) {
     }
     r.elapsed_ms = now_ms() - t0;
     return r;
+}
+
+/* Пауза в микросекундах без usleep: при строгом -std=c99 объявление usleep
+   зависит от платформы, и на Linux сборка с -Werror падает. nanosleep есть
+   везде, где есть часы. */
+static void sleep_us(uint32_t us) {
+    struct timespec ts;
+    ts.tv_sec = us / 1000000u;
+    ts.tv_nsec = (long)(us % 1000000u) * 1000L;
+    nanosleep(&ts, NULL);
 }
 
 static uint32_t csum(const uint8_t *b, size_t n, uint32_t sum) {
