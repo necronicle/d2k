@@ -215,8 +215,13 @@ esac
 exec /usr/bin/curl "$@"
 CURL
 chmod +x /tmp/d2k-test-bin/ndmc /tmp/d2k-test-bin/curl
-printf 'ip host www.instagram.com 157.240.9.175\nip host instagram.com 203.0.113.10\nip host unrelated.example 192.0.2.7\n' > /tmp/d2k-ndmc-state
+printf 'ip host www.instagram.com 157.240.9.175\nip host instagram.com 203.0.113.10\nip host unrelated.example 192.0.2.7\nip host notinstagram.com 203.0.113.10\nip host web.whatsapp.com 192.0.2.20\n' > /tmp/d2k-ndmc-state
 export D2K_STUB_PATH=/tmp/d2k-test-bin
+check_manual_dns() {
+    for entry in 'notinstagram.com 203.0.113.10' 'web.whatsapp.com 192.0.2.20' 'unrelated.example 192.0.2.7'; do
+        [ "$(grep -Fxc "ip host $entry" /tmp/d2k-ndmc-state || true)" = 1 ] || fail "$1: изменена ручная запись $entry"
+    done
+}
 panel_curl() {
     curl --connect-to "127.0.0.1:8090:$LAN_TEST_IP:8090" "$@"
 }
@@ -252,6 +257,8 @@ while [ "$dns_wait" -lt 30 ] && [ ! -s "$DIR/state/instagram-dns-last-success" ]
     sleep 1; dns_wait=$((dns_wait + 1))
 done
 [ "$(grep -c '^ip host instagram.com 157.240.9.174$' /tmp/d2k-ndmc-state)" = 1 ] || fail "фоновое обновление не применило VPS Instagram-резолв"
+[ "$(grep -Fxc 'ip host instagram.com 203.0.113.10' /tmp/d2k-ndmc-state || true)" = 0 ] || fail "после замены остался старый адрес Instagram"
+check_manual_dns "после обновления DNS"
 [ "$(grep -c '^ip host web.whatsapp.com 157.240.9.52$' /tmp/d2k-ndmc-state || true)" = 0 ] || fail "фоновое обновление прописало WhatsApp Web"
 [ "$(grep -c '^instagram.com 157.240.9.174$' "$DIR/state/instagram-ip-hosts.tsv")" = 1 ] || fail "установщик не сохранил владение Instagram-записью"
 [ "$(grep -c '^www.instagram.com 157.240.9.175$' "$DIR/state/instagram-ip-hosts.tsv" || true)" = 0 ] || fail "установщик присвоил себе заранее существующую запись"
@@ -440,7 +447,8 @@ sh scripts/uninstall.sh
 [ "$(grep -c '^ip host instagram.com 157.240.9.174$' /tmp/d2k-ndmc-state || true)" = 0 ] || fail "деинсталлятор оставил D2K Instagram запись"
 [ "$(grep -c '^ip host web.whatsapp.com 157.240.9.52$' /tmp/d2k-ndmc-state || true)" = 0 ] || fail "деинсталлятор оставил D2K WhatsApp запись"
 [ "$(grep -c '^ip host www.instagram.com 157.240.9.175$' /tmp/d2k-ndmc-state)" = 1 ] || fail "деинсталлятор удалил существовавшую до D2K запись"
-[ "$(grep -c '^ip host instagram.com 203.0.113.10$' /tmp/d2k-ndmc-state)" = 1 ] || fail "деинсталлятор удалил пользовательскую запись"
+[ "$(grep -Fxc 'ip host instagram.com 203.0.113.10' /tmp/d2k-ndmc-state || true)" = 0 ] || fail "деинсталлятор вернул старый адрес Instagram"
+check_manual_dns "после удаления"
 [ -e "$DIR/files/tg-roots.pem" ] && fail "после удаления остался CA bundle Telegram"
 ipset list d2k_tg_dc >/dev/null 2>&1 && fail "после удаления остался IPv4 Telegram ipset"
 ipset list d2k_tg_dc6 >/dev/null 2>&1 && fail "после удаления остался IPv6 Telegram ipset"
