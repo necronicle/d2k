@@ -253,7 +253,12 @@ d2k_tcpreplay_res d2k_tcpreplay(const d2k_tcpreplay_opt *opt) {
                 const ssize_t got = recv(fd, buf, sizeof buf, 0);
                 if (got > 0) {
                     r.replies++;
-                    if (!r.reply_bytes) { r.reply_bytes = (size_t)got; }
+                    if (!r.reply_bytes) {
+                        r.reply_bytes = (size_t)got;
+                        /* 0x16 — запись рукопожатия TLS: значит конец принял
+                           приветствие и ответил по протоколу, а не мусором. */
+                        if ((uint8_t)buf[0] == 0x16) { r.tls = 1; }
+                    }
                     break;
                 }
                 if (got == 0) { break; }        /* конец закрыл соединение */

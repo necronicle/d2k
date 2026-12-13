@@ -41,7 +41,7 @@ def serve(mode, port):
             # это контроль: эффект должен уйти в «недостаточно данных»
             reply = len(chunks) >= 2
         if reply:
-            c.sendall(b"HTTP/1.1 400 bad\r\n\r\n")
+            c.sendall(b"\x16\x03\x03\x00\x06hello!")
         c.close()
     def loop():
         while True:

@@ -156,7 +156,9 @@ static int run_program(const d2k_wire_program *p, const d2k_trial_wire_opt *o) {
     const d2k_tcpreplay_res r = d2k_tcpreplay(&t);
     /* Ответ — успех; тишина — неуспех; всё остальное (не отправлено, не
        наблюдали) — прогон не состоялся, и это не «нет». */
-    if (r.status == D2K_TCPREPLAY_ANSWERED) { return 1; }
+    /* Успех — пришёл ответ TLS, а не просто байты: иначе «коробка ответила и
+       оборвала рукопожатие» выглядит как успех. */
+    if (r.status == D2K_TCPREPLAY_ANSWERED) { return r.tls ? 1 : 0; }
     if (r.status == D2K_TCPREPLAY_SILENT) { return 0; }
     return -1;
 }
