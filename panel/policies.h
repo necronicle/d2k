@@ -120,9 +120,13 @@ static int policy_key(const char *line,size_t n,size_t *offset) {
     if(n-i>6&&!memcmp(line+i,"export",6)&&(line[i+6]==' '||line[i+6]=='\t')){i+=6;while(i<n&&(line[i]==' '||line[i]=='\t'))i++;}
     static const char key[]="KEENETIC_POLICY";
     if(n-i<sizeof key-1||memcmp(line+i,key,sizeof key-1))return 0;
-    i+=sizeof key-1;while(i<n&&(line[i]==' '||line[i]=='\t'))i++;
+    i+=sizeof key-1;
+    static const char suffix[]="_EXCLUDE";
+    int mode=n-i>=sizeof suffix-1&&!memcmp(line+i,suffix,sizeof suffix-1);
+    if(mode)i+=sizeof suffix-1;
+    while(i<n&&(line[i]==' '||line[i]=='\t'))i++;
     if(i==n||line[i]!='=')return 0;
-    *offset=i+1;return 1;
+    *offset=i+1;return mode?2:1;
 }
 /* Editing is supported only for physical, literal assignment lines. Reject
  * shell control syntax before interpreting any key, including keys inside
@@ -163,21 +167,26 @@ static char *policy_config_load(const char *path,struct stat *st) {
     while(used<len){ssize_t n=read(fd,raw+used,len-used);if(n<0&&errno==EINTR)continue;if(n<=0){free(raw);close(fd);return NULL;}used+=(size_t)n;}
     close(fd);raw[len]=0;if(memchr(raw,0,len)||policy_config_layout(raw)){free(raw);return NULL;}return raw;
 }
-static int policy_config_read(const char *path,char *out,size_t cap) {
+static int policy_config_read(const char *path,char *out,size_t cap,int *exclude) {
     if(!path)return -1;
     struct stat st;char *raw=policy_config_load(path,&st);if(!raw)return -1;
-    out[0]=0;int rc=0;char *save=NULL;
+    out[0]=0;int excluded=0,rc=0;char *save=NULL;
     for(char *line=strtok_r(raw,"\n",&save);line;line=strtok_r(NULL,"\n",&save)){
-        size_t off;if(!policy_key(line,strlen(line),&off))continue;
+        size_t off;int key=policy_key(line,strlen(line),&off);if(!key)continue;
         char *v=policy_trim(line+off),*tail=NULL;
         if(*v=='\''||*v=='"'){char quote=*v++;tail=strchr(v,quote);if(!tail||(tail[1]&&tail[1]!=' '&&tail[1]!='\t'&&tail[1]!='\r')){rc=-1;break;}*tail++=0;tail=policy_trim(tail);if(*tail&&*tail!='#'){rc=-1;break;}}
         else {tail=strchr(v,'#');if(tail&&(tail==v||tail[-1]==' '||tail[-1]=='\t'))*tail=0;v=policy_trim(v);}
+        if(key==2){
+            if(*v&&strcmp(v,"0")&&strcmp(v,"1")){rc=-1;break;}
+            excluded=*v=='1';continue;
+        }
         if(strlen(v)>=cap){rc=-1;break;}snprintf(out,cap,"%s",v);
     }
+    if(exclude)*exclude=excluded;
     free(raw);return rc;
 }
-static int policy_config_save(const char *path,const char *id) {
-    if(!path||!policy_id(id))return -1;
+static int policy_config_save(const char *path,const char *id,int exclude) {
+    if(!path||!policy_id(id)||(exclude&&!*id))return -1;
     struct stat st,now;char *raw=policy_config_load(path,&st);if(!raw)return -1;
     char temp[1024];int n=snprintf(temp,sizeof temp,"%s.policy.XXXXXX",path);if(n<0||(size_t)n>=sizeof temp){free(raw);return -1;}
     int fd=mkstemp(temp);if(fd<0){free(raw);return -1;}FILE *f=fdopen(fd,"w");int ok=f!=NULL,found=0;
@@ -186,9 +195,11 @@ static int policy_config_save(const char *path,const char *id) {
     struct stat created;if(fstat(fd,&created))ok=0;
     if(ok&&(created.st_uid!=st.st_uid||created.st_gid!=st.st_gid)&&fchown(fd,st.st_uid,st.st_gid))ok=0;
     if(fchmod(fd,st.st_mode&0777))ok=0;
+    if(ok&&exclude&&fprintf(f,"KEENETIC_POLICY_EXCLUDE=1\n")<0)ok=0;
     for(char *p=raw;ok&&*p;){char *end=strchr(p,'\n');size_t len=end?(size_t)(end-p)+1:strlen(p),off;
-        if(policy_key(p,len,&off)){if(!found&&(fwrite(p,1,off,f)!=off||fprintf(f,"'%s'\n",id)<0))ok=0;found=1;}
-        else if(fwrite(p,1,len,f)!=len)ok=0;
+        int key=policy_key(p,len,&off);
+        if(key==1){if(!found&&(fwrite(p,1,off,f)!=off||fprintf(f,"'%s'\n",id)<0))ok=0;found=1;}
+        else if(!key&&fwrite(p,1,len,f)!=len)ok=0;
         p+=len;
     }
     if(ok&&!found){size_t len=strlen(raw);if(len&&raw[len-1]!='\n'&&fputc('\n',f)==EOF)ok=0;if(fprintf(f,"KEENETIC_POLICY='%s'\n",id)<0)ok=0;}
@@ -208,14 +219,14 @@ static int policy_reply(int fd,int code,const char *message) {
     return response(fd,code,code==403?"Forbidden":code==409?"Conflict":code==400?"Bad Request":"Service Unavailable","application/json; charset=utf-8",text,b.len);
 }
 /* Match NUL-separated argv, never a substring in another argument. */
-static int policy_argv_matches(const char *args,size_t len,const char *mark) {
+static int policy_argv_matches(const char *args,size_t len,const char *mark,int exclude) {
     if (!len || strnlen(args,len)==len) return 0;
     const char *base=strrchr(args,'/');base=base?base+1:args;
     if(strcmp(base,"d2kd"))return 0;
     size_t at=0;int found=0;
     while(at<len){size_t n=strnlen(args+at,len-at);if(n==len-at)return 0;
-        if(!strcmp(args+at,"--only-mark")){
-            if(found++)return 0;
+        if(!strcmp(args+at,"--only-mark")||!strcmp(args+at,"--except-mark")){
+            if(strcmp(args+at,exclude?"--except-mark":"--only-mark")||found++)return 0;
             at+=n+1;if(at>=len)return 0;n=strnlen(args+at,len-at);if(n==len-at)return 0;
             if(!mark||!*mark)return 0;
             char expected[64];snprintf(expected,sizeof expected,"0x%s%s",mark,strchr(mark,'/')?"":"/0xffffffff");
@@ -225,14 +236,14 @@ static int policy_argv_matches(const char *args,size_t len,const char *mark) {
     }
     return mark&&*mark?found==1:found==0;
 }
-static int policy_applied(const d2k_panel_config *cfg,const char *mark) {
+static int policy_applied(const d2k_panel_config *cfg,const char *mark,int exclude) {
     if(!cfg->engine_pid_path)return 0;
     FILE *f=fopen(cfg->engine_pid_path,"r");if(!f)return 0;long pid=0;char tail=0;
     int n=fscanf(f,"%ld %c",&pid,&tail);fclose(f);if(n!=1||pid<=1)return 0;
     char path[128];snprintf(path,sizeof path,"/proc/%ld/cmdline",pid);
     int fd=open(path,O_RDONLY|O_CLOEXEC);if(fd<0)return 0;
     char args[16384];ssize_t used=read(fd,args,sizeof args);close(fd);
-    return used>0&&(size_t)used<sizeof args&&policy_argv_matches(args,(size_t)used,mark);
+    return used>0&&(size_t)used<sizeof args&&policy_argv_matches(args,(size_t)used,mark,exclude);
 }
 /* Internal IDs always outrank descriptions; a description must be unique. */
 static const policy_item *policy_resolve(const policy_item *items,size_t count,const char *selected) {
@@ -247,13 +258,16 @@ static __attribute__((noinline)) int api_policies(int fd,const d2k_panel_config 
     if(!post&&strcmp(method,"GET"))return response(fd,405,"Method Not Allowed","text/plain","method not allowed\n",19);
     if(post&&(!cfg||!cfg->control_enabled||!d2k_panel_same_origin(req)))return policy_reply(fd,403,"Управление разрешено только с этой панели");
     if(!cfg||!cfg->config_path)return policy_reply(fd,503,"Конфигурация недоступна");
-    char selected[256];if(policy_config_read(cfg->config_path,selected,sizeof selected))return policy_reply(fd,503,"Не удалось прочитать выбранную политику");
+    char selected[256];int exclude=0;if(policy_config_read(cfg->config_path,selected,sizeof selected,&exclude))return policy_reply(fd,503,"Не удалось прочитать выбранную политику");
     policy_item items[POLICY_MAX];size_t count=0;
     if(policy_list(cfg,fd,items,&count))return policy_reply(fd,503,"Не удалось получить политики роутера. Обновите список и повторите попытку.");
     d2k_panel_control_tick();
     if(post){
         const char *value=NULL,*length=NULL;size_t len=0,length_len=0;
-        if(header_value(req,"Transfer-Encoding",&length,&length_len)||(header_value(req,"Content-Length",&length,&length_len)&&!(length_len==1&&*length=='0'))||!header_value(req,"X-D2K-Policy",&value,&len)||len>=64)return policy_reply(fd,400,"Недопустимый запрос политики");
+        if(header_value(req,"Transfer-Encoding",&length,&length_len)||(header_value(req,"Content-Length",&length,&length_len)&&!(length_len==1&&*length=='0'))||!header_value(req,"X-D2K-Policy",&value,&len)||len>64)return policy_reply(fd,400,"Недопустимый запрос политики");
+        int requested_exclude=len&&*value=='!';
+        if(requested_exclude){value++;len--;}
+        if(len>=64||(requested_exclude&&!len))return policy_reply(fd,400,"Недопустимый идентификатор политики");
         char id[64];memcpy(id,value,len);id[len]=0;
         if(!policy_id(id))return policy_reply(fd,400,"Недопустимый идентификатор политики");
         int found=!id[0];for(size_t i=0;i<count;i++)if(!strcmp(items[i].id,id))found=1;
@@ -261,7 +275,7 @@ static __attribute__((noinline)) int api_policies(int fd,const d2k_panel_config 
         if(cfg->mode&&!strcmp(cfg->mode,"off"))return policy_reply(fd,409,"В config задан MODE=off; сначала включите движок");
         if(action_pid)return policy_reply(fd,409,"Предыдущая команда ещё выполняется");
         if(!cfg->service_path||!cfg->service_path[0]||access(cfg->service_path,X_OK))return policy_reply(fd,503,"Служба недоступна; политика не сохранена");
-        if(policy_config_save(cfg->config_path,id))return policy_reply(fd,503,"Не удалось сохранить политику; проверьте конфигурацию");
+        if(policy_config_save(cfg->config_path,id,requested_exclude))return policy_reply(fd,503,"Не удалось сохранить политику; проверьте конфигурацию");
         if(run_service_action(cfg,"engine-restart",fd)){policy_action=1;action_state="failed";return policy_reply(fd,503,"Политика сохранена, но перезапуск не запущен. Повторите применение.");}
         policy_action=1;
         static const char body[]="{\"ok\":true,\"state\":\"running\",\"message\":\"Политика сохранена. Проверяем применение…\"}";
@@ -269,12 +283,13 @@ static __attribute__((noinline)) int api_policies(int fd,const d2k_panel_config 
     }
     char text[32768]={0};panel_buf b={.p=text,.cap=sizeof text};
     buf_puts(&b,"{\"ok\":true,\"selected\":");buf_json_string(&b,selected);
+    buf_printf(&b,",\"exclude\":%s",exclude?"true":"false");
     buf_printf(&b,",\"controls_enabled\":%s,\"apply_state\":",cfg->control_enabled?"true":"false");buf_json_string(&b,policy_action?action_state:"unknown");
     const policy_item *resolved=selected[0]?policy_resolve(items,count,selected):NULL;
-    const char *mark=resolved?resolved->mark:NULL;int known=!selected[0]||resolved;
+    const char *mark=resolved?resolved->mark:NULL;int known=selected[0]?resolved!=NULL:!exclude;
     buf_puts(&b,",\"selected_id\":");
     if(known)buf_json_string(&b,resolved?resolved->id:"");else buf_puts(&b,"null");
-    buf_printf(&b,",\"applied\":%s",known&&policy_applied(cfg,mark)?"true":"false");
+    buf_printf(&b,",\"applied\":%s",known&&policy_applied(cfg,mark,exclude)?"true":"false");
     buf_puts(&b,",\"policies\":[");
     for(size_t i=0;i<count;i++){if(i)buf_puts(&b,",");buf_puts(&b,"{\"id\":");buf_json_string(&b,items[i].id);buf_puts(&b,",\"name\":");buf_json_string(&b,items[i].name);buf_puts(&b,"}");}
     buf_puts(&b,"]}");if(b.failed)return policy_reply(fd,503,"Список политик слишком велик");

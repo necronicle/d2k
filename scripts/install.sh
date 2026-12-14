@@ -743,6 +743,23 @@ if [ "$FW" = nft ]; then
         die "ядро без nfnetlink_queue — $(openwrt_add_cmd kmod-nfnetlink-queue)"
 fi
 
+# Fresh installs default to loopback in the template. Bind to the primary
+# private router address instead, so every LAN device can open the panel
+# directly while no public/WAN address is ever selected.
+if [ ! -f "$DIR/config" ]; then
+    PANEL_LISTEN_CURRENT=$(sed -n 's/^PANEL_LISTEN=//p' "$TMP/config" | tail -n 1)
+    if [ "$PANEL_LISTEN_CURRENT" = "127.0.0.1:8090" ]; then
+        PANEL_LAN_IP=$(ip -4 -o addr show scope global 2>/dev/null | sh "$TMP/select-panel-ip.sh") || \
+            die "не удалось определить LAN-адрес роутера для панели"
+        [ -n "$PANEL_LAN_IP" ] || die "не найден приватный LAN IPv4-адрес; панель не будет выставлена в интернет"
+        port=$("$TMP/d2kpanel" --select-panel-port "$PANEL_LAN_IP") || die "не удалось выбрать порт панели на $PANEL_LAN_IP"
+        case "$port" in 809[0-9]|8100) ;; *) die "неверный порт панели" ;; esac
+        sed "s|^PANEL_LISTEN=.*|PANEL_LISTEN=$PANEL_LAN_IP:$port|" "$TMP/config" > "$TMP/config.lan" || die "не настроить панель"
+        mv "$TMP/config.lan" "$TMP/config" || die "не сохранить адрес панели"
+        [ "$port" = 8090 ] || say "порт 8090 занят, для панели выбран $port"
+    fi
+fi
+
 # --- остановка прежней версии --------------------------------------------
 previous_release=$(sed -n 1p "$DIR/release-id" 2>/dev/null || true)
 if [ -z "$previous_release" ] && [ -x "$SBIN/d2kc" ]; then
@@ -833,19 +850,6 @@ if [ ! -f "$DIR/config" ]; then
     say "создана конфигурация $DIR/config"
 else
     say "конфигурация уже есть — не трогаю"
-fi
-# Fresh installs default to loopback in the template. Bind to the primary
-# private router address instead, so every LAN device can open the panel
-# directly while no public/WAN address is ever selected.
-PANEL_LISTEN_CURRENT=$(sed -n 's/^PANEL_LISTEN=//p' "$DIR/config" | tail -n 1)
-if [ "$PANEL_LISTEN_CURRENT" = "127.0.0.1:8090" ]; then
-    PANEL_LAN_IP=$(ip -4 -o addr show scope global 2>/dev/null | sh "$TMP/select-panel-ip.sh") || \
-        die "не удалось определить LAN-адрес роутера для панели"
-    [ -n "$PANEL_LAN_IP" ] || die "не найден приватный LAN IPv4-адрес; панель не будет выставлена в интернет"
-    sed "s|^PANEL_LISTEN=.*|PANEL_LISTEN=$PANEL_LAN_IP:8090|" "$DIR/config" > "$TMP/config.lan" || \
-        die "не настроить LAN-адрес панели"
-    install_atomic "$TMP/config.lan" "$DIR/config" 0600
-    say "панель доступна в LAN: http://$PANEL_LAN_IP:8090/"
 fi
 # В конфигурации хранится relay secret. Содержимое сохраняем, но ограничиваем
 # чтение root даже при обновлении ранее установленного файла с более широкими
@@ -959,7 +963,8 @@ fi
 if [ "${AUTOUPDATE:-$(sed -n 's/^AUTOUPDATE=//p' "$DIR/config" | tail -n 1)}" = 0 ]; then
     say "автообновление выключено (AUTOUPDATE=0); включается в панели"
 else
-    say "автообновление: новые подписанные выпуски ставятся ночью 03:00–05:00; кнопка и тумблер — в панели"
+    schedule=$(sed -n 's/^AUTOUPDATE_TIME=//p' "$DIR/config" | tail -n 1)
+    say "автообновление: ${schedule:-03:00–05:00} по времени роутера; расписание меняется в панели"
 fi
 
 install_openwrt_hook || say "предупреждение: автозапуск OpenWrt не включён; установка/обновление завершено, проверьте $OPENWRT_INIT и rc.common"

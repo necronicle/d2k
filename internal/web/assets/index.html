@@ -97,11 +97,18 @@
             <label for="policy-select">Устройства для D2K</label>
             <select id="policy-select" aria-describedby="policy-note policy-status" disabled><option>Получаем политики…</option></select>
           </div>
+          <div class="policy-field" id="policy-mode-field" hidden>
+            <label for="policy-mode">Режим обработки</label>
+            <select id="policy-mode" aria-describedby="policy-note" disabled>
+              <option value="only">Только выбранная политика</option>
+              <option value="except">Все, кроме выбранной</option>
+            </select>
+          </div>
           <div class="policy-actions">
             <button class="btn" data-variant="primary" id="policy-apply" type="submit" disabled>Сохранить и применить</button>
             <button class="btn" data-variant="ghost" id="policy-refresh" type="button">Обновить список</button>
           </div>
-          <p class="policy-note" id="policy-note">Применение перезапустит движок. Соединения могут кратковременно прерваться.</p>
+          <p class="policy-note" id="policy-note">Выбор действует на движок. Telegram-туннель и общие DNS-записи остаются для всей сети. Применение перезапустит движок. Соединения могут кратковременно прерваться.</p>
           <p class="policy-status" id="policy-status" role="status" aria-live="polite">Получаем политики роутера…</p>
         </form>
       </section>
@@ -146,7 +153,13 @@
           <p class="update-action" id="update-action" role="status" aria-live="polite" hidden></p>
           <div class="update-night">
             <label class="upd-switch" for="update-auto"><input type="checkbox" role="switch" id="update-auto" disabled><span class="upd-knob" aria-hidden="true"></span><span>Автообновление</span></label>
-            <p id="update-schedule">03:00–05:00 по времени роутера</p>
+            <p id="update-schedule" aria-live="polite">03:00–05:00 по времени роутера</p>
+          </div>
+          <div class="update-time-row">
+            <label for="update-time">Время проверки</label>
+            <input type="time" id="update-time" required disabled aria-describedby="update-schedule">
+            <button type="button" class="btn" id="update-time-save" data-variant="primary" disabled>Сохранить</button>
+            <button type="button" class="btn" id="update-time-default" data-variant="ghost" hidden>Вернуть 03:00–05:00</button>
           </div>
           <p class="upd-meta update-result" id="update-result" hidden></p>
         </div>

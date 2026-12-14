@@ -11,7 +11,7 @@
 // команды службы /api/control/update-*; без роутера.
 const assert = require('node:assert/strict');
 const { App } = require('../internal/web/assets/panel.js');
-const ids = ['updates-body','nav-updates','update-current','update-state','update-reason','update-checked','update-release','update-version','update-notes','update-notes-text','update-progress','update-progress-text','update-check','update-install','update-warning','update-auto','update-schedule','update-result','update-action','update-lamp'];
+const ids = ['updates-body','nav-updates','update-current','update-state','update-reason','update-checked','update-release','update-version','update-notes','update-notes-text','update-progress','update-progress-text','update-check','update-install','update-warning','update-auto','update-schedule','update-time','update-time-save','update-time-default','update-result','update-action','update-lamp'];
 function fixture(reply) {
   const nodes = Object.fromEntries(ids.map(id => [id, {textContent:'',hidden:false,disabled:false,checked:false,style:{},attrs:{},listeners:{},parentElement:{setAttribute(){}},setAttribute(k,v){this.attrs[k]=v;},getAttribute(k){return this.attrs[k];},addEventListener(k,v){this.listeners[k]=v;}}]));
   const requests = [];
@@ -30,6 +30,24 @@ function state(over={}) {
 const json = (data, status=200) => ({ok:status<300,status,json:async()=>data});
 
 (async () => {
+  {
+    let saved = "08:09";
+    const {app,nodes,requests} = fixture((url) => {
+      if (url.includes('update-time-')) saved = url.endsWith('default') ? '' : '00:00';
+      return json(state({auto_time:saved}));
+    });
+    await app.pollUpdates();
+    const input = nodes['update-time'];
+    assert.equal(input.value,'08:09');
+    input.value='00:00';input.listeners.input();
+    await app.pollUpdates();
+    assert.equal(input.value,'00:00');
+    await nodes['update-time-save'].listeners.click();
+    assert(requests.some(r=>r.method==='POST' && r.url==='/api/control/update-time-00:00'));
+    assert.match(nodes['update-schedule'].textContent,/00:00/);
+    await nodes['update-time-default'].listeners.click();
+    assert.match(nodes['update-schedule'].textContent,/03:00 до 05:00/);
+  }
   // В простое — один запрос в минуту; действия и восстановление остаются быстрыми.
   {
     const realNow = Date.now;

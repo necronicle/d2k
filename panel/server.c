@@ -356,6 +356,16 @@ static int api_control(int fd, const d2k_panel_config *cfg, const char *req,
             break;
         }
     }
+    static const char prefix[] = "/api/control/update-time-";
+    if (strncmp(path, prefix, sizeof prefix - 1) == 0) {
+        const char *t = path + sizeof prefix - 1;
+        if (!strcmp(t, "default") || (strlen(t) == 5 && t[2] == ':' &&
+            t[0] >= '0' && t[0] <= '2' && t[1] >= '0' && t[1] <= (t[0] == '2' ? '3' : '9') &&
+            t[3] >= '0' && t[3] <= '5' && t[4] >= '0' && t[4] <= '9')) {
+            command = path + sizeof "/api/control/" - 1;
+            label = "Изменение времени обновления";
+        }
+    }
     if (!command) {
         static const char body[] = "{\"ok\":false,\"message\":\"Неизвестная операция\"}";
         return response(fd, 404, "Not Found", "application/json; charset=utf-8",

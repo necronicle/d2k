@@ -28,7 +28,7 @@ static int suffix(const char *name,const char *domain) {
     return n>=d && !strncasecmp(name+n-d,domain,d) &&
         (n==d || name[n-d-1]=='.');
 }
-/* Z2K's DNS pool includes only rr cache hosts under c.youtube/gvt1. */
+/* Recognize both rrN---sn-... and rN.sn-... cache hostnames. */
 static int cache_cluster(const char *name,const char *domain) {
     size_t n=strlen(name),d=strlen(domain);
     if(n && name[n-1]=='.')n--;
@@ -69,9 +69,10 @@ static int unicast(const d2k_provider_ip *ip) {
     const uint8_t *a=ip->address;
     static const uint8_t zero[16]={0}, loop[16]={[15]=1};
     if(ip->family==4)
-        return memcmp(a,zero,4) && a[0]!=127 && (a[0]&240)!=224 &&
+        return a[0]!=0 && a[0]!=10 && !(a[0]==172 && (a[1]&240)==16) &&
+            !(a[0]==192 && a[1]==168) && a[0]!=127 && (a[0]&240)!=224 &&
             !(a[0]==169 && a[1]==254) && memcmp(a,"\xff\xff\xff\xff",4);
-    return memcmp(a,zero,16) && memcmp(a,loop,16) && a[0]!=255 &&
+    return memcmp(a,zero,16) && memcmp(a,loop,16) && a[0]!=255 && (a[0]&254)!=252 &&
         !(a[0]==0xfe && (a[1]&0xc0)==0x80);
 }
 static d2k_provider_ip key(const uint8_t *addr,int family) {
@@ -92,40 +93,35 @@ static size_t position(const d2k_provider_ips *ips,const d2k_provider_ip *ip,int
     *found=lo<ips->count && !memcmp(&ips->entries[lo],ip,sizeof *ip);
     return lo;
 }
-static int update(d2k_provider_ips *ips,const d2k_provider_ip *ip,int add) {
+static int insert_ip(d2k_provider_ips *ips,const d2k_provider_ip *ip) {
     int found;
     size_t pos=position(ips,ip,&found);
-    if(found==add)return 0;
-    if(add && ips->count==ips->cap) {
+    if(found)return 0;
+    if(ips->count==ips->cap) {
         if(ips->cap>SIZE_MAX/2/sizeof *ip)return -1;
         size_t cap=ips->cap?ips->cap*2:32;
         void *entries=realloc(ips->entries,cap*sizeof *ip);
         if(!entries)return -1;
         ips->entries=entries;ips->cap=cap;
     }
-    if(add) {
-        memmove(ips->entries+pos+1,ips->entries+pos,(ips->count-pos)*sizeof *ip);
-        ips->entries[pos]=*ip;ips->count++;
-    } else {
-        ips->count--;
-        memmove(ips->entries+pos,ips->entries+pos+1,(ips->count-pos)*sizeof *ip);
-    }
+    memmove(ips->entries+pos+1,ips->entries+pos,(ips->count-pos)*sizeof *ip);
+    ips->entries[pos]=*ip;ips->count++;
     ips->dirty=1;
     return 1;
 }
 int d2k_provider_ips_observe(d2k_provider_ips *ips,const d2k_dns_answer *a,uint64_t now) {
     (void)now;
     if(!ips||!a||a->count>D2K_DNS_ANSWER_MAX_ADDR||(a->type!=1&&a->type!=28))return 0;
-    int yt=cache_cluster(a->question,"c.youtube.com");
-    int cache=yt || cache_cluster(a->question,"gvt1.com") || cache_cluster(a->question,"googlevideo.com");
+    int cache= cache_cluster(a->question,"gvt1.com") || cache_cluster(a->question,"googlevideo.com");
     if(!cache && !suffix(a->question,"googlevideo.com"))return 0;
     int changed=0;
     for(size_t i=0;i<a->count;i++) {
         d2k_provider_ip ip=key(a->addresses[i],a->type==1?4:6);
         if(!unicast(&ip))continue;
-        int direct=cache && !google_address(ip.address,ip.family);
-        if(yt && !direct)continue;
-        int result=update(ips,&ip,!direct);
+        /* Only a recognized cache question authorizes an ISP address.
+         * dns_capture follows the question's CNAME chain and ignores other RRs. */
+        if(!cache && !google_address(ip.address,ip.family))continue;
+        int result=insert_ip(ips,&ip);
         if(result<0)return -1;
         changed |= result;
     }
@@ -150,7 +146,11 @@ int d2k_provider_ips_load(d2k_provider_ips *ips,const char *path,uint64_t now) {
     if(!f)return -1;
     d2k_provider_ips fresh={0};
     char line[128];
-    int ok=fgets(line,sizeof line,f) && !strcmp(line,"d2k-provider-ips 2\n");
+    /* v2 also admitted non-cache names outside Google. Relearn those IPs
+     * from DNS instead of treating an old address alone as GGC evidence. */
+    int header=fgets(line,sizeof line,f)!=NULL;
+    int legacy=header && !strcmp(line,"d2k-provider-ips 2\n");
+    int ok=legacy || (header && !strcmp(line,"d2k-provider-ips 3\n"));
     while(ok && fgets(line,sizeof line,f)) {
         size_t n=strcspn(line,"\n");
         if(line[n]!='\n'){ok=0;break;}
@@ -159,11 +159,12 @@ int d2k_provider_ips_load(d2k_provider_ips *ips,const char *path,uint64_t now) {
         int family=strchr(line,':')?6:4;
         if(inet_pton(family==4?AF_INET:AF_INET6,line,addr)!=1){ok=0;break;}
         d2k_provider_ip ip=key(addr,family);
-        if(!unicast(&ip)||update(&fresh,&ip,1)<0)ok=0;
+        if(legacy && !google_address(ip.address,ip.family))continue;
+        if(!unicast(&ip)||insert_ip(&fresh,&ip)<0)ok=0;
     }
     if(ferror(f))ok=0;
     fclose(f);
-    if(ok){d2k_provider_ips_free(ips);fresh.dirty=0;*ips=fresh;}
+    if(ok){d2k_provider_ips_free(ips);fresh.dirty=legacy;*ips=fresh;}
     else d2k_provider_ips_free(&fresh);
     return ok?0:-1;
 }
@@ -178,7 +179,7 @@ int d2k_provider_ips_save(d2k_provider_ips *ips,const char *path,uint64_t now) {
     if(fd<0){free(tmp);return -1;}
     FILE *f=fdopen(fd,"w");
     if(!f){close(fd);unlink(tmp);free(tmp);return -1;}
-    int ok=fputs("d2k-provider-ips 2\n",f)>=0;
+    int ok=fputs("d2k-provider-ips 3\n",f)>=0;
     for(size_t i=0;ok&&i<ips->count;i++) {
         const d2k_provider_ip *e=&ips->entries[i];
         char address[INET6_ADDRSTRLEN];

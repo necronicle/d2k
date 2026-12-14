@@ -189,7 +189,7 @@ try {
   assert.notEqual(run('install').status, 0);
   const guardStub = path.join(tmp, 'guard-stub');
   fs.mkdirSync(guardStub);
-  fs.writeFileSync(path.join(guardStub, 'date'), '#!/bin/sh\n[ "$1" = +%H ] && echo 03 || exec /bin/date "$@"\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(guardStub, 'date'), '#!/bin/sh\n[ "$1" = +%Y%m%d%H%M ] && echo 202612140300 || exec /bin/date "$@"\n', { mode: 0o755 });
   const runNight = () => spawnSync('/bin/sh', [updater, 'run'], {
     env: { ...env, D2K_STUB_PATH: guardStub + ':' + stub }, timeout: 2000, encoding: 'utf8',
   });
@@ -358,16 +358,21 @@ try {
   assert.equal(run('auto', 'on').status, 0);
   assert.equal(read(path.join(dir, 'config')), 'MODE=apply\nPANEL_LISTEN=\nAUTOUPDATE=1\n');
   assert.equal(state().auto, true);
+  for (const value of ['24:00','9:02','00:60','01:00x','']) assert.notEqual(run('time',value).status,0);
+  assert.equal(run('time','23:59').status,0);
+  assert.equal(state().auto_time,'23:59');
+  assert.equal(run('time','default').status,0);
+  assert.equal(state().auto_time,'');
   // Тумблер выключает ночную установку и у УЖЕ ИДУЩЕГО цикла (поле 10.10.2026):
   // run читал AUTOUPDATE один раз при старте, и «auto off» без перезапуска
   // цикла не мешал ночью поставить выпуск. Час — из файла, запуск установки —
   // запись вызова start-stop-daemon.
   {
     const clock = path.join(tmp, 'clock'); fs.mkdirSync(clock);
-    const hour = path.join(tmp, 'hour'); fs.writeFileSync(hour, '12\n');
+    const hour = path.join(tmp, 'hour'); fs.writeFileSync(hour, '202612141200\n');
     const ssd = path.join(tmp, 'ssd.log');
     fs.writeFileSync(path.join(clock, 'date'),
-      `#!/bin/sh\n[ "$1" = +%H ] && exec cat "${hour}"\nexec /bin/date "$@"\n`, { mode: 0o755 });
+      `#!/bin/sh\n[ "$1" = +%Y%m%d%H%M ] && exec cat "${hour}"\nexec /bin/date "$@"\n`, { mode: 0o755 });
     fs.writeFileSync(path.join(clock, 'start-stop-daemon'),
       `#!/bin/sh\necho "$*" >> "${ssd}"\n`, { mode: 0o755 });
     const nightEnv = { ...env, D2K_STUB_PATH: `${clock}:${stub}`, D2K_UPDATE_TICK: '1' };
@@ -396,13 +401,24 @@ try {
       fs.unlinkSync(retained);
       fs.unlinkSync(nightPath);
       assert.equal(spawnSync('/bin/sh', [updater, 'auto', 'off'], { env: nightEnv }).status, 0);
-      fs.writeFileSync(hour, '03\n');
+      fs.writeFileSync(hour, '202612140300\n');
       for (let i = 0; i < 40 && !fs.existsSync(path.join(dir, '.update/night')); i++) wait(250);
       wait(1500);
       assert(fs.existsSync(path.join(dir, '.update/night')), 'ночной цикл не дошёл до окна 03:00');
       assert(!fs.existsSync(ssd), 'auto off не остановил ночную установку у идущего цикла');
       assert.match(read(path.join(dir, 'log/update.log')), /проверка: последний выпуск/,
         'при выключенной установке цикл не сделал ночную проверку');
+      for (let i=0; i<30 && state().busy; i++) wait(100);
+      assert.equal(run('time','08:09').status,0);
+      assert.equal(run('auto','on').status,0);
+      assert.equal(state().auto_time,'08:09');
+      fs.writeFileSync(hour,'202612150308\n');wait(1400);
+      assert(!fs.existsSync(ssd));
+      fs.writeFileSync(hour,'202612150809\n');
+      for(let i=0;i<30 && !fs.existsSync(ssd);i++)wait(100);
+      wait(1200);
+      assert.equal(read(ssd).trim().split('\n').length,1);
+      assert.equal(run('time','default').status,0);
     } finally {
       loop.kill('SIGTERM');
     }

@@ -327,7 +327,7 @@ int main(void) {
         (void)d2k_routemark_set(&pol, &ps, 1);
         CHECK(d2k_routemark_gate(&pol, 4, 1, 1, 0xffffaaa, 0x2e, 0x2d, 1, 5) == 0xffffaaa,
               "policy: before the mode the policy mark reads as routed (the old exclusion)");
-        d2k_routemark_set_policy(&pol, 0, 0xffffaaa, 0xffffffff);
+        d2k_routemark_set_policy(&pol, D2K_POLICY_ONLY, 0xffffaaa, 0xffffffff);
         CHECK(d2k_routemark_gate(&pol, 4, 1, 1, 0xffffaaa, 0x2e, 0x2d, 1, 5) == 0,
               "policy: a client with the policy mark is served");
         CHECK(!d2k_routemark_routed(&pol, 4, 0xffffaaa),
@@ -349,12 +349,30 @@ int main(void) {
         CHECK(d2k_routemark_gate(&pol, 4, 1, 0, 0, 0x2e, 0x2d, 1, 5) == D2K_ROUTE_OUTSIDE &&
               d2k_routemark_gate(&pol, 4, 1, 1, 0xffffaaa, 0x2e, 0x2d, 1, 5) == 0,
               "policy: the mode survives a rule refresh");
-        d2k_routemark_set_policy(&pol, 0, 0x10000, 0xff0000);
+        d2k_routemark_set_policy(&pol, D2K_POLICY_ONLY, 0x10000, 0xff0000);
         CHECK(d2k_routemark_gate(&pol, 4, 1, 1, 0x10040, 0x2e, 0x2d, 1, 5) == 0,
               "OpenWrt group: unrelated bits do not exclude a selected client");
         CHECK(d2k_routemark_gate(&pol, 4, 1, 1, 0x20040, 0x2e, 0x2d, 1, 5) == D2K_ROUTE_OUTSIDE,
               "OpenWrt group: other groups stay outside");
-        d2k_routemark_set_policy(&pol, 1, 0, 0);
+        d2k_routemark_set_policy(&pol, D2K_POLICY_EXCEPT, 0x10000, 0xff0000);
+        CHECK(d2k_routemark_gate(&pol, 4, 1, 0, 0, 0x2e, 0x2d, 1, 5) == 0,
+              "except: unmarked clients on WAN are served");
+        CHECK(d2k_routemark_gate(&pol, 4, 1, 1, 0x10040, 0x2e, 0x2d, 1, 5) == D2K_ROUTE_OUTSIDE,
+              "except: masked clients are outside");
+        CHECK(d2k_routemark_gate(&pol, 4, 1, 1, 0x20040, 0x2e, 0x2d, 1, 5) == 0,
+              "except: other LAN groups on WAN are served");
+        CHECK(d2k_routemark_gate(&pol, 4, 1, 0, 0, 0x2e, 0x2d, 1, 9) == D2K_ROUTE_OTHER_DEV,
+              "except: preserve VPN device gate");
+        CHECK(d2k_routemark_gate(&pol, 6, 1, 1, 0x10000, 0x2e, 0x2d, 0, 0) == D2K_ROUTE_OUTSIDE,
+              "except: IPv6 excluded");
+        CHECK(d2k_routemark_gate(&pol, 6, 0, 0, 0, 0x2e, 0x2d, 0, 0) == 0,
+              "except: replies follow their flow");
+        CHECK(d2k_routemark_gate(&pol, 4, 1, 1, 0xffffaaa, 0x2e, 0x2d, 1, 5) == 0xffffaaa,
+              "except: preserve ordinary policy routing gate");
+        d2k_routemark_set_policy(&pol, D2K_POLICY_EXCEPT, 0, 0xffffffff);
+        CHECK(d2k_routemark_gate(&pol, 4, 1, 0, 0, 0x2e, 0x2d, 1, 5) == D2K_ROUTE_OUTSIDE,
+              "except: absent nfmark represents mark zero");
+        d2k_routemark_set_policy(&pol, D2K_POLICY_NONE, 0, 0);
         CHECK(d2k_routemark_gate(&pol, 4, 1, 1, 0xffffaaa, 0x2e, 0x2d, 1, 5) == D2K_ROUTE_OUTSIDE &&
               d2k_routemark_gate(&pol, 4, 1, 0, 0, 0x2e, 0x2d, 1, 5) == D2K_ROUTE_OUTSIDE,
               "policy not found: no client is served");

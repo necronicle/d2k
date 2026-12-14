@@ -2330,8 +2330,8 @@ fastnat_restore() {
 # ТОЛЬКО ДЛЯ ПОЛИТИКИ KEENETIC (задача 59). KEENETIC_POLICY в конфигурации —
 # имя политики доступа так, как его видно в веб-интерфейсе (описание), или
 # внутреннее имя (Policy0). Метку политики называет ndmc; датапат получает её
-# ключом --only-mark и обслуживает только устройства с этой меткой, прочие и
-# трафик самого роутера идут ядром. Политики нет — «none»: устройств D2K не
+# ключом --only-mark, а при KEENETIC_POLICY_EXCLUDE=1 — --except-mark.
+# Политики нет — «none»: устройств D2K не
 # трогает и говорит об этом, а не обрабатывает молча всех.
 # OpenWrt PBR assigns one mark/mask to each routing table. Different LuCI
 # rules targeting the same table are deliberately one choice in the panel.
@@ -2443,11 +2443,20 @@ policy_mark() {
         }'
 }
 policy_args() {
-    [ -n "${KEENETIC_POLICY:-}" ] || return 0
+    local option
+    case "${KEENETIC_POLICY_EXCLUDE:-0}" in
+        0) option=--only-mark ;;
+        1) option=--except-mark ;;
+        *) echo "--only-mark none"; return ;;
+    esac
+    if [ -z "${KEENETIC_POLICY:-}" ]; then
+        [ "$option" = --only-mark ] || echo "--only-mark none"
+        return 0
+    fi
     if [ -f "$OPENWRT_RELEASE" ]; then
         selector=$(openwrt_selector "$KEENETIC_POLICY")
         if [ -n "$selector" ]; then
-            printf '%s\n' "--only-mark 0x$selector"
+            printf '%s\n' "$option 0x$selector"
         else
             echo "--only-mark none"
         fi
@@ -2459,8 +2468,8 @@ policy_args() {
             echo "d2k: ВНИМАНИЕ: политика Keenetic «${KEENETIC_POLICY}» не найдена (ndmc show ip policy) — устройства не обрабатываются; проверьте KEENETIC_POLICY в $CONF" >&2
             echo "--only-mark none" ;;
         *)
-            echo "d2k: только политика Keenetic «${KEENETIC_POLICY}» (метка 0x$pm); остальные устройства идут как без D2K" >&2
-            echo "--only-mark 0x$pm/0xffffffff" ;;
+            echo "d2k: политика «${KEENETIC_POLICY}» ($option 0x$pm)" >&2
+            echo "$option 0x$pm/0xffffffff" ;;
     esac
 }
 
@@ -3166,7 +3175,7 @@ status() {
                        || echo "  Telegram tunnel: не работает (enabled=${TG_ENABLED:-0})"
     running "$DNS_SCHED_PID" && echo "  Instagram DNS: суточное обновление запланировано (pid $(cat "$DNS_SCHED_PID"))" \
                               || echo "  Instagram DNS: планировщик не работает"
-    running "$UPD_PID" && echo "  автообновление: ночная проверка запланирована (pid $(cat "$UPD_PID"))" \
+    running "$UPD_PID" && echo "  автообновление: проверка по расписанию (pid $(cat "$UPD_PID"))" \
                        || echo "  автообновление: не запланировано"
     running "$HL_PID" && echo "  сторож правил: работает (pid $(cat "$HL_PID"))" \
                       || echo "  сторож правил: не работает"
@@ -3187,7 +3196,9 @@ status() {
     fi
     if [ -n "${KEENETIC_POLICY:-}" ]; then
         pm=$(policy_mark "$KEENETIC_POLICY")
-        if [ -n "$pm" ]; then echo "  политика: «${KEENETIC_POLICY}» (метка 0x$pm) — остальные устройства идут как без D2K"
+        if [ -n "$pm" ] && [ "${KEENETIC_POLICY_EXCLUDE:-0}" = 1 ]; then
+            echo "  исключена политика «${KEENETIC_POLICY}» (метка 0x$pm)"
+        elif [ -n "$pm" ]; then echo "  политика: «${KEENETIC_POLICY}» (метка 0x$pm) — остальные устройства идут как без D2K"
         else echo "  политика: «${KEENETIC_POLICY}» НЕ НАЙДЕНА — устройства не обрабатываются"; fi
     fi
     [ ! -f "$FW_V4ONLY" ] || echo "  IPv6: не обслуживается — нет ip6tables mangle, работа только по IPv4"
@@ -3507,6 +3518,7 @@ case "$1" in
     # эту службу, и того, кто его позвал.
     update-check) "$UPDATER" check ;;
     update-install) start-stop-daemon -S -b -x "$UPDATER" -- install manual ;;
+    update-time-*) "$UPDATER" time "${1#update-time-}" ;;
     update-auto-on) "$UPDATER" auto on ;;
     update-auto-off) "$UPDATER" auto off ;;
     tg-heal) telegram_reapply ;;

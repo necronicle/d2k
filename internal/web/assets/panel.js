@@ -440,12 +440,32 @@
     this.$("update-auto").addEventListener("change", function () {
       return self.updateCommand(self.$("update-auto").checked ? "auto-on" : "auto-off");
     });
+    var time = this.$("update-time");
+    if (time) {
+      time.addEventListener("input", function () {
+        self.timeEdited = true;
+        self.renderUpdates(self.updateStatus);
+      });
+      this.$("update-time-save").addEventListener("click", function () {
+        if (validUpdateTime(time.value)) return self.updateCommand("time-" + time.value);
+      });
+      this.$("update-time-default").addEventListener("click", function () {
+        return self.updateCommand("time-default");
+      });
+    }
   };
 
   App.prototype.initPolicies = function () {
     var self = this, form = this.$("policy-form");
     if (!form) return;
     form.addEventListener("submit", function (e) { e.preventDefault(); self.applyPolicy(); });
+    function edited() {
+      if (!self.$("policy-select").value) self.$("policy-mode").value = "only";
+      self.$("policy-status").textContent = "Изменения не сохранены. Чтобы применить выбор, нажмите «Сохранить и применить».";
+      self.renderPolicyControls();
+    }
+    this.$("policy-select").addEventListener("change", edited);
+    this.$("policy-mode").addEventListener("change", edited);
     this.$("policy-refresh").addEventListener("click", function () { self.loadPolicies(); });
     this.loadPolicies();
   };
@@ -454,6 +474,9 @@
     if (!this.$("policy-form")) return;
     var s = this.m && this.m.snap || {}, busy = !!this.policyBusy || s.control_state === "running" || !!this.pending;
     this.$("policy-select").disabled = busy || !this.policyData || !this.policyData.controls_enabled;
+    var select = this.$("policy-select");
+    this.$("policy-mode-field").hidden = !select.value;
+    this.$("policy-mode").disabled = select.disabled || !select.value;
     this.$("policy-apply").disabled = busy || !this.policyData || !this.policyData.controls_enabled || s.mode === "off";
     this.$("policy-refresh").disabled = busy;
     this.$("policy-form").setAttribute("aria-busy", this.policyBusy ? "true" : "false");
@@ -469,7 +492,7 @@
       if (!reply.ok || !Array.isArray(reply.data.policies)) throw Error(reply.data.message || "Не удалось прочитать политики. Обновите список.");
       var data = reply.data;
       self.policyData = data;
-      var changed = watch && data.selected_id !== requestedId;
+      var changed = watch && (typeof data.selected_id !== "string" || (data.exclude ? "!" : "") + data.selected_id !== requestedId);
       if (!watch || changed) {
         var select = self.$("policy-select");
         while (select.firstChild) select.removeChild(select.firstChild);
@@ -479,6 +502,7 @@
         data.policies.forEach(function (p) { option(p.id, p.name === p.id ? p.name : p.name + " (" + p.id + ")"); });
         if (!found) option(data.selected, "Недоступная или неоднозначная политика: " + data.selected);
         select.value = found ? data.selected_id : data.selected;
+        self.$("policy-mode").value = data.exclude ? "except" : "only";
         self.$("policy-status").textContent = !found ? "Сохранённая политика не найдена или неоднозначна. D2K не должен обрабатывать устройства; выберите существующую политику." : !data.controls_enabled ? "Панель работает только для просмотра." : data.applied === true ? "Выбранная политика применена к движку." : "Выбор прочитан из конфигурации. Применение к движку пока не подтверждено.";
       }
       if (changed) {
@@ -504,6 +528,7 @@
     var self = this;
     if (this.$("policy-apply").disabled) return Promise.resolve();
     var id = this.$("policy-select").value;
+    if (id && this.$("policy-mode").value === "except") id = "!" + id;
     this.policyBusy = true;
     this.$("policy-status").textContent = "Сохраняем политику и перезапускаем движок…";
     this.renderPolicyControls();
@@ -535,6 +560,10 @@
   App.prototype.checkUpdates = function (force) {
     return force ? this.updateCommand("check") : this.pollUpdates();
   };
+
+  function validUpdateTime(value) {
+    return /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(value);
+  }
 
   var UPDATE_ACTIONS = {
     check: "Проверяем обновления…",
@@ -590,6 +619,17 @@
         var since = Math.floor(pending.at / 1000) - 5;
         var done = pending.action === "install" ? num(s.last_utc) >= since :
           pending.action === "check" ? num(s.checked_utc) >= since : true;
+        if (pending.action.indexOf("time-") === 0) {
+          var target = pending.action === "time-default" ? "" : pending.action.slice(5);
+          done = s.auto_time === target;
+          if (done) {
+            self.timeEdited = false;
+            self.updateMessage("Расписание сохранено");
+          } else if (Date.now() - pending.at > 15000) {
+            self.updateMessage("Не удалось сохранить расписание. Попробуйте ещё раз.");
+            self.updatePending = null;
+          }
+        }
         if (done || Date.now() - pending.at > 15 * 60000) self.updatePending = null;
       }
       self.renderUpdates(s);
@@ -646,9 +686,18 @@
     var auto = this.$("update-auto");
     if (!(pending && /^auto-/.test(pending.action))) auto.checked = s.auto !== false;
     auto.disabled = absent || !!action || !!pending;
-    var schedule = absent ? "Станет доступно, когда автообновление будет подключено" :
-      "Ставит новые выпуски в 03:00–05:00 по времени роутера" + (s.auto === false ? " · выключено: ночью только проверка" : "");
-    write("update-schedule", schedule);
+    var saved = validUpdateTime(s.auto_time) ? s.auto_time : "";
+    var time = this.$("update-time");
+    if (time) {
+      if (!this.timeEdited) time.value = saved || "03:00";
+      time.disabled = auto.disabled;
+      this.$("update-time-save").disabled = auto.disabled || !validUpdateTime(time.value) || time.value === saved;
+      this.$("update-time-default").hidden = !saved;
+      this.$("update-time-default").disabled = auto.disabled;
+    }
+    write("update-schedule", absent ? "Автообновление недоступно" :
+      (s.auto === false ? "Только проверка" : "Проверка и установка") +
+      (saved ? " в " + saved : " с 03:00 до 05:00") + " по времени роутера");
     var result = !absent && num(s.last_utc) > 0 && str(s.last_message) ?
       "Последний результат: " + str(s.last_message) + " · " + localTime(num(s.last_utc) * 1000) : "";
     write("update-result", result).hidden = !result;

@@ -296,8 +296,14 @@ static void test_panel_accepts_a_control_action_request(void) {
         { "start", "engine-start" }, { "restart", "engine-restart" },
         { "reapply", "reapply" }, { "telegram-disable", "telegram-disable" },
         { "update-check", "update-check" }, { "update-install", "update-install" },
+        { "update-time-00:00", "update-time-00:00" }, { "update-time-23:59", "update-time-23:59" },
+        { "update-time-default", "update-time-default" },
         { "update-auto-on", "update-auto-on" }, { "update-auto-off", "update-auto-off" },
     };
+    (void)request(&cfg,
+        "POST /api/control/update-time-24:00 HTTP/1.1\r\nHost: localhost:8090\r\n"
+        "Origin: http://localhost:8090\r\nContent-Length: 0\r\n\r\n", response, sizeof response);
+    assert(strstr(response,"HTTP/1.1 404 Not Found"));
     for (size_t i = 0; i < sizeof routes / sizeof routes[0]; i++) {
         char req[512];
         n = snprintf(req, sizeof req,

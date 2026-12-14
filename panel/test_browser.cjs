@@ -86,6 +86,12 @@ async function main(){
   await until('document.querySelector("#policy-status").textContent.includes("прочитан")','refresh must resolve saved internal policy ID');
   assert.equal(await evaluate('document.querySelector("#policy-select").value'),'D2Ktest');
   assert.equal(await evaluate('document.querySelector("#policy-select").selectedOptions[0].textContent'),'D2Ktest','internal name without description must not be duplicated');
+  await evaluate('document.querySelector("#policy-mode").value="except";document.querySelector("#policy-mode").dispatchEvent(new Event("change"))');
+  assert.match(await evaluate('document.querySelector("#policy-status").textContent'),/не сохранены/);
+  await evaluate('document.querySelector("#policy-form").requestSubmit()');
+  await until('!document.querySelector("#policy-apply").disabled','exclusion action must finish');
+  await evaluate('document.querySelector("#policy-mode").value="only";document.querySelector("#policy-refresh").click()');
+  await until('document.querySelector("#policy-mode").value==="except"','exclusion must survive reload');
   if(out) {
     for(const [name,width,height] of [['desktop',1440,900],['mobile',390,844]]) {
       await call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<600});

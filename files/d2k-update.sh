@@ -12,9 +12,10 @@
 #   install  поставить последний выпуск: проверка, копия текущих файлов,
 #            установщик из выпуска, минута проверки служб; успех — копия
 #            удаляется (остаётся только новая версия), отказ — возвращается
-#   run      фоновый цикл: раз в сутки в 03:00–04:59 проверка, при
+#   run      фоновый цикл: раз в сутки по расписанию проверка, при
 #            AUTOUPDATE=1 — установка
-#   auto on|off  включить или выключить ночную установку
+#   auto on|off  включить или выключить установку
+#   time HH:MM|default  время роутера или штатное окно 03:00–05:00
 #
 # Выпуск публикует .github/workflows/release.yml: latest.json с хешами
 # архивов по аркам и его подпись Ed25519. Ключ закреплён здесь, а не берётся
@@ -26,8 +27,13 @@ export PATH="${D2K_STUB_PATH:+$D2K_STUB_PATH:}/opt/sbin:/opt/bin:/sbin:/usr/sbin
 DIR=${D2K_DIR:-/opt/d2k}
 CONF=$DIR/config
 AUTOUPDATE=1
+AUTOUPDATE_TIME=
 # shellcheck disable=SC1090
 [ ! -r "$CONF" ] || . "$CONF"
+valid_time() {
+    case "$1" in [01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) return 0 ;; *) return 1 ;; esac
+}
+valid_time "$AUTOUPDATE_TIME" || AUTOUPDATE_TIME=
 REPO=${D2K_REPO:-necronicle/d2k}
 DOWNLOAD=${D2K_UPDATE_DOWNLOAD:-https://github.com/$REPO/releases/download}
 LATEST=${D2K_UPDATE_LATEST:-https://github.com/$REPO/releases/latest/download}
@@ -70,9 +76,9 @@ write_state() {
     latest_json=null
     [ ! -s "$WORK/latest.json" ] || latest_json=$(tr -d '\n' < "$WORK/latest.json")
     tmp="$STATE.new.$$"
-    printf '{"busy":"%s","current":"%s","arch":"%s","auto":%s,"checked_utc":%s,"check_ok":%s,"check_error":"%s","latest":%s,"last_utc":%s,"last_ok":%s,"last_release":"%s","last_message":"%s","bad_release":"%s"}\n' \
+    printf '{"busy":"%s","current":"%s","arch":"%s","auto":%s,"auto_time":"%s","checked_utc":%s,"check_ok":%s,"check_error":"%s","latest":%s,"last_utc":%s,"last_ok":%s,"last_release":"%s","last_message":"%s","bad_release":"%s"}\n' \
         "$1" "$(jtext "$(current_id)")" "$(jtext "$(arch)")" \
-        "$([ "$AUTOUPDATE" = 1 ] && echo true || echo false)" \
+        "$([ "$AUTOUPDATE" = 1 ] && echo true || echo false)" "$AUTOUPDATE_TIME" \
         "${S_CHECKED:-$(field checked_utc)}" "${S_CHECK_OK:-$(field check_ok)}" \
         "$(jtext "${S_CHECK_ERROR-$(field check_error)}")" "$latest_json" \
         "${S_LAST_UTC:-$(field last_utc)}" "${S_LAST_OK:-$(field last_ok)}" \
@@ -393,16 +399,35 @@ install_release() {
     return 1
 }
 
-# Ночной цикл: один раз за сутки в окне 03:00–04:59.
+# Один запуск за календарные сутки по часам роутера.
 run() {
     trap 'exit 0' INT TERM HUP
+    previous="" previous_time=""
     pending_cleanup=1
     while :; do
         # The released updater can still be doing its health check when the
         # new service starts. Retry local cleanup on the existing tick.
         if [ "$pending_cleanup" = 1 ] && "$0" cleanup; then pending_cleanup=0; fi
-        hour=$(date +%H); day=$(date +%Y%m%d)
-        if [ "$hour" = 03 ] || [ "$hour" = 04 ]; then
+        stamp=$(date +%Y%m%d%H%M)
+        day=${stamp%????}
+        clock=${stamp#"$day"}
+        # Read the saved time each tick so changes apply without a restart.
+        at=$(sed -n 's/^AUTOUPDATE_TIME=//p' "$CONF" 2>/dev/null | tail -n 1)
+        due=0
+        if valid_time "$at"; then
+            target=${at%:*}${at#*:}
+            # Prefix 1 avoids interpreting 08 and 09 as octal. A delayed
+            # tick can cross the minute. Never backfill on boot or an edit.
+            if [ "$clock" = "$target" ] ||
+               { [ "$previous_time" = "$at" ] && [ "${previous%????}" = "$day" ] &&
+                 [ "1${previous#"$day"}" -lt "1$target" ] && [ "1$clock" -gt "1$target" ]; }; then
+                due=1
+            fi
+        else
+            case "$clock" in 03??|04??) due=1 ;; esac
+        fi
+        previous=$stamp previous_time=$at
+        if [ "$due" = 1 ]; then
             prepare_work && [ ! -L "$WORK/night" ] || return 1
             [ ! -e "$WORK/night" ] || [ -f "$WORK/night" ] || return 1
             if [ "$(cat "$WORK/night" 2>/dev/null)" != "$day" ]; then
@@ -425,6 +450,21 @@ run() {
     done
 }
 
+set_time() {
+    at=$1
+    [ "$at" != default ] || at=
+    tmp_conf=$(mktemp "$CONF.XXXXXX") || return 1
+    if ! awk -v t="$at" '!/^AUTOUPDATE_TIME=/ {print} END {if(t!="") print "AUTOUPDATE_TIME=" t}' "$CONF" > "$tmp_conf" ||
+       ! mv -f "$tmp_conf" "$CONF"; then
+        rm -f "$tmp_conf"
+        return 1
+    fi
+    AUTOUPDATE_TIME=$at
+    defaults
+    write_state "" || return 1
+    log "время обновления: ${at:-03:00–05:00}"
+}
+
 set_auto() {
     v=$1
     if grep -q '^AUTOUPDATE=' "$CONF" 2>/dev/null; then
@@ -433,7 +473,7 @@ set_auto() {
         printf 'AUTOUPDATE=%s\n' "$v" >> "$CONF"
     fi
     AUTOUPDATE=$v; defaults; write_state ""
-    log "ночная установка: $([ "$v" = 1 ] && echo включена || echo выключена)"
+    log "автоматическая установка: $([ "$v" = 1 ] && echo включена || echo выключена)"
 }
 
 action=${1:-}
@@ -442,6 +482,8 @@ case "$action" in
     check) with_lock do_check ;;
     install) with_lock do_install "${2:-}" ;;
     run) run ;;
+    time) [ "${2:-}" = default ] || valid_time "${2:-}" || exit 2
+          with_lock set_time "$2" ;;
     auto) case "${2:-}" in on) with_lock set_auto 1 ;; off) with_lock set_auto 0 ;; *) exit 2 ;; esac ;;
-    *) echo "usage: $0 {check|install [manual]|run|auto on|off}" >&2; exit 2 ;;
+    *) echo "usage: $0 {check|install [manual]|run|auto on|off|time HH:MM|default}" >&2; exit 2 ;;
 esac

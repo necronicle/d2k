@@ -66,7 +66,7 @@ async function main() {
   assert.equal(updateCalls, 2, 'returning to the panel refreshes updates at once');
   console.log('panel polling: overlap, timeout and visibility passed');
 }
-async function verifyPolicyConfirmation(requested, saved) {
+async function verifyPolicyConfirmation(requested, saved, exclude = false, savedExclude = false) {
   const { App } = require('../internal/web/assets/panel.js');
   const nodes = new Map();
   const doc = {
@@ -80,17 +80,18 @@ async function verifyPolicyConfirmation(requested, saved) {
   const app = new App(doc, { setTimeout(fn) { timers.push(fn); } });
   const select = app.$('policy-select');
   select.value = requested;
+  app.$('policy-mode').value = exclude ? 'except' : 'only';
   let polls = 0;
   app.updateRequest = async (path, post, headers) => {
     assert.equal(path, '/api/policies');
     if (post) {
-      assert.equal(headers['X-D2K-Policy'], requested);
+      assert.equal(headers['X-D2K-Policy'], (exclude ? '!' : '') + requested);
       return { ok: true };
     }
     const running = polls++ === 0;
     return { ok: true, data: {
       policies: [{ id: 'Policy7', name: 'Work' }], controls_enabled: true,
-      selected_id: running ? requested : saved, applied: !running,
+      exclude: running ? exclude : savedExclude, selected_id: running ? requested : saved, applied: !running,
       apply_state: running ? 'running' : 'done'
     } };
   };
@@ -102,11 +103,13 @@ async function verifyPolicyConfirmation(requested, saved) {
   }
   assert.equal(app.policyBusy, false);
   assert.equal(select.value, saved, 'show the policy the engine actually applied');
-  assert.equal(app.$('policy-status').textContent.includes('Выбранная политика применена'), requested === saved);
+  assert.equal(app.$('policy-status').textContent.includes('Выбранная политика применена'), requested === saved && exclude === savedExclude);
 }
 main().then(async () => {
   for (const requested of ['', 'Policy7']) {
     for (const saved of ['', 'Policy7']) await verifyPolicyConfirmation(requested, saved);
   }
+  await verifyPolicyConfirmation('Policy7', 'Policy7', true, true);
+  await verifyPolicyConfirmation('Policy7', 'Policy7', true, false);
   console.log('policy confirmation: submitted and applied IDs checked');
 }).catch(e => { console.error(e); process.exitCode = 1; });

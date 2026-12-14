@@ -21,6 +21,18 @@ async function main() {
   assert.match(version.stdout, /features=.*telegram-control/,
     'the installed ARM64 bundle must advertise Telegram control CLI support');
 
+  const probe = () => spawnSync(exe, ['--select-panel-port', '127.0.0.1'], {encoding:'utf8'});
+  const first = probe();
+  assert.equal(first.status, 0, first.stderr);
+  const port1 = Number(first.stdout);
+  assert(port1 >= 8090 && port1 <= 8100);
+  const occupied = net.createServer();
+  await new Promise((resolve,reject) => occupied.once('error',reject).listen(port1,'127.0.0.1',resolve));
+  try {
+    const second = probe();
+    assert.equal(second.status, 0, second.stderr);
+    assert(Number(second.stdout) > port1 && Number(second.stdout) <= 8100);
+  } finally { occupied.close(); }
   const bad = spawnSync(exe, ['--unknown-option'], { encoding: 'utf8' });
   assert.notEqual(bad.status, 0, 'unknown options must not silently start a default service');
 
@@ -52,7 +64,7 @@ async function main() {
   const shipped = fs.readFileSync(path.join(__dirname, '../files/config'), 'utf8');
   fs.writeFileSync(configPath, shipped +
     `MODE=apply\nPANEL_LISTEN=0.0.0.0:${port}\nSTATE_DIR=${stateDir}\nQUEUE_NUM=4321\n` +
-    'AUTOUPDATE=0\nD2K_PREFLIGHT=0\nFUTURE_OPTION=preserve-me\n');
+    'AUTOUPDATE=0\nAUTOUPDATE_TIME=08:09\nD2K_PREFLIGHT=0\nFUTURE_OPTION=preserve-me\n');
   const child = spawn(exe, [
     'serve', '--config', configPath,
     '--live', '/tmp/d2k-panel-no-live-file',

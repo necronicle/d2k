@@ -20,15 +20,15 @@ int main(int argc,char **argv){
   for(size_t i=0;i<sizeof prefixes/sizeof prefixes[0];i++){
    char before[1024],expected[1024],choice[256],actual[1024];
    snprintf(before,sizeof before,"# owner\nEXTRA='unchanged'\n%s'Policy7'\nMODE=apply\n",prefixes[i]);put(config,before);
-   int readrc=policy_config_read(config,choice,sizeof choice);assert(!readrc&&!strcmp(choice,"Policy7"));
-   assert(!policy_config_save(config,"D2Ktest"));
+   int readrc=policy_config_read(config,choice,sizeof choice,NULL);assert(!readrc&&!strcmp(choice,"Policy7"));
+   assert(!policy_config_save(config,"D2Ktest",0));
    snprintf(expected,sizeof expected,"# owner\nEXTRA='unchanged'\n%s'D2Ktest'\nMODE=apply\n",prefixes[i]);
    FILE*f=fopen(config,"r");assert(f);size_t n=fread(actual,1,sizeof actual-1,f);fclose(f);actual[n]=0;assert(!strcmp(actual,expected));
-   assert(!policy_config_read(config,choice,sizeof choice)&&!strcmp(choice,"D2Ktest"));
+   assert(!policy_config_read(config,choice,sizeof choice,NULL)&&!strcmp(choice,"D2Ktest"));
   }
  }else if(!strcmp(argv[1],"layout")){
   const char *layouts[]={"EXTRA='first\nKEENETIC_POLICY=private-value\nlast'\nKEENETIC_POLICY='Policy7'\n","EXTRA=first\\\nKEENETIC_POLICY=private-value\nKEENETIC_POLICY='Policy7'\n","cat <<'EOF'\nKEENETIC_POLICY=private-value\nEOF\nKEENETIC_POLICY='Policy7'\n"};
-  for(size_t i=0;i<sizeof layouts/sizeof layouts[0];i++){put(config,layouts[i]);char choice[256];int readrc=policy_config_read(config,choice,sizeof choice);int saverc=policy_config_save(config,"D2Ktest");FILE*f=fopen(config,"r");assert(f);char raw[1024];size_t n=fread(raw,1,sizeof raw-1,f);fclose(f);raw[n]=0;assert(readrc<0&&saverc<0);assert(!strcmp(raw,layouts[i]));}
+  for(size_t i=0;i<sizeof layouts/sizeof layouts[0];i++){put(config,layouts[i]);char choice[256];int readrc=policy_config_read(config,choice,sizeof choice,NULL);int saverc=policy_config_save(config,"D2Ktest",0);FILE*f=fopen(config,"r");assert(f);char raw[1024];size_t n=fread(raw,1,sizeof raw-1,f);fclose(f);raw[n]=0;assert(readrc<0&&saverc<0);assert(!strcmp(raw,layouts[i]));}
  }else if(!strcmp(argv[1],"collision")){
   policy_item collision[3]={ {.id="Policy7",.name="D2Ktest",.mark="aa"}, {.id="D2Ktest",.name="Work",.mark="bb"}, {.id="Policy8",.name="Work",.mark="cc"} };
   const policy_item *exact=policy_resolve(collision,3,"D2Ktest");assert(exact&&!strcmp(exact->mark,"bb"));

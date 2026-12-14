@@ -62,7 +62,7 @@ REL=/tmp/rel
 fail() { echo "ПРОВАЛ: $*" >&2; dump; exit 1; }
 dump() {
     echo "--- статус ---";  [ -x "$INIT" ] && "$INIT" status 2>&1 || true
-    echo "--- API-панели ---"; curl -fsS http://127.0.0.1:8090/api/status 2>&1 || true; echo
+    echo "--- API-панели ---"; curl -fsS http://127.0.0.1:8091/api/status 2>&1 || true; echo
     echo "--- повторная диагностика reapply ---"; sh -x "$INIT" reapply 2>&1 || true
     echo "--- правила ---"; iptables -t mangle -S 2>&1 | grep -i d2k || echo "(нет)"
     echo "--- журналы ---"; tail -n 15 "$DIR"/log/*.log 2>/dev/null || true
@@ -75,7 +75,7 @@ await() { for _ in $(seq 1 30); do sh -c "$1" && return 0; sleep 1; done; sh -c 
 # «Предыдущая команда ещё выполняется» — это не отказ, ждём и повторяем.
 panel_post() {
     for _ in $(seq 1 60); do
-        panel_curl -sS -X POST -H 'Origin: http://127.0.0.1:8090' "http://127.0.0.1:8090/api/control/$1" >/tmp/d2k-panel-post.json 2>/dev/null || true
+        panel_curl -sS -X POST -H 'Origin: http://127.0.0.1:8091' "http://127.0.0.1:8091/api/control/$1" >/tmp/d2k-panel-post.json 2>/dev/null || true
         grep -q 'Предыдущая команда ещё выполняется' /tmp/d2k-panel-post.json || break
         sleep 1
     done
@@ -84,7 +84,7 @@ panel_post() {
     # Принятая команда идёт фоном: ждём её итога (control_state != running),
     # чтобы следующие проверки читали результат, а не полпути.
     for _ in $(seq 1 60); do
-        panel_curl -fsS http://127.0.0.1:8090/api/status 2>/dev/null | grep -q '"control_state":"running"' || return 0
+        panel_curl -fsS http://127.0.0.1:8091/api/status 2>/dev/null | grep -q '"control_state":"running"' || return 0
         sleep 1
     done
     return 0
@@ -223,7 +223,7 @@ check_manual_dns() {
     done
 }
 panel_curl() {
-    curl --connect-to "127.0.0.1:8090:$LAN_TEST_IP:8090" "$@"
+    curl --connect-to "127.0.0.1:8091:$LAN_TEST_IP:8091" "$@"
 }
 
 # СНИМОК ЧИСТОЙ СИСТЕМЫ. По нему проверяются и остановка, и удаление: обе
@@ -232,12 +232,16 @@ CLEAN_RULES=$(rules)
 
 echo "== 1. чистая установка =="
 [ -e "$DIR" ] && fail "система не чистая: $DIR уже есть"
+[ "$(panel/d2kpanel --select-panel-port "$LAN_TEST_IP")" = 8090 ] || fail "порт 8090 должен быть свободен"
+openssl s_server -nocert -www -accept "$LAN_TEST_IP:8090" >/tmp/occupied.log 2>&1 &
+occupied=$!
+await '[ "$(panel/d2kpanel --select-panel-port "$LAN_TEST_IP")" = 8091 ]' || fail "не выбран соседний порт"
 D2K_LOCAL="$REL" sh scripts/install.sh 2>&1 | tee /tmp/install1.log
 [ "$(tail -1 /tmp/install1.log)" != "" ] || true
 grep -q "готово" /tmp/install1.log || fail "установка с чистого состояния не прошла: $(tail -3 /tmp/install1.log)"
 [ "$(stat -c '%a' "$DIR/config")" = 600 ] || fail "конфигурация с relay-секретом должна быть доступна только root"
 [ "$(grep -c '^MODE=apply$' "$DIR/config")" = 1 ] || fail "чистая установка должна включать активный режим D2K"
-[ "$(grep -c "^PANEL_LISTEN=$LAN_TEST_IP:8090$" "$DIR/config")" = 1 ] || fail "чистая установка не привязала панель к LAN-адресу"
+[ "$(grep -c "^PANEL_LISTEN=$LAN_TEST_IP:8091$" "$DIR/config")" = 1 ] || fail "чистая установка не привязала панель к LAN-адресу"
 
 "$INIT" status | grep -q "датапат: работает" || fail "после установки датапат не работает"
 "$INIT" status | grep -q "правила: стоят"    || fail "после установки правил нет"
@@ -278,7 +282,7 @@ PANEL_PID=$(cat "$DIR/run/d2k-panel.pid")
 PANEL_OK=0
 i=0
 while [ "$i" -lt 30 ]; do
-    if panel_curl -fsS http://127.0.0.1:8090/api/status -o /tmp/d2k-panel-status.json; then
+    if panel_curl -fsS http://127.0.0.1:8091/api/status -o /tmp/d2k-panel-status.json; then
         PANEL_OK=1
         break
     fi
@@ -294,15 +298,15 @@ grep -q '"telegram_status":"connecting"' /tmp/d2k-panel-status.json || fail "з�
 if grep -q 'TG_RELAY_SECRET\|relay_secret\|telegram.*secret' /tmp/d2k-panel-status.json; then
     fail "API раскрыл поле или значение секрета ретранслятора"
 fi
-panel_curl -fsS http://127.0.0.1:8090/ | grep -q 'id="app"' || fail "C-панель не отдала главную страницу через LAN-привязку"
-panel_curl -fsS http://127.0.0.1:8090/assets/gsap.js -o /tmp/d2k-gsap.js || fail "C-панель не отдала библиотеку анимаций"
-panel_curl -fsS http://127.0.0.1:8090/assets/onest.woff2 -o /tmp/d2k-onest.woff2 || fail "C-панель не отдала шрифт"
+panel_curl -fsS http://127.0.0.1:8091/ | grep -q 'id="app"' || fail "C-панель не отдала главную страницу через LAN-привязку"
+panel_curl -fsS http://127.0.0.1:8091/assets/gsap.js -o /tmp/d2k-gsap.js || fail "C-панель не отдала библиотеку анимаций"
+panel_curl -fsS http://127.0.0.1:8091/assets/onest.woff2 -o /tmp/d2k-onest.woff2 || fail "C-панель не отдала шрифт"
 panel_post stop | grep -q '"ok":true' || fail "локальная панель не остановила движок"
 [ -d "/proc/$PANEL_PID" ] || fail "остановка движка погасила панель управления"
 # Действие панели асинхронно: POST отвечает «запущено», S99d2k stop идёт фоном.
 # Ждём его итога (до 30 с), а не опрашиваем статус в ту же миллисекунду.
 for _ in $(seq 1 30); do
-    panel_curl -fsS http://127.0.0.1:8090/api/status -o /tmp/d2k-panel-stopped.json || fail "панель недоступна после остановки движка"
+    panel_curl -fsS http://127.0.0.1:8091/api/status -o /tmp/d2k-panel-stopped.json || fail "панель недоступна после остановки движка"
     grep -q '"engine_running":false' /tmp/d2k-panel-stopped.json && break
     sleep 1
 done
@@ -352,7 +356,7 @@ sed -i '/^TG_RELAY_URL=/d; /^TG_ENROLL_PORT=/d' "$DIR/config"
 if panel_post telegram-enable >/tmp/d2k-telegram-enable.json; then
     fail "панель включила Telegram без URL и relay secret"
 fi
-panel_curl -fsS http://127.0.0.1:8090/api/status -o /tmp/d2k-panel-telegram-unconfigured.json || fail "панель недоступна после отказа включить Telegram"
+panel_curl -fsS http://127.0.0.1:8091/api/status -o /tmp/d2k-panel-telegram-unconfigured.json || fail "панель недоступна после отказа включить Telegram"
 grep -q '"telegram_enabled":false' /tmp/d2k-panel-telegram-unconfigured.json || fail "не настроенный Telegram остался включён после отказа"
 echo "== Telegram: локальный старт, redirect, отключение =="
 # Указываем только loopback-релей без слушателя. C-клиент проверяется как
@@ -400,9 +404,15 @@ await "grep -q '^TG_ENABLED=0\$' \"$DIR/config\"" || fail "disable не сохр
 panel_post reapply | grep -q '"ok":true' || fail "локальная панель не восстановила правила"
 echo "установлено и работает"
 
+kill "$occupied" || fail "установка затронула чужую службу"
+panel_post update-time-08:09 || fail "не принято время из панели"
+grep -qx 'AUTOUPDATE_TIME=08:09' "$DIR/config" || fail "не сохранилось время обновления"
+panel_curl -fsS http://127.0.0.1:8091/api/update | grep -q '"auto_time":"08:09"' || fail "панель не видит расписание"
+
 echo "== 2. переход версии =="
 # Метка человека в конфигурации: обновление обязано её сохранить.
 echo "# метка человека" >> "$DIR/config"
+printf '%s\n' 'KEENETIC_POLICY=Policy7' 'KEENETIC_POLICY_MARK=00ab' 'KEENETIC_POLICY_EXCLUDE=1' >> "$DIR/config"
 PID_BEFORE=$(cat "$DIR/run/d2kd.pid")
 
 # ДРУГИЕ БАЙТЫ, ТО ЖЕ ПОВЕДЕНИЕ: пересобираем с другой оптимизацией. Это
@@ -418,7 +428,10 @@ D2K_LOCAL="$REL" sh scripts/install.sh 2>&1 | tee /tmp/install2.log
 grep -q "готово" /tmp/install2.log || fail "переход версии не прошёл: $(tail -3 /tmp/install2.log)"
 [ "$(sha /opt/sbin/d2kpanel)" = "$SHA_NEW" ] || fail "после обновления на месте осталась старая C-панель"
 grep -q "^# метка человека" "$DIR/config" || fail "обновление затёрло конфигурацию человека"
+grep -Fxq "PANEL_LISTEN=$LAN_TEST_IP:8091" "$DIR/config" || fail "порт изменился после обновления"
+grep -qx 'AUTOUPDATE_TIME=08:09' "$DIR/config" || fail "потеряно время после обновления"
 PID_AFTER=$(cat "$DIR/run/d2kd.pid")
+tr '\000' ' ' <"/proc/$PID_AFTER/cmdline" | grep -Fq -- '--except-mark 0x00ab/0xffffffff' || fail "не применено исключение политики"
 [ "$PID_AFTER" != "$PID_BEFORE" ] || fail "служба не перезапустилась — работает старый процесс"
 "$INIT" status | grep -q "датапат: работает" || fail "после обновления датапат не работает"
 echo "версия сменилась, конфигурация сохранена, служба перезапущена"

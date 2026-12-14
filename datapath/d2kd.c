@@ -1256,6 +1256,7 @@ static void usage(void) {
         "  --probe-mark M     SO_MARK контроллера; его зонды не становятся новыми целями\n"
         "  --only-mark M[/K]|none  только клиенты политики Keenetic с этой меткой;\n"
         "                     none — политика не найдена, клиентов не обслуживать\n"
+        "  --except-mark M[/K] исключить устройства с этой меткой\n"
         "  --preflight        пробное TCP-соединение по endpoint-плану или известному IP провайдера\n"
         "  --provider-ips FILE  сохранённые DNS-адреса googlevideo/gvt1 для preflight\n"
         "  --preflight-ipv6   разрешить пробу на маршрутизируемом IPv6 без NAT\n"
@@ -2079,7 +2080,7 @@ int main(int argc, char **argv) {
     int preflight = 0, preflight_ipv6 = 0;
     /* Только политика Keenetic (задача 59): S99d2k переводит имя политики в
        её метку (ndmc show ip policy) и отдаёт сюда. */
-    int only_on = 0, only_none = 0;
+    enum d2k_policy_mode selection = D2K_POLICY_ALL;
     uint32_t only_mark = 0, only_mask = 0xffffffffu;
 
     for (int i = 1; i < argc; i++) {
@@ -2102,10 +2103,11 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--dns-family-file") == 0) { NEEDV(); dns_family_path = v; }
         else if (strcmp(a, "--mark") == 0)        { NEEDV(); if (arg_u32(v, &mark)) goto badval; }
         else if (strcmp(a, "--probe-mark") == 0)  { NEEDV(); if (arg_u32(v, &probe_mark)) goto badval; }
-        else if (strcmp(a, "--only-mark") == 0) {
+        else if (!strcmp(a, "--only-mark") || !strcmp(a, "--except-mark")) {
             NEEDV();
-            only_on = 1;
-            if (strcmp(v, "none") == 0) { only_none = 1; }
+            if (selection != D2K_POLICY_ALL) goto badval;
+            selection = !strcmp(a, "--except-mark") ? D2K_POLICY_EXCEPT : D2K_POLICY_ONLY;
+            if (strcmp(v, "none") == 0) { selection = D2K_POLICY_NONE; }
             else {
                 char mbuf[32];
                 const char *slash = strchr(v, '/');
@@ -2478,12 +2480,13 @@ int main(int argc, char **argv) {
     udp_out.routed = routes_routed;
     udp_out.routes = &routes;
     d2k_routemark_init(&routes);
-    if (only_on) {
-        d2k_routemark_set_policy(&routes, only_none, only_mark, only_mask);
-        if (only_none) {
-            printf("d2kd: только политика Keenetic — политика не найдена: клиентов не обслуживаю\n");
+    if (selection != D2K_POLICY_ALL) {
+        d2k_routemark_set_policy(&routes, selection, only_mark, only_mask);
+        if (selection == D2K_POLICY_NONE) {
+            printf("d2kd: политика не найдена: клиентов не обслуживаю\n");
         } else {
-            printf("d2kd: только политика Keenetic: клиенты с меткой 0x%x/0x%x, прочие идут ядром\n",
+            printf("d2kd: %s с меткой 0x%x/0x%x\n",
+                   selection == D2K_POLICY_EXCEPT ? "исключены клиенты" : "только клиенты",
                    (unsigned)(only_mark & only_mask), (unsigned)only_mask);
         }
     }

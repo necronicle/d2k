@@ -1071,6 +1071,16 @@ body[data-stale="true"] main { opacity: .55; filter: saturate(.4); transition: o
 .upd-switch input:disabled + .upd-knob::after { background: var(--rule); }
 /* Подпись не сжимает тумблер: занимает остаток строки и переносится сама. */
 .update-night p { flex: 1 1 16rem; min-width: 0; color: var(--ink-3); font-size: .875rem; overflow-wrap: anywhere; }
+.update-time-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 6px 0 12px; font-size: .9375rem; }
+.update-time-row input { min-height: 44px; min-width: 7rem; padding: 6px 10px; border-radius: 12px; background: var(--paper-2); color: var(--ink); border: 1px solid var(--rule); font: inherit; font-size: 1rem; font-variant-numeric: tabular-nums; }
+.update-time-row input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.update-time-row .btn { min-height: 44px; }
+.upd[data-mode="absent"] .update-time-row { display: none; }
+@media (max-width: 640px) {
+  .update-time-row label { flex: 1 0 100%; }
+  .update-time-row .btn { flex: 1 1 8rem; }
+  .update-time-row #update-time-default { flex-basis: 100%; }
+}
 .update-result { border-top: 1px solid var(--rule); padding: 11px 0; max-width: none; }
 /* Обновлятора нет (плоская установка): одна спокойная строка, без действий. */
 .upd[data-mode="absent"] .update-actions,
@@ -1151,6 +1161,7 @@ body[data-stale="true"] main { opacity: .55; filter: saturate(.4); transition: o
 /* Policy controls use the existing ruled sheet, ink buttons and paper field. */
 .policy-form { display: grid; gap: 16px; }
 .policy-field { display: grid; gap: 8px; max-width: 640px; }
+.policy-field[hidden] { display: none; }
 .policy-field label { font-weight: 600; }
 .policy-field select { width: 100%; min-width: 0; min-height: 48px; padding: 10px 16px; border: 1px solid var(--rule); border-radius: 24px; background: var(--paper); color: var(--ink); font: inherit; }
 .policy-field select:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }

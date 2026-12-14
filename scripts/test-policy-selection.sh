@@ -30,7 +30,13 @@ policy, name = Policy8, description = Shared:
 FIXTURE
 [ -z "$(policy_mark Shared)" ] || { echo 'ambiguous description must fail closed' >&2;exit 1; }
 [ "$(policy_mark Policy7)" = aa ]
+KEENETIC_POLICY=Policy7
+KEENETIC_POLICY_EXCLUDE=1
+[ "$(policy_args)" = '--except-mark 0xaa/0xffffffff' ]
+CONF=$task_tmp/config
 ndmc() { cat "$task_tmp/input"; return 1; }
+[ "$(policy_args)" = '--only-mark none' ]
+KEENETIC_POLICY_EXCLUDE=0
 [ -z "$(policy_mark Policy7)" ] || { echo 'failed ndmc read selected a policy from partial output' >&2;exit 1; }
 printf '%s\n' 'policy selection: exact ID wins; unique description retained; ambiguous description is refused'
 
@@ -51,6 +57,8 @@ KEENETIC_POLICY=mark.10000.ff0000
 [ "$(policy_args)" = '--only-mark 0x10000/0xff0000' ]
 KEENETIC_POLICY=route.pbr_wan
 [ "$(policy_args)" = '--only-mark 0x20000/0xff0000' ]
+KEENETIC_POLICY_EXCLUDE=1
+[ "$(policy_args)" = '--except-mark 0x20000/0xff0000' ]
 KEENETIC_POLICY=route.removed
 [ "$(policy_args)" = '--only-mark none' ]
 printf '%s\n' 'OpenWrt: native group and routing-table masks preserved; missing selection serves no clients'

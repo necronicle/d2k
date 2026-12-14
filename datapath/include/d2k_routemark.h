@@ -71,16 +71,14 @@ typedef struct {
     uint8_t oifs_read4, oifs_read6;     /* that family's routes were read once */
     size_t n_oif4, n_oif6;
     uint32_t oif4[D2K_ROUTEMARK_OIF_MAX], oif6[D2K_ROUTEMARK_OIF_MAX];
-    /* Keenetic policy mode (task 59): only clients whose packets carry this
-       mark are served.  policy_none: the named policy was not found, so no
-       client is served (the user asked for one policy, not for everyone). */
-    uint8_t policy_on, policy_none;
+    /* Zero-initialized routes keep the ordinary all-devices behaviour. */
+    uint8_t policy_mode;
     uint32_t policy_mark, policy_mask;
 } d2k_routemark;
 
-/* Serve only one Keenetic policy: mark/mask from "ndmc show ip policy"; none
- * != 0 — the policy is unknown, serve no client.  Survives rule refreshes. */
-void d2k_routemark_set_policy(d2k_routemark *r, int none, uint32_t mark, uint32_t mask);
+enum d2k_policy_mode { D2K_POLICY_ALL, D2K_POLICY_ONLY, D2K_POLICY_NONE, D2K_POLICY_EXCEPT };
+/* Missing selectors serve nobody, even in exclusion mode. */
+void d2k_routemark_set_policy(d2k_routemark *r, enum d2k_policy_mode mode, uint32_t mark, uint32_t mask);
 
 void d2k_routemark_init(d2k_routemark *r);
 

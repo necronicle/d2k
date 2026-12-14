@@ -88,8 +88,8 @@ static int known_key(const char *key) {
         "TG_RELAY_IP",
         /* Читает files/S99d2k (разгрузка PPE на Keenetic); панели значение
            не нужно, но ключ законный и пишется установщиком. */
-        "D2K_PPE_DEOFFLOAD", "KEENETIC_POLICY", "D2K_PREFLIGHT",
-        "AUTOUPDATE",
+        "D2K_PPE_DEOFFLOAD", "KEENETIC_POLICY", "KEENETIC_POLICY_EXCLUDE", "D2K_PREFLIGHT",
+        "AUTOUPDATE", "AUTOUPDATE_TIME",
         "SHADOW", "EXP_CONTROL", "NEWCHAIN", "SYNTHESIS_ONLY", "SYNTHESIS_HTTPS"
     };
     for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
@@ -403,6 +403,24 @@ static int serve(const char *listen_addr, const char *live_path, const char *ass
     return 0;
 }
 
+/* Installation only. Probe the actual LAN address without starting HTTP. */
+static int select_panel_port(const char *ip) {
+    struct sockaddr_in addr = { .sin_family = AF_INET };
+    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) return 2;
+    for (int port = 8090; port <= 8100; ++port) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return 1;
+        addr.sin_port = htons((uint16_t)port);
+        int rc = bind(fd, (struct sockaddr *)&addr, sizeof addr);
+        int error = errno;
+        close(fd);
+        if (!rc) { printf("%d\n", port); return 0; }
+        if (error != EADDRINUSE) { say("Панель %s: %s", ip, strerror(error)); return 1; }
+    }
+    say("На %s заняты все порты панели 8090–8100", ip);
+    return 1;
+}
+
 static int offline_self_check(void) {
     char host[128], port[16];
     if (split_listen("127.0.0.1:8090", host, sizeof host, port, sizeof port) != 0 ||
@@ -423,6 +441,7 @@ int main(int argc, char **argv) {
                D2K_PANEL_COMMIT, D2K_PANEL_FEATURES, D2K_RELEASE_ID);
         return 0;
     }
+    if (argc == 3 && !strcmp(argv[1], "--select-panel-port")) return select_panel_port(argv[2]);
     if (argc < 2 || strcmp(argv[1], "serve") != 0) {
         usage(stderr);
         return 2;
