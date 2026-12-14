@@ -701,47 +701,53 @@ watch_rules() {
         -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
 }
 
-# Поздние STUN-транзакции долгого голосового потока (этап 13): запрос и ответ
-# по magic cookie, с пакета за окном VOICE_CONNBYTES. Медиа в очередь не идёт.
-# Без xt_u32 (iptables -m u32 --help) правила не ставятся — видимость остаётся
-# окном, и это называется в журнале один раз на подъём правил.
+# Keep media out of NFQUEUE. Only STUN and the exact UDP length and
+# type/length header of Discord Discovery can enter after the initial window.
+voice_late_rule() {
+    local chain direction ports
+    case "$2" in
+        original) chain=$CHAIN_OUT; direction=ORIGINAL; ports=--dports ;;
+        reply) chain=$CHAIN_IN; direction=REPLY; ports=--sports ;;
+        *) return 1 ;;
+    esac
+    "$wt" -t mangle "$1" "$chain" -p udp -m conntrack --ctdir "$direction" -m multiport "$ports" "$VOICE_PORTS" \
+        -m connbytes --connbytes "$late_from": --connbytes-dir "$2" --connbytes-mode packets \
+        -m u32 --u32 "$3" -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass
+}
+voice_late_pair() {
+    if voice_late_rule "$op" original "$1"; then
+        voice_late_rule "$op" reply "$2" && return 0
+        [ "$op" = -A ] || return 1
+        voice_late_rule -D original "$1" || return 1
+    fi
+    [ "$op" = -A ] || return 1
+    say "VOICE_LATE: ядро не приняло правила $3, видимость только окно $VOICE_CONNBYTES"
+    mkdir -p "$RUN" && : > "$RUN/voice-late-off.$wt.$3"
+}
 voice_late_rules() {
     wt=$1; op=$2
     [ "${VOICE_LATE:-0}" = 1 ] || return 0
-    # Ядро уже отвергло правило при постановке — проверка полноты его не ждёт.
-    [ "$op" != -C ] || [ ! -f "$RUN/voice-late-off.$wt" ] || return 0
+    local late_from late_cookie discovery
     if ! "$wt" -m u32 --help >/dev/null 2>&1; then
-        [ "$op" != -A ] || say "VOICE_LATE: модуля xt_u32 нет — поздние STUN-запросы в очередь не идут, видимость только окно $VOICE_CONNBYTES"
+        [ "$op" != -A ] || say "VOICE_LATE: модуля xt_u32 нет — поздние STUN и Discovery в очередь не идут, видимость только окно $VOICE_CONNBYTES"
         return 0
     fi
     # IPv6 has no IPv4 IHL. The fixed offset is valid only with UDP directly
     # after the base header; extension-header traffic stays on the normal path.
     late_cookie='0>>22&0x3C@12=0x2112A442'
-    case "$wt" in *ip6tables*) late_cookie='4>>8&0xFF=17&&52=0x2112A442' ;; esac
+    discovery='0>>22&0x3C@4>>16=82&&0>>22&0x3C@8'
+    case "$wt" in *ip6tables*)
+        late_cookie='4>>8&0xFF=17&&52=0x2112A442'
+        discovery='4>>8&0xFF=17&&44>>16=82&&48'
+    ;; esac
     late_from=$(( ${VOICE_CONNBYTES#0:} + 1 ))
-    "$wt" -t mangle "$op" "$CHAIN_OUT" -p udp -m conntrack --ctdir ORIGINAL -m multiport --dports "$VOICE_PORTS" \
-        -m connbytes --connbytes "$late_from": --connbytes-dir original --connbytes-mode packets \
-        -m u32 --u32 "$late_cookie" \
-        -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || {
-            [ "$op" = -A ] || return 1
-            say "VOICE_LATE: ядро не приняло правило xt_u32 — видимость только окно $VOICE_CONNBYTES"
-            { mkdir -p "$RUN" && : > "$RUN/voice-late-off.$wt"; } 2>/dev/null
-            return 0
-        }
-    "$wt" -t mangle "$op" "$CHAIN_IN" -p udp -m conntrack --ctdir REPLY -m multiport --sports "$VOICE_PORTS" \
-        -m connbytes --connbytes "$late_from": --connbytes-dir reply --connbytes-mode packets \
-        -m u32 --u32 "$late_cookie" \
-        -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || {
-            [ "$op" = -A ] || return 1
-            # Do not leave only one direction active after optional setup fails.
-            "$wt" -t mangle -D "$CHAIN_OUT" -p udp -m conntrack --ctdir ORIGINAL -m multiport --dports "$VOICE_PORTS" \
-                -m connbytes --connbytes "$late_from": --connbytes-dir original --connbytes-mode packets \
-                -m u32 --u32 "$late_cookie" \
-                -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
-            say "VOICE_LATE: ядро не приняло обратное правило xt_u32 — видимость только окно $VOICE_CONNBYTES"
-            { mkdir -p "$RUN" && : > "$RUN/voice-late-off.$wt"; } 2>/dev/null
-            return 0
-        }
+    if [ "$op" != -C ] || [ ! -f "$RUN/voice-late-off.$wt.stun" ]; then
+        voice_late_pair "$late_cookie" "$late_cookie" stun || return 1
+    fi
+    if [ "$op" != -C ] || [ ! -f "$RUN/voice-late-off.$wt.discovery" ]; then
+        voice_late_pair "$discovery=0x00010046" "$discovery=0x00020046" discovery || return 1
+    fi
+    return 0
 }
 
 # Поздняя доставка (этап 17): пакеты записей с битом 0x40000000 — в очередь,

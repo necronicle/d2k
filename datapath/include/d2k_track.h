@@ -341,7 +341,10 @@ struct d2k_flow {
     uint8_t  voice_ssrc[4];    /* SSRC из клиентского IP Discovery запроса */
     uint8_t  voice_ssrc_valid;
     uint8_t  voice_proof_told;
-    uint8_t  stun_txid[12];
+    /* The third distinct Discord Binding anchors silence even after slot eviction.
+     * Only the bounded request slots can attribute a response to an execution. */
+    uint8_t  discord_bindings;
+    uint64_t discord_third_ns;
     uint8_t  stun_txid_valid;
     uint8_t  stun_proof_told;
     d2k_stun_request_slot *stun_requests; /* Set on the first STUN request. */

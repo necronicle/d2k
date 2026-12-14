@@ -2015,7 +2015,8 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
 
        Окно поиска по-прежнему держит цену: попыток не больше
        D2K_HELLO_WINDOW на поток. */
-    if (!stun_request && ((fl->saw_hello && fl->plan_done && !fl->udp_replan) ||
+    int discord_voice = is_discord_ip_discovery(pkt + payload_off, payload_len);
+    if (!discord_voice && !stun_request && ((fl->saw_hello && fl->plan_done && !fl->udp_replan) ||
         fl->fwd_pkts > D2K_HELLO_WINDOW)) {
         /* Поздняя доставка (этап 17): точная проба этого потока открывает
            окно заново — ровно для него. */
@@ -2035,7 +2036,6 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
        различаются только имя и форма: у QUIC имя из Initial, у голоса —
        ярлык класса (D2K_VOICE_CLASS в d2k_plans.h про то, почему не домен и
        не адрес). */
-    int discord_voice = is_discord_ip_discovery(pkt + payload_off, payload_len);
     int stun_voice = is_stun_request(pkt + payload_off, payload_len);
     int voice = discord_voice || stun_voice;
     /* КЛАСС ГОЛОСА ДИСКОРДА — только то, что про Дискорд и доказано: IP
@@ -2045,18 +2045,22 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
        задачу @discord-voice. Его путь — адресный, по точке сервера с формой
        голоса/STUN (задача 16), без выдуманного имени (§4, §5). */
     uint16_t server_port = (uint16_t)((uint16_t)u[2] << 8 | u[3]);
-    int discord_class = discord_voice ||
-        (stun_voice && server_port >= D2K_DISCORD_MEDIA_PORT_LO &&
-         server_port <= D2K_DISCORD_MEDIA_PORT_HI);
-    int first_voice_request=discord_voice && !fl->voice_ssrc_valid;
-    int first_stun_request=stun_voice && !fl->stun_txid_valid;
+    int discord_class = discord_voice || (stun_voice && d2k_discord_media_port(server_port));
+    int first_voice_request=discord_voice && (!fl->voice_ssrc_valid ||
+        memcmp(fl->voice_ssrc,pkt + payload_off + 4,4)!=0);
+
     if (first_voice_request) {
+        /* New Discovery transaction on a reused UDP tuple. Never carry an
+           older execution into a request that has no plan. */
+        fl->voice_proof_told=0;
+        memset(&fl->voice_request_context,0,sizeof fl->voice_request_context);
         memcpy(fl->voice_ssrc, pkt + payload_off + 4, sizeof fl->voice_ssrc);
         fl->voice_ssrc_valid = 1;
     }
-    if (first_stun_request) {
-        memcpy(fl->stun_txid, pkt + payload_off + 8, sizeof fl->stun_txid);
+    if (stun_voice) {
         fl->stun_txid_valid = 1;
+        if (discord_class && new_stun_request && fl->discord_bindings < 3 &&
+            ++fl->discord_bindings == 3) fl->discord_third_ns = now_ns;
     }
     if (!voice && !d2k_quic_is_initial(pkt + payload_off, payload_len)) {
         /* UDP БЕЗ РАСПОЗНАННОГО ПРОТОКОЛА (этап 16): опыт на ПРОДОЛЖЕНИИ
@@ -2395,10 +2399,10 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
        write-only, а контроллер не получал бы о нём ни слова. */
     if (fl->plan_done && !fl->udp_replan) {
         d2k_binding_context selected={0};
-        int changed=stun_request &&
+        int changed=(stun_request || discord_voice) &&
             d2k_plantab_binding(s->plans,use,&selected) &&
             !d2k_binding_equal(&selected,&fl->execution_binding);
-        if(!stun_request || (!new_stun_request && !changed)) {
+        if(!first_voice_request && !new_stun_request && !changed) {
             out->skipped = "план уже применён к этому потоку";
             return;
         }
@@ -4889,6 +4893,15 @@ static void sweep_udp_one(void *ctx, d2k_flow *f) {
             d2k_journal_add_suspect_request(c->s->jrn,c->now_ns,&f->key,
                                            D2K_SUSPECT_SILENT,&detail,&r->context);
             return;
+        }
+        /* ICE can replace all eight IDs before the first timeout. This
+           signal concerns the silent flow only, never an evicted request. */
+        if (f->discord_bindings == 3 && f->saw_hello && f->client_shape == D2K_PLAN_SHAPE_VOICE &&
+            !f->rev_pkts && !(f->ct_known && f->ct_reply) && c->now_ns >= f->discord_third_ns &&
+            c->now_ns - f->discord_third_ns >= silence_deadline(f)) {
+            f->silence_told=1;
+            c->told++;
+            suspect(c->s,c->now_ns,&f->key,f,D2K_SUSPECT_SILENT,NULL);
         }
         return;
     }

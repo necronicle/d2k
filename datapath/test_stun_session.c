@@ -212,12 +212,40 @@ static void live_trial(void) {
     d2k_session_free(s);
 }
 
-/* Задача 17, п.7: класс @discord-voice — только голос Дискорда: IP
-   Discovery или STUN на медиапорты Дискорда (50000-50099, как
-   DISCORD_MEDIA_PORT_RANGE и voice_ports в core/voice.c). Прочий STUN
-   (например, 3478 к не-Discord адресу) имени не получает: его путь —
-   адресный, по точке сервера и форме голоса/STUN (задача 16); выдумывать
-   ему имя класса значило бы отдать ему чужой постоянный план. */
+/* STUN на медиапортах Discord получает общий план, прочий — только адресный. */
+static void discord_edge_ports(void) {
+    static const uint16_t ports[] = {19293, 19294, 19331, 19344, 19345};
+    const uint8_t txid[12] = {1};
+    uint8_t req[100] = {0}, pkt[128], outbuf[1024];
+    binding(req, 0x0001, txid);
+    wr16(req + 2, 80);
+    wr16(req + 20, 0x8022); /* SOFTWARE, synthetic 100-byte Binding request */
+    wr16(req + 22, 76);
+    memset(req + 24, 'a', 76);
+    d2k_session *s = d2k_session_new(8, 32);
+    CHECK(s != NULL, "edge STUN session allocation");
+    if (!s) return;
+    d2k_session_set_hook(s, D2K_HOOK_POSTROUTING);
+    d2k_plan *plan = NULL;
+    char err[160];
+    CHECK(d2k_plan_load(plan_voice, sizeof plan_voice, &plan, err, sizeof err) == 0 &&
+          d2k_plantab_set_name_shaped(d2k_session_plans(s),
+              (const uint8_t *)D2K_VOICE_CLASS, strlen(D2K_VOICE_CLASS),
+              1, plan, D2K_PLAN_SHAPE_VOICE) == 0, "install Discord class plan");
+    for (size_t i = 0; i < sizeof ports / sizeof ports[0]; i++) {
+        g_server_port = ports[i];
+        int expected = ports[i] >= 19294 && ports[i] <= 19344;
+        size_t before = d2k_session_hellos(s);
+        size_t n = udp_packet(pkt, 0, 64070 + i, req, sizeof req);
+        d2k_result result;
+        d2k_session_packet(s, pkt, n, 1000 + i, outbuf, sizeof outbuf, &result);
+        CHECK(!!result.applied == expected, "wrong Discord class plan for STUN port");
+        CHECK(d2k_session_hellos(s) == before + expected, "wrong Discord HELLO count");
+    }
+    g_server_port = 3478;
+    d2k_session_free(s);
+}
+
 static void generic_stun(void) {
     const uint8_t txid[12] = {7,7,7,7,7,7,7,7,7,7,7,7};
     uint8_t req[20], pkt[96], outbuf[1024];
@@ -480,6 +508,57 @@ static void transaction_packet(d2k_session *s, unsigned id, int response, uint64
     d2k_session_packet(s,pkt,n,ms*1000000ull,out,sizeof out,&result);
 }
 
+/* Replay without a pause. The transaction cache wraps twelve times before
+ * the final Binding request. Waiting until traffic stops is too late. */
+static void discord_continuous_ice(void) {
+    for (int mode=0; mode<4; mode++) {
+        d2k_session *s=d2k_session_new(8,256);
+        CHECK(s!=NULL,"continuous ICE session");
+        if(!s)return;
+        g_server_port=mode==1?3478:19331;
+        d2k_session_set_udp_reverse_hook(s,mode!=2);
+        unsigned reports=0;
+        for (unsigned id=1; id<=98; id++) {
+            uint64_t ms=1000+(id-1)*125;
+            transaction_packet(s,id,0,ms);
+            if(mode==3 && id==6)transaction_packet(s,id,1,ms+1);
+            reports+=d2k_session_sweep(s,(ms+2)*1000000ull);
+            if (id==18) CHECK(!reports,"third distinct request has not timed out");
+            if (id==19) CHECK(reports==(mode==0),"ICE detection must survive slot eviction");
+        }
+        CHECK(reports==(mode==0),"continuous Discord ICE must report exactly once");
+        CHECK(journal_kind(s,D2K_JRN_SUSPECT,D2K_SUSPECT_SILENT)==reports,"ICE journal count");
+        d2k_session_free(s);
+    }
+    g_server_port=3478;
+}
+
+static void discord_rotating_transactions(void) {
+    const uint16_t ports[] = {19331, 50004, 3478, 19331};
+    for (size_t i = 0; i < sizeof ports / sizeof ports[0]; i++) {
+        d2k_session *s = d2k_session_new(8, 64);
+        CHECK(s != NULL, "rotating STUN session");
+        if (!s) return;
+        g_server_port = ports[i];
+        d2k_session_set_udp_reverse_hook(s, 1);
+        transaction_packet(s, 1, 0, 1000);
+        transaction_packet(s, 2, 0, 1125);
+        CHECK(!d2k_session_sweep(s, 5000000000ull), "two different requests are insufficient");
+        for (unsigned id = 3; id <= 8; id++)
+            transaction_packet(s, id, 0, 5100 + (id - 3) * 125);
+        if (i == 3) transaction_packet(s, 5, 1, 5800);
+        CHECK(!d2k_session_sweep(s, 5900000000ull), "wait for three expired requests");
+        size_t expected = i < 2;
+        CHECK(d2k_session_sweep(s, 10000000000ull) == expected,
+              "rotating IDs: report only silent Discord media flows");
+        CHECK(!d2k_session_sweep(s, 11000000000ull), "duplicate silence report");
+        CHECK(journal_kind(s, D2K_JRN_SUSPECT, D2K_SUSPECT_SILENT) == expected,
+              "rotating IDs: wrong suspicion count");
+        d2k_session_free(s);
+    }
+    g_server_port = 3478;
+}
+
 static void repeated_transactions(void) {
     d2k_session *s=d2k_session_new(16,128);
     CHECK(s!=NULL,"transaction session");if(!s)return;
@@ -622,6 +701,9 @@ int main(void) {
     stun_suspect_direction();
     live_trial();
     generic_stun();
+    discord_edge_ports();
+    discord_rotating_transactions();
+    discord_continuous_ice();
 
     if (fails) { return 1; }
     puts("STUN datapath proof: all checks passed");

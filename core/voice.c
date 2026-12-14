@@ -89,7 +89,8 @@ static const char *field_val(char *line, const char *name, char **next, char *en
     return NULL;
 }
 
-size_t d2k_voice_targets(const char *path, d2k_voice_target *out, size_t cap) {
+static size_t voice_targets_for(const char *path, d2k_voice_target *out, size_t cap,
+                                const d2k_voice_opt *filter) {
     if (!out || cap == 0) { return 0; }
     FILE *f = fopen(path ? path : "/proc/net/nf_conntrack", "r");
     if (!f) { return 0; }
@@ -139,6 +140,17 @@ size_t d2k_voice_targets(const char *path, d2k_voice_target *out, size_t cap) {
         sv = field_val(line, "sport", &next2, spbuf);
         unsigned long sport = sv ? strtoul(sv, NULL, 10) : 0;
 
+        /* Apply the exact tuple before truncation: earlier probes can fill the list. */
+        if (filter && filter->ip && filter->port &&
+            (ip != filter->ip || dport != filter->port)) continue;
+        if (filter && filter->flow_port_a && filter->flow_port_b) {
+            int forward = ip == filter->flow_ip_a && dport == filter->flow_port_a &&
+                          src_ip == filter->flow_ip_b && sport == filter->flow_port_b;
+            int reverse = ip == filter->flow_ip_b && dport == filter->flow_port_b &&
+                          src_ip == filter->flow_ip_a && sport == filter->flow_port_a;
+            if (!forward && !reverse) continue;
+        }
+
         size_t i = 0;
         for (; i < n; i++) {
             if (out[i].ip == ip && out[i].port == (uint16_t)dport &&
@@ -172,6 +184,10 @@ size_t d2k_voice_targets(const char *path, d2k_voice_target *out, size_t cap) {
         out[j] = t;
     }
     return n;
+}
+
+size_t d2k_voice_targets(const char *path, d2k_voice_target *out, size_t cap) {
+    return voice_targets_for(path, out, cap, NULL);
 }
 
 /* --- настоящий оракул ---------------------------------------------------- */
@@ -357,7 +373,9 @@ static int voice_blob_load(const char *dir, const char *file,
 static int voice_alive(const char *ct_path, uint32_t ip, uint16_t port,
                        uint32_t src_ip, uint16_t sport) {
     d2k_voice_target t[D2K_VOICE_MAX_TARGETS];
-    size_t n = d2k_voice_targets(ct_path, t, D2K_VOICE_MAX_TARGETS);
+    d2k_voice_opt filter = { .ip = ip, .port = port, .flow_ip_a = ip, .flow_port_a = port,
+                             .flow_ip_b = src_ip, .flow_port_b = src_ip ? sport : 0 };
+    size_t n = voice_targets_for(ct_path, t, D2K_VOICE_MAX_TARGETS, &filter);
     for (size_t i = 0; i < n; i++) {
         if (t[i].ip != ip || t[i].port != port) { continue; }
         if (src_ip != 0 && (t[i].src_ip != src_ip || t[i].sport != sport)) { continue; }
@@ -459,18 +477,10 @@ d2k_voice_res d2k_voice_run(const d2k_voice_opt *opt) {
        домен и померить его нельзя (D2K_SPEC): это померило бы другую цель и
        назвало чужой результат её именем. */
     d2k_voice_target t[D2K_VOICE_MAX_TARGETS];
-    size_t n = d2k_voice_targets(o.ct_path, t, D2K_VOICE_MAX_TARGETS);
+    size_t n = voice_targets_for(o.ct_path, t, D2K_VOICE_MAX_TARGETS, &o);
     const d2k_voice_target *flow = NULL;
     for (size_t i = 0; i < n && !flow; i++) {
         if (ctl_resolved && t[i].ip == cip) { continue; }   /* свой же контроль */
-        if (o.ip && o.port && (t[i].ip != o.ip || t[i].port != o.port)) { continue; }
-        if (o.flow_port_a && o.flow_port_b) {
-            int forward = t[i].ip == o.flow_ip_a && t[i].port == o.flow_port_a &&
-                          t[i].src_ip == o.flow_ip_b && t[i].sport == o.flow_port_b;
-            int reverse = t[i].ip == o.flow_ip_b && t[i].port == o.flow_port_b &&
-                          t[i].src_ip == o.flow_ip_a && t[i].sport == o.flow_port_a;
-            if (!forward && !reverse) { continue; }
-        }
         flow = &t[i];
     }
     r.ip = o.ip;

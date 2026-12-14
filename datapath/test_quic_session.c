@@ -1553,20 +1553,16 @@ static void test_discord_voice(void) {
 
 /* ВРЕМЕННЫЙ ГОЛОСОВОЙ ПЛАН ДОХОДИТ ДО РАЗГОВОРА (задача 15).
  *
- * Межсетевой экран роутера (files/S99d2k, CONNBYTES=0:8) отдаёт в очередь
- * только первые 8 пакетов потока в каждую сторону: поздние пакеты разговора,
- * идущего во время замера, до датапата не доходят вовсе. Поэтому опыт —
- * клиент LAN + адрес и UDP-порт сервера + ЛЮБОЙ клиентский порт + trial ID +
- * lease: его получает первый запрос голоса СЛЕДУЮЩЕГО потока того же клиента
- * к той же точке (повторный вход / новый звонок). Другой клиент, другая точка,
- * не-голос и истёкший lease — нет. fw_feed моделирует окно экрана. */
+ * A late Discovery request reaches the same client/endpoint trial even
+ * when the source port stays unchanged. Ordinary media stays outside. */
 static unsigned fw_seen[65536];
 
 static void fw_feed(d2k_session *s, const uint8_t *pkt, size_t n, uint64_t now,
                     uint8_t *buf, size_t cap, d2k_result *r) {
     uint16_t sport = (uint16_t)(pkt[20] << 8 | pkt[21]);
     memset(r, 0, sizeof *r);
-    if (++fw_seen[sport] > 8) { return; }   /* connbytes 0:8, original */
+    if (++fw_seen[sport] > 4 && !(n==102 && pkt[28]==0 && pkt[29]==1 &&
+        pkt[30]==0 && pkt[31]==70)) return;
     d2k_session_packet(s, pkt, n, now, buf, cap, r);
 }
 
@@ -1608,6 +1604,34 @@ static void test_voice_trial_live_flow(void) {
           d2k_plantab_set_addr_probe(d2k_session_plans(s), &f, trial, 100 * ms,
                                      expires, p) == 0,
           "голосовой опыт не поставился на клиента и точку сервера");
+    /* The Discord client can retry on its original port after measurement. */
+    for (int i=0;i<16;i++)
+        d2k_session_packet(s,pkt,n,101*ms,buf,sizeof buf,&r);
+    n=build_udp_pkt(pkt,64060,50004,disc,build_ip_discovery(disc,0x4242));
+    d2k_session_packet(s,pkt,n,102*ms,buf,sizeof buf,&r);
+    CHECK(r.applied,"late Discord retry on original tuple missed the trial");
+    n=build_udp_pkt(pkt,64060,50004,disc,build_ip_discovery(disc,0x4243));
+    d2k_session_packet(s,pkt,n,103*ms,buf,sizeof buf,&r);
+    CHECK(r.applied,"new Discord SSRC on reused port missed the trial");
+    uint64_t latest=r.execution_id;
+    d2k_session_set_hook(s,D2K_HOOK_FORWARD);
+    for (int i=0;i<2;i++) {
+        build_ip_discovery_response(disc,0x4242+i);
+        n=build_udp_pkt(pkt,64060,50004,disc,74);swap_udp_ends(pkt);
+        d2k_session_packet(s,pkt,n,(104+i)*ms,buf,sizeof buf,&r);
+        const d2k_journal *j=d2k_session_journal(s);
+        int proof=0;
+        for(size_t k=0;k<d2k_journal_count(j);k++) {
+            const d2k_jrn_entry *e=d2k_journal_at(j,k);
+            if(e && e->kind==D2K_JRN_EXCHANGE && e->code==D2K_UDP_PROOF_VOICE_DISCOVERY) {
+                CHECK(latest && e->execution_id==latest,"Discovery matched the wrong execution");
+                proof++;
+            }
+        }
+        CHECK(proof==i,"Discovery proof must match the current SSRC");
+    }
+
+    d2k_session_set_hook(s,D2K_HOOK_POSTROUTING);
     /* Портовая запись имени — проба контроллера — пользователю невидима. */
     p = NULL;
     CHECK(d2k_plan_load(plan_voice_declared, sizeof plan_voice_declared, &p,
@@ -1623,11 +1647,11 @@ static void test_voice_trial_live_flow(void) {
     n = build_udp_pkt(pkt, 64066, 50004, rtp, sizeof rtp);
     fw_feed(s, pkt, n, 160 * ms, buf, sizeof buf, &r);
     CHECK(!r.applied, "голосовой опыт достался пакету, который не запрос голоса");
-    /* Повтор запроса разговора, шедшего во время замера, экран не отдаёт. */
+    /* Discovery retries pass through the late filter on the original port. */
     n = build_udp_pkt(pkt, 64060, 50004, disc, build_ip_discovery(disc, 0x4242));
     fw_seen[64060] = 21;
     fw_feed(s, pkt, n, 200 * ms, buf, sizeof buf, &r);
-    CHECK(!r.applied, "пакет за окном экрана дошёл до датапата");
+    CHECK(r.applied && !memcmp(r.trial_id,trial,sizeof trial), "late Discovery missed the active trial");
     /* Другой клиент LAN — не тот опыт. */
     n = build_udp_pkt(pkt, 64064, 50004, disc, build_ip_discovery(disc, 0x4444));
     pkt[15] = 68;
@@ -1660,7 +1684,7 @@ static void test_voice_trial_live_flow(void) {
     for (size_t i = 0; i < d2k_journal_count(j); i++) {
         const d2k_jrn_entry *e = d2k_journal_at(j, i);
         if (e && e->kind == D2K_JRN_EXCHANGE &&
-            e->code == D2K_UDP_PROOF_VOICE_DISCOVERY) { proof = 1; }
+            e->code == D2K_UDP_PROOF_VOICE_DISCOVERY && e->execution_id != latest) { proof = 1; }
     }
     CHECK(proof, "ответ IP Discovery по потоку с опытом не дал доказательства");
     /* После lease не совпадает ничто. */

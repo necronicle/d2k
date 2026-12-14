@@ -10984,14 +10984,8 @@ static void voice_finish_measure(d2k_sched *s, task *t, int64_t now_ms) {
         task_fail(s, t, now_ms);
         return;
     }
-    /* ОПЫТ — КЛИЕНТ LAN + ТОЧКА СЕРВЕРА + ЛЮБОЙ КЛИЕНТСКИЙ ПОРТ, С TRIAL ID
-       (задача 15). Портовая запись имени (SET_NAME_PROBE) пользовательскому
-       трафику не видна, а разговор, шедший во время замера, к этому моменту
-       за окном экрана (S99d2k: в очередь идут первые 8 пакетов потока) —
-       его поздние пакеты датапат не видит вовсе. Опыт ждёт СЛЕДУЮЩИЙ поток
-       того же клиента к той же точке (повторный вход, новый звонок): его
-       первый запрос голоса получает план, APPLIED несёт trial ID (on_applied).
-       Другим клиентам и другим точкам опыт не достаётся. */
+    /* Discord may retry Discovery on this flow or change its source port.
+       Only the same LAN client and measured server endpoint own the trial. */
     (void)cat_id;
     if (t->family != 4 || fresh_trial_id(t->addr_probe_trial_id) != 0) {
         say(s, "по %s (голос) опыт не завести", t->name);
@@ -14487,7 +14481,13 @@ static void on_applied(d2k_sched *s, const d2k_ev *ev) {
                 t->ip, (unsigned)t->port);
             return;
         }
-        if (t->state == T_VOICE_TRIAL) {
+        /* A new voice request may reuse the socket or change the client
+           port. Keep the original deadline and any already proven exchange. */
+        int voice_retry = t->state == T_VOICE_WATCH && voice_trial_owned(t) &&
+            !t->voice_proven && ev->execution_id > t->voice_execution_id &&
+            ev->execution_binding.shape == D2K_PLAN_SHAPE_VOICE &&
+            ev->execution_binding.temporary && d2k_binding_known(&ev->execution_binding);
+        if (t->state == T_VOICE_TRIAL || voice_retry) {
             /* Приём голоса применяется только к исходной conntrack-пятёрке;
                общий class/name сам по себе недостаточен для доказательства. */
             if (ev->transport != 17 || !plan_id_is_ours(t, ev)) { continue; }
@@ -14534,7 +14534,7 @@ static void on_applied(d2k_sched *s, const d2k_ev *ev) {
             memcpy(t->voice_execution_plan_id,ev->plan_id,D2K_PLAN_ID_LEN);
             memcpy(t->voice_execution_trial_id,ev->trial_id,D2K_TRIAL_ID_LEN);
             t->voice_silent = 0;
-            t->voice_watch_ms = voice_trial_owned(t) ? s->now_ms : 0;
+            if (!voice_retry) t->voice_watch_ms = voice_trial_owned(t) ? s->now_ms : 0;
             t->state = T_VOICE_WATCH;
             return;
         }
@@ -16588,8 +16588,11 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
         /* 03.12.2026: молчание одной пятёрки не решает голосовой опыт.
            Discord меняет порт клиента при повторе к тому же серверу. */
         if (t->state == T_VOICE_WATCH && voice_trial_owned(t)) {
-            if (s->voice_reply_query && s->voice_reply_query(t->addr_probe_dst_ip,
-                    t->family, t->addr_probe_dst_port_be, 17) == 1) {
+            /* A matched protocol response is stronger than a delayed or
+               unavailable conntrack snapshot. Generic UDP is not proof. */
+            if (t->voice_proven ||
+                (s->voice_reply_query && s->voice_reply_query(t->addr_probe_dst_ip,
+                    t->family, t->addr_probe_dst_port_be, 17) == 1)) {
                 voice_confirm(s, t, now_ms);
                 moved++;
             } else if (now_ms - t->voice_watch_ms >= SCHED_VOICE_WATCH_MS) {

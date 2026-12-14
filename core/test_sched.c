@@ -15408,7 +15408,7 @@ voice_only_run:
             uint16_t ssport = 0;
             CHECK(last_addr_probe_endpoint(ssrc_ip, &ssport, strial),
                   "STUN-опыт не поставлен на точную пятёрку");
-            other_voice_port_replied = 1;
+            other_voice_port_replied = 0; /* A matched STUN response is sufficient. */
             d2k_sched_set_voice_reply_query(s, query_voice_fixture);
             d2k_ev ap = ev_applied(17, 52005);
             voice_execution_fixture(&ap);
@@ -15449,7 +15449,7 @@ voice_only_run:
             spin(s, 20); drain();
             uint8_t src[4], trial[D2K_TRIAL_ID_LEN]; uint16_t sport = 0;
             CHECK(last_addr_probe_endpoint(src, &sport, trial), "Discovery trial missing");
-            other_voice_port_replied = 1;
+            other_voice_port_replied = 0; /* Discovery proof can precede conntrack. */
             d2k_sched_set_voice_reply_query(s, query_voice_fixture);
             d2k_ev ap = ev_applied(17, 52005);
             voice_execution_fixture(&ap);

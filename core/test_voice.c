@@ -386,7 +386,17 @@ int main(void) {
             "dport=50004 packets=40 bytes=4000 [UNREPLIED] src=35.217.0.67 "
             "dst=88.87.93.11 sport=50004 dport=50013 packets=0 bytes=0 use=2\n",
             c[0], c[1], c[2], c[3], c[0], c[1], c[2], c[3]);
-        const char *path = write_ct(body);
+        /* Earlier probes must not crowd the requested tuple out of the sample. */
+        char busy[4096] = {0};
+        for (unsigned i = 0; i < D2K_VOICE_MAX_TARGETS; i++) {
+            size_t used = strlen(busy);
+            snprintf(busy + used, sizeof busy - used,
+                     "ipv4 2 udp 17 29 src=192.168.1.117 dst=104.29.153.238 "
+                     "sport=%u dport=19331 packets=1 bytes=102 [UNREPLIED]\n",
+                     41000 + i);
+        }
+        strcat(busy, body);
+        const char *path = write_ct(busy);
         d2k_voice_opt o;
         memset(&o, 0, sizeof o);
         o.ct_path = path;

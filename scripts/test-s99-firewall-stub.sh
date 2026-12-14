@@ -982,6 +982,10 @@ ok "TCP watch: lifecycle, missing-rule detection, both families and mark validat
 S99_SNIPPET='MODE=apply; VOICE_LATE=1; fw_up && fw_installed; fw_down' s99 >"$TMP/late.out" 2>&1 || fail "VOICE_LATE install/check/down"
 S99_SNIPPET='MODE=apply; VOICE_LATE=1; fw_up' s99 >/dev/null 2>&1 || fail "VOICE_LATE fw_up"
 for tool in iptables ip6tables; do
+    discovery='0>>22&0x3C@4>>16=82&&0>>22&0x3C@8'
+    [ "$tool" != ip6tables ] || discovery='4>>8&0xFF=17&&44>>16=82&&48'
+    rules "$tool" mangle | grep -Fq -- "--connbytes 5: --connbytes-dir original --connbytes-mode packets -m u32 --u32 $discovery=0x00010046" || fail "$tool: late Discovery request"
+    rules "$tool" mangle | grep -Fq -- "--connbytes 5: --connbytes-dir reply --connbytes-mode packets -m u32 --u32 $discovery=0x00020046" || fail "$tool: late Discovery reply"
     cookie='0>>22&0x3C@12=0x2112A442'
     [ "$tool" != ip6tables ] || cookie='4>>8&0xFF=17&&52=0x2112A442'
     rules "$tool" mangle | grep -Fq -- "--connbytes 5: --connbytes-dir original --connbytes-mode packets -m u32 --u32 $cookie" \

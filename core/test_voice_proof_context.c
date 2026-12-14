@@ -31,6 +31,13 @@ static void run(int which,unsigned code){
     if(which==15){applied.execution_id=0;memset(&applied.execution_binding,0,sizeof applied.execution_binding);}
     on_applied(s,&applied);
     CHECK(t->state==T_VOICE_WATCH,"APPLIED selects expected flow");
+    if(!which && !silence && code==D2K_UDP_PROOF_VOICE_DISCOVERY) {
+        applied.execution_id++;
+        on_applied(s,&applied);
+        on_exchange(s,&good);
+        CHECK(!t->voice_proven,"old execution cannot confirm a later Discovery");
+        good.execution_id=applied.execution_id;
+    }
     d2k_ev reply=good;
     switch(which){
     case 1:reply.trial_id[0]++;break;
