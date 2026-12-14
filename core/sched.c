@@ -13335,6 +13335,17 @@ static void remeasure_snapped(d2k_sched *s, task *t, const uint8_t *bytes, size_
     memset(t->arm_refuted, 0, sizeof t->arm_refuted);
     memset(&t->measured_props, 0, sizeof t->measured_props);
     t->rx_volume_next_variant = 0;
+    /* ЧАСТИЧНЫЙ РЕЗУЛЬТАТ И СЧЁТЧИКИ ПОВТОРОВ — ПРОШЛОГО ВХОДА (ревью Астры):
+       иначе «лучший оборванный» кандидат прежнего поиска попадал в
+       partial_finish() уже после перемера байтами снимка. */
+    t->partial_valid = 0;
+    t->partial_pk = 0;
+    t->partial_succ = 0;
+    t->partial_text[0] = '\0';
+    t->partial_box[0] = '\0';
+    t->ver_retry_for = 0;
+    t->ver_bare_retries = 0;
+    t->ver_arm_retries = 0;
     t->net_probing = 0;
     t->net_probe_next = 0;
     t->exec_refused = t->exec_probed = 0;
@@ -13845,7 +13856,12 @@ static int named_tls_unconfirmed(d2k_sched *s, task *t, int64_t now_ms) {
    зондов и 273 с, а плана не установлено вовсе. Смешивать два блока в один
    отказ нельзя — частичный результат записывается сразу (отметка «оборван»,
    повторная проверка после отдыха), объёмный блок остаётся открытым. */
+static int requeue_on_fresh_snapshot(d2k_sched *s, task *t);
+
 static void budget_cut_reject(d2k_sched *s, task *t, int64_t now_ms) {
+    /* Поздний снимок и на этом пути отменяет вывод по заготовке: иначе
+       частичный результат посчитан по входу, которого у клиента не было. */
+    if (requeue_on_fresh_snapshot(s, t)) return;
     /* Иначе ответ чужого узла ухудшит бюджет прежней привязки и попадёт
        в partial_finish как лучший частичный результат для этого имени. */
     if (named_tls_unconfirmed(s, t, now_ms)) return;
@@ -13894,7 +13910,13 @@ static void budget_cut_reject(d2k_sched *s, task *t, int64_t now_ms) {
         const d2k_cat_plan *p = plan_by_id(&s->cat->boxes[bi], cut_id);
         if (p && p->successes > succ) succ = p->successes;
     }
-    if (!encrypted_dns_task(t) && (!t->partial_valid || t->ver.budget_packets > t->partial_pk ||
+    /* HTTP 403 — ОТКАЗ СЕРВЕРА, А НЕ ПРИЗНАК ОБХОДА. Полное тело страницы
+       ошибки доказывает доступность, но не восстановление ресурса; считать
+       такой поток «лучшим частичным обходом» значит выдать отказ за успех
+       (issue 32: xdaforums.com, 403 Cloudflare → probe-partial). 404 и прочие
+       коды не трогаем: там цена ошибки иная, и поведение закреплено тестом. */
+    if (!encrypted_dns_task(t) && t->ver.status != 403 &&
+        (!t->partial_valid || t->ver.budget_packets > t->partial_pk ||
         (t->ver.budget_packets == t->partial_pk && succ > t->partial_succ))) {
         t->partial_valid = 1;
         t->partial_pk = t->ver.budget_packets;
@@ -13921,8 +13943,17 @@ static void budget_cut_reject(d2k_sched *s, task *t, int64_t now_ms) {
        список), как у невыразимого приёма (78a70fd). */
     if (t->transport == 6 && t->search_owned && !t->owned_fallback && t->own_first != 2) {
         t->owned_fallback = 1;
-        say(s, "по %s приём замера снял рукопожатие, но поток режется бюджетом — это "
-               "частичный обход; ищу проходящий бюджет дальше, в запасном списке", t->name);
+        if (t->partial_valid) {
+            say(s, "по %s приём замера снял рукопожатие, но поток режется бюджетом — это "
+                   "частичный обход; ищу проходящий бюджет дальше, в запасном списке", t->name);
+        } else {
+            /* Кандидат оборван, но частичным не признан (например, ответ был
+               HTTP 403 — отказ сервера, а не ресурс). Продолжаем перебор, но
+               не выдаём прежний исход за частичный обход. */
+            say(s, "по %s приём замера снял рукопожатие, но поток оборван (HTTP %d) — "
+                   "частичным обходом не считаю; ищу проходящий бюджет дальше, "
+                   "в запасном списке", t->name, t->ver.status);
+        }
     }
     trial_retire(s, t);
     ver_close(t);
@@ -14087,8 +14118,25 @@ static void search_report(d2k_sched *s, task *t, int64_t now_ms,
     s->say_fn(s->say_ctx, line);
 }
 
+/* СНИМОК КЛИЕНТА ПРИШЁЛ, ПОКА ШЁЛ ЗОНД. Проверка заготовкой холодного
+   старта тогда ничего не доказывает о байтах клиента, а привязка профиля была
+   бы записана под чужой вход (issue 41: план подтверждён, клиентский QUIC-поток
+   без ответа). Снять кандидата, заменить вход снимком, искать заново — тот же
+   порядок, что в T_VERIFY_WAIT. Возвращает 1, если задача ушла на перемер. */
+static int requeue_on_fresh_snapshot(d2k_sched *s, task *t) {
+    if (t->transport != 17 || t->by_addr || t->reasked || t->trig_snapped ||
+        !t->trial_installed) return 0;
+    const uint8_t *qb; size_t ql; uint64_t qseq;
+    if (!quic_own_initial(s, t, &qb, &ql, &qseq) || qseq <= t->trial_shape_seq) return 0;
+    ver_close(t);
+    trial_retire(s, t);
+    remeasure_snapped(s, t, qb, ql);
+    return 1;
+}
+
 static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     if(newchain_task(s,t)) {t->stop=1;task_done(s,t);return;}
+    if (requeue_on_fresh_snapshot(s, t)) return;
     if (named_tls_unconfirmed(s, t, now_ms)) return;
 
     /* A complete error page can prove HTTP reachability, not recovery of

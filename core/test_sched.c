@@ -19776,6 +19776,44 @@ own_first_test:
             tcp_owns_search = 0; tcp_answer = D2K_V_OPAQUE;
         }
 
+        /* ---- ISSUE 32: HTTP 403 ОТ CLOUDFLARE НЕ СТАНОВИТСЯ ЧАСТИЧНЫМ ОБХОДОМ.
+           Полное тело страницы отказа доказывает доступность сервера, но не
+           восстановление ресурса. Раньше такой поток выбирался «лучшим
+           оборванным» по числу пакетов и подтверждался как probe-partial, хотя
+           приложение получало 403. Теперь он не засчитывается вовсе; 404 и
+           прочие коды остаются как были (сценарий выше). */
+        {
+            d2k_catalog c = {0};
+            tcp_owns_search = 1; tcp_found_arm = 0; tcp_answer = D2K_V_PREFIX;
+            ver_answer = D2K_VER_APPLICATION; ver_fail_first = 0;
+            ver_app_after_tcp_search = 0; base_blocked_answer = 1;
+            ver_budget_n = 1; ver_budget_seq[0] = D2K_BUDGET_CUT;
+            ver_budget_status = 403; ver_fail_after = 1;
+            d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+            saidbuf[0] = '\0';
+            d2k_sched_set_say(s, collect_say, NULL);
+            spin(s, 5); forget_sent();
+            base_calls = tcp_calls = ver_calls = vol_calls = 0;
+            uint16_t port = 42360;
+            ver_answer_port = port;
+            const char *name = "forbidden.partial.own";
+            d2k_ev h = ev_hello(6, port, name); d2k_sched_event(s, &h);
+            d2k_ev su = ev_suspect(6, port); d2k_sched_event(s, &su);
+            for (int i = 0; i < 400 && !said("цель отдыхает") && !said("не подтверждено"); i++) {
+                spin(s, 20);
+                d2k_ev ap = ev_applied(6, port); d2k_sched_event(s, &ap);
+                spin(s, 2);
+            }
+            CHECK(binding_of(&c, name, 6) == NULL,
+                  "issue 32: HTTP 403 подтверждён как обход (ложный probe-partial)");
+            CHECK(!said("частичный обход"),
+                  "issue 32: HTTP 403 засчитан частичным обходом");
+            if (fails || getenv("T55_SHOW")) fprintf(stderr, "%s\n", saidbuf);
+            d2k_sched_free(s); d2k_catalog_free(&c);
+            ver_budget_n = 0; ver_budget_status = 200; ver_fail_after = 0;
+            tcp_owns_search = 0; tcp_answer = D2K_V_OPAQUE;
+        }
+
         /* ---- ПОЛЕ 12.10.2026, www.userscript.zone: У ЦЕЛИ ДВА БЛОКА ----
            Режется большое приветствие (рукопожатие) И ОТДЕЛЬНО режется объём
            ответа около 16 КБ — это измерено парной пробой (/style.css 21289
