@@ -48,7 +48,7 @@ static int fails;
 /* --- стенд: UDP-сервер с режимами ответа ------------------------------- */
 
 enum { M_SILENT, M_BOUND, M_RETRY, M_RETRY_BADTAG, M_RETRY_FOREIGN, M_RETRY_NOTOKEN, M_RETRY_NOSCID,
-       M_RETRY_SCID_IS_DCID, M_VN, M_FAKE_KEYS, M_WRONG_CID };
+       M_RETRY_SCID_IS_DCID, M_RETRY_BIG, M_VN, M_FAKE_KEYS, M_WRONG_CID };
 
 #define MAX_SEEN 256
 static volatile int g_mode;
@@ -196,6 +196,20 @@ static void *stand_run(void *arg) {
                 if (ol && g_mode == M_RETRY_BADTAG) out[ol - 1] ^= 0x01;
             }
             break;
+        case M_RETRY_BIG: {
+            /* Retry как у Cloudflare (поле 14.12.2026, WARP): свой SCID 20
+               байт, токен 45. Заголовок Initial с токеном длиннее 64 байт —
+               прежний буфер первого прохода его не вмещал, и Initial после
+               Retry не уходил вовсе («заголовок не собрался»). */
+            if (ours && h.token_len == 0) {
+                static const uint8_t rs[20] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20};
+                uint8_t tok[45];
+                for (size_t i = 0; i < sizeof tok; i++) tok[i] = (uint8_t)(0x40 + i);
+                ol = d2k_qw_retry_build(out, sizeof out, D2K_QW_V1, dcid, h.dcid_len,
+                                        scid, h.scid_len, rs, sizeof rs, tok, sizeof tok);
+            }
+            break;
+        }
         case M_VN:
             if (ours) {
                 size_t o = 0;
@@ -545,6 +559,34 @@ static void test_data_stage_follows_retry(uint16_t port) {
           "трасса этапа: каким приветствием и по какому пути");
 }
 
+/* Retry с большим токеном и длинным SCID сервера, как у Cloudflare (токен 45,
+   SCID 20): после Retry заголовок Initial с токеном длиннее 64 байт. Первый
+   проход сборки заголовка (для добивки) обязан его вмещать, иначе Initial
+   после Retry не уходит, а рукопожатия нет по нашей вине. */
+static void test_data_stage_follows_big_retry(uint16_t port) {
+    g_mode = M_RETRY_BIG;
+    seen_reset();
+    d2k_quic_arm_question q = quic5_question();
+    d2k_quic_arm_data d = d2k_quic_arm_data_hook(&q, TARGET, "/big.css", port, 100, 0);
+    struct timespec nap = {0, 50000000L};
+    (void)nanosleep(&nap, NULL);
+    int plain = 0, with_token = 0;
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < g_seen_n; i++) {
+        if (g_seen_port[i] != d.local_port || !g_seen_ours[i]) continue;
+        if (g_seen_token[i] == 45) with_token++;
+        else if (g_seen_token[i] == 0) plain++;
+    }
+    pthread_mutex_unlock(&g_mu);
+    CHECK(plain >= 1 && with_token >= 1,
+          "Retry с токеном 45 байт: Initial после Retry уходит целиком");
+    CHECK(strstr(d.reason, "не собрался") == NULL &&
+          strstr(d.note, "не собрался") == NULL,
+          "заголовок Initial с токеном Retry собирается (буфер первого прохода)");
+    CHECK(d.verdict == D2K_QAD_NO_HANDSHAKE,
+          "Retry с большим токеном без рукопожатия плечо не засчитывает");
+}
+
 #ifndef HEAD_API
 /* --- задача 40: вопросы стратегии на проводе ----------------------------- */
 
@@ -683,6 +725,7 @@ int main(void) {
     test_ladder_with_data_stage();
     test_fresh_ports(port);
     test_data_stage_follows_retry(port);
+    test_data_stage_follows_big_retry(port);
     test_strategy_questions_on_wire(port);
 #endif
     d2k_quic_allow_local = old_local;

@@ -318,7 +318,11 @@ static size_t seal_level(d2k_qc *c, d2k_qw_level lvl, const uint8_t *payload,
                PADDING'а нужно: его длина зависит от длины заголовка, а та —
                от поля Length, то есть от длины тела. Два прохода дешевле, чем
                гадание. */
-            uint8_t probe[64];
+            /* Запас на весь заголовок с токеном Retry: у Cloudflare после
+               Retry DCID 20 байт и токен 45 (поле 14.12.2026, WARP) — в
+               прежние 64 байта заголовок не влезал, и Initial после Retry
+               молча не уходил («заголовок не собрался»). */
+            uint8_t probe[DGRAM_OUT];
             size_t h0 = d2k_qw_long_hdr_token(probe, sizeof probe, c->version, type,
                                               c->dcid, c->dcid_len,
                                               c->scid, c->scid_len,
