@@ -58,6 +58,12 @@ static size_t g_seen_token[MAX_SEEN]; /* длина токена Initial (пос
 static size_t g_seen_len[MAX_SEEN];
 static size_t g_seen_packet_len[MAX_SEEN];
 static int g_seen_zero_tail[MAX_SEEN];
+/* SCID и номер пакета Initial — для проверки неизменности после Retry
+   (RFC 9000 §17.2.5.2–3). */
+static uint8_t g_seen_scid[MAX_SEEN][20];
+static size_t g_seen_scid_len[MAX_SEEN];
+static int g_seen_pn_ok[MAX_SEEN];
+static uint64_t g_seen_pn[MAX_SEEN];
 static int g_seen_ours[MAX_SEEN];
 static int g_seen_split[MAX_SEEN]; /* первый кадр CRYPTO с ненулевым смещением */
 static volatile int g_seen_n;
@@ -126,6 +132,25 @@ static void *stand_run(void *arg) {
                     g_seen_token[g_seen_n] = th.token_len;g_seen_packet_len[g_seen_n]=th.packet_len;
                     g_seen_zero_tail[g_seen_n]=1;
                     for(size_t k=th.packet_len;k<(size_t)n;k++)if(buf[k])g_seen_zero_tail[g_seen_n]=0;
+                    g_seen_scid_len[g_seen_n] = th.scid_len <= sizeof g_seen_scid[0] ? th.scid_len : 0;
+                    if (g_seen_scid_len[g_seen_n])
+                        memcpy(g_seen_scid[g_seen_n], buf + th.scid_off, g_seen_scid_len[g_seen_n]);
+                    {
+                        uint8_t sec[32], plain[2048];
+                        d2k_qw_keys keys;
+                        size_t pl = 0;
+                        uint64_t pn = 0;
+                        if (d2k_qw_initial_secret(th.version, buf + th.dcid_off, th.dcid_len,
+                                                  D2K_QW_CLIENT, sec) == 0 &&
+                            d2k_qw_keys_from_secret(th.version, sec, &keys) == 0 &&
+                            th.packet_len <= sizeof plain &&
+                            d2k_qw_open(&keys, &th, buf, 0, plain, &pl, &pn) == 0) {
+                            g_seen_pn_ok[g_seen_n] = 1;
+                            g_seen_pn[g_seen_n] = pn;
+                        } else {
+                            g_seen_pn_ok[g_seen_n] = 0;
+                        }
+                    }
                 }
             }
             g_seen_n++;
@@ -470,6 +495,10 @@ static void test_data_stage_follows_retry(uint16_t port) {
     struct timespec nap = {0, 50000000L};
     (void)nanosleep(&nap, NULL);
     int plain = 0, with_token = 0, decoys_before = 0, decoys_after_retry = 0;
+    uint8_t scid_plain[20], scid_retry[20];
+    size_t scid_plain_len = 0, scid_retry_len = 0;
+    int pn_plain_ok = 0, pn_retry_ok = 0;
+    uint64_t pn_plain = 0, pn_retry = 0;
     pthread_mutex_lock(&g_mu);
     for (int i = 0; i < g_seen_n; i++) {
         if (g_seen_port[i] != d.local_port) continue;
@@ -477,9 +506,31 @@ static void test_data_stage_follows_retry(uint16_t port) {
             if (with_token || plain) decoys_after_retry++; else decoys_before++;
             continue;
         }
-        if (g_seen_token[i] == 3) with_token++; else if (g_seen_token[i] == 0) plain++;
+        if (g_seen_token[i] == 3) {
+            with_token++;
+            if (!scid_retry_len) {
+                scid_retry_len = g_seen_scid_len[i];
+                memcpy(scid_retry, g_seen_scid[i], scid_retry_len);
+                pn_retry_ok = g_seen_pn_ok[i]; pn_retry = g_seen_pn[i];
+            }
+        } else if (g_seen_token[i] == 0) {
+            plain++;
+            if (!scid_plain_len) {
+                scid_plain_len = g_seen_scid_len[i];
+                memcpy(scid_plain, g_seen_scid[i], scid_plain_len);
+                pn_plain_ok = g_seen_pn_ok[i]; pn_plain = g_seen_pn[i];
+            }
+        }
     }
     pthread_mutex_unlock(&g_mu);
+    /* RFC 9000 §17.2.5.2: клиент не меняет свой SCID после Retry (сервер
+       может сверять по нему токен), §17.2.5.3: нумерация пакетов не
+       сбрасывается. */
+    CHECK(scid_plain_len > 0 && scid_retry_len == scid_plain_len &&
+          memcmp(scid_plain, scid_retry, scid_plain_len) == 0,
+          "после Retry клиентский SCID не изменён (RFC 9000 §17.2.5.2)");
+    CHECK(pn_plain_ok && pn_retry_ok && pn_retry == pn_plain + 1,
+          "после Retry номер пакета Initial продолжает нумерацию (RFC 9000 §17.2.5.3)");
     /* Датапат (session.c) пропускает Initial потока с уже применённым
        планом как есть — и Initial после Retry тоже. Плечо обязано мерить то
        же: воздействие только перед первым Initial. */

@@ -895,21 +895,22 @@ static int first_flight(d2k_qc *c, const char *sni, const char *alpn, size_t pad
 }
 
 /* Retry не является новым TLS-сеансом: клиент пересылает тот же ClientHello,
- * но с новым Destination CID сервера, новым своим SCID и token. Начальные
- * ключи выводятся заново из CID Retry, тогда как initial_source_connection_id
- * в уже собранном ClientHello остаётся SCID самого первого Initial. */
+ * но с новым Destination CID сервера и token. RFC 9000 §17.2.5.2 запрещает
+ * менять свой SCID после Retry (сервер может сверять по нему токен), а
+ * §17.2.5.3 — сбрасывать нумерацию пакетов: и то и другое сервер вправе
+ * счесть нарушением и оборвать соединение. Свой SCID и счётчик номеров
+ * Initial сохраняем, начальные ключи выводим заново из CID Retry;
+ * initial_source_connection_id в уже собранном ClientHello остаётся SCID
+ * самого первого Initial. */
 static int prepare_retry(d2k_qc *c, char *err, size_t errcap) {
     if (!c || !c->retry_pending || c->retry_count != 0 ||
         c->dcid_len == 0 || c->dcid_len > D2K_QW_CID_MAX) {
         say(err, errcap, "Retry нельзя применить к этому состоянию");
         return -1;
     }
-    c->scid_len = 8;
-    if (d2k_t13_random(c->scid, c->scid_len) != 0) {
-        say(err, errcap, "новый SCID Retry не собрался");
-        return -1;
-    }
+    uint64_t next_pn = c->lv[D2K_QW_LEVEL_INITIAL].next_pn;
     memset(c->lv, 0, sizeof c->lv);
+    c->lv[D2K_QW_LEVEL_INITIAL].next_pn = next_pn;
     uint8_t sec[32];
     if (d2k_qw_initial_secret(c->version, c->dcid, c->dcid_len,
                               D2K_QW_CLIENT, sec) != 0 ||
