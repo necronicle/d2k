@@ -67,6 +67,12 @@ set -e
 . /work/s99funcs.sh
 MODE=observe
 mkdir -p /opt/d2k/run
+# This fixture bypasses start_engine. Match its family selection before fw_up.
+D2K_PREFLIGHT_V6=0
+if preflight_ipv6_available; then
+    D2K_PREFLIGHT_V6=1
+    : > "$RUN/preflight-v6-active"
+fi
 
 fail() { echo "ПРОВАЛ: $*" >&2; exit 1; }
 
@@ -108,7 +114,7 @@ for tool in iptables ip6tables; do
         "$tool" -t mangle -C "$chain" -d "$loopback" -j RETURN || fail "$tool queues local resolver IPC"
     done
     for proto in tcp udp; do
-        "$tool" -t mangle -C D2K_OUT -p "$proto" -m multiport --dports 53,853 -j RETURN || fail "$tool queues DNS"
+        "$tool" -t mangle -C D2K_OUT -p "$proto" -m multiport --dports 53,853 -m mark ! --mark "$PROBE_MARK" -j RETURN || fail "$tool queues DNS"
         "$tool" -t mangle -C D2K_IN -p "$proto" -m multiport --sports 53,853 -j RETURN || fail "$tool queues DNS replies"
     done
 done
@@ -121,7 +127,7 @@ iptables -t mangle -C D2K_OUT -d 224.0.0.0/4 -j RETURN || fail "IPv4 multicast q
 ip6tables -t mangle -C D2K_OUT -d ff00::/8 -j RETURN || fail "IPv6 multicast queued"
 for tool in iptables ip6tables; do
     OUT_RULES=$("$tool" -t mangle -S D2K_OUT)
-    first_q=$(echo "$OUT_RULES" | grep -n NFQUEUE | head -1 | cut -d: -f1)
+    first_q=$(echo "$OUT_RULES" | grep -nE -- ' -j NFQUEUE( |$)' | grep -v -- ' -m mark --mark 0x3[23] -j NFQUEUE' | head -1 | cut -d: -f1)
     last_bm=$(echo "$OUT_RULES" | grep -nE -- '--dst-type BROADCAST|-d (224\.0\.0\.0/4|ff00::/8)' \
         | tail -1 | cut -d: -f1)
     [ -n "$first_q" ] && [ -n "$last_bm" ] && [ "$last_bm" -lt "$first_q" ] \
@@ -179,11 +185,7 @@ echo "$MARK_LINE" | grep -q -- '--mark 0x2f' || fail "измерительный
 
 echo "== fw_up повторно (идемпотентность) =="
 fw_up
-COUNT_OUT=$(iptables -t mangle -S D2K_OUT | wc -l)
-# -N, 2 loopback, broadcast + multicast, 2 marks, 2 DNS, TCP/UDP queue, late
-# RST/FIN, HTTP keep-alive, voice UDP. (The old 11 predates the voice and
-# late-close rules.)
-[ "$COUNT_OUT" -eq 16 ] || fail "повторный fw_up размножил правила D2K_OUT (строк: $COUNT_OUT, ждали 16 включая -N)"
+[ "$(iptables -t mangle -S)" = "$RULES" ] || fail "повторный fw_up изменил правила"
 
 echo "== пустые цепочки с сохранёнными переходами — НЕ работающий firewall =="
 iptables -t mangle -F D2K_OUT
@@ -258,12 +260,12 @@ fw_up
 fw_installed || fail "после восстановления правила не распознаны"
 
 echo "== восстановление только IPv6 после сброса =="
+expected6=$(ip6tables -t mangle -S)
 ip6tables -t mangle -F D2K_IN
 if fw_installed; then fail "потеря IPv6 ответов не обнаружена"; fi
 fw_up
 fw_installed || fail "IPv6 не восстановлен"
-COUNT6=$(ip6tables -t mangle -S D2K_OUT | wc -l)
-[ "$COUNT6" -eq 15 ] || fail "IPv6 дубли после восстановления (строк: $COUNT6, ждали 15: как IPv4, но одно multicast-исключение)"
+[ "$(ip6tables -t mangle -S)" = "$expected6" ] || fail "IPv6 отличается после восстановления"
 
 echo "== fw_down =="
 fw_down
@@ -311,11 +313,31 @@ if iptables -t mangle -S | grep -q D2K; then fail "метка осталась �
 ip6tables -t mangle -C INPUT -p ipv6-icmp -j ACCEPT || fail "миграция удалила чужое IPv6 правило"
 
 echo "== удаление без init-скрипта =="
+snapshot() {
+    for family in iptables ip6tables; do
+        for table in mangle raw nat; do
+            "$family" -t "$table" -S
+        done
+    done
+}
+for family in iptables ip6tables; do
+    "$family" -t mangle -N D2K_OUT_OTHER
+    "$family" -t mangle -A INPUT -p udp --dport 53 -j D2K_OUT_OTHER
+done
+iptables -t nat -A POSTROUTING -p tcp -m mark --mark 0x31 -m comment --comment owner -j MASQUERADE
+snapshot > /tmp/before-d2k
 fw_up
-sh /work/uninstall.sh
-for tool in iptables ip6tables; do
-    if "$tool" -t mangle -S | grep -q D2K; then fail "uninstall оставил $tool mangle цепочку"; fi
-    if "$tool" -t nat -S | grep -q D2K; then fail "uninstall оставил $tool nat цепочку"; fi
+for family in iptables ip6tables; do
+    "$family" -t raw -N D2K_RSH_PRE
+    "$family" -t raw -A PREROUTING -j D2K_RSH_PRE
+    for chain in D2K_LATE_IN D2K_LATE_OUT D2K_WCLR D2K_RSH_ACT; do
+        "$family" -t mangle -N "$chain" 2>/dev/null || "$family" -t mangle -S "$chain" >/dev/null
+    done
+done
+for pass in 1 2; do
+    sh /work/uninstall.sh
+    snapshot > /tmp/after-d2k
+    diff -u /tmp/before-d2k /tmp/after-d2k || fail "uninstall изменил исходные таблицы, проход $pass"
 done
 ip6tables -t mangle -C INPUT -p ipv6-icmp -j ACCEPT || fail "uninstall удалил чужое правило"
 

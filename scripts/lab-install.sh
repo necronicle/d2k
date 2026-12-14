@@ -311,6 +311,32 @@ grep -q '"controller_running":false' /tmp/d2k-panel-stopped.json || fail "пос
 grep -Eq '"linked"[[:space:]]*:[[:space:]]*false' /tmp/d2k-panel-stopped.json || fail "API сохранил linked=true после остановки движка"
 panel_post start | grep -q '"ok":true' || fail "локальная панель не запустила движок"
 await "\"$INIT\" status | grep -q 'датапат: работает'" || fail "движок не восстановился из панели"
+echo "== NDM: восстановление preflight без смены процессов =="
+live_pids() { cat "$DIR/run/d2kd.pid" "$DIR/run/d2k.pid"; }
+before=$(live_pids)
+iptables -t mangle -S D2K_PFCLR > /tmp/pfclr.expected
+for damage in first empty deleted; do
+    if [ "$damage" = first ]; then
+        iptables -t mangle -D D2K_PFCLR -j CONNMARK --set-xmark 0/0x08000000
+    elif [ "$damage" = empty ]; then
+        iptables -t mangle -F D2K_PFCLR
+        iptables -t nat -D POSTROUTING -p tcp -m mark --mark 0x31 -j MASQUERADE
+    else
+        for parent in D2K_IN D2K_OUT; do
+            for mark in 0x4000032 0x4000033; do
+                iptables -t mangle -D "$parent" -m mark --mark "$mark" -j D2K_PFCLR
+            done
+        done
+        iptables -t mangle -F D2K_PFCLR
+        iptables -t mangle -X D2K_PFCLR
+    fi
+    D2K_HEAL_SOURCE=ndm "$INIT" reapply auto || fail "не восстановлены правила $damage"
+    [ "$(live_pids)" = "$before" ] || fail "сменились процессы при восстановлении $damage"
+    iptables -t mangle -S D2K_PFCLR | cmp -s - /tmp/pfclr.expected || fail "изменён порядок PFCLR"
+    iptables -t nat -C POSTROUTING -p tcp -m mark --mark 0x31 -j MASQUERADE || fail "потерян NAT"
+done
+grep -q 'preflight-list iptables list_rc=0 main=2 clear=1 rules=3' "$DIR/log/service.log" || fail "нет снимка неполной PFCLR"
+grep -q 'preflight-list iptables list_rc=0 main=2 clear=0 rules=0' "$DIR/log/service.log" || fail "нет снимка удалённой PFCLR"
 echo "== параллельное восстановление правил =="
 REAPPLY_PIDS=
 for i in 1 2 3 4; do

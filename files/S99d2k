@@ -278,6 +278,14 @@ xt_wait() {
     if [ "$xt_rc" != 0 ] && [ "${FW_DIAG:-0}" = 1 ] && [ "${3:-}" = -C ]; then
         svc_log "fw-check tool=$xt_tool rc=$xt_rc $*" >/dev/null || :
         case "$*" in
+            "-t mangle -C D2K_PFCLR "*)
+                { command "$xt_tool" -w -t mangle -S 2>/dev/null; echo "list_rc=$?"; } |
+                    awk -v tool="$xt_tool" '
+                        $1=="-N" && $2=="D2K_PFCLR" { clear=1 }
+                        $1=="-N" && ($2=="D2K_IN" || $2=="D2K_OUT") { main++ }
+                        $1=="-A" && $2=="D2K_PFCLR" { n++ }
+                        /^list_rc=/ { print "preflight-list",tool,$1,"main=" main+0,"clear=" clear+0,"rules=" n+0 }' >> "$SERVICE_LOG"
+                ;;
             *" --mark $PF_CONN_BIT/$PF_CONN_BIT -j NFQUEUE "*)
                 # Independent listing before repair. Record counts, not addresses.
                 { command "$xt_tool" -w -t mangle -S "$4" 2>/dev/null; echo "list_rc=$?"; } |
@@ -838,6 +846,15 @@ preflight_family() {
     [ "$1" = iptables ] || { [ "$1" = ip6tables ] && [ "${D2K_PREFLIGHT_V6:-0}" = 1 ]; }
 }
 
+preflight_clear_rules() {
+    local wt op repeat_token
+    wt=$1; op=$2; repeat_token=$3
+    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j CONNMARK --set-xmark "0/$PF_CONN_BIT" || return 1
+    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -m mark --mark "$repeat_token" -j DROP || return 1
+    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j MARK --set-xmark "$PF_MARK/0xffffffff" || return 1
+    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j ACCEPT || return 1
+}
+
 # Raw release SYN/control token first enters the queue, then NF_REPEAT clears
 # only our connmark bit. Tokens are consumed; a released SYN keeps its NAT mark.
 preflight_control_rules() {
@@ -846,10 +863,7 @@ preflight_control_rules() {
     preflight_family "$wt" || return 0
     repeat_release=$(printf '0x%x' "$((PF_RELEASE_BIT | PF_RELEASE_MARK))")
     repeat_token=$(printf '0x%x' "$((PF_RELEASE_BIT | PF_TOKEN_MARK))")
-    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j CONNMARK --set-xmark "0/$PF_CONN_BIT" || return 1
-    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -m mark --mark "$repeat_token" -j DROP || return 1
-    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j MARK --set-xmark "$PF_MARK/0xffffffff" || return 1
-    "$wt" -t mangle "$op" "$CHAIN_PFCLR" -j ACCEPT || return 1
+    preflight_clear_rules "$wt" "$op" "$repeat_token" || return 1
     for pc in "$CHAIN_OUT" "$CHAIN_IN"; do
         for tag in "$repeat_release" "$repeat_token"; do
             "$wt" -t mangle "$op" "$pc" -m mark --mark "$tag" -j "$CHAIN_PFCLR" || return 1
@@ -3205,12 +3219,14 @@ fw_recover_mangle() (
     fw_lock_acquire || exit 1
     trap 'fw_lock_release' EXIT
     rules4=$(iptables -t mangle -S) || exit 1
+    # Dynamic late-watch chains can survive without any static hooks.
+    # fw_family_up already reuses these chains without flushing them.
     need4=0
-    printf '%s\n' "$rules4" | grep -Eq '^-N D2K_| -j D2K_' || need4=1
+    printf '%s\n' "$rules4" | grep -Ev '^-N D2K_LATE_(IN|OUT)$' | grep -Eq '^-N D2K_| -j D2K_' || need4=1
     need6=0
     if [ ! -f "$FW_V4ONLY" ]; then
         rules6=$(ip6tables -t mangle -S) || exit 1
-        printf '%s\n' "$rules6" | grep -Eq '^-N D2K_| -j D2K_' || need6=1
+        printf '%s\n' "$rules6" | grep -Ev '^-N D2K_LATE_(IN|OUT)$' | grep -Eq '^-N D2K_| -j D2K_' || need6=1
     fi
     [ "$need4" = 1 ] || [ "$need6" = 1 ] || exit 1
     if [ "$need4" = 1 ]; then command -v iptables-restore >/dev/null 2>&1 || exit 1
@@ -3298,6 +3314,63 @@ fw_repair_ipv4_nat() (
     done
     exit 0
 )
+# Walk the same four static rules used at install. Only emit missing entries,
+# in ascending position, so surviving entries keep their counters and order.
+fw_clear_missing() {
+    position=$((position+1))
+    if [ "$create" != 1 ]; then
+        if "$clear_tool" "$@" 2>/dev/null; then
+            present=$((present+1))
+            return 0
+        else
+            [ "$?" = 1 ] || return 1
+        fi
+    fi
+    shift 4
+    printf '%s\n' "-I $CHAIN_PFCLR $position $*"
+}
+
+fw_repair_clear() (
+    clear_tool=$1
+    preflight_family "$clear_tool" || exit 0
+    token=$(printf '0x%x' "$((PF_RELEASE_BIT | PF_TOKEN_MARK))")
+    preflight_clear_rules "$clear_tool" -C "$token" 2>/dev/null && exit 0
+    create=0
+    if ! listed=$("$clear_tool" -t mangle -S "$CHAIN_PFCLR" 2>/dev/null); then
+        # A deleted chain has no inbound jumps. Locate both original insertion
+        # points before touching the table. Never guess where user rules end.
+        listed=$("$clear_tool" -t mangle -S) || exit 1
+        if printf '%s\n' "$listed" | grep -Eq '^-N D2K_PFCLR$| -j D2K_PFCLR$'; then exit 1; fi
+        loop=127.0.0.0/8
+        [ "$clear_tool" != ip6tables ] || loop=::1/128
+        anchors=$(printf '%s\n' "$listed" | awk -v src="$loop" -v mark="$PF_RELEASE_MARK" '
+            $1=="-A" && $2=="D2K_IN" {i++; if (NF==6 && $3=="-s" && $4==src && $6=="RETURN") {a=i; na++}}
+            $1=="-A" && $2=="D2K_OUT" {o++; if (index($0," --mark " mark " -j NFQUEUE ") && !index($0," -m comment ")) {b=o; nb++}}
+            END {if (na!=1 || nb!=1) exit 1; print a,b}') || exit 1
+        create=1
+    fi
+    count=$(printf '%s\n' "$listed" | awk -v c="$CHAIN_PFCLR" '$1=="-A" && $2==c {n++} END {print n+0}')
+    {
+        position=0; present=0
+        printf '%s\n' '*mangle'
+        if [ "$create" = 1 ]; then printf '%s\n' "-N $CHAIN_PFCLR"; fi
+        preflight_clear_rules fw_clear_missing -C "$token" || exit 1
+        # A concurrent edit or a false negative must never duplicate a rule.
+        [ "$count" = "$present" ] || exit 1
+        if [ "$create" = 1 ]; then
+            release=$(printf '0x%x' "$((PF_RELEASE_BIT | PF_RELEASE_MARK))")
+            for parent in "$CHAIN_IN" "$CHAIN_OUT"; do
+                pos=${anchors% *}
+                [ "$parent" != "$CHAIN_OUT" ] || pos=${anchors#* }
+                printf '%s\n' "-I $parent $pos -m mark --mark $release -j $CHAIN_PFCLR" \
+                    "-I $parent $((pos+1)) -m mark --mark $token -j $CHAIN_PFCLR"
+            done
+        fi
+        printf '%s\n' COMMIT
+    } | "$clear_tool-restore" --noflush || exit 1
+    preflight_clear_rules "$clear_tool" -C "$token"
+)
+
 # Restore partial preflight queue and IPv4 NAT loss with both daemons live.
 fw_recover_partial() (
     [ "$FW_BACKEND" = iptables ] && [ "${D2K_PREFLIGHT:-0}" = 1 ] &&
@@ -3310,6 +3383,8 @@ fw_recover_partial() (
     else [ "$D2K_PREFLIGHT_V6" = 0 ] || exit 1; fi
     fw_lock_acquire || exit 1
     trap 'fw_lock_release' EXIT
+    fw_repair_clear iptables || exit 2
+    if [ "$D2K_PREFLIGHT_V6" = 1 ]; then fw_repair_clear ip6tables || exit 2; fi
     D2K_SKIP_PREFLIGHT_QUEUE_CHECK=1
     fw_family_installed iptables mangle-only || exit 1
     [ -f "$FW_V4ONLY" ] || fw_family_installed ip6tables || exit 1
@@ -3368,7 +3443,7 @@ reapply() {
             svc_log "правила preflight и NAT восстановлены без перезапуска движка"
             return 0
         elif [ "$?" = 2 ]; then
-            svc_log "восстановление IPv4 NAT отложено до следующей проверки, движок работает"
+            svc_log "восстановление preflight или NAT отложено до следующей проверки, движок работает"
             return 1
         fi
     fi

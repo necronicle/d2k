@@ -157,6 +157,14 @@ tool=${0##*/}; tool=${tool%-restore}
 read -r table; [ "$table" = '*mangle' ]
 while read -r op chain pos jump target; do
     [ "$op" != COMMIT ] || exit 0
+    if [ "$chain" = D2K_PFCLR ]; then
+        [ "${STUB_CLEAR_FAIL:-0}" != 1 ] || exit 4
+        case "$op" in
+            -I) "$tool" -t mangle -I "$chain" "$pos" "$jump" $target ;;
+            *) exit 1 ;;
+        esac
+        continue
+    fi
     [ "$op" = -I ] && [ "$pos" = 1 ] && [ "$jump" = -j ]
     "$tool" -t mangle -I "$chain" 1 -j "$target"
 done
@@ -172,6 +180,12 @@ printf '%s\n' "$renew_family_until 4 192.0.2.2 ru.numista.com" > "$TMP/state/ipv
 S99_SNIPPET='dns_family_sync_unlocked' s99 || fail "renewal family lease install"
 for cycle in 1 2; do
     mv "$TMP/fw/iptables/mangle" "$TMP/reset-$cycle"
+    if [ "$cycle" = 2 ]; then
+        # The datapath may already have recreated its dynamic chains.
+        FW_STATE="$TMP/fw" "$TMP/bin/iptables" -t mangle -N D2K_LATE_OUT
+        FW_STATE="$TMP/fw" "$TMP/bin/iptables" -t mangle -A D2K_LATE_OUT -j RETURN
+        : > "$TMP/fw/iptables/nat/POSTROUTING"
+    fi
     S99_SNIPPET='D2K_PREFLIGHT=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0;
         RUNTIME_DIR=$RUN; CONF=$RUN/test-config; : > "$CONF"; sha256sum < "$CONF" > "$RUN/fw-config.sha256";
         mkdir -p "$STATE_DIR"; : > "$RUN/preflight-active";
@@ -186,6 +200,9 @@ for cycle in 1 2; do
             rmdir "$RUN/d2kd.health.fw4") & peer=$!;
         reapply auto && wait "$peer" && fw_installed' s99 > "$TMP/renew.log" 2>&1 ||
         { cat "$TMP/renew.log"; fail "DHCP renewal restarted healthy processes or lost rules"; }
+    if [ "$cycle" = 2 ]; then
+        grep -qxF -- '-j RETURN' "$TMP/fw/iptables/mangle/D2K_LATE_OUT" || fail "lost live late rules"
+    fi
     rules iptables nat | cmp -s - "$TMP/old-nat" || fail "duplicated surviving NAT rule"
     rules ip6tables mangle | cmp -s - "$TMP/old-ip6" || fail "changed surviving IPv6 rules"
     rules iptables mangle | grep -q -- '-A D2K_DNS_FAMILY -d 192.0.2.2 -p udp --sport 53 -j NFQUEUE' ||
@@ -219,6 +236,26 @@ nat_auto='D2K_PREFLIGHT=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0;
     RUNTIME_DIR=$RUN; CONF=$RUN/test-config; running() { return 0; };
     engine_stop() { echo stopped >> "$RUN/unexpected-stop"; return 1; };
     svc_log() { :; }; reapply auto'
+# 14 Dec: a missing CONNMARK was the first failed check in four NDM events.
+clear=$TMP/fw/iptables/mangle/D2K_PFCLR
+for loss in first empty simultaneous; do
+    case "$loss" in
+        first) sed '1d' "$clear" > "$clear.new"; mv "$clear.new" "$clear" ;;
+        empty) : > "$clear" ;;
+        simultaneous) : > "$clear"; : > "$TMP/fw/iptables/nat/POSTROUTING" ;;
+    esac
+    S99_SNIPPET="$nat_auto" s99 > "$TMP/clear.log" 2>&1 ||
+        { cat "$TMP/clear.log"; fail "PFCLR $loss triggered restart or failed repair"; }
+    S99_SNIPPET="$nat_auto" s99 || fail "repeat after PFCLR loss"
+    rules iptables mangle | cmp -s - "$TMP/healthy-partial-v4" || fail "PFCLR order or owner changed"
+    rules iptables nat | cmp -s - "$TMP/old-nat" || fail "NAT after PFCLR loss"
+    rules ip6tables mangle | cmp -s - "$TMP/old-ip6" || fail "PFCLR repair touched IPv6"
+done
+: > "$clear"
+if S99_SNIPPET="$nat_auto" s99 STUB_CLEAR_FAIL=1; then fail "ignored PFCLR write failure"; fi
+[ ! -s "$TMP/run/unexpected-stop" ] || fail "PFCLR write failure stopped daemons"
+S99_SNIPPET="$nat_auto" s99 || fail "retry of PFCLR repair"
+ok "NDM PFCLR loss, combined NAT loss and write failure keep both daemons"
 for loss in tcp both; do
     FW_STATE="$TMP/fw" "$TMP/bin/iptables" -t nat -D POSTROUTING -p tcp -m mark --mark 0x31 -j MASQUERADE
     if [ "$loss" = both ]; then
@@ -1146,6 +1183,7 @@ for lost in v6 both; do
 done
 ok "full IPv6 and simultaneous IPv4/IPv6 wipes preserve daemons and owner rules"
 for tool in ip6tables iptables; do
+    : > "$TMP/fw/$tool/mangle/D2K_PFCLR"
     FW_STATE="$TMP/fw" "$TMP/bin/$tool" -t mangle -D D2K_OUT -p tcp -m conntrack --ctdir ORIGINAL \
         -m connmark --mark 0x08000000/0x08000000 -j NFQUEUE --queue-num 2000 --queue-bypass
     S99_SNIPPET='D2K_PREFLIGHT=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0;

@@ -149,6 +149,10 @@ if [ -r "$DIR/config" ]; then
         [1-9]*) case "$cfg_mark" in *[!0-9]*) ;; *) own_mark=$cfg_mark ;; esac ;;
     esac
 fi
+# Match the preflight NAT rule only while ownership can still be established.
+if [ -f "$DIR/run/preflight-active" ] || iptables -w -t mangle -S D2K_PFCLR >/dev/null 2>&1; then
+    while iptables -w -t nat -D POSTROUTING -p tcp -m mark --mark 0x31 -j MASQUERADE 2>/dev/null; do :; done
+fi
 while iptables -t nat -D POSTROUTING -p udp -m mark --mark "$own_mark" -j MASQUERADE 2>/dev/null; do :; done
 if command -v ipset >/dev/null 2>&1; then
     ipset destroy d2k_tg_dc 2>/dev/null || true
@@ -167,28 +171,34 @@ fi
 # Цепочка снимается даже если init-скрипта уже нет: он мог быть удалён руками,
 # а правила остаться.
 # Старое имя D2K тоже снимается: установка прошлой версии могла оставить его.
-for fw_tool in iptables ip6tables; do
-while "$fw_tool" -t nat -D PREROUTING -j D2K_HTTP 2>/dev/null; do :; done
-if "$fw_tool" -t nat -n -L D2K_HTTP >/dev/null 2>&1; then
-    "$fw_tool" -t nat -F D2K_HTTP 2>/dev/null || true
-    "$fw_tool" -t nat -X D2K_HTTP 2>/dev/null || true
-fi
-while "$fw_tool" -t mangle -D OUTPUT -j D2K_HTTP_MARK 2>/dev/null; do :; done
-if "$fw_tool" -t mangle -n -L D2K_HTTP_MARK >/dev/null 2>&1; then
-    "$fw_tool" -t mangle -F D2K_HTTP_MARK 2>/dev/null || true
-    "$fw_tool" -t mangle -X D2K_HTTP_MARK 2>/dev/null || true
-fi
-for hook in POSTROUTING FORWARD OUTPUT INPUT; do
-    for ch in D2K_OUT D2K_IN D2K; do
-        while "$fw_tool" -t mangle -D "$hook" -j "$ch" 2>/dev/null; do :; done
-    done
-done
-for ch in D2K_OUT D2K_IN D2K; do
-    if "$fw_tool" -t mangle -n -L "$ch" >/dev/null 2>&1; then
-        "$fw_tool" -t mangle -F "$ch" 2>/dev/null || true
-        "$fw_tool" -t mangle -X "$ch" 2>/dev/null || true
+drop_owned_chain() {
+    if "$fw_tool" -w -t "$1" -n -L "$2" >/dev/null 2>&1; then
+        if ! "$fw_tool" -w -t "$1" -F "$2" || ! "$fw_tool" -w -t "$1" -X "$2"; then
+            say "не удалось удалить цепочку $fw_tool $1 $2"
+            return 1
+        fi
     fi
-done
+}
+for fw_tool in iptables ip6tables; do
+    command -v "$fw_tool" >/dev/null 2>&1 || continue
+    loopback=127.0.0.0/8
+    [ "$fw_tool" != ip6tables ] || loopback=::1/128
+    while "$fw_tool" -w -t mangle -D INPUT -p udp --dport 53 ! -s "$loopback" -j D2K_DNS_FAMILY 2>/dev/null; do :; done
+    while "$fw_tool" -w -t mangle -D OUTPUT -p udp --sport 53 ! -d "$loopback" -j D2K_DNS_FAMILY 2>/dev/null; do :; done
+    while "$fw_tool" -w -t nat -D PREROUTING -j D2K_HTTP 2>/dev/null; do :; done
+    while "$fw_tool" -w -t mangle -D OUTPUT -j D2K_HTTP_MARK 2>/dev/null; do :; done
+    while "$fw_tool" -w -t raw -D PREROUTING -j D2K_RSH_PRE 2>/dev/null; do :; done
+    for hook in POSTROUTING FORWARD OUTPUT INPUT; do
+        for ch in D2K_OUT D2K_IN D2K; do
+            while "$fw_tool" -w -t mangle -D "$hook" -j "$ch" 2>/dev/null; do :; done
+        done
+    done
+    # Drop the parents first so their jumps no longer reference helper chains.
+    for ch in D2K_OUT D2K_IN D2K D2K_DNS_FAMILY D2K_WCLR D2K_PFCLR D2K_RSH_ACT D2K_LATE_OUT D2K_LATE_IN D2K_HTTP_MARK; do
+        drop_owned_chain mangle "$ch"
+    done
+    drop_owned_chain nat D2K_HTTP
+    drop_owned_chain raw D2K_RSH_PRE
 done
 # OpenWrt на nftables: свои таблицы снимаются целиком — движок, подавление
 # RST зондами, Telegram. Чужие (fw4) не трогаются.
@@ -288,5 +298,5 @@ else
     say "удалено всё, включая каталог коробок"
 fi
 
-left=$({ iptables -t mangle -S 2>/dev/null || true; ip6tables -t mangle -S 2>/dev/null || true; } | grep -c -- "-j D2K" || true)
+left=$({ iptables -t mangle -S 2>/dev/null || true; ip6tables -t mangle -S 2>/dev/null || true; } | grep -Ec -- ' -j D2K(_(OUT|IN|DNS_FAMILY|WCLR|PFCLR|RSH_ACT|LATE_OUT|LATE_IN|HTTP_MARK))?$' || true)
 say "готово. Ссылок на цепочки d2k осталось: $left"
