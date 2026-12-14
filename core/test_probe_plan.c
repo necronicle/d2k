@@ -64,6 +64,10 @@ static void run_case(d2k_poison p, const d2k_trigger *tr, const uint8_t *decoy, 
     /* oob ставит URG-байт в середину ИМЕНИ: без имени в приветствии плана нет
        (как перекрытие до конца имени). Для безымянного входа — пропуск. */
     if (p.oob && (tr->sni_len <= 1 || tr->sni_off <= 0)) { skipped++; return; }
+    /* Якорные разрезы имени (приёмы zapret2/byedpi, 14.12.2026) без имени
+       в приветствии не выражаются — тот же пропуск безымянного входа. */
+    if ((p.split_sni_mid || p.split_sni_start) &&
+        (tr->sni_len <= 1 || tr->sni_off <= 0)) { skipped++; return; }
     in.trigger_len = tr->len; in.sni_off = tr->sni_off; in.sni_len = tr->sni_len;
     /* No decoy pointer means padding, including non-hello overlap probes. */
     in.decoy_len = p.decoy_len;
@@ -76,11 +80,16 @@ static void run_case(d2k_poison p, const d2k_trigger *tr, const uint8_t *decoy, 
     }
     REQUIRE(d2k_poison_sends(tr, &p, fake, sizeof fake, seg, sizeof seg, &sends) == 0);
     REQUIRE(d2k_arm_plan_measured(&a, &in, text, sizeof text) == 0);
-    REQUIRE(d2k_plan_text_to_tlv(text, tlv, sizeof tlv, &tn, err, sizeof err) == 0);
+    { int trc = d2k_plan_text_to_tlv(text, tlv, sizeof tlv, &tn, err, sizeof err);
+      if (trc != 0) { fprintf(stderr, "tlv-err %s: %s\ntext:\n%s\n", p.name, err, text); }
+      REQUIRE(trc == 0); }
     REQUIRE(d2k_plan_load(tlv, tn, &plan, err, sizeof err) == 0);
     pkt.seq = BASE; pkt.payload = tr->payload; pkt.payload_len = tr->len;
     pkt.have_sni = tr->sni_len > 0; pkt.sni_off = tr->sni_off; pkt.sni_len = tr->sni_len;
-    REQUIRE(d2k_plan_apply(plan, NULL, &pkt, &out) == 0);
+    { int arc = d2k_plan_apply(plan, NULL, &pkt, &out);
+      if (arc != 0) { fprintf(stderr, "apply-refuse %s: %s\n", p.name,
+                              out.refuse_why ? out.refuse_why : "?"); }
+      REQUIRE(arc == 0); }
     REQUIRE(out.fate == D2K_ORIG_DROP);
     for (size_t i = 0; i < sends.n; i++) {
         const d2k_send *s = &sends.v[i];
@@ -201,6 +210,68 @@ int main(void) {
             if (!strstr(text, "order forward")) { printf("семейство C: нет прямого порядка\n"); failures++; }
         }
         if (!found) { printf("семейство C: вопрос «white-hello-ts» не найден\n"); failures++; }
+    }
+    /* ПРИЁМЫ zapret2/byedpi (14.12.2026): намеренные гипотезы собираются в
+       ту же программу, что задумана, а не в похожую. Проверяется текст
+       плана: якоря разрезов, порядок, порча и число копий. */
+    {
+        static const struct {
+            const char *name;
+            const char *must[6];
+            const char *forbid;
+        } zc[] = {
+            { "fake+multisplit-1+mid+md5-x11",
+              { "split payload_start +1", "split sni_middle +0", "poison 1 md5",
+                "repeats=11", "order forward", "wire detect-tcp-v1" }, NULL },
+            { "fake+multidisorder-mid+md5+badseq-x6",
+              { "split sni_middle +0", "poison 1 md5", "seqshift=-66000",
+                "repeats=6", "order reverse", NULL }, "split payload_start +1" },
+            { "hostfakesplit-1+mid+md5-x6",
+              { "split sni_start +0", "split sni_middle +0", "poison 1 md5",
+                "repeats=6", "order forward", NULL }, NULL },
+            { "split-2", { "split payload_start +2", "order forward", NULL },
+              "pace " },
+            { "frag-by-sni", { "split sni_start +0", "order forward", NULL }, NULL },
+        };
+        uint8_t d2[681];
+        for (size_t i = 0; i < sizeof d2; i++) { d2[i] = (uint8_t)(i * 7 + 1); }
+        d2k_trigger ztr = {0};
+        ztr.len = 1400; ztr.sni_off = 466; ztr.sni_len = 11;
+        for (size_t j = 0; j < ztr.len; j++) { ztr.payload[j] = (uint8_t)(j * 13 + 3); }
+        for (size_t k = 0; k < sizeof zc / sizeof zc[0]; k++) {
+            const d2k_poison *zp = NULL;
+            for (int i = 0; i < np; i++) {
+                if (strcmp(ps[i].name, zc[k].name) == 0) { zp = &ps[i]; break; }
+            }
+            if (!zp) {
+                fprintf(stderr, "zapret-приём «%s» не найден в списке гипотез\n", zc[k].name);
+                failures++; continue;
+            }
+            d2k_poison p = *zp;
+            if (p.decoy_hello) { p.decoy = d2; p.decoy_len = sizeof d2; }
+            d2k_arm za;
+            d2k_arm_input zin = {0};
+            char ztext[8192], zerr[200];
+            if (d2k_arm_from_poison(&p, &za, zerr, sizeof zerr) != 0) {
+                fprintf(stderr, "%s: мост отверг: %s\n", zc[k].name, zerr);
+                failures++; continue;
+            }
+            zin.trigger_len = ztr.len; zin.sni_off = ztr.sni_off; zin.sni_len = ztr.sni_len;
+            zin.decoy_len = p.decoy_len; memcpy(zin.decoy, p.decoy, p.decoy_len);
+            if (d2k_arm_plan_measured(&za, &zin, ztext, sizeof ztext) != 0) {
+                fprintf(stderr, "%s: план не собрался\n", zc[k].name); failures++; continue;
+            }
+            for (int i = 0; i < 6 && zc[k].must[i]; i++) {
+                if (!strstr(ztext, zc[k].must[i])) {
+                    fprintf(stderr, "%s: в плане нет «%s»\n", zc[k].name, zc[k].must[i]);
+                    failures++;
+                }
+            }
+            if (zc[k].forbid && strstr(ztext, zc[k].forbid)) {
+                fprintf(stderr, "%s: в плане лишнее «%s»\n", zc[k].name, zc[k].forbid);
+                failures++;
+            }
+        }
     }
     prop_probe allq[16];
     int n_questions = prop_probes(allq, 16);

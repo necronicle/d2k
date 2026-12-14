@@ -196,6 +196,13 @@ typedef struct {
                               настоящее приветствие семейство C (split +2);
                               0 — не резать. Отличен от disorder_pos (там
                               хвост уходит ПЕРВЫМ, обратный порядок). */
+    /* Приёмы zapret2/byedpi (14.12.2026): разрезы по якорям имени в
+       намеренных гипотезах и правка формы фальшивки. */
+    int     split_start1;   /* мультиразрез: начало нагрузки (pos=1) */
+    int     split_sni_mid;  /* мультиразрез: середина имени (midsld) */
+    int     split_sni_start;/* разрез перед именем (frag-by-sni/hostfakesplit) */
+    int     no_split1;      /* disorder без разреза по началу нагрузки */
+    unsigned tls_mod;       /* tlsmod=rnd/dupsid правка фальшивки (D2K_ARM_TLSMOD_*) */
 } d2k_poison;
 
 int d2k_poison_has_fake(const d2k_poison *p);

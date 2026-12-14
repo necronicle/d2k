@@ -191,6 +191,48 @@ static int d2k_poison_sends(const d2k_trigger *tr, const d2k_poison *p,
         if (push(out, D2K_SEND_PAYLOAD, -(int64_t)ov, seg, ov + n, NULL, pause) != 0) {
             return -1;
         }
+    } else if (p->split_start1 || p->split_sni_mid || p->split_sni_start) {
+        /* Приёмы zapret2/byedpi (14.12.2026): мультиразрез настоящей
+           нагрузки по якорям. Куски идут прямым порядком (или обратным у
+           disorder), без паузы между собой у прямого порядка. */
+        size_t cuts[8];
+        int nc = 0, a, b;
+        if (p->split_start1 || (p->disorder && !p->no_split1)) { cuts[nc++] = 1; }
+        if (p->split_sni_mid || p->disorder) {
+            cuts[nc++] = sni_middle(tr, n);
+        }
+        if (p->split_sni_start && tr->sni_len > 0 && tr->sni_off > 0 &&
+            (size_t)tr->sni_off < n) {
+            cuts[nc++] = (size_t)tr->sni_off;
+        }
+        for (a = 0; a < nc; a++) {
+            for (b = a + 1; b < nc; b++) {
+                if (cuts[b] < cuts[a]) { size_t t = cuts[a]; cuts[a] = cuts[b]; cuts[b] = t; }
+            }
+        }
+        int nu = 0;
+        for (a = 0; a < nc; a++) {
+            if (!cuts[a] || cuts[a] >= n) { continue; }
+            if (nu == 0 || cuts[nu - 1] != cuts[a]) { cuts[nu++] = cuts[a]; }
+        }
+        size_t seg_off[9], seg_len[9];
+        int ns = 0;
+        size_t prev = 0;
+        for (a = 0; a <= nu; a++) {
+            size_t end = a < nu ? cuts[a] : n;
+            if (end <= prev) { continue; }
+            seg_off[ns] = prev; seg_len[ns] = end - prev; ns++; prev = end;
+        }
+        if (ns == 0) { return -1; }
+        for (a = 0; a < ns; a++) {
+            int idx = p->disorder ? (ns - 1 - a) : a;
+            int delay = a == 0 ? pause : (p->disorder ? 12 : 0);
+            if (push(out, D2K_SEND_PAYLOAD, (int64_t)seg_off[idx],
+                     tr->payload + seg_off[idx], seg_len[idx], NULL, delay) != 0) {
+                return -1;
+            }
+        }
+        if (p->disorder) { out->tail_ms = 12; }
     } else if (p->disorder) {
         /* Три куска по середине имени, первый байт — последним. */
         size_t mid = sni_middle(tr, n);

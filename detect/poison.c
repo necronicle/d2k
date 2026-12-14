@@ -190,6 +190,43 @@ static void init_poisons(void)
        Its timestamp comes from the negotiated connection, not a fixed TS. */
     p = add("md5ts"); p->md5_ts = 1;
 
+    /* ПРИЁМЫ СОСЕДНИХ ANTI-DPI СИСТЕМ (14.12.2026, требование владельца:
+       «тырить всё из zapret, zapret2, byedpi, byebyeDPI, goodbyeDPI»).
+       Ни одного нового имени цели в списке нет — это варианты воздействия.
+
+       zapret2, документация (manual/readme):
+         --dpi-desync=fake,multisplit --dpi-desync-split-pos=1,midsld
+            --dpi-desync-fooling=md5sig
+         --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld
+            --dpi-desync-repeats=11 --dpi-desync-fooling=md5sig
+         --dpi-desync=fake,multidisorder --dpi-desync-split-pos=midsld
+            --dpi-desync-repeats=6 --dpi-desync-fooling=badseq,md5sig
+         --dpi-desync=hostfakesplit (поддельные имена + разрез по имени)
+       У D2K теперь есть оси: мультиразрез прямым порядком по {начало
+       нагрузки, середина имени}, снятие реза +1 у disorder, якорь начала
+       имени и tlsmod=rnd/dupsid у фальшивки (форма byedpi --fake-tls-mod
+       rand + zapret2 tls_mod). */
+    p = add("fake+multisplit-1+mid+md5-x6");
+    p->md5 = 1; p->repeats = 6; p->split_start1 = 1; p->split_sni_mid = 1;
+    p->decoy_hello = 1;
+    p = add("fake+multisplit-1+mid+md5-x11");
+    p->md5 = 1; p->repeats = 11; p->split_start1 = 1; p->split_sni_mid = 1;
+    p->decoy_hello = 1;
+    p = add("fake+multisplit-1+mid+badsum-x6");
+    p->badsum = 1; p->repeats = 6; p->split_start1 = 1; p->split_sni_mid = 1;
+    p->decoy_hello = 1;
+    p = add("fake+multidisorder-1+mid+md5-x11");
+    p->md5 = 1; p->repeats = 11; p->disorder = 1; p->decoy_hello = 1;
+    p = add("fake+multidisorder-mid+md5+badseq-x6");
+    p->md5 = 1; p->repeats = 6; p->disorder = 1; p->no_split1 = 1;
+    p->split_sni_mid = 1; p->seq_shift = -66000; p->decoy_hello = 1;
+    p = add("hostfakesplit-1+mid+md5-x6");
+    p->md5 = 1; p->repeats = 6; p->split_sni_start = 1; p->split_sni_mid = 1;
+    p->decoy_hello = 1;
+
+    p = add("split-2"); p->split_pos = 2;
+    p = add("frag-by-sni"); p->split_sni_start = 1;
+
 }
 
 const d2k_poison *d2k_poisons(int *n)
@@ -438,11 +475,10 @@ int d2k_arm_from_poison(const d2k_poison *p, d2k_arm *a, char *why, size_t whyca
     /* The result crosses worker threads by value. Keep its display name
      * in d2k_vres.arm_name, not as a pointer into res.hit/the bridge stack. */
     a->name         = NULL;
-    if (p->seq_shift != 0 && p->seq_shift != -66000) {
-        snprintf(why, whycap, "сдвиг TCP seq %d не выражается флагом seq_out",
-                 (int)p->seq_shift);
-        return -1;
-    }
+    /* badseq zapret2: любой знаковый сдвиг номера, не только «вне окна»
+       (byedpi --wrong-seq / zapret2 badseq-increment). Сдвиг задаётся планом
+       записью poison seqshift=N; сборка больше не сводит всё к -66000. */
+    a->seq_shift    = p->seq_shift;
     a->badsum       = p->badsum;
     a->md5          = p->md5;
     a->md5_ts       = p->md5_ts;
@@ -479,6 +515,12 @@ int d2k_arm_from_poison(const d2k_poison *p, d2k_arm *a, char *why, size_t whyca
        Отличен от disorder_pos (обратный порядок) — едет своим полем, его
        исполняет d2k_arm_plan_measured через «split … + order forward». */
     a->split_pos    = p->split_pos > 0 ? (unsigned)p->split_pos : 0u;
+    /* Приёмы zapret2/byedpi: якорные разрезы имени и tlsmod фальшивки. */
+    a->split_start1   = p->split_start1;
+    a->split_sni_mid  = p->split_sni_mid;
+    a->split_sni_start = p->split_sni_start;
+    a->no_split1      = p->no_split1;
+    a->tls_mod        = p->tls_mod;
     if (p->seqovl_exact) {
         /* «Длиной в целое приветствие» — не число, а правило: сборщик кладёт
          * туда приманку целиком. Задать то же число вручную не то же самое —
