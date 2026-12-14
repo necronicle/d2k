@@ -1075,6 +1075,30 @@ int main(int argc, char **argv) {
         CHECK(!base.base_blocked && base.base.valid && base.base.pass == D2K_QUIC_REPEATS,
               "QUIC base: проходящий Initial объявлен блокировкой");
         mock_reset();
+        /* --- ISSUE 25 (WARP, поле 14.12.2026): НЕОТПРАВЛЕННЫЙ ПРЯМОЙ ЗОНД БАЗЫ
+           НЕ ПЕРЕИСПОЛЬЗУЕТСЯ. Ошибка отправки (direct_err>0) не измеряла путь;
+           полный замер обязан спросить прямой вопрос заново, иначе вердикт FLAKY
+           за доли секунды и подбор QUIC-планов не открывается. */
+        mock_force_push(D2K_QUIC_REPEATS, 0, 0, 1);                /* контроль 3/3 */
+        mock_force_push(0, D2K_QUIC_REPEATS, D2K_QUIC_REPEATS, 1); /* прямой не отправлен */
+        d2k_vres bad = d2k_quic_base("203.0.113.7", 443, "203.0.113.7",
+                                     trig_hello(), ctl_hello(), 0x2d);
+        CHECK(bad.base.direct_asked && bad.base.direct_err == D2K_QUIC_REPEATS &&
+              !bad.base_blocked,
+              "QUIC base: неотправленный прямой зонд назван блокировкой");
+        {
+            /* Очередь принудительных исходов пуста — мок-модель отвечает по
+               содержимому; главное, что прямой вопрос задан заново, а не взят
+               из сохранённой ошибки отправки. */
+            d2k_vres retry = d2k_quic_run_seeded("203.0.113.7", 443, "203.0.113.7",
+                                                 trig_hello(), ctl_hello(), 0x2d, NULL,
+                                                 &bad.base);
+            CHECK(retry.verdict != D2K_V_FLAKY,
+                  "QUIC seed: неотправленный зонд базы взят из кэша, подбор не открыт");
+            CHECK(retry.probes > 0,
+                  "QUIC seed: прямой вопрос не задан заново");
+        }
+        mock_reset();
     }
 
     /* --- НАХОДКА 2 РЕВЬЮ (круг 4): d2k_quic_ask_hook — ЧАСТЬ ПУБЛИЧНОГО

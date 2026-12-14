@@ -2629,7 +2629,14 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
             /* ===== ШАГ 1: прямой зонд (тот же адрес — живость уже подтверждена) ===== */
             int base_sent2 = 0;
             d2k_tally base;
-            if (seeded && seed->direct_asked) {
+            /* НЕОТПРАВЛЕННЫЙ ПРЯМОЙ ЗОНД НЕ ПЕРЕИСПОЛЬЗУЕТСЯ (поле 14.12.2026,
+               issue 25 WARP). Ошибка отправки (direct_err>0) не измеряла путь:
+               база сохраняет её как ответ, и полный замер брал её из кэша без
+               повторной попытки — вердикт FLAKY за 145 мс, «замер не подтвердил
+               блокировку: подбор не открыт», а журнал ещё и писал «блокировки
+               рукопожатия нет» при «наш Initial 0/3». Контроль сохраняем, а
+               прямой вопрос в полном замере задаём заново. */
+            if (seeded && seed->direct_asked && seed->direct_err == 0) {
                 memset(&base, 0, sizeof base);
                 base.pass = seed->pass; base.fail = seed->fail;
                 base.err = seed->direct_err; base.marked = seed->direct_marked;
@@ -2647,9 +2654,12 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                 r.verdict = base.pass == D2K_QUIC_REPEATS ? D2K_V_CLEAR : D2K_V_INCONCLUSIVE;
                 reason_set(&r, r.base_blocked
                            ? "базовый вопрос: контроль отвечает (%d/%d), наш Initial молчит (0/%d)"
+                           : base.err > 0
+                           ? "базовый вопрос: контроль %d/%d, наш Initial не отправлен (%d/%d) — вопрос не состоялся"
                            : "базовый вопрос: контроль %d/%d, наш Initial %d/%d — блокировки рукопожатия нет",
                            base_ctl.pass, D2K_QUIC_REPEATS,
-                           r.base_blocked ? D2K_QUIC_REPEATS : base.pass,
+                           r.base_blocked ? D2K_QUIC_REPEATS
+                                          : (base.err > 0 ? base.err : base.pass),
                            D2K_QUIC_REPEATS);
                 r.marked = (mark != 0) && all_marked && base.marked;
                 return r;

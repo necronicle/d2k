@@ -35,8 +35,18 @@ static int reseal_one(const uint8_t *in, size_t n,
                       uint8_t *out, size_t cap, size_t *out_len) {
     d2k_qw_hdr h;
     if (d2k_qw_hdr_parse(in, n, 0, &h) != 0 || !h.long_hdr ||
-        h.type != D2K_QW_LT_INITIAL || h.packet_len != n) {
+        h.type != D2K_QW_LT_INITIAL || h.packet_len > n) {
         return -1;
+    }
+    /* ХВОСТОВАЯ ДОБИВКА ВНЕ ПАКЕТА (поле 14.12.2026, клиент WARP на quiche):
+       первый Initial приходит пакетом 491 байт плюс нули до 1200 — Length
+       покрывает только пакет. Это часть формы датаграммы, поэтому хвост
+       сохраняем как был; ненулевой хвост (второй пакет, мусор) — отказ. */
+    size_t pad = n - h.packet_len;
+    for (size_t k = h.packet_len; k < n; k++) {
+        if (in[k] != 0) {
+            return -1;
+        }
     }
     uint8_t plain[D2K_QW_MAX_DGRAM];
     size_t plain_len = 0;
@@ -70,13 +80,16 @@ static int reseal_one(const uint8_t *in, size_t n,
     pkt[0] = (uint8_t)((pkt[0] & (uint8_t)~0x40u) | (in[0] & 0x40u));
     size_t made = d2k_qw_seal(new_k, 1, pkt, hlen, pn, pn_len, plain, plain_len,
                               pkt, sizeof pkt);
-    /* Длина обязана совпасть со снимком: добивка уже внутри расшифрованного
-       содержимого, либо хвостовой паддинг/пакет за пределами h.packet_len. */
-    if (made == 0 || made != n || n > cap) {
+    /* Длина пакета обязана совпасть со снимком, а добивка датаграммы
+       переносится как была: пакет печатаем прежней длины плюс pad нулей. */
+    if (made == 0 || made != h.packet_len || made + pad > cap || n > cap) {
         return -1;
     }
     memcpy(out, pkt, made);
-    *out_len = made;
+    if (pad) {
+        memset(out + made, 0, pad);
+    }
+    *out_len = made + pad;
     return 0;
 }
 
