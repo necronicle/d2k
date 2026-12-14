@@ -1,10 +1,13 @@
 #!/bin/sh
-# ОКНО WARP НА МАКЕ С ГАРАНТИРОВАННЫМ ВЫКЛЮЧЕНИЕМ (12.12.2026).
+# ОКНО WARP НА МАКЕ С ГАРАНТИРОВАННЫМ ВЫКЛЮЧЕНИЕМ (12.12.2026, доработано 14.12.2026).
 #
 # Зачем. WARP на Маке поднимает полный туннель. Если провайдер его режет,
-# интернет на Машине пропадает — вместе с ssh до роутера, то есть замер
-# обрывается на середине. Этот скрипт включает WARP на N секунд, затем
-# ВЫКЛЮЧАЕТ его безусловно: по истечении срока, по сигналу и по ошибке.
+# интернет на Машине пропадает вместе с доступом к ssh до роутера (ssh на
+# LAN переживает потерю WAN, но не висящий туннель), то есть замер обрывается
+# на середине. Этот скрипт включает WARP на N секунд и затем ВЫКЛЮЧАЕТ его
+# безусловно: по истечении срока, по сигналу и по ошибке. РУКАМИ warp-cli
+# connect не вызывать: без сторожа клиент остаётся в «Connecting», и интернет
+# пропадает навсегда (владелец, 14.12.2026: «надо на таймер вешать»).
 #
 # Использование:
 #   sh scripts/field/warp-window.sh [секунды] [роутер] [порт-ssh]
@@ -12,12 +15,15 @@
 #
 # Что делает по порядку:
 #   1) метка времени до включения;
-#   2) warp-cli connect;
-#   3) сторожевой таймер: через N секунд warp-cli disconnect (в отдельном
-#      процессе, чтобы сработал, даже если основной ждёт сеть);
-#   4) ожидание срока;
-#   5) disconnect + контроль статуса;
-#   6) выгрузка строк журнала роутера за окно (если ssh уже вернулся).
+#   2) запоминает текущий режим MASQUE (h2-only / h3-only / default) в журнал;
+#   3) warp-cli connect;
+#   4) сторожевой таймер отдельным процессом: через N секунд disconnect;
+#   5) ожидание срока;
+#   6) disconnect + контроль статуса;
+#   7) ВОЗВРАТ настроек: если был h2-only/h3-only, вернуть исходный (сброс);
+#   8) проверка связи curl (если интернет не вернулся — в журнал явно);
+#   9) выгрузка строк журнала роутера за окно (если ssh уже вернулся).
+#   Если сторожевой процесс получил TERM — он тоже выключает WARP.
 #
 # Правила: никаких паролей и ключей не читает и не печатает; журнал пишется
 # рядом, в файл.
@@ -31,11 +37,41 @@ OUT=${OUT:-/tmp/warp-window-$(date +%Y%m%d-%H%M%S).log}
 
 say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$OUT"; }
 
-cleanup() {
-    say "выключаю WARP (безусловно)"
+# Режим MASQUE до опыта: только для журнала и отката. Если ручная настройка
+# была не по умолчанию — после окна сбросим её, иначе клиент останется с
+# h2-only и следующий неудачный опыт снова сломает связь.
+MASQUE_BEFORE=$(warp-cli --accept-tos settings list 2>/dev/null | grep -m1 "HTTP Version" || true)
+
+hard_off() {
+    # Дважды: первый disconnect мог не дойти, пока туннель в переходном состоянии.
+    warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+    sleep 1
     warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
     sleep 2
+}
+
+cleanup() {
+    say "выключаю WARP (безусловно)"
+    hard_off
     warp-cli --accept-tos status 2>&1 | head -2 | tee -a "$OUT" >/dev/null
+    case "$MASQUE_BEFORE" in
+        *h2-only*|*h3-only*|*HTTP/3*|*HTTP/2*)
+            say "возвращаю режим MASQUE по умолчанию: $MASQUE_BEFORE"
+            warp-cli --accept-tos tunnel masque-options reset >>"$OUT" 2>&1 || true
+            ;;
+    esac
+    # Связь: три попытки по 6 с. Человеку важно видеть, вернулся ли интернет.
+    ok=0
+    for i in 1 2 3; do
+        code=$(curl -s -m 6 -o /dev/null -w '%{http_code}' https://example.com/ 2>/dev/null || echo 000)
+        if [ "$code" = "200" ]; then ok=1; break; fi
+        sleep 2
+    done
+    if [ "$ok" = 1 ]; then
+        say "интернет на месте (example.com 200)"
+    else
+        say "ВНИМАНИЕ: интернет не вернулся после выключения WARP — проверьте маршруты вручную"
+    fi
     say "готово; журнал окна: $OUT"
 }
 # Сторож на любой выход: Ctrl-C, ошибка, конец срока.
@@ -45,10 +81,13 @@ command -v warp-cli >/dev/null 2>&1 || { say "warp-cli не найден"; exit 
 
 START_EPOCH=$(date +%s)
 say "окно WARP: ${SECS}s, роутер $ROUTER:$SSH_PORT, журнал $OUT"
+say "MASQUE до окна: ${MASQUE_BEFORE:-неизвестно}"
 
 # Сторожевой таймер отдельным процессом: снимает туннель, даже если основной
-# сценарий завис на сетевом вызове.
-( sleep "$SECS"; warp-cli --accept-tos disconnect >/dev/null 2>&1; ) &
+# сценарий завис на сетевом вызове. TERM от основного — тоже снимает.
+( trap 'warp-cli --accept-tos disconnect >/dev/null 2>&1; exit 0' TERM INT HUP
+  sleep "$SECS"
+  warp-cli --accept-tos disconnect >/dev/null 2>&1 ) &
 WATCHDOG=$!
 
 say "подключаю WARP"
@@ -58,9 +97,7 @@ sleep "$SECS"
 
 say "срок вышел"
 kill "$WATCHDOG" 2>/dev/null || true
-warp-cli --accept-tos disconnect 2>&1 | tail -1 | tee -a "$OUT" >/dev/null || true
-sleep 3
-warp-cli --accept-tos status 2>&1 | head -2 | tee -a "$OUT" >/dev/null
+wait "$WATCHDOG" 2>/dev/null || true
 
 # Связь с роутером вернулась — забираем окно журнала. Не вернулась — скажем.
 START_HHMM=$(date -r "$START_EPOCH" +%H:%M 2>/dev/null || date +%H:%M)
