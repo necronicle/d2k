@@ -632,6 +632,18 @@ static int frames_in(d2k_qc *c, d2k_qw_level lvl, const uint8_t *p, size_t n,
             if (d2k_qw_varint_read(p + i, n - i, &rlen, &w) != 0) { return -1; } i += w;
             if (rlen > n - i) { return -1; }
             i += (size_t)rlen;
+            /* КЛЮЧИ УРОВНЯ INITIAL ВЫВОДЯТСЯ ИЗ ОТКРЫТОГО DCID (RFC 9001 §5.2),
+               поэтому CONNECTION_CLOSE в пакете Initial может собрать любой
+               на пути — и ТСПУ этим пользуется: поле 14.12.2026 (WARP),
+               поддельный Initial (зарезервированные биты 01 — настоящий
+               QUIC так не шлёт, TTL 58) нёс закрытие с кодом 296
+               (CRYPTO_ERROR + alert 40) и обрывал зонд до рукопожатия.
+               Закрытию уровня Initial не верим: ждём дальше, как будто его
+               не было. Закрытие Handshake/App зашифровано ключами из ECDHE
+               и остаётся весомым. */
+            if (lvl == D2K_QW_LEVEL_INITIAL) {
+                break;
+            }
             c->closed = 1;
             say(err, errcap, "сервер закрыл соединение кодом %llu",
                 (unsigned long long)code);
