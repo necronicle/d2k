@@ -1242,6 +1242,51 @@ ppe_down() {
     d2k_ppe_remove
 }
 
+# Capture only our static chains, before DNS, owner rules or live tuples
+# are added. The template lives in RAM and belongs to this engine start.
+fw_save_static() (
+    cache="$RUNTIME_DIR/fw-static.$1"
+    rm -f "$cache" || exit 1
+    [ -z "${KEENETIC_POLICY:-}" ] || exit 0
+    mkdir -p "$RUNTIME_DIR" || exit 1
+    listed=$("$1" -t mangle -S) || exit 1
+    # Without xt_addrtype broadcast addresses depend on the current lease.
+    if printf '%s\n' "$listed" | awk -v tool="$1" '
+        $2 ~ /^D2K_(IN|OUT|DNS_FAMILY|WCLR|RSH_ACT|PFCLR|LATE_IN|LATE_OUT)$/ {
+            if ($1=="-N") { chain[$2]=1; print; next }
+            if ($1!="-A" || $2 ~ /^D2K_(LATE_|DNS_FAMILY)/) next
+            if ($2=="D2K_OUT" && / --dst-type BROADCAST/) broadcast=1
+            if (/ -m comment /) exit 1
+            rule[++n]=$0
+            count[$2]++
+        }
+        END {
+            if (tool=="iptables" && !broadcast) exit 1
+            if (!chain["D2K_DNS_FAMILY"] || !count["D2K_IN"] || !count["D2K_OUT"]) exit 1
+            for(i=1;i<=n;i++) print rule[i]
+        }' > "$cache.tmp" && mv -f "$cache.tmp" "$cache"; then exit 0; fi
+    rm -f "$cache.tmp"
+)
+
+# Only after a complete loss, under fw_lock with the same configuration.
+# Keep any late-watch chains already rebuilt by the datapath. Never flush
+# the table. Hooks stay detached until the daemon confirms its live rules.
+fw_restore_static() (
+    cache="$RUNTIME_DIR/fw-static.$1"
+    if [ -s "$cache" ] && {
+        printf '%s\n' '*mangle'
+        printf '%s\n' "$2" | awk '
+            NR==FNR {if (/^-N D2K_LATE_(IN|OUT)$/) live[$0]=1; next}
+            !($0 in live)' - "$cache" && echo COMMIT
+    } | "$1-restore" --noflush; then
+        exit 0
+    else
+        # Older xtables may not accept their own -S output. A rejected
+        # single-table transaction has installed nothing.
+        fw_family_up "$1" detached
+    fi
+)
+
 # Без IPv4 работы нет. Без ip6tables mangle (код 3) служба работает по
 # IPv4 и предупреждает: IPv6-трафик идёт мимо d2k, как без него. Любой иной
 # отказ IPv6 — настоящая ошибка, и fw_up откатывает оба семейства.
@@ -1258,6 +1303,8 @@ fw_up_unlocked() {
             ;;
         *) return 1 ;;
     esac
+    fw_save_static iptables || :
+    [ -f "$FW_V4ONLY" ] || fw_save_static ip6tables || :
     # fw_family_up уже поставил правила record_shift_rules -A в рабочих семействах.
     if [ "${D2K_RECORD_SHIFT:-0}" = 1 ]; then
         { mkdir -p "$RUN" && : > "$RUN/record-shift-active"; } || return 1
@@ -3218,11 +3265,35 @@ status() {
     else
         echo "  очередь $QUEUE_NUM: НЕ привязана"
     fi
-    [ -x "$BIN" ] && "$BIN" version 2>/dev/null | sed 's/^/  /'
+    [ -x "$BIN" ] && "$BIN" --version 2>/dev/null | sed 's/^/  /'
+}
+
+# Attach only complete chains. Include both DNS hooks in the same commit.
+fw_attach_family() {
+    local attempt=0 listed
+    while :; do
+        if printf '%s\n' '*mangle' "-I POSTROUTING 1 -j $CHAIN_OUT" \
+        "-I FORWARD 1 -j $CHAIN_IN" "-I INPUT 1 -j $CHAIN_IN" \
+        "-I INPUT 1 -p udp --dport 53 ! -s $2 -j $CHAIN_DNS_FAMILY" \
+        "-I OUTPUT 1 -p udp --sport 53 ! -d $2 -j $CHAIN_DNS_FAMILY" COMMIT |
+        "$1-restore" --noflush; then return 0; fi
+        # Re-entering the full rebuild with detached chains would look
+        # like partial damage. Retry the atomic commit while still locked.
+        [ "$attempt" -lt 2 ] || return 1
+        attempt=$((attempt+1))
+        wait_tenth
+        listed=$("$1" -t mangle -S) || return 1
+        printf '%s\n' "$listed" | awk '
+            /^-A D2K_IN / {inc=1}
+            /^-A D2K_OUT / {out=1}
+            /^-A (POSTROUTING|FORWARD|INPUT|OUTPUT) .* -j D2K_/ {attached=1}
+            /^-A (POSTROUTING|FORWARD|INPUT|OUTPUT) -j D2K_/ {attached=1}
+            END {exit !(inc && out && !attached)}' || return 1
+    done
 }
 
 # NDM can replace either or both mangle tables. Rebuild only absent families.
-# Install each family's three hooks in one transaction after private chains,
+# Install each family's hooks in one transaction after private chains,
 # DNS exclusions and the owner's rules are ready.
 fw_recover_mangle() (
     [ "$FW_BACKEND" = iptables ] && running "$CT_PID" && watch_contract_matches || exit 1
@@ -3251,12 +3322,14 @@ fw_recover_mangle() (
     if [ "$need6" = 1 ]; then command -v ip6tables-restore >/dev/null 2>&1 || exit 1
     else [ -f "$FW_V4ONLY" ] || fw_family_installed ip6tables || exit 1; fi
     if [ "$need4" = 1 ]; then
+        # A transient NAT failure must not strand detached mangle chains.
+        fw_repair_ipv4_nat || exit 2
         : > "$RUN/fw-ipv4-rebuilding" || exit 1
-        fw_family_up iptables detached || exit 1
+        fw_restore_static iptables "$rules4" || exit 1
     fi
     if [ "$need6" = 1 ]; then
         : > "$FW_V6_REBUILDING" || exit 1
-        fw_family_up ip6tables detached || exit 1
+        fw_restore_static ip6tables "$rules6" || exit 1
     fi
     dns_excl_sync_unlocked fresh || exit 1
     [ "$need4" != 1 ] || user_rules_restore iptables || exit 1
@@ -3269,28 +3342,14 @@ fw_recover_mangle() (
         repair="$RUNTIME_DIR/d2kd.health.fw$family"
         mkdir "$repair" || exit 1
         retry=0
-        while [ -d "$repair" ] && [ "$retry" -lt 5 ]; do
-            retry=$((retry+1))
-            sleep 1
+        while [ -d "$repair" ] && [ "$retry" -lt 50 ]; do
+            wait_tenth
+            retry=$((retry+D2K_WAIT_TICKS))
         done
         [ ! -d "$repair" ] && running "$DP_PID" && running "$CT_PID" || exit 1
     done
-    if [ "$need4" = 1 ]; then
-        printf '%s\n' '*mangle' "-I POSTROUTING 1 -j $CHAIN_OUT" "-I FORWARD 1 -j $CHAIN_IN" "-I INPUT 1 -j $CHAIN_IN" COMMIT |
-            iptables-restore --noflush || exit 1
-        iptables -t mangle -I INPUT -p udp --dport 53 ! -s 127.0.0.0/8 \
-            -j "$CHAIN_DNS_FAMILY" || exit 1
-        iptables -t mangle -I OUTPUT -p udp --sport 53 ! -d 127.0.0.0/8 \
-            -j "$CHAIN_DNS_FAMILY" || exit 1
-    fi
-    if [ "$need6" = 1 ]; then
-        printf '%s\n' '*mangle' "-I POSTROUTING 1 -j $CHAIN_OUT" "-I FORWARD 1 -j $CHAIN_IN" "-I INPUT 1 -j $CHAIN_IN" COMMIT |
-            ip6tables-restore --noflush || exit 1
-        ip6tables -t mangle -I INPUT -p udp --dport 53 ! -s ::1/128 \
-            -j "$CHAIN_DNS_FAMILY" || exit 1
-        ip6tables -t mangle -I OUTPUT -p udp --sport 53 ! -d ::1/128 \
-            -j "$CHAIN_DNS_FAMILY" || exit 1
-    fi
+    [ "$need4" != 1 ] || fw_attach_family iptables 127.0.0.0/8 || exit 1
+    [ "$need6" != 1 ] || fw_attach_family ip6tables ::1/128 || exit 1
     dns_family_sync_unlocked || exit 1
     ppe_up
     fw_installed || exit 1
@@ -3302,6 +3361,7 @@ fw_recover_mangle() (
 # order and leave rules owned by the router in their existing order.
 fw_repair_ipv4_nat() (
     for proto in tcp udp; do
+        [ "$proto" != tcp ] || [ "${D2K_PREFLIGHT:-0}" = 1 ] || continue
         mark=$MARK; other=$PF_MARK; peer=tcp
         if [ "$proto" = tcp ]; then mark=$PF_MARK; other=$MARK; peer=udp; fi
         set -- -p "$proto" -m mark --mark "$mark" -j MASQUERADE
@@ -3451,15 +3511,30 @@ reapply() {
     running "$DP_PID" || die "датапат не работает — ставить правила не для кого"
     # The earlier watchdog status was taken outside the service lock.
     if [ "${1:-}" = auto ]; then
-        if FW_DIAG=1 fw_installed; then return 0; fi
-        if fw_recover_mangle; then
-            svc_log "после сброса IPv4/IPv6 mangle правила восстановлены без перезапуска движка"
-            return 0
-        fi
-        if fw_recover_partial; then
-            svc_log "правила preflight и NAT восстановлены без перезапуска движка"
-            return 0
-        elif [ "$?" = 2 ]; then
+        local attempt=0 repair_rc
+        while :; do
+            if FW_DIAG=1 fw_installed; then return 0; fi
+            if fw_recover_mangle; then
+                svc_log "после сброса IPv4/IPv6 mangle правила восстановлены без перезапуска движка"
+                return 0
+            else
+                repair_rc=$?
+            fi
+            if [ "$repair_rc" != 2 ] && fw_recover_partial; then
+                svc_log "правила preflight и NAT восстановлены без перезапуска движка"
+                return 0
+            elif [ "$?" = 2 ]; then
+                repair_rc=2
+            fi
+            [ "$FW_BACKEND" = iptables ] || break
+            [ "$attempt" -lt 2 ] || break
+            running "$CT_PID" || break
+            running "$DP_PID" || break
+            attempt=$((attempt+1))
+            svc_log "повтор проверки правил перед перезапуском ($attempt/2)"
+            sleep 1
+        done
+        if [ "$repair_rc" = 2 ]; then
             svc_log "восстановление preflight или NAT отложено до следующей проверки, движок работает"
             return 1
         fi

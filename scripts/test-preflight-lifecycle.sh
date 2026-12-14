@@ -46,7 +46,8 @@ preflight_validate() { :; }
 record_shift_validate() { :; }
 watch_validate() { :; }
 running() { return 0; }
-fw_installed() { return "$missing"; }
+fw_installed() { checks=$((checks+1)); if [ "$settle" = 1 ]; then [ "$checks" -ge 3 ]; else return "$missing"; fi; }
+checks=0; settle=0
 engine_stop() { echo stop >> "$RUN/calls"; }
 start_engine() { echo start >> "$RUN/calls"; }
 svc_log() { :; }
@@ -78,3 +79,11 @@ reapply auto
 missing=0
 reapply
 [ "$(cat "$RUN/calls")" = "$(printf 'stop\nstart')" ]
+
+# Two successive snapshots caught the NDM rewrite. Third check sees intact rules.
+: > "$RUN/calls"
+missing=1
+sleep() { echo retry >> "$RUN/calls"; }
+checks=0; settle=1
+reapply auto
+[ "$(cat "$RUN/calls")" = "$(printf 'retry\nretry')" ] || { echo "transient firewall loss stopped live daemons"; exit 1; }

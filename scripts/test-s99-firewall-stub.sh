@@ -67,6 +67,9 @@ if [ "$tool" = ip6tables ] && [ "$table" = mangle ] && [ "${STUB_V6_MANGLE_BROKE
     exit 3
 fi
 case " $spec " in *" ${STUB_FAIL_MATCH:-@none@} "*) [ "$tool" = "${STUB_FAIL_TOOL:-ip6tables}" ] && [ "$op" = -A ] && exit 1;; esac
+if [ "$tool:$table" = iptables:nat ] && [ -f "$FW_STATE/nat-fail-once" ]; then
+    case "$op" in -A|-I) rm -f "$FW_STATE/nat-fail-once"; exit 4 ;; esac
+fi
 if [ "$tool:$table:${STUB_NAT_WRITE_FAIL:-0}" = iptables:nat:1 ]; then
     case "$op" in -A|-I) exit 4 ;; esac
 fi
@@ -112,7 +115,7 @@ s99() {
     env FW_STATE="$TMP/fw" "$@" sh -c '
         . "$1/s99funcs.sh"
         PATH="$1/bin:$PATH"
-        STATE_DIR=$1/state; RUN=$1/run; FW_V4ONLY=$RUN/fw-ipv4-only; FW_V6_REBUILDING=$RUN/fw-ipv6-rebuilding; FW_LOCK=$1/fw.lock; PROC_DIR=$1/proc
+        STATE_DIR=$1/state; RUN=$1/run; RUNTIME_DIR=$RUN; SERVICE_LOG=$RUN/test-service.log; FW_V4ONLY=$RUN/fw-ipv4-only; FW_V6_REBUILDING=$RUN/fw-ipv6-rebuilding; FW_LOCK=$1/fw.lock; PROC_DIR=$1/proc
         USER_RULES=$STATE_DIR/user-rules
         MODE=observe
         # Most fixtures exercise an explicitly enabled candidate. The default
@@ -157,12 +160,26 @@ tool=${0##*/}; tool=${tool%-restore}
 read -r table; [ "$table" = '*mangle' ]
 while read -r op chain pos jump target; do
     [ "$op" != COMMIT ] || exit 0
+    case "$op" in
+        -N) "$tool" -t mangle -N "$chain"; continue ;;
+        -A) echo "$chain" >> "$FW_STATE/batch-$tool"
+            "$tool" -t mangle -A "$chain" "$pos" "$jump" $target; continue ;;
+    esac
     if [ "$chain" = D2K_PFCLR ]; then
         [ "${STUB_CLEAR_FAIL:-0}" != 1 ] || exit 4
         case "$op" in
             -I) "$tool" -t mangle -I "$chain" "$pos" "$jump" $target ;;
             *) exit 1 ;;
         esac
+        continue
+    fi
+    if [ "$chain" = POSTROUTING ] && [ -f "$FW_STATE/attach-fail-once" ]; then
+        rm -f "$FW_STATE/attach-fail-once"
+        exit 4
+    fi
+    if [ "$op" = -I ] && [ "$pos" = 1 ] && [ "$jump" = -p ]; then
+        echo "$chain" >> "$FW_STATE/dns-hooks-$tool"
+        "$tool" -t mangle -I "$chain" 1 -p $target
         continue
     fi
     [ "$op" = -I ] && [ "$pos" = 1 ] && [ "$jump" = -j ]
@@ -180,11 +197,13 @@ printf '%s\n' "$renew_family_until 4 192.0.2.2 ru.numista.com" > "$TMP/state/ipv
 S99_SNIPPET='dns_family_sync_unlocked' s99 || fail "renewal family lease install"
 for cycle in 1 2; do
     mv "$TMP/fw/iptables/mangle" "$TMP/reset-$cycle"
+    [ "$cycle" != 1 ] || : > "$TMP/fw/attach-fail-once"
     if [ "$cycle" = 2 ]; then
         # The datapath may already have recreated its dynamic chains.
         FW_STATE="$TMP/fw" "$TMP/bin/iptables" -t mangle -N D2K_LATE_OUT
         FW_STATE="$TMP/fw" "$TMP/bin/iptables" -t mangle -A D2K_LATE_OUT -j RETURN
         : > "$TMP/fw/iptables/nat/POSTROUTING"
+        : > "$TMP/fw/nat-fail-once"
     fi
     S99_SNIPPET='D2K_PREFLIGHT=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0;
         RUNTIME_DIR=$RUN; CONF=$RUN/test-config; : > "$CONF"; sha256sum < "$CONF" > "$RUN/fw-config.sha256";
@@ -203,6 +222,9 @@ for cycle in 1 2; do
     if [ "$cycle" = 2 ]; then
         grep -qxF -- '-j RETURN' "$TMP/fw/iptables/mangle/D2K_LATE_OUT" || fail "lost live late rules"
     fi
+    [ -s "$TMP/fw/batch-iptables" ] || fail "static rules were not restored in one batch"
+    [ "$(cat "$TMP/fw/dns-hooks-iptables")" = "$(printf 'INPUT\nOUTPUT')" ] || fail "DNS hooks not committed with forwarding hooks"
+    rm -f "$TMP/fw/batch-iptables" "$TMP/fw/dns-hooks-iptables"
     rules iptables nat | cmp -s - "$TMP/old-nat" || fail "duplicated surviving NAT rule"
     rules ip6tables mangle | cmp -s - "$TMP/old-ip6" || fail "changed surviving IPv6 rules"
     rules iptables mangle | grep -q -- '-A D2K_DNS_FAMILY -d 192.0.2.2 -p udp --sport 53 -j NFQUEUE' ||
@@ -778,6 +800,7 @@ printf '%s\n' "$out" | grep -q INSTALLED || { echo "$out" >&2; fail "rules witho
 printf '%s\n' "$out" | grep -q "нет xt_addrtype" || fail "missing xt_addrtype not reported"
 rules iptables mangle | grep -qx -- "-A D2K_OUT -d 255.255.255.255 -j RETURN" || fail "explicit broadcast RETURN missing"
 ! rules iptables mangle | grep -q addrtype || fail "addrtype rule present although unsupported"
+[ ! -s "$TMP/run/fw-static.iptables" ] || fail "cached interface-specific broadcasts across DHCP changes"
 ok "without xt_addrtype the service starts with explicit broadcast exclusions"
 
 # --- Блокировка xtables занята чужим процессом (поле 15.10.2026) -------------
@@ -1208,5 +1231,13 @@ grep -qxF 'ip6tables -A D2K_OUT -m comment --comment keep-owner -j RETURN' "$TMP
     fail "saved IPv6 owner rule was lost while its family was rebuilding"
 rm -f "$TMP/run/fw-ipv6-rebuilding"
 ok "IPv6 fallback retains saved owner rules during a partial rebuild"
+
+cat > "$TMP/bin/version-check" <<'VERSION'
+#!/bin/sh
+[ "$1" = --version ] && echo "d2kc release=test wire=1"
+VERSION
+chmod +x "$TMP/bin/version-check"
+S99_SNIPPET='BIN=$RUN/../bin/version-check; running() { return 1; }; status' s99 |
+    grep -q 'd2kc release=test wire=1' || fail 'status missing version'
 
 echo "S99d2k firewall (stub): all checks passed"
