@@ -9,6 +9,8 @@
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #endif
+static char map_fixture[]="/tmp/d2k-map-XXXXXX";
+#define D2K_MAP_FILE map_fixture
 #define main enrollment_program_main
 #include "main.c"
 #undef main
@@ -266,6 +268,17 @@ static void test_full_path(void) {
     assert(post(limits,11,"/register",(const char *)proof,sizeof(proof),reply,sizeof(reply))==400);
     const char health[]="GET /health HTTP/1.1\r\nHost: relay\r\n\r\n";
     assert(full_request(limits,11,health,sizeof(health)-1,reply,sizeof(reply))==204);
+    const char get_map[]="GET /telegram-map/v1 HTTP/1.1\r\nHost: relay\r\n\r\n";
+    int fd=mkstemp(map_fixture);assert(fd>=0);
+    FILE *map=fdopen(fd,"w");assert(map);
+    fputs("1\n149.154.167.50\n",map);assert(!fclose(map));
+    assert(full_request(limits,11,get_map,sizeof(get_map)-1,reply,sizeof(reply))==503);
+    map=fopen(map_fixture,"w");assert(map);
+    fprintf(map,"%lld\n149.154.167.50\n",(long long)time(NULL)+900);assert(!fclose(map));
+    assert(full_request(limits,11,get_map,sizeof(get_map)-1,reply,sizeof(reply))==200);
+    assert(strstr(reply,"Content-Type: text/plain") && strstr(reply,"149.154.167.50"));
+    assert(!unlink(map_fixture));
+    assert(full_request(limits,11,get_map,sizeof(get_map)-1,reply,sizeof(reply))==503);
     /* I1: a cached name is answered from the shared cache, without DNS. */
     answer_cache=answer_cache_create();assert(answer_cache);
     assert(post(limits,13,"/resolve",good,strlen(good),reply,sizeof(reply))==200);

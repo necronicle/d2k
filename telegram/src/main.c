@@ -12,7 +12,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "../../runtime/d2k_runtime.h"
 #include "tg_config.h"
-#include "tg_general_map.h"
 #include "tg_identity.h"
 #include "tg_net.h"
 #include "tg_quic.h"
@@ -174,6 +173,15 @@ typedef struct {
     time_t reload_at, expires;
 } general_lane;
 
+static int tg_general_map_local_request(int fd)
+{
+    struct sockaddr_in peer;
+    socklen_t len = sizeof(peer);
+    return getpeername(fd, (struct sockaddr *)&peer, &len) == 0 &&
+           len >= sizeof(peer) && peer.sin_family == AF_INET &&
+           peer.sin_addr.s_addr == htonl(UINT32_C(0x7f000001));
+}
+
 static const char *general_map_path;
 
 static void refresh_routes(general_lane *lane) {
@@ -238,6 +246,14 @@ static void refresh_routes(general_lane *lane) {
     }
 }
 
+/* Validate with the same reader the live tunnel uses, before atomic replace. */
+static int check_dc_map(const char *path) {
+    general_lane check={0};
+    general_map_path=path;
+    refresh_routes(&check);
+    return check.count && check.expires>time(NULL) ? 0 : 1;
+}
+
 static int general_destination(general_lane *lane,const uint8_t ip[4]) {
     refresh_routes(lane);
     if(time(NULL)>=lane->expires) return 0;
@@ -245,7 +261,7 @@ static int general_destination(general_lane *lane,const uint8_t ip[4]) {
     return 0;
 }
 
-/* Coalesce misses on the primary loop. The watchdog does discovery, so
+/* Coalesce misses on the primary loop. The watchdog fetches the VPS map, so
  * network I/O never waits for the map and the current map stays usable. */
 static void request_map_refresh(const uint8_t *ip,size_t width) {
     static time_t next;
@@ -588,7 +604,7 @@ int main(int argc,char **argv) {
     const char *config="/opt/d2k/config",*log_path=NULL;
     if(argc==2&&strcmp(argv[1],"--version")==0){puts(TG_BUILD " features=per-install-enrollment release=" D2K_RELEASE_ID);return 0;}
     if(argc==2&&strcmp(argv[1],"--help")==0){puts("d2ktg [--config FILE]");return 0;}
-    if(argc==3&&strcmp(argv[1],"--refresh-dc-map")==0)return tg_general_map_refresh(argv[2])==0?0:1;
+    if(argc==3&&strcmp(argv[1],"--check-dc-map")==0)return check_dc_map(argv[2]);
     if(argc==3&&strcmp(argv[1],"--check-config")==0)return check_config(argv[2]);
     for(int i=1;i<argc;i++) {
         if(strcmp(argv[i],"--health-file")==0&&i+1<argc)health_path=argv[++i];

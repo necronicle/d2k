@@ -86,7 +86,11 @@ static const char *const public_resolvers[PUBLIC_RESOLVERS]={"1.1.1.1","8.8.8.8"
 #define RATE_SLOTS 600
 #define CACHE_TTL_SECONDS 600
 
-enum { ROUTE_NONE, ROUTE_HEALTH, ROUTE_REGISTER, ROUTE_RESOLVE };
+#ifndef D2K_MAP_FILE
+#define D2K_MAP_FILE "/run/d2k-map/v1"
+#endif
+
+enum { ROUTE_NONE, ROUTE_HEALTH, ROUTE_MAP, ROUTE_REGISTER, ROUTE_RESOLVE };
 
 /* Built-in Meta names have permanent cache slots. */
 #define RESOLVE_HOST_COUNT D2K_META_BUILTIN_NAMES
@@ -234,6 +238,7 @@ static int parse_headers(char *headers,size_t *length,int *route) {
     *route=ROUTE_NONE;
     char *line=strstr(headers,"\r\n");if(!line)return 400;
     *line='\0';line+=2;
+    if(strcmp(headers,"GET /telegram-map/v1 HTTP/1.1")==0){*route=ROUTE_MAP;return 200;}
     if(strcmp(headers,"GET /health HTTP/1.1")==0){*route=ROUTE_HEALTH;return 204;}
     if(strcmp(headers,"POST /register HTTP/1.1")==0)*route=ROUTE_REGISTER;
     else if(strcmp(headers,"POST /resolve HTTP/1.1")==0)*route=ROUTE_RESOLVE;
@@ -613,10 +618,10 @@ static void ssl_write_all(SSL *ssl,const char *data,size_t length) {
     while(off<length){size_t sent=0;if(SSL_write_ex(ssl,data+off,length-off,&sent)!=1||!sent)break;off+=sent;}
 }
 
-static void reply_json(SSL *ssl,const char *body,size_t length) {
+static void reply_body(SSL *ssl,const char *type,const char *body,size_t length) {
     char head[256];
-    int n=snprintf(head,sizeof(head),"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-        "Content-Length: %zu\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",length);
+    int n=snprintf(head,sizeof(head),"HTTP/1.1 200 OK\r\nContent-Type: %s\r\n"
+        "Content-Length: %zu\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",type,length);
     if(n<=0||(size_t)n>=sizeof(head))return;
     ssl_write_all(ssl,head,(size_t)n);ssl_write_all(ssl,body,length);
 }
@@ -743,7 +748,7 @@ static void serve_client(int fd,const char *peer,uint32_t peer_ip,shared_limits 
     if(strlen(headers)!=used){reply(ssl,400);goto done;}
     int route=ROUTE_NONE;
     int code=parse_headers(headers,&length,&route);
-    if(proxied&&route==ROUTE_RESOLVE){reply(ssl,404);goto done;}
+    if(proxied&&(route==ROUTE_RESOLVE||route==ROUTE_MAP)){reply(ssl,404);goto done;}
     /* The route's own budget starts now; DNS and the body fit inside it. */
     alarm(REQUEST_ALARM_SECONDS);
     time_t deadline=monotonic_seconds()+RESOLVE_DEADLINE_SECONDS;
@@ -755,11 +760,26 @@ static void serve_client(int fd,const char *peer,uint32_t peer_ip,shared_limits 
     /* Each route spends only its own counter, also on malformed requests. */
     if(route_status(limits,route,peer_ip,time(NULL))==429){reply(ssl,429);goto done;}
     if(code!=200){reply(ssl,code);goto done;}
+    if(route==ROUTE_MAP){
+        char map[16385];
+        FILE *fp=fopen(D2K_MAP_FILE,"r");
+        if(!fp){reply(ssl,503);goto done;}
+        size_t bytes=fread(map,1,sizeof(map)-1,fp);
+        int complete=feof(fp)&&!ferror(fp);
+        fclose(fp);
+        map[bytes]=0;
+        char *end=NULL;
+        long long expiry=strtoll(map,&end,10),now=time(NULL);
+        if(!complete||bytes==0||map[bytes-1]!='\n'||memchr(map,0,bytes)||*end!='\n'||!end[1]||expiry<=now||expiry>now+86400)
+            reply(ssl,503);
+        else reply_body(ssl,"text/plain",map,bytes);
+        goto done;
+    }
     if(route==ROUTE_RESOLVE){
         char body[RESOLVE_BODY_LIMIT],out[RESOLVE_REPLY_LIMIT];size_t out_len=0;used=0;
         while(used<length){size_t n=0;if(SSL_read_ex(ssl,body+used,length-used,&n)!=1||!n)goto done;used+=n;}
         code=handle_resolve(body,length,out,sizeof(out),&out_len,deadline);
-        if(code==200)reply_json(ssl,out,out_len);else reply(ssl,code);
+        if(code==200)reply_body(ssl,"application/json",out,out_len);else reply(ssl,code);
         goto done;
     }
     uint8_t proof[PROOF_SIZE];used=0;

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check expiry of the shared D2K Telegram map
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=2min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

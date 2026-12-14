@@ -18,10 +18,9 @@ int tg_mtproto_parse_rpc_result(const uint8_t *body, size_t body_len,
                                 uint64_t request_message_id,
                                 uint32_t outer_seqno, const uint8_t **result,
                                 size_t *result_len);
-/* При local_relay исходный IPv4-сокет привязывается к loopback. */
 int tg_mtproto_discover_config(const char *numeric_address, uint16_t port,
                                uint32_t dc_id, uint32_t timeout_ms,
-                               int local_relay, int64_t now,
+                               int64_t now,
                                tg_dc_snapshot *out);
 
 #endif

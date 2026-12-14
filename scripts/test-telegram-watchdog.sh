@@ -15,14 +15,25 @@ sed -e 's@^PATH=.*@PATH=$root/bin:/usr/bin:/bin@' -e 's@^DIR=.*@DIR=$root@' \
     -e 's@^INIT=.*@INIT=$root/bin/restart@' \
     -e 's@/opt/sbin/d2ktg@$root/bin/d2ktg@' files/d2k-tg-watchdog.sh > "$root/watch"
 printf '%s\n' '#!/bin/sh' 'echo restart >> "$root/calls"' > "$root/bin/restart"
-printf '%s\n' '#!/bin/sh' 'exit "$PROBE_RC"' > "$root/bin/curl"
+cat > "$root/bin/curl" <<'EOF'
+#!/bin/sh
+case "$*" in
+    *https://109.120.146.246.nip.io:9443/telegram-map/v1) ;;
+    *) exit "$PROBE_RC" ;;
+esac
+echo "$*" >> "$root/map-calls"
+case "$*" in
+    *109.120.146.246.nip.io:9443:109.120.146.246*) [ "${FAIL_PRIMARY:-0}" = 0 ] || exit 28 ;;
+esac
+while [ "$1" != -o ]; do shift; done
+printf '%s\n' "$(($(date +%s) + 3600))" 149.154.167.50 > "$2"
+printf '%s' "${CODE:-200}"
+EOF
 # End after three passes without sleeping.
 sed -i.bak 's/^    sleep 60$/    rounds=$((${rounds:-0}+1)); [ "$rounds" -lt 3 ] || exit 0/' "$root/watch"
 cat > "$root/bin/d2ktg" <<'EOF'
 #!/bin/sh
-[ "$1" = --refresh-dc-map ] || exit 2
-printf '%s\n' "$2" >> "$root/map-calls"
-printf '%s\n' "$(($(date +%s) + 3600))" 149.154.167.50 > "$2"
+[ "$1" = --check-dc-map ] && [ -s "$2" ] && [ "${INVALID:-0}" = 0 ]
 EOF
 mkdir "$root/runtime"
 export D2K_RUNTIME_DIR="$root/runtime"
@@ -38,5 +49,17 @@ touch "$D2K_RUNTIME_DIR/tg-general.map.refresh"
 PROBE_RC=0 sh "$root/watch"
 [ "$(wc -l < "$root/map-calls")" -eq 2 ]
 [ ! -e "$D2K_RUNTIME_DIR/tg-general.map.refresh" ]
-echo 'Telegram watchdog refreshes the expired map through the local client'
+map=$D2K_RUNTIME_DIR/tg-general.map
+cp "$map" "$root/before"
+touch "$map.refresh"
+PROBE_RC=0 INVALID=1 sh "$root/watch"
+cmp "$map" "$root/before"
+[ -e "$map.refresh" ]
+PROBE_RC=0 CODE=302 sh "$root/watch"
+cmp "$map" "$root/before"
+[ -e "$map.refresh" ]
+PROBE_RC=0 FAIL_PRIMARY=1 sh "$root/watch"
+[ ! -e "$map.refresh" ]
+tail -1 "$root/map-calls" | grep -q '9443:85.192.60.175'
+echo 'Telegram map: HTTPS, reuse, refresh, failed validation and secondary IP OK'
 echo 'Telegram watchdog: unavailable probe leaves the tunnel up; three timeouts trigger recovery'

@@ -23,3 +23,18 @@ test: $(OUT)/test-enroll-server $(OUT)/d2k-enroll
 $(OUT)/test-enroll-server: test.c main.c ../runtime/d2k_meta_names.h $(SOURCES) ../telegram/src/enroll.c
 	mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -I../telegram/include $(OPENSSL_CFLAGS) -o $@ test.c $(SOURCES) ../telegram/src/enroll.c $(OPENSSL_LIBS)
+
+.PHONY: map
+map: $(OUT)/d2k-map
+MAP_SRC = ../telegram/src/general_map.c ../telegram/src/dc_map.c $(wildcard ../telegram/src/mtproto_*.c)
+$(OUT)/d2k-map: map.c $(MAP_SRC) $(wildcard ../telegram/include/*.h) ../telegram/src/mtproto_auth_keys.inc
+	mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -I../telegram/include $(OPENSSL_CFLAGS) -o $@ map.c $(MAP_SRC) $(OPENSSL_LIBS) -lz
+
+.PHONY: test-map
+test: test-map
+test-map: $(OUT)/test-map $(OUT)/d2k-map
+	$(OUT)/test-map
+$(OUT)/test-map: test-map.c map.c ../telegram/src/general_map.c ../telegram/src/dc_map.c
+	mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -I../telegram/include -o $@ test-map.c ../telegram/src/general_map.c ../telegram/src/dc_map.c

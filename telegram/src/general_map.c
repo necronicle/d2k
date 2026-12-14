@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 enum { GENERAL_MAP_MAX = 128 };
@@ -147,29 +148,28 @@ int tg_general_map_publish(const char *path, const tg_dc_snapshot *snapshot, int
         ok = write_media(out,snapshot) && fflush(out) == 0;
     if (fclose(out) != 0)
         ok = 0;
-    if (ok && rename(tmp, path) == 0)
+    if (ok && chmod(tmp, 0640) == 0 && rename(tmp, path) == 0)
         return 0;
     unlink(tmp);
     return -1;
 }
 
-int tg_general_map_local_request(int fd)
-{
-    struct sockaddr_in peer;
-    socklen_t len = sizeof(peer);
-    return getpeername(fd, (struct sockaddr *)&peer, &len) == 0 &&
-           len >= sizeof(peer) && peer.sin_family == AF_INET &&
-           peer.sin_addr.s_addr == htonl(UINT32_C(0x7f000001));
-}
-
 int tg_general_map_refresh(const char *path)
 {
-    tg_dc_snapshot snapshot = {0};
-    int rc = tg_mtproto_discover_config(fallback_dc, 443, 2, 10000, 1, time(NULL), &snapshot);
-    if (rc != 0)
-        rc = tg_mtproto_discover_config("149.154.167.91", 443, 4, 10000, 1, time(NULL), &snapshot);
-    if (rc == 0)
-        rc = tg_general_map_publish(path, &snapshot, time(NULL));
-    tg_dc_snapshot_destroy(&snapshot);
-    return rc;
+    const char *ips[] = {fallback_dc, "149.154.167.91"};
+    const uint32_t ids[] = {2, 4};
+    for (size_t i = 0; i < 2; ++i) {
+        tg_dc_snapshot snapshot = {0};
+        int rc = tg_mtproto_discover_config(ips[i], 443, ids[i], 10000, time(NULL), &snapshot);
+        int64_t now = time(NULL);
+        if (rc == 0 && snapshot.this_dc == ids[i] &&
+            snapshot.config_expires > now + 120 && snapshot.config_expires <= now + 86400 &&
+            tg_dc_snapshot_validate(&snapshot, now) == 0) {
+            rc = tg_general_map_publish(path, &snapshot, now);
+            tg_dc_snapshot_destroy(&snapshot);
+            return rc;
+        }
+        tg_dc_snapshot_destroy(&snapshot);
+    }
+    return -1;
 }

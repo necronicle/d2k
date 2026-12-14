@@ -58,6 +58,10 @@ static int transfer_all(int fd, uint8_t *data, size_t len, int writing,
                         uint64_t deadline) {
     size_t used = 0;
     while (used < len) {
+        if (monotonic_ms() >= deadline) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
         ssize_t n;
         if (writing) {
             int flags = 0;
@@ -366,7 +370,7 @@ int tg_mtproto_parse_rpc_result(const uint8_t *body, size_t body_len,
         uint32_t message_len = read_le32(body + offset + 12);
         offset += 16;
         if (!message_id || (message_id & 3u) != 1u ||
-            seqno > INT32_MAX || message_len == 0 ||
+            seqno > INT32_MAX || message_len < 4 || (message_len & 3u) != 0 ||
             message_len > body_len - offset)
             return -1;
         const uint8_t *message = body + offset;
@@ -389,7 +393,7 @@ int tg_mtproto_parse_rpc_result(const uint8_t *body, size_t body_len,
 
 int tg_mtproto_discover_config(const char *numeric_address, uint16_t port,
                                uint32_t dc_id, uint32_t timeout_ms,
-                               int local_relay, int64_t now,
+                               int64_t now,
                                tg_dc_snapshot *out) {
     struct sockaddr_storage address;
     socklen_t address_len = 0;
@@ -424,15 +428,6 @@ int tg_mtproto_discover_config(const char *numeric_address, uint16_t port,
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0 ||
         fcntl(fd, F_SETFD, FD_CLOEXEC) != 0)
         goto done;
-    if (local_relay) {
-        /* The router's existing OUTPUT redirect handles Telegram :443.
-         * The loopback peer keeps this request on the primary session. */
-        struct sockaddr_in local = {
-            .sin_family = AF_INET, .sin_addr.s_addr = htonl(UINT32_C(0x7f000001))
-        };
-        if (family != AF_INET || bind(fd, (struct sockaddr *)&local, sizeof(local)) != 0)
-            goto done;
-    }
     int connect_rc = connect(fd, (struct sockaddr *)&address, address_len);
     if (connect_rc != 0 && errno != EINPROGRESS) goto done;
     if (connect_rc != 0) {
@@ -534,7 +529,7 @@ int tg_mtproto_discover_config(const char *numeric_address, uint16_t port,
         plain_len = 0;
         if (got_config) break;
     }
-    if (!got_config) goto done;
+    if (!got_config || monotonic_ms() >= deadline) goto done;
     *out = fetched;
     memset(&fetched, 0, sizeof(fetched));
     rc = 0;

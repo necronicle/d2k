@@ -171,7 +171,7 @@ static int parse_uncompressed_config(const uint8_t *data, size_t len,
         read_u32(&reader, &date_bits) != 0 ||
         read_u32(&reader, &expires_bits) != 0 ||
         read_u32(&reader, &bool_constructor) != 0 ||
-        (bool_constructor != TG_BOOL_TRUE && bool_constructor != TG_BOOL_FALSE) ||
+        bool_constructor != TG_BOOL_FALSE ||
         read_u32(&reader, &this_dc_bits) != 0 ||
         read_u32(&reader, &vector_constructor) != 0 ||
         vector_constructor != TG_VECTOR_CONSTRUCTOR ||

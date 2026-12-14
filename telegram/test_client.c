@@ -12,6 +12,7 @@
 #define tg_tunnel_run fixture_tunnel
 #define tg_reconnect_delay_ms fixture_delay
 #include "src/main.c"
+#include "tg_general_map.h"
 #undef main
 #include <assert.h>
 #include <poll.h>
@@ -178,6 +179,11 @@ static void test_general_publish(void) {
     actual[got]=0;assert(fclose(map)==0);
     snprintf(expected,sizeof(expected),"%lld\n149.154.175.52\n149.154.167.50\nM 149.154.175.54 149.154.175.52\n",(long long)(now+600));
     assert(!strcmp(actual,expected));
+    assert(check_dc_map(path)==0);
+    map=fopen(path,"a");assert(map);
+    fputs("V broken\n",map);assert(!fclose(map));
+    assert(check_dc_map(path)!=0);
+    general_map_path=NULL;
     assert(unlink(path)==0);
 }
 

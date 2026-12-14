@@ -125,3 +125,19 @@ rollback. To restore the saved service binary, systemd override and nginx maps:
 ```sh
 sh upgrade-443.sh --rollback /root/d2k-enroll-before-443
 ```
+
+## Telegram map
+
+Build with `make -C relay-enroll all map test` (OpenSSL and zlib development
+headers required). Install d2k-map to /usr/local/bin, create the system user
+d2k-map without login, install d2k-map.service and d2k-map.timer and enable
+the timer. Start d2k-map.service once before rolling out the client. It reads
+Telegram directly and writes /run/d2k-map/v1 by atomic rename. Only the
+collector writes here. The enrollment service reads via group nogroup.
+
+Every two minutes the timer checks the expiry; a fresh map with more than
+ten minutes left skips discovery. One service instance covers every router.
+A failed refresh retains the last file. GET /telegram-map/v1 on the direct
+HTTPS listener (9443) only reads that snapshot and returns 503 if missing or
+expired. No client requests initiate discovery. Deploy and check HTTPS on
+both IPs before publishing the client. Older clients still discover locally.

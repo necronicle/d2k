@@ -1,0 +1,18 @@
+[Unit]
+Description=D2K Telegram data center map
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=d2k-map
+Group=nogroup
+RuntimeDirectory=d2k-map
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/local/bin/d2k-map /run/d2k-map/v1
+TimeoutStartSec=45s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+MemoryMax=64M

@@ -157,7 +157,7 @@ cp files/fake/stun.bin files/fake/quic_initial_dbankcloud_ru.bin "$REL/files/fak
 # The real package enables enrollment, but the isolated lab must never contact
 # the production VPS or Telegram. Point its copied template to closed local ports.
 sed -i 's|^TG_RELAY_URL=.*|TG_RELAY_URL=wss://127.0.0.1:11443/ws|; s/^TG_ENROLL_PORT=.*/TG_ENROLL_PORT=11444/' "$REL/files/config"
-sed -i 's|^PROBE_URL=.*|PROBE_URL=https://127.0.0.1:11443/|; s/^PROBE_IP=.*/PROBE_IP=127.0.0.1/' "$REL/files/d2k-tg-watchdog.sh"
+sed -i 's|^PROBE_URL=.*|PROBE_URL=https://127.0.0.1:11443/|; s/^PROBE_IP=.*/PROBE_IP=127.0.0.1/; s/^    for ip in 109.*; do/    for ip in 127.0.0.1; do/' "$REL/files/d2k-tg-watchdog.sh"
 # Every path the installer will fetch must be staged: with D2K_LOCAL it dies
 # on the first missing file, before installing anything (install.sh fetch).
 for staged in $(sed -n 's/^fetch "\([^"]*\)".*/\1/p' scripts/install.sh | sed "s/\\\$ARCH/$ARCH/"); do

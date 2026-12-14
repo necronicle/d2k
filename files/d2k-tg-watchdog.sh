@@ -30,10 +30,23 @@ refresh_general_map() {
     if [ -s "$map" ] && [ ! -f "$map.refresh" ]; then
         read -r expiry < "$map" || expiry=0
         case "$expiry" in ''|*[!0-9]*) expiry=0 ;; esac
-        [ "$expiry" -le "$((now + 120))" ] || return 0
+        [ "$expiry" -le "$((now + 120 + $$ % 240))" ] || return 0
     fi
-    /opt/sbin/d2ktg --refresh-dc-map "$map" || return 1
-    rm -f "$map.refresh"
+    # Stagger expiry checks across routers. Only HTTPS to our existing D2K
+    # listener, with certificate verification even on the secondary address.
+    tmp=$(mktemp "$map.XXXXXX") || return 1
+    host=109.120.146.246.nip.io
+    for ip in 109.120.146.246 85.192.60.175; do
+        if code=$(curl -q -fs --noproxy '*' --http1.1 --connect-timeout 3 --max-time 6 \
+            --max-filesize 16384 --resolve "$host:9443:$ip" -o "$tmp" -w '%{http_code}' \
+            "https://$host:9443/telegram-map/v1") && [ "$code" = 200 ] &&
+            /opt/sbin/d2ktg --check-dc-map "$tmp" && mv -f "$tmp" "$map"; then
+            rm -f "$map.refresh"
+            return 0
+        fi
+    done
+    rm -f "$tmp"
+    return 1
 }
 
 failures=0
