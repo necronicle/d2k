@@ -161,8 +161,8 @@ static int scan(const uint8_t *b, size_t len, struct counts *c,
             c->payloads++;
             break;
         case REC_POISON:
-            if (ln != 8 && ln != 12) { fail(err, errlen, "poison must be 8 or 12 bytes"); return -1; }
-            if (ln == 12 && rd16(b + 6) < 14) {
+            if (ln != 8 && ln != 12 && ln != 13) { fail(err, errlen, "poison must be 8, 12 or 13 bytes"); return -1; }
+            if (ln >= 12 && rd16(b + 6) < 14) {
                 fail(err, errlen, "ackshift requires minexec=14"); return -1;
             }
             if ((b[off + 3] & D2K_POISON_MD5) && rd16(b + 6) < 12) {
@@ -170,6 +170,17 @@ static int scan(const uint8_t *b, size_t len, struct counts *c,
             }
             if ((b[off + 3] & D2K_POISON_MD5_TS) && rd16(b + 6) < 15) {
                 fail(err, errlen, "md5ts требует minexec=15"); return -1;
+            }
+            if ((b[off + 3] & (D2K_POISON_NOACK | D2K_POISON_HOPBYHOP)) && rd16(b + 6) < D2K_EXEC_FOOL_FILTERS) {
+                fail(err, errlen, "noack/hopbyhop требуют minexec=23"); return -1;
+            }
+            if (ln == 13) {
+                if (rd16(b + 6) < D2K_EXEC_FOOL_FILTERS) {
+                    fail(err, errlen, "второй байт порчи требует minexec=23"); return -1;
+                }
+                if (b[off + 12] & ~D2K_POISON2_DESTOPT) {
+                    fail(err, errlen, "неизвестный бит второго байта порчи"); return -1;
+                }
             }
             c->poisons++;
             break;
@@ -331,6 +342,17 @@ static int check_refs(d2k_plan *p, char *err, size_t errlen) {
             (p->minexec < 15 || p->transport != 6 || p->wire_profile != D2K_WIRE_DETECT_TCP)) {
             fail(err, errlen, "md5ts требует minexec=15 и wire detect-tcp-v1 TCP");
             return -1;
+        }
+        /* Порча-отказ по флагам и заголовкам (zapret/zapret2): только
+           измеренный профиль TCP/TLS — сборщик проволоки правит заголовок
+           сам, а не копирует клиентские опции. */
+        if ((p->poisons[i].flags & (D2K_POISON_NOACK | D2K_POISON_HOPBYHOP)) ||
+            p->poisons[i].flags2) {
+            if (p->minexec < D2K_EXEC_FOOL_FILTERS || p->transport != 6 ||
+                p->wire_profile != D2K_WIRE_DETECT_TCP) {
+                fail(err, errlen, "noack/hopbyhop/destopt требуют minexec=23 и wire detect-tcp-v1 TCP");
+                return -1;
+            }
         }
     }
 
@@ -622,9 +644,10 @@ int d2k_plan_load(const uint8_t *buf, size_t len,
             po->id = rd16(v);
             po->ttl = v[2];
             po->flags = v[3];
+            po->flags2 = ln == 13 ? v[12] : 0;
             po->ts_up = (v[3] & D2K_POISON_TS_UP) ? 1 : 0;
             po->seq_shift = (int32_t)rd32(v + 4);
-            po->ack_shift = ln == 12 ? (int32_t)rd32(v + 8) : 0;
+            po->ack_shift = (ln == 12 || ln == 13) ? (int32_t)rd32(v + 8) : 0;
             break;
         }
         case REC_AUTOTTL: {

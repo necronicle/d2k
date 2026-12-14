@@ -285,6 +285,7 @@ static int emit_fake(d2k_emit *e, const d2k_plan *p, const struct d2k_fake *f,
     if (po) {
         e->ttl = po->ttl;
         e->poison = po->flags;
+        e->poison2 = po->flags2;
         e->seq_shift = po->seq_shift;
         e->ack_shift = po->ack_shift;
         e->ts_up = po->ts_up;
@@ -854,6 +855,7 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
                 if (ovl_po) {
                     e->ttl = ovl_po->ttl;
                     e->poison = ovl_po->flags;
+                    e->poison2 = ovl_po->flags2;
                     e->seq_shift = ovl_po->seq_shift;
                     e->ack_shift = ovl_po->ack_shift;
                     e->ts_up = ovl_po->ts_up;

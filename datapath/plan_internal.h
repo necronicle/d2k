@@ -90,6 +90,7 @@ struct d2k_poison {
     uint16_t id;
     uint8_t  ttl;
     uint8_t  flags;
+    uint8_t  flags2;   /* второй байт порчи (D2K_POISON2_*), 0 — записи нет */
     int32_t  seq_shift;
     int32_t  ack_shift;
     /* autottl: 1 — TTL считается на исполнении по TTL ответной стороны

@@ -108,9 +108,10 @@ SpoofDPI — локальный прокси; приёмы: разрез по ч
 | `syndata` (данные в SYN) | zapret, zapret2 | НЕТ: язык плана не выражает | пробел |
 | `synack`/`synack_split` (правка/разрез SYN-ACK) | zapret, zapret2 | НЕТ: датапат не правит входящие | пробел |
 | `wsize`/`wssize`/`wssize_fixer` | zapret, zapret2 | НЕТ: окно TCP не правится | пробел |
-| IPv6 ext-заголовки фальшивки (hopbyhop/destopt/routing/ah) | zapret, zapret2 | НЕТ | пробел |
-| `datanoack` (фальшивка без ACK) | zapret fooling | НЕТ | пробел |
+| `datanoack` (фальшивка без ACK) | zapret fooling | НЕТ | **добавлено**: бит порчи `noack` (план, `plan_parse`, `wire.c`: у фальшивки с данными снимается ACK; minexec=23) |
+| IPv6 ext-заголовки фальшивки (hopbyhop/destopt) | zapret, zapret2 | НЕТ | **добавлено**: биты `hopbyhop` (байт 3) и `destopt` (запись POISON длиной 13, второй байт флагов); `wire.c` вставляет 8-байтный заголовок расширения перед TCP, только IPv6 и измеренный профиль |
 | `tcp_flags_set/unset`, `rst`/`rstack`, `tcp_nop_del` | zapret, zapret2 | НЕТ | пробел |
+| IPv6 routing/ah заголовки | zapret2 | НЕТ | пробел |
 | `tamper` (правка байт нагрузки) | zapret/zapret2 | НЕТ (см. `docs/synthesis-primitives.md`, замена не выразима) | пробел |
 | HTTP-правки (`hostcase`, `domcase`, `methodeol`, `unixeol`, `hcsmix`, `dcsmix`, `rmspace`, лишний пробел) | zapret, zapret2, byedpi, GoodbyeDPI | НЕТ | пробел |
 | `tlsminor` (смена версии записи) | byedpi | НЕТ | пробел |
@@ -134,13 +135,22 @@ SpoofDPI — локальный прокси; приёмы: разрез по ч
   `split-2`, `frag-by-sni`.
 - `detect/tests/legacy_sends.h`: модель посылок для новых осей (оракул).
 - `core/test_probe_plan.c`: сверка плана новых гипотез с моделью и проверка
-  текста («split sni_middle +0», «poison 1 md5», «repeats=11» и т. п.).
+  текста («split sni_middle +0», «poison 1 md5», «repeats=11» и т. п.);
+  отдельная проверка записи POISON длиной 13 (minexec=23, биты noack/destopt
+  доходят до посылки и до провода, minexec=22 отвергается).
+- `datapath/include/d2k_plan.h`, `datapath/plan_internal.h`,
+  `datapath/plan_parse.c`, `datapath/plan_apply.c`, `datapath/wire.c`,
+  `core/plantlv.c`: порча `noack` (снятие ACK у фальшивки с данными),
+  `hopbyhop` и `destopt` (IPv6-заголовок расширения перед TCP), второй байт
+  флагов порчи (запись POISON длиной 13), `minexec=23`
+  (`D2K_EXEC_FOOL_FILTERS`, исполнитель версии 23).
+- `datapath/test_wire.c`: проверяются сам пакет (флаг ACK, следующий
+  заголовок IPv6, длина, сумма) и отказ на IPv4.
 
 ## Следующие шаги (по убыванию пользы для текущей полевой задачи)
 
-1. `datanoack` и `hopbyhop` как биты порчи (свободны биты 6–7 в записи POISON;
-   нужен подъём minexec и правка wire.c). Позволят повторить связку
-   zapret2 «fake без md5sig, но с datanoack».
+1. `tcp_flags_set/unset` (поставить RST/SYN фальшивке), `rst/rstack`,
+   `tcp_nop_del`; IPv6 routing/ah.
 2. HTTP-правки как отдельный преобразователь нагрузки (нужен примитив
    «план владеет нагрузкой и подменяет байты»).
 3. `syndata`, `synack_split`, `wssize` — Biggest chinks in architecture,

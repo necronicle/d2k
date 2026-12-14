@@ -128,6 +128,15 @@ size_t d2k_wire_build(const d2k_conn *c, const d2k_emit *e,
     if (e->ipfrag || (e->wire_profile != 0 && e->wire_profile != D2K_WIRE_DETECT_TCP &&
                       e->wire_profile != D2K_WIRE_TCP_TEMPLATE)) { return 0; }
     int measured = e->wire_profile == D2K_WIRE_DETECT_TCP;
+    /* Заголовок расширения IPv6 перед TCP (fooling=hopbyhop/destopt
+       zapret/zapret2): только IPv6 и только измеренная сборка — там заголовок
+       синтезируется, на потоковом профиле его взялись бы копировать из опций,
+       которых у IPv6 нет. */
+    size_t ext6 = 0;
+    if ((e->poison & D2K_POISON_HOPBYHOP) || (e->poison2 & D2K_POISON2_DESTOPT)) {
+        if (!ipv6 || !measured) { return 0; }
+        ext6 = 8;
+    }
     /* MD5 и комбо MD5+метка синтезируют опции сами — только измеренный профиль
        detect-tcp-v1. На потоковом профиле tcp-template-v1 опции берутся из
        самого клиента, подделать их сборкой нельзя: отказ, а не тихая подмена
@@ -213,20 +222,25 @@ size_t d2k_wire_build(const d2k_conn *c, const d2k_emit *e,
     uint8_t auto_hl = e->autottl ? auto_ttl(e, c->rev_ttl) : 0;
     if (e->pre_len > 65535u || e->len > 65535u - e->pre_len) { return 0; }
     const size_t body = e->pre_len + e->len;
-    size_t total = ip_hdr + TCP_HDR + opt_len + body;
+    size_t total = ip_hdr + ext6 + TCP_HDR + opt_len + body;
     if (total > cap || total > 0xffff) {
         return 0;
     }
-    memset(out, 0, ip_hdr + TCP_HDR + opt_len);
+    memset(out, 0, ip_hdr + ext6 + TCP_HDR + opt_len);
 
     if (ipv6) {
         wr32(out, 0x60000000u | ((uint32_t)c->traffic_class << 20) | (c->flow_label & 0xfffffu));
         wr16(out + 4, (uint16_t)(total - 40));
-        out[6] = 6;
+        out[6] = ext6 ? ((e->poison & D2K_POISON_HOPBYHOP) ? 0 : 60) : 6;
         out[7] = auto_hl ? auto_hl
                : e->ttl ? e->ttl : (measured ? 64 : (c->ttl ? c->ttl : 64));
         memcpy(out + 8, c->src_ip6, 16);
         memcpy(out + 24, c->dst_ip6, 16);
+        if (ext6) {
+            /* 8 байт: следующий заголовок TCP, длина (0+1)*8, опции нули. */
+            out[40] = 6;
+            out[41] = 0;
+        }
     } else {
     /* --- IPv4 --- */
     out[0] = 0x45;                       /* версия 4, длина заголовка 5 слов */
@@ -251,7 +265,7 @@ size_t d2k_wire_build(const d2k_conn *c, const d2k_emit *e,
     }
 
     /* --- TCP --- */
-    uint8_t *t = out + ip_hdr;
+    uint8_t *t = out + ip_hdr + ext6;
     memcpy(t + 0, &c->src_port, 2);
     memcpy(t + 2, &c->dst_port, 2);
     /* Сдвиг номера последовательности — отдельный приём: сегмент уезжает за
@@ -260,7 +274,15 @@ size_t d2k_wire_build(const d2k_conn *c, const d2k_emit *e,
     wr32(t + 4, e->seq + (uint32_t)e->seq_shift);
     wr32(t + 8, c->ack + (uint32_t)e->ack_shift);
     t[12] = (uint8_t)(((TCP_HDR + opt_len) / 4) << 4);
-    t[13] = (uint8_t)(0x18 | (e->urgent ? 0x20 : 0)); /* PSH | ACK | URG? */
+    uint8_t tflags = (uint8_t)(0x18 | (e->urgent ? 0x20 : 0)); /* PSH | ACK | URG? */
+    /* fooling=datanoack (zapret, nfq/darkmagic.c:143): у фальшивки с данными
+       снимается ACK — сервер такой сегмент в установленном соединении не
+       принимает, а коробка, флаги не сверяющая, берёт. Настоящие байты и
+       пустые посылки не трогаются. */
+    if ((e->poison & D2K_POISON_NOACK) && e->kind == D2K_EMIT_FAKE && body > 0) {
+        tflags = (uint8_t)(tflags & ~0x10u);
+    }
+    t[13] = tflags;
     wr16(t + 14, measured ? 65535 : c->window);
     wr16(t + 16, 0);                     /* сумма */
     wr16(t + 18, e->urgent ? e->urgent_ptr : 0);
@@ -293,16 +315,16 @@ size_t d2k_wire_build(const d2k_conn *c, const d2k_emit *e,
     }
 
     if (e->pre_len) {
-        memcpy(out + ip_hdr + TCP_HDR + opt_len, e->pre, e->pre_len);
+        memcpy(out + ip_hdr + ext6 + TCP_HDR + opt_len, e->pre, e->pre_len);
     }
     if (e->len) {
-        memcpy(out + ip_hdr + TCP_HDR + opt_len + e->pre_len, e->bytes, e->len);
+        memcpy(out + ip_hdr + ext6 + TCP_HDR + opt_len + e->pre_len, e->bytes, e->len);
     }
 
     size_t tcp_len = TCP_HDR + opt_len + body;
     uint32_t acc = ipv6 ? sum16(out + 8, 32, (uint32_t)tcp_len + 6)
                         : pseudo_sum(out + 12, out + 16, tcp_len);
-    acc = sum16(out + ip_hdr, tcp_len, acc);
+    acc = sum16(out + ip_hdr + ext6, tcp_len, acc);
     uint16_t ck = fold(acc);
     if (e->poison & D2K_POISON_BADSUM) {
         /* Measured mode reproduces detect/raw.c, including its zero case;

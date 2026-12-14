@@ -10,6 +10,7 @@
  * Include the property catalog itself, as detect/test_repeats.c does: new
  * questions automatically enter this test without a second handwritten list. */
 #include "d2k_compose.h"
+#include "d2k_wire.h"
 #include "d2k_plantlv.h"
 #include "d2k_plan.h"
 #include "d2k_detect.h"
@@ -271,6 +272,69 @@ int main(void) {
                 fprintf(stderr, "%s: в плане лишнее «%s»\n", zc[k].name, zc[k].forbid);
                 failures++;
             }
+        }
+    }
+    /* Запись POISON длиной 13 (второй байт порчи: destopt) проходит текст →
+       TLV → разбор → исполнение, и правка доходит до посылки; без minexec=23
+       текст отвергается. (приёмы zapret/zapret2, 14.12.2026). */
+    {
+        d2k_trigger ztr = {0};
+        ztr.len = 512; ztr.sni_off = 170; ztr.sni_len = 11;
+        for (size_t j = 0; j < ztr.len; j++) { ztr.payload[j] = (uint8_t)(j * 13 + 3); }
+        ztr.payload[0] = 0x16; ztr.payload[1] = 3; ztr.payload[2] = 1;
+        ztr.payload[3] = (uint8_t)((ztr.len - 5) >> 8); ztr.payload[4] = (uint8_t)(ztr.len - 5);
+        ztr.payload[5] = 1; ztr.payload[6] = 0;
+        ztr.payload[7] = (uint8_t)((ztr.len - 9) >> 8); ztr.payload[8] = (uint8_t)(ztr.len - 9);
+        static const char fmt[] =
+            "d2k-plan 1 %u\nid 00000000000000000000000000000000\nproto tcp tls\n"
+            "wire detect-tcp-v1\ninput tls-sni\nsegment 1400\n"
+            "payload 1 0f0f0f0f\npoison 1 noack destopt\n"
+            "fake payload=1 poison=1 repeats=1 gap_us=0 place=before\n"
+            "split payload_start +1\norder forward\n";
+        char zt[1024], zerr[200];
+        uint8_t ztlv[D2K_PLAN_TLV_MAX], zout[256];
+        size_t zn = 0;
+        d2k_plan *zp = NULL;
+        d2k_actions za = {0};
+        d2k_pkt zpkt = {0};
+        d2k_conn zc = {0};
+        snprintf(zt, sizeof zt, fmt, 23u);
+        if (d2k_plan_text_to_tlv(zt, ztlv, sizeof ztlv, &zn, zerr, sizeof zerr) != 0 ||
+            d2k_plan_load(ztlv, zn, &zp, zerr, sizeof zerr) != 0) {
+            fprintf(stderr, "noack/destopt: план не собрался: %s\n", zerr); failures++;
+        } else {
+            zpkt.seq = 10000; zpkt.payload = ztr.payload; zpkt.payload_len = ztr.len;
+            zpkt.have_sni = 1; zpkt.sni_off = ztr.sni_off; zpkt.sni_len = ztr.sni_len;
+            if (d2k_plan_apply(zp, NULL, &zpkt, &za) != 0 || za.n != 3) {
+                fprintf(stderr, "noack/destopt: исполнение (%zu посылок, %s)\n",
+                        za.n, za.refuse_why ? za.refuse_why : "-");
+                failures++;
+            } else {
+                const d2k_emit *fe = &za.v[0];
+                if (fe->kind != D2K_EMIT_FAKE ||
+                    !(fe->poison & D2K_POISON_NOACK) || !(fe->poison2 & D2K_POISON2_DESTOPT)) {
+                    fprintf(stderr, "noack/destopt: биты порчи не дошли до посылки\n");
+                    failures++;
+                }
+                zc.family = 4; zc.ttl = 64; zc.window = 1000; zc.src_port = 1; zc.dst_port = 443;
+                if (d2k_wire_build(&zc, fe, zout, sizeof zout) != 0) {
+                    fprintf(stderr, "noack/destopt: на IPv4 с destopt выдан пакет\n");
+                    failures++;
+                }
+                zc.family = 6;
+                size_t wn = d2k_wire_build(&zc, fe, zout, sizeof zout);
+                if (!wn || zout[6] != 60 || zout[40 + 8 + 13] != 0x08) {
+                    fprintf(stderr, "noack/destopt: пакет IPv6 не по плану (n=%zu)\n", wn);
+                    failures++;
+                }
+            }
+            d2k_actions_free(&za);
+            d2k_plan_free(zp);
+        }
+        snprintf(zt, sizeof zt, fmt, 22u);
+        if (d2k_plan_text_to_tlv(zt, ztlv, sizeof ztlv, &zn, zerr, sizeof zerr) == 0) {
+            fprintf(stderr, "noack/destopt: minexec=22 не отвергнут\n");
+            failures++;
         }
     }
     prop_probe allq[16];

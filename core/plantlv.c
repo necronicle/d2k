@@ -98,6 +98,7 @@ typedef struct {
     uint16_t id;
     uint8_t  ttl;
     uint8_t  flags;
+    uint8_t  flags2;   /* D2K_POISON2_*: второй байт порчи (destopt) */
     int32_t  seq_shift;
     int32_t  ack_shift;
     /* autottl=<delta>,<min>-<max> в строке порчи: TTL считает датапат по TTL
@@ -536,6 +537,9 @@ static int parse_text(const char *text, pl_plan *p, char *err, size_t errcap) {
                 else if (strcmp(f[i], "md5") == 0) { v->flags |= 1u << 3; }
                 else if (strcmp(f[i], "tsup") == 0) { v->flags |= 1u << 4; }
                 else if (strcmp(f[i], "md5ts") == 0) { v->flags |= 1u << 5; }
+                else if (strcmp(f[i], "noack") == 0) { v->flags |= 1u << 6; }
+                else if (strcmp(f[i], "hopbyhop") == 0) { v->flags |= 1u << 7; }
+                else if (strcmp(f[i], "destopt") == 0) { v->flags2 |= 1u << 0; }
                 else if (strncmp(f[i], "autottl=", 8) == 0) {
                     /* Формат документации: delta,min-max. Дельта со знаком. */
                     int d = 0; unsigned lo = 0, hi = 0;
@@ -890,6 +894,13 @@ static int parse_text(const char *text, pl_plan *p, char *err, size_t errcap) {
             (p->minexec < 15 || p->transport != 6 || p->wire_profile != 1)) {
             say(err, errcap, "md5ts требует minexec=15 и wire detect-tcp-v1 TCP"); goto bad;
         }
+        /* Порча-отказ по флагам и IPv6-заголовкам (zapret/zapret2): новая
+           запись (второй байт флагов) требует датапата 23. */
+        if ((p->poisons[i].flags & 0xc0u) || p->poisons[i].flags2) {
+            if (p->minexec < 23 || p->transport != 6 || p->wire_profile != 1) {
+                say(err, errcap, "noack/hopbyhop/destopt требуют minexec=23, wire detect-tcp-v1 и TCP"); goto bad;
+            }
+        }
     }
     if (p->wire_profile && (p->minexec < 4 || p->transport != 6)) {
         say(err, errcap, "wire detect-tcp-v1 требует minexec=4 и proto tcp"); goto bad;
@@ -1084,7 +1095,7 @@ int d2k_plan_text_to_tlv(const char *text, uint8_t *out, size_t cap,
         put(&w, p.payloads[i].bytes, p.payloads[i].len);
     }
     for (size_t i = 0; i < p.n_poisons; i++) {
-        uint8_t v[12];
+        uint8_t v[13];
         v[0] = (uint8_t)(p.poisons[i].id >> 8); v[1] = (uint8_t)p.poisons[i].id;
         v[2] = p.poisons[i].ttl;
         v[3] = p.poisons[i].flags;
@@ -1094,7 +1105,10 @@ int d2k_plan_text_to_tlv(const char *text, uint8_t *out, size_t cap,
         uint32_t as = (uint32_t)p.poisons[i].ack_shift;
         v[8]=(uint8_t)(as>>24); v[9]=(uint8_t)(as>>16);
         v[10]=(uint8_t)(as>>8); v[11]=(uint8_t)as;
-        put_rec(&w, REC_POISON, v, as ? 12 : 8);
+        v[12]=p.poisons[i].flags2;
+        /* Длина 13 — второй байт порчи (destopt); ack_shift при этом всё равно
+           на месте (8..11), нулевой тоже. Длины 8/12 — прежние. */
+        put_rec(&w, REC_POISON, v, p.poisons[i].flags2 ? 13 : (as ? 12 : 8));
         /* Своей записью СРАЗУ ЗА порчей, на которую ссылается: разбор ищет
            порчу по id и висячую ссылку отвергает. */
         if (p.poisons[i].autottl) {
