@@ -996,22 +996,27 @@ static int send_first_initial(d2k_qc *c, const d2k_qc_opts *o,
 
 static int send_initial_flight(d2k_qc *c, const d2k_qc_opts *o,
                                const uint8_t *frame, size_t frame_len, size_t hello_len,
-                               int first, char *err, size_t errcap) {
+                               char *err, size_t errcap) {
+    /* Воздействие перед Initial — на КАЖДОЙ попытке, не только на первой:
+       после Retry (и в повторе по PTO) клиент шлёт новый Initial с токеном,
+       и для DPI это снова первый QUIC-пакет потока. Поле 14.12.2026 (WARP):
+       приманка перед первым Initial давала ответ, а Initial с токеном после
+       Retry без приманки молчал. */
     if (!o->form || o->form->n <= 1) {
-        if (first) return send_first_initial(c, o, frame, frame_len, 1200, err, errcap);
+        if (o->first_send) return send_first_initial(c, o, frame, frame_len, 1200, err, errcap);
         return send_level(c, D2K_QW_LEVEL_INITIAL, frame, frame_len, 1200, err, errcap);
     }
     size_t parts = o->form->n > D2K_QSNAP_MAX_DGRAMS ? D2K_QSNAP_MAX_DGRAMS : o->form->n;
     size_t chunk = (hello_len + parts - 1) / parts;
     size_t pad = o->form->dgram_len ? o->form->dgram_len : 1200;
-    /* Preserve CRYPTO offsets and datagram sizes after loss or Retry. The
-       effect being measured belongs exclusively to the first Initial. */
+    /* Preserve CRYPTO offsets and datagram sizes after loss or Retry; the
+       effect goes before the first datagram of each flight. */
     for (size_t off = 0; off < hello_len; off += chunk) {
         size_t len = hello_len - off < chunk ? hello_len - off : chunk;
         uint8_t part[2600];
         size_t plen = crypto_frame(part, sizeof part, off, c->transcript + off, len);
         if (!plen) return -2;
-        int rc = first && off == 0 ? send_first_initial(c, o, part, plen, pad, err, errcap)
+        int rc = off == 0 && o->first_send ? send_first_initial(c, o, part, plen, pad, err, errcap)
             : send_level(c, D2K_QW_LEVEL_INITIAL, part, plen, pad, err, errcap);
         if (rc != 0) return -2;
     }
@@ -1127,7 +1132,7 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
         }
     }
     size_t hello_len = c->tr_len;
-    int send_rc = send_initial_flight(c, o, frame, flen, hello_len, 1, err, errcap);
+    int send_rc = send_initial_flight(c, o, frame, flen, hello_len, err, errcap);
     if (send_rc != 0) { d2k_qc_close(c); return send_rc; }
 
     c->sent0_ms = now_ms();
@@ -1143,7 +1148,7 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
         if (r < 0) { d2k_qc_close(c); return -1; }
         if (r == 2) {
             if (prepare_retry(c, err, errcap) != 0 ||
-                send_initial_flight(c, o, frame, flen, hello_len, 0, err, errcap) != 0) {
+                send_initial_flight(c, o, frame, flen, hello_len, err, errcap) != 0) {
                 d2k_qc_close(c); return -1;
             }
             pto = now_ms() + 333;
@@ -1258,7 +1263,7 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
             if (++tries > 3) { break; }
             pto = now_ms() + (333 << tries);
             if (!sh_done) {
-                (void)send_initial_flight(c, o, frame, flen, hello_len, 0, err, errcap);
+                (void)send_initial_flight(c, o, frame, flen, hello_len, err, errcap);
             }
         }
     }

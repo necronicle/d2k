@@ -545,13 +545,13 @@ static void test_data_stage_follows_retry(uint16_t port) {
           "после Retry клиентский SCID не изменён (RFC 9000 §17.2.5.2)");
     CHECK(pn_plain_ok && pn_retry_ok && pn_retry == pn_plain + 1,
           "после Retry номер пакета Initial продолжает нумерацию (RFC 9000 §17.2.5.3)");
-    /* Датапат (session.c) пропускает Initial потока с уже применённым
-       планом как есть — и Initial после Retry тоже. Плечо обязано мерить то
-       же: воздействие только перед первым Initial. */
-    CHECK(decoys_before == 2 && decoys_after_retry == 0,
-          "после Retry Initial с токеном уходит без воздействия, как в датапате");
-    CHECK(strstr(d.note, "после Retry Initial без воздействия") != NULL,
-          "трасса говорит, что Initial после Retry без воздействия");
+    /* Воздействие (две копии приманки) уходит перед КАЖДЫМ Initial — и на
+       первом полёте, и на Initial с токеном после Retry: иначе DPI видит
+       голый Initial с токеном и режет его (поле 14.12.2026, WARP). */
+    CHECK(decoys_before == 2 && decoys_after_retry == 2,
+          "после Retry Initial с токеном уходит с той же приманкой, что и первый");
+    CHECK(strstr(d.note, "воздействие перед каждым Initial, включая Retry") != NULL,
+          "трасса говорит, что воздействие уходит перед каждым Initial");
     CHECK(d.local_port && plain >= 1 && with_token >= 1,
           "этап данных идёт за верным Retry: Initial с его токеном на той же четвёрке");
     CHECK(d.verdict == D2K_QAD_NO_HANDSHAKE, "Retry без рукопожатия плечо не засчитывает");

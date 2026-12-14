@@ -1585,15 +1585,17 @@ static d2k_quic_arm_data quic_arm_data(const d2k_quic_arm_question *q, const cha
     }
     /* pad_to у d2k_qc — длина ClientHello: добиваем до ClientHello фильтра,
        тогда и датаграмма выходит длиной с Initial фильтра. */
-    /* После Retry (и в повторах по PTO) Initial уходит БЕЗ воздействия:
-       ровно так поток плана ведёт датапат — session.c пропускает Initial
-       потока, где план уже применён («поток уже показывал приветствие»). */
+    /* Воздействие перед Initial уходит на КАЖДОЙ попытке: и на первом
+       полёте, и после Retry (Initial с токеном), и в повторе по PTO —
+       nfqws/zapret навешивает приманку на каждый пакет потока, и поле
+       14.12.2026 (WARP) показало: приманка на первом Initial давала ответ,
+       а Initial с токеном после Retry без приманки молчал. */
     if (q->form && q->form->n > 1) {
         snprintf(d.note, sizeof d.note, "d2k_qc, ClientHello %u, Initial %u × %u байт, GET %.32s",
                  q->form->ch_len, q->form->n, q->form->dgram_len, path);
     } else {
         snprintf(d.note, sizeof d.note, "hello d2k_qc, ClientHello %zu как у Initial %zu фильтра, "
-                 "GET %.32s; после Retry Initial без воздействия, как датапат",
+                 "GET %.32s; воздействие перед каждым Initial, включая Retry",
                  filter_ch, filter_len, path);
     }
     d2k_qc_opts o;
