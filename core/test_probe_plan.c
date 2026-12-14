@@ -50,6 +50,14 @@ static void run_case(d2k_poison p, const d2k_trigger *tr, const uint8_t *decoy, 
        Its full text/TLV check is below; test_raw compares actual IP/TCP bytes
        at the probe sendto boundary against RX-plan execution. */
     if (!strcmp(p.name, "white-hello-ts")) return;
+    /* Границы TLS-записей — не запись POISON: у вопроса свой зонд
+       (d2k_raw_probe_tlsrec_family), план-пустышка моста к нему не относится. */
+    if (!strcmp(p.name, "tlsrec")) return;
+    /* Правка формы фальшивки (tlsmod) требует настоящего TLS 1.3
+       приветствия на входе; здесь приманка — синтетические байты. Падение
+       apply на ней проверяет сам datapath/test_plan_apply.c, а сборку плана с
+       tlsmod=rnd/rnd,fresh проверяет отдельный блок ниже. */
+    if (p.tls_mod) { skipped++; return; }
     if (p.decoy_hello) { p.decoy = decoy; p.decoy_len = dn; }
     if (p.seqovl_exact) { p.seqovl = (int)dn; }
     int bridge_rc = d2k_arm_from_poison(&p, &a, err, sizeof err);
@@ -84,7 +92,9 @@ static void run_case(d2k_poison p, const d2k_trigger *tr, const uint8_t *decoy, 
     { int trc = d2k_plan_text_to_tlv(text, tlv, sizeof tlv, &tn, err, sizeof err);
       if (trc != 0) { fprintf(stderr, "tlv-err %s: %s\ntext:\n%s\n", p.name, err, text); }
       REQUIRE(trc == 0); }
-    REQUIRE(d2k_plan_load(tlv, tn, &plan, err, sizeof err) == 0);
+    { int lrc = d2k_plan_load(tlv, tn, &plan, err, sizeof err);
+      if (lrc != 0) { fprintf(stderr, "load-err %s: %s\n", p.name, err); }
+      REQUIRE(lrc == 0); }
     pkt.seq = BASE; pkt.payload = tr->payload; pkt.payload_len = tr->len;
     pkt.have_sni = tr->sni_len > 0; pkt.sni_off = tr->sni_off; pkt.sni_len = tr->sni_len;
     { int arc = d2k_plan_apply(plan, NULL, &pkt, &out);
@@ -107,13 +117,16 @@ static void run_case(d2k_poison p, const d2k_trigger *tr, const uint8_t *decoy, 
                 (s->poison.tcp_ts_up ? D2K_POISON_TS_UP : 0) |
                 (s->poison.ip_id_zero ? D2K_POISON_IPID_ZERO : 0) |
                 (s->poison.md5 ? D2K_POISON_MD5 : 0) |
-                (s->poison.md5_ts ? D2K_POISON_MD5_TS : 0);
+                (s->poison.md5_ts ? D2K_POISON_MD5_TS : 0) |
+                (s->poison.noack ? D2K_POISON_NOACK : 0) |
+                (s->poison.hopbyhop ? D2K_POISON_HOPBYHOP : 0);
+            unsigned flags2 = (s->poison.destopt ? D2K_POISON2_DESTOPT : 0);
             REQUIRE(e->seq == (uint32_t)(BASE + s->seq_off + (int64_t)off));
             REQUIRE(e->seq_shift == s->poison.seq_shift);
             REQUIRE(e->kind == (s->kind == D2K_SEND_FAKE ? D2K_EMIT_FAKE : D2K_EMIT_PAYLOAD));
             REQUIRE(e->wire_profile == D2K_WIRE_DETECT_TCP);
             REQUIRE(e->urgent == (s->kind == D2K_SEND_URG));
-            REQUIRE(e->poison == flags && e->ttl == s->poison.ttl);
+            REQUIRE(e->poison == flags && e->poison2 == flags2 && e->ttl == s->poison.ttl);
             REQUIRE(e->delay_us == (off ? 0u : (unsigned)s->delay_ms * 1000u));
             REQUIRE(e->pre_len + e->len == n);
             REQUIRE(!e->pre_len || memcmp(e->pre, s->bytes + off, e->pre_len) == 0);
@@ -144,7 +157,7 @@ int main(void) {
             tr.payload[5] = 1; tr.payload[6] = 0;
             tr.payload[7] = (uint8_t)((tr.len - 9) >> 8); tr.payload[8] = (uint8_t)(tr.len - 9);
             for (int i = 0; i < np; i++) { run_case(ps[i], &tr, decoy, sizeof decoy); }
-            prop_probe pp[16]; int nq = prop_probes(pp, 16);
+            prop_probe pp[PROP_QUESTIONS]; int nq = prop_probes(pp, PROP_QUESTIONS);
             for (int i = 0; i < nq; i++) {
                 if (pp[i].set == SET_OVERLAP_SNI) {
                     if (!named) { continue; }
@@ -161,8 +174,8 @@ int main(void) {
        прямой порядок. Здесь сравниваются весь текст, TLV и каталожный ID;
        detect/test_raw.c независимо сравнивает полные runtime-пакеты. */
     {
-        prop_probe pp[16];
-        int nq = prop_probes(pp, 16), found = 0, i;
+        prop_probe pp[PROP_QUESTIONS];
+        int nq = prop_probes(pp, PROP_QUESTIONS), found = 0, i;
         d2k_trigger tr = {0};
         tr.len = 1400; tr.sni_off = 466; tr.sni_len = 11;
         for (size_t j = 0; j < tr.len; j++) { tr.payload[j] = (uint8_t)(j * 13 + 3); }
@@ -331,14 +344,172 @@ int main(void) {
             d2k_actions_free(&za);
             d2k_plan_free(zp);
         }
-        snprintf(zt, sizeof zt, fmt, 22u);
-        if (d2k_plan_text_to_tlv(zt, ztlv, sizeof ztlv, &zn, zerr, sizeof zerr) == 0) {
+    }
+    /* Ответы новых вопросов (14.12.2026) собираются d2k_compose_from_props в
+       ту же посылку, что мерили: разрез +2, якорные разрезы, сдвиг seq,
+       фальшивка без ACK / с заголовком IPv6 / с правкой формы. */
+    {
+        static const char *names[] = {
+            "split-2", "frag-by-sni", "split-sni-mid", "tlsrec",
+            "badseq-window", "fake-noack", "fake-hopbyhop", "fake-destopt",
+            "fake-tlsmod-rnd", "fake-tlsmod-dupsid", NULL
+        };
+        prop_probe pq[PROP_QUESTIONS];
+        int qn = prop_probes(pq, PROP_QUESTIONS);
+        for (int i = 0; names[i]; i++) {
+            int found = 0;
+            for (int j = 0; j < qn; j++) {
+                if (!strcmp(pq[j].p.name, names[i])) { found = 1; break; }
+            }
+            if (!found) {
+                fprintf(stderr, "новый вопрос «%s» не найден в опросе\n", names[i]);
+                failures++;
+            }
+        }
+        d2k_dprops dpr = {0};
+        d2k_poison outs[16];
+        uint8_t ctl[64] = {0};
+        for (size_t i = 0; i < sizeof ctl; i++) { ctl[i] = (uint8_t)(i * 5 + 1); }
+        int n;
+        dpr.split2_unblocks = D2K_TRI_TRUE;
+        dpr.sni_start_unblocks = D2K_TRI_TRUE;
+        dpr.sni_mid_unblocks = D2K_TRI_TRUE;
+        dpr.accepts_badseq = D2K_TRI_TRUE;
+        dpr.accepts_fake_noack = D2K_TRI_TRUE;
+        dpr.accepts_fake_hopbyhop = D2K_TRI_TRUE;
+        dpr.accepts_fake_destopt = D2K_TRI_TRUE;
+        dpr.accepts_fake_tlsmod_rnd = D2K_TRI_TRUE;
+        dpr.accepts_fake_tlsmod_dupsid = D2K_TRI_TRUE;
+        n = d2k_compose_from_props(&dpr, ctl, sizeof ctl, outs, 16);
+        int seen_split2 = 0, seen_sni_start = 0, seen_sni_mid = 0;
+        int seen_badseq = 0, seen_noack = 0, seen_hbh = 0, seen_dst = 0;
+        int seen_rnd = 0, seen_fresh = 0;
+        for (int i = 0; i < n; i++) {
+            if (outs[i].split_pos == 2 && !outs[i].badsum) { seen_split2 = 1; }
+            if (outs[i].split_sni_start && !outs[i].split_pos) { seen_sni_start = 1; }
+            if (outs[i].split_sni_mid && !outs[i].split_pos) { seen_sni_mid = 1; }
+            if (outs[i].seq_shift == -10000) { seen_badseq = 1; }
+            if (outs[i].noack) { seen_noack = 1; }
+            if (outs[i].hopbyhop) { seen_hbh = 1; }
+            if (outs[i].destopt) { seen_dst = 1; }
+            if (outs[i].tls_mod == 1u && outs[i].decoy_hello) { seen_rnd = 1; }
+            if (outs[i].tls_mod == 2u && outs[i].decoy_hello) { seen_fresh = 1; }
+        }
+        if (!(seen_split2 && seen_sni_start && seen_sni_mid && seen_badseq &&
+              seen_noack && seen_hbh && seen_dst && seen_rnd && seen_fresh)) {
+            fprintf(stderr, "сборка из новых свойств потеряла приём (n=%d: %d%d%d%d%d%d%d%d%d)\n",
+                    n, seen_split2, seen_sni_start, seen_sni_mid, seen_badseq,
+                    seen_noack, seen_hbh, seen_dst, seen_rnd, seen_fresh);
+            failures++;
+        }
+    }
+    /* tlsmod-вопросы: настоящее приветствие TLS 1.3 распознаётся как 1.3
+       (иначе правка формы фальшивки отказывает), план с tlsmod=rnd/dupsid
+       собирается и применяется к настоящему ClientHello. */
+    {
+        d2k_trigger real = {0};
+        char terr[160];
+        if (d2k_trigger_tls("example.com", 0, &real, terr, sizeof terr) != 0) {
+            fprintf(stderr, "tlsmod: приветствие не собралось: %s\n", terr);
+            failures++;
+        } else {
+            if (!d2k_raw_tls13_hello(real.payload, real.len)) {
+                fprintf(stderr, "tlsmod: TLS 1.3 ClientHello не распознан\n");
+                failures++;
+            }
+            prop_probe pq[PROP_QUESTIONS];
+            int qn = prop_probes(pq, PROP_QUESTIONS);
+            for (int qi = 0; qi < qn; qi++) {
+                d2k_poison p = pq[qi].p;
+                if (!p.tls_mod) { continue; }
+                d2k_arm a;
+                d2k_arm_input in = {0};
+                char text[8192], err[200];
+                uint8_t tlv[D2K_PLAN_TLV_MAX];
+                size_t tn = 0;
+                d2k_plan *plan = NULL;
+                d2k_actions acts = {0};
+                d2k_pkt pkt = {0};
+                p.decoy = real.payload; p.decoy_len = real.len;
+                in.trigger_len = real.len; in.sni_off = real.sni_off;
+                in.sni_len = real.sni_len;
+                in.decoy_len = p.decoy_len;
+                memcpy(in.decoy, p.decoy, p.decoy_len);
+                if (d2k_arm_from_poison(&p, &a, err, sizeof err) != 0 ||
+                    d2k_arm_plan_measured(&a, &in, text, sizeof text) != 0 ||
+                    d2k_plan_text_to_tlv(text, tlv, sizeof tlv, &tn, err, sizeof err) != 0 ||
+                    d2k_plan_load(tlv, tn, &plan, err, sizeof err) != 0) {
+                    fprintf(stderr, "tlsmod %s: план не собрался: %s\n", p.name, err);
+                    failures++;
+                    continue;
+                }
+                pkt.seq = 10000; pkt.payload = real.payload; pkt.payload_len = real.len;
+                pkt.have_sni = 1; pkt.sni_off = real.sni_off; pkt.sni_len = real.sni_len;
+                pkt.is_tls13 = 1;
+                if (d2k_plan_apply(plan, NULL, &pkt, &acts) != 0) {
+                    fprintf(stderr, "tlsmod %s: применение отказано: %s\n", p.name,
+                            acts.refuse_why ? acts.refuse_why : "-");
+                    failures++;
+                } else if (acts.n == 0 || acts.v[0].kind != D2K_EMIT_FAKE) {
+                    fprintf(stderr, "tlsmod %s: первой посылки-фальшивки нет\n", p.name);
+                    failures++;
+                }
+                d2k_actions_free(&acts);
+                d2k_plan_free(plan);
+            }
+        }
+    }
+    /* Поля новых вопросов пишутся по проходу, читаются как знание и
+       переносятся обратно без потери (14.12.2026). */
+    {
+        d2k_dprops pd = {0};
+        d2k_box_props kb = {0};
+        d2k_poison z = {0};
+        int8_t pv = D2K_PROP_UNKNOWN;
+        apply_set(&pd, SET_SPLIT2, 1, &z);
+        apply_set(&pd, SET_TLSREC, 1, &z);
+        apply_set(&pd, SET_NOACK, 1, &z);
+        apply_set(&pd, SET_TLSMOD_DUPSID, 1, &z);
+        if (pd.split2_unblocks != D2K_TRI_TRUE || pd.tlsrec_unblocks != D2K_TRI_TRUE ||
+            pd.accepts_fake_noack != D2K_TRI_TRUE ||
+            pd.accepts_fake_tlsmod_dupsid != D2K_TRI_TRUE || pd.accepts_badseq != D2K_TRI_UNSET) {
+            fprintf(stderr, "новые поля свойств записаны неверно\n");
+            failures++;
+        }
+        kb.split2_unblocks = D2K_PROP_YES;
+        kb.tlsrec_unblocks = D2K_PROP_NO;
+        kb.accepts_fake_noack = D2K_PROP_YES;
+        if (known_of(&kb, SET_SPLIT2, &pv) != D2K_PROP_YES || pv != D2K_PROP_YES ||
+            known_of(&kb, SET_TLSREC, &pv) != D2K_PROP_NO || pv != D2K_PROP_YES ||
+            known_of(&kb, SET_NOACK, &pv) != D2K_PROP_YES ||
+            known_of(&kb, SET_BADSEQ, &pv) != D2K_PROP_UNKNOWN) {
+            fprintf(stderr, "знание о новых свойствах читается неверно\n");
+            failures++;
+        }
+        memset(&pd, 0, sizeof pd);
+        known_into(&pd, SET_TLSMOD_DUPSID, D2K_PROP_NO);
+        if (pd.accepts_fake_tlsmod_dupsid != D2K_TRI_FALSE) {
+            fprintf(stderr, "знание о новом свойстве не перенесено в вектор\n");
+            failures++;
+        }
+    }
+    {
+        static const char mfmt[] =
+            "d2k-plan 1 22\nid 00000000000000000000000000000000\nproto tcp tls\n"
+            "wire detect-tcp-v1\ninput tls-sni\nsegment 1400\n"
+            "payload 1 0f0f0f0f\npoison 1 noack destopt\n"
+            "fake payload=1 poison=1 repeats=1 gap_us=0 place=before\n"
+            "split payload_start +1\norder forward\n";
+        uint8_t mtlv[D2K_PLAN_TLV_MAX];
+        size_t mn = 0;
+        char merr[200];
+        if (d2k_plan_text_to_tlv(mfmt, mtlv, sizeof mtlv, &mn, merr, sizeof merr) == 0) {
             fprintf(stderr, "noack/destopt: minexec=22 не отвергнут\n");
             failures++;
         }
     }
-    prop_probe allq[16];
-    int n_questions = prop_probes(allq, 16);
+    prop_probe allq[PROP_QUESTIONS];
+    int n_questions = prop_probes(allq, PROP_QUESTIONS);
     printf("probe-plan: %u inputs, %d catalog hypotheses, %d questions, %u skipped, %u mismatches\n",
            cases, np, n_questions, skipped, failures);
     return failures ? 1 : 0;

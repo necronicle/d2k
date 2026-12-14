@@ -198,6 +198,11 @@ typedef struct {
                               хвост уходит ПЕРВЫМ, обратный порядок). */
     /* Приёмы zapret2/byedpi (14.12.2026): разрезы по якорям имени в
        намеренных гипотезах и правка формы фальшивки. */
+    int     noack;         /* фальшивка БЕЗ флага ACK (fooling=datanoack
+                              zapret): сервер сегмент в установленном соединении
+                              не принимает, коробка, флаги не сверяющая, берёт. */
+    int     hopbyhop;      /* IPv6-заголовок Hop-by-Hop перед TCP у фальшивки. */
+    int     destopt;       /* IPv6-заголовок Destination Options перед TCP. */
     int     split_start1;   /* мультиразрез: начало нагрузки (pos=1) */
     int     split_sni_mid;  /* мультиразрез: середина имени (midsld) */
     int     split_sni_start;/* разрез перед именем (frag-by-sni/hostfakesplit) */
@@ -264,6 +269,30 @@ typedef struct {
      * срочным байтом в середине имени — значит имя прочла с лишним байтом и
      * не узнала (гистограмма 23.10.2026: 111 из 124 попаданий перебора). */
     d2k_tri handles_urgent;
+    /* Измерения приёмов zapret2/byedpi/goodbyeDPI (14.12.2026): ответ
+     * «да» пишется только по проходу вопроса, «нет» — только по
+     * ИЗМЕРЕННОМУ промаху (known_of). Поля говорят, какое воздействие
+     * пропустило рукопожатие этой коробки:
+     *   split2_unblocks       — чистый разрез после 2 байт нагрузки;
+     *   sni_start_unblocks    — разрез перед именем;
+     *   sni_mid_unblocks      — разрез в середине имени;
+     *   tlsrec_unblocks       — приветствие в двух TLS-записях;
+     *   accepts_badseq        — фальшивка со сдвигом seq внутри окна (-10000);
+     *   accepts_fake_noack    — фальшивка без ACK;
+     *   accepts_fake_hopbyhop — IPv6 hop-by-hop заголовок;
+     *   accepts_fake_destopt  — IPv6 destination options;
+     *   accepts_fake_tlsmod_rnd   — фальшивка со случайным именем;
+     *   accepts_fake_tlsmod_dupsid — то же + свежая session id. */
+    d2k_tri split2_unblocks;
+    d2k_tri sni_start_unblocks;
+    d2k_tri sni_mid_unblocks;
+    d2k_tri tlsrec_unblocks;
+    d2k_tri accepts_badseq;
+    d2k_tri accepts_fake_noack;
+    d2k_tri accepts_fake_hopbyhop;
+    d2k_tri accepts_fake_destopt;
+    d2k_tri accepts_fake_tlsmod_rnd;
+    d2k_tri accepts_fake_tlsmod_dupsid;
     int     hop_ttl;
 } d2k_dprops;
 
@@ -660,6 +689,15 @@ int d2k_raw_probe_observed(const uint8_t *, uint8_t, uint16_t,
     const d2k_detect_stop *, char *, size_t, d2k_raw_observation *);
 int d2k_raw_probe_poison_family(const uint8_t *ip, uint8_t family, uint16_t port,
     const d2k_trigger *tr, const d2k_poison *p, int timeout_ms, uint32_t mark,
+    const d2k_detect_stop *cancel, char *err, size_t errcap);
+/* Вопрос о границах TLS-записей (byedpi --tlsrec): то же приветствие,
+   разложенное на две TLS-записи разрезом в cut (внутри имени). Тот же
+   сырой зонд и та же оценка ответа, что у вопросов о свойствах. */
+/* Просит ли ClientHello TLS 1.3 (supported_versions с 0x0304): то же поле
+   плана, что решает судьбу tlsmod=rnd|dupsid на сыром зонде. */
+int d2k_raw_tls13_hello(const uint8_t *b, size_t n);
+int d2k_raw_probe_tlsrec_family(const uint8_t *ip, uint8_t family, uint16_t port,
+    const d2k_trigger *tr, size_t cut, int timeout_ms, uint32_t mark,
     const d2k_detect_stop *cancel, char *err, size_t errcap);
 /* Потолок сегмента сырого отправителя замера. Ядро ставит d2k_arm_segment(предел
  * датапата), чтобы измеренное уходило теми же сегментами, что исполненное

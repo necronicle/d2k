@@ -176,6 +176,8 @@ static unsigned arm_minexec(const d2k_arm *a, unsigned base) {
     if (a->autottl && m < 13u) { m = 13u; }
     if (a->md5_ts && m < 15u) { m = 15u; }
     if ((a->tls_mod & D2K_ARM_TLSMOD_FRESH) && m < 21u) { m = 21u; }
+    /* Запись POISON с noack/hopbyhop/destopt требует исполнителя 23. */
+    if ((a->noack || a->hopbyhop || a->destopt) && m < 23u) { m = 23u; }
     return m;
 }
 
@@ -212,11 +214,15 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
        записи FAKE плана). */
     if ((a->tls_mod & D2K_ARM_TLSMOD_FRESH) &&
         !(a->tls_mod & D2K_ARM_TLSMOD_RND)) { return -1; }
+    /* Правка формы фальшивки (tlsmod) разбирает приманку как ClientHello:
+       тело фальшивки — ровно приманка, без набивки 2n; без приманки отказ. */
+    if (a->tls_mod && !in->decoy_len) { return -1; }
     if (a->split_pos && !a->badsum && !a->md5 && !a->repeats && !a->ttl &&
         !a->seq_out && !a->decoy_hello && !a->tcpts && !a->ipidzero &&
         !a->disorder && !a->disorder_pos && !a->between && !a->seqovl &&
         !a->seqovl_hello && !a->oob && !a->split_start1 && !a->split_sni_mid &&
-        !a->split_sni_start && !a->tls_mod && !a->seq_shift) {
+        !a->split_sni_start && !a->tls_mod && !a->seq_shift &&
+        !a->noack && !a->hopbyhop && !a->destopt) {
         return d2k_tcp_split_plan(in->trigger_len, a->split_pos, a->gap_ms * 1000u,
                                   send_cap, buf, cap);
     }
@@ -238,7 +244,8 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
         !a->disorder && !a->disorder_pos && !a->between && !a->seqovl &&
         !a->seqovl_hello && !a->ipidzero && !a->oob &&
         !a->split_start1 && !a->split_sni_mid && !a->split_sni_start &&
-        !a->no_split1 && !a->tls_mod && !a->seq_shift) {
+        !a->no_split1 && !a->tls_mod && !a->seq_shift &&
+        !a->noack && !a->hopbyhop && !a->destopt) {
         if (!in->sni_off || in->sni_len <= 1) return -1;
         return template_plan(in->decoy, in->decoy_len, 2, a->tcpts, a->badsum,
                              a->autottl, send_cap, buf, cap);
@@ -248,7 +255,8 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
             a->seqovl_hello || a->badsum || a->md5 || a->repeats || a->gap_ms || a->between ||
             a->ttl || a->seq_out || a->decoy_hello || a->tcpts || a->ipidzero ||
             a->oob || a->split_pos || a->split_start1 || a->split_sni_mid ||
-            a->split_sni_start || a->no_split1 || a->tls_mod || a->seq_shift) { return -1; }
+            a->split_sni_start || a->no_split1 || a->tls_mod || a->seq_shift ||
+            a->noack || a->hopbyhop || a->destopt) { return -1; }
         size_t plan_pos = 0;
         if (append_fmt(buf, cap, &plan_pos,
             "d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\n"
@@ -269,7 +277,8 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
             a->tcpts || a->ipidzero || a->split_pos || in->sni_off == 0 || in->sni_len <= 1 ||
             in->sni_off + in->sni_len > in->trigger_len ||
             a->split_start1 || a->split_sni_mid || a->split_sni_start ||
-            a->no_split1 || a->tls_mod || a->seq_shift) { return -1; }
+            a->no_split1 || a->tls_mod || a->seq_shift ||
+            a->noack || a->hopbyhop || a->destopt) { return -1; }
         size_t pos = 0;
         return append_fmt(buf, cap, &pos,
             "d2k-plan 1 8\nid 00000000000000000000000000000000\nproto tcp tls\n"
@@ -288,7 +297,8 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
        собирался (поймано test_probe_plan на 12 входах). */
     int fake = !between && (a->badsum || a->md5 || a->md5_ts || a->ttl ||
                             a->autottl || a->seq_out || a->tcpts ||
-                            a->seq_shift != 0 || a->tls_mod != 0);
+                            a->seq_shift != 0 || a->tls_mod != 0 ||
+                            a->noack || a->hopbyhop || a->destopt);
     int disorder = !between && a->disorder;
     /* raw.c prioritizes fake_between over disorder/seqovl; it uses SNI
      * START, not the old Plan builder's two cuts at 1 and SNI middle. */
@@ -339,7 +349,8 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
      * входа, а не доказанная приманка, должны быть параметрическими. */
     if (disorder && !fake && in->sni_off > 0 && in->sni_len > 1 &&
         !a->split_start1 && !a->split_sni_mid && !a->split_sni_start &&
-        !a->no_split1 && !a->tls_mod && !a->seq_shift) {
+        !a->no_split1 && !a->tls_mod && !a->seq_shift &&
+        !a->noack && !a->hopbyhop && !a->destopt) {
         if (append_fmt(buf, cap, &pos,
             "d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\n"
             "wire detect-tcp-v1\ninput tls-sni\nsegment %u\n",
@@ -401,7 +412,7 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
         "input %zu %zu %zu\nsegment %u\n",
         arm_minexec(a, 4u),
         n, in->sni_off, in->sni_len, seg)) { return -1; }
-    size_t flen = between ? n - mid : 2 * n;
+    size_t flen = between ? n - mid : (a->tls_mod ? in->decoy_len : 2 * n);
     const uint8_t *prefix = in->decoy;
     size_t prefix_len = in->decoy_len;
     if (fake || between) {
@@ -419,6 +430,9 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
             if (a->tcpts && append_fmt(buf, cap, &pos, " tcpts")) { return -1; }
             if (a->tcpts_up && append_fmt(buf, cap, &pos, " tsup")) { return -1; }
             if (a->ipidzero && append_fmt(buf, cap, &pos, " ipidzero")) { return -1; }
+            if (a->noack && append_fmt(buf, cap, &pos, " noack")) { return -1; }
+            if (a->hopbyhop && append_fmt(buf, cap, &pos, " hopbyhop")) { return -1; }
+            if (a->destopt && append_fmt(buf, cap, &pos, " destopt")) { return -1; }
             if (a->seq_shift != 0 &&
                 append_fmt(buf, cap, &pos, " seqshift=%d", a->seq_shift)) { return -1; }
             else if (a->seq_shift == 0 && a->seq_out &&

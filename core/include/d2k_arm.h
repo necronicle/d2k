@@ -69,6 +69,9 @@ typedef struct {
     int         split_sni_start; /* split sni_start +0 (перед именем) */
     int         no_split1;       /* при disorder не резать по началу нагрузки
                                     (multidisorder с одним разрезом по имени) */
+    int         noack;       /* фальшивка без ACK (fooling=datanoack zapret) */
+    int         hopbyhop;    /* IPv6 Hop-by-Hop у фальшивки (zapret hopbyhop) */
+    int         destopt;     /* IPv6 Destination Options у фальшивки */
     int32_t     seq_shift;       /* badseq: знаковый сдвиг номера, 0 — нет */
     unsigned    tls_mod;         /* правка формы фальшивки (D2K_ARM_TLSMOD_*) */
 } d2k_arm;

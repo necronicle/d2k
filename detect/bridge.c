@@ -383,6 +383,16 @@ static void box_props_of(const d2k_result *res, d2k_box_props *p)
     p->validates_timestamps = (int8_t)s->validates_timestamps;
     p->overlap_covers_sni = (int8_t)s->overlap_covers_sni;
     p->handles_urgent = (int8_t)s->handles_urgent;
+    p->split2_unblocks = (int8_t)s->split2_unblocks;
+    p->sni_start_unblocks = (int8_t)s->sni_start_unblocks;
+    p->sni_mid_unblocks = (int8_t)s->sni_mid_unblocks;
+    p->tlsrec_unblocks = (int8_t)s->tlsrec_unblocks;
+    p->accepts_badseq = (int8_t)s->accepts_badseq;
+    p->accepts_fake_noack = (int8_t)s->accepts_fake_noack;
+    p->accepts_fake_hopbyhop = (int8_t)s->accepts_fake_hopbyhop;
+    p->accepts_fake_destopt = (int8_t)s->accepts_fake_destopt;
+    p->accepts_fake_tlsmod_rnd = (int8_t)s->accepts_fake_tlsmod_rnd;
+    p->accepts_fake_tlsmod_dupsid = (int8_t)s->accepts_fake_tlsmod_dupsid;
     p->hops = s->hop_ttl > 0 ? s->hop_ttl : 0;
     p->reasm_boundary = res->boundary > 0 ? res->boundary : 0;
     const d2k_preflight_meas *g = &res->preflight;

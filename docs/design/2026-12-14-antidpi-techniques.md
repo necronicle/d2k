@@ -158,3 +158,51 @@ SpoofDPI — локальный прокси; приёмы: разрез по ч
    и окна).
 4. Уточнение `hostfakesplit`: генерация случайного имени фальшивки с масками
    byedpi (`?`,`#`,`*`).
+
+## Замеры для выбора новых приёмов (14–15.12.2026)
+
+Вопросы о свойствах (`detect/props.c`) выросли с 13 до 23. Каждый меняет одну
+вещь, ответ пишется только по проходу (или по одному известному промаху через
+`known_of`), поле хранится в `d2k_dprops` → `d2k_box_props` → каталоге JSON
+(`properties.*`):
+
+| вопрос (имя) | что шлёт | поле свойства |
+|---|---|---|
+| `split-2` | чистое приветствие, разрез после 2 байт (`payload_start +2`) | `split2_unblocks` |
+| `frag-by-sni` | чистое приветствие, разрез перед именем (`sni_start +0`) | `sni_start_unblocks` |
+| `split-sni-mid` | чистое приветствие, разрез в середине имени (`sni_middle +0`) | `sni_mid_unblocks` |
+| `tlsrec` | то же приветствие в двух TLS-записях (разрез внутри имени; отдельный зонд `d2k_raw_probe_tlsrec_family`) | `tlsrec_unblocks` |
+| `badseq-window` | фальшивка со сдвигом seq −10000 (умолчание zapret `--dpi-desync-badseq-increment`) | `accepts_badseq` |
+| `fake-noack` | фальшивка без флага ACK (`fooling=datanoack`) | `accepts_fake_noack` |
+| `fake-hopbyhop` | фальшивка с 8-байтным IPv6 Hop-by-Hop перед TCP; только family=6 | `accepts_fake_hopbyhop` |
+| `fake-destopt` | фальшивка с IPv6 Destination Options; только family=6 | `accepts_fake_destopt` |
+| `fake-tlsmod-rnd` | фальшивка-приветствие с рандомизированными random и session id (`tlsmod=rnd`) | `accepts_fake_tlsmod_rnd` |
+| `fake-tlsmod-dupsid` | фальшивка с session id клиента (`tlsmod=dupsid`, minexec=8) | `accepts_fake_tlsmod_dupsid` |
+
+Как это выбирает приём:
+- `d2k_compose_from_props` собирает из положительных ответов ту же посылку,
+  которую слал вопрос (разрез, сдвиг seq, фальшивка без ACK/с hop-by-hop/
+  destopt/с tlsmod rnd или dupsid), без перебора каталога.
+- `tlsrec` пока только измеряется и хранится: план `record-boundary` — свой
+  тип плана (требует потока целиком), в `d2k_poison` он не выражается.
+- `tlsmod=rnd,fresh` в измеренный профиль не входит: `plan_parse` требует для
+  `fresh` профиль `tcp-template-v1`, поэтому вопрос `fake-tlsmod-fresh` заменён
+  на `fake-tlsmod-dupsid` (выразим на `detect-tcp-v1`).
+- Сырой зонд научился распознавать TLS 1.3 ClientHello (`d2k_raw_tls13_hello`,
+  supported_versions 0x0304): прежде поле `pkt.is_tls13` не заполнялось и любая
+  правка формы фальшивки отказывала «просит TLS 1.3».
+- Сборщик `core/measured.c` для `tlsmod` строит тело фальшивки ровно из
+  приманки (без набивки 2n), иначе `plan_apply` отвергал длину записи.
+
+Пропуски вопросов: якорные разрезы и `tlsrec` — только при известном имени;
+`hopbyhop`/`destopt` — только IPv6; `tlsmod` — только при пригодной приманке
+с SNI и TLS 1.3-приветствии цели.
+
+Проверки: `core/test_probe_plan` (12 входов, 75 гипотез, 23 вопроса, 0
+расхождений; отдельные блоки — tlsmod-план на настоящем TLS 1.3 ClientHello,
+запись POISON длиной 13, сборка из новых свойств, запись/чтение знания);
+`detect/test_repeats` (цена сценариев пересчитана: rutracker 86, none-pass 116,
+ctl-dead 119, errors 100, addr-silent-late 120, addr-ack-unseen 118,
+addr-ack-err 119; syndata остаётся последним вопросом, 23 вопроса);
+`datapath/test_wire`, `detect/test_bridge`, `test_raw`, `core/test_compose`,
+`test_catalog`, `test_boxprops`, `test_plantlv`, `test_measured` — зелёные.

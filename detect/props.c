@@ -41,7 +41,19 @@ typedef enum {
     SET_OVERLAP_SNI,    /* ТОЛЬКО по проходу */
     SET_DUP_DENSE,      /* ТОЛЬКО по проходу, то же поле, что SET_DUPLICATES */
     SET_WHITE_TS,       /* проход → не сверяет метку И разбирает L7 (белое имя) */
-    SET_URGENT          /* ТОЛЬКО по проходу: не учитывает срочный байт TCP */
+    SET_URGENT,         /* ТОЛЬКО по проходу: не учитывает срочный байт TCP */
+    /* Замеры приёмов zapret2/byedpi/goodbyeDPI (14.12.2026): все пишутся
+       положительным проходом (YES) и измеренным промахом (NO). */
+    SET_SPLIT2,         /* разрез после двух байт нагрузки */
+    SET_SPLIT_SNI_START,/* разрез перед именем */
+    SET_SPLIT_SNI_MID,  /* разрез в середине имени */
+    SET_TLSREC,         /* приветствие в двух TLS-записях */
+    SET_BADSEQ,         /* сдвиг seq фальшивки внутри окна (-10000) */
+    SET_NOACK,          /* фальшивка без флага ACK */
+    SET_HOPBYHOP,       /* IPv6 hop-by-hop у фальшивки */
+    SET_DESTOPT,        /* IPv6 destination options у фальшивки */
+    SET_TLSMOD_RND,     /* фальшивка со случайным именем */
+    SET_TLSMOD_DUPSID   /* фальшивка с копией session id клиента */
 } prop_set;
 
 typedef struct {
@@ -53,7 +65,7 @@ typedef struct {
 /* СКОЛЬКО ВОПРОСОВ О СВОЙСТВАХ. Одна константа на массив, его обнуление и
    вызов: прежде число 12 стояло в четырёх местах, и добавление вопроса писало
    за границу массива молча. */
-#define PROP_QUESTIONS 13
+#define PROP_QUESTIONS 23
 
 static int prop_probes(prop_probe *out, int cap)
 {
@@ -208,6 +220,75 @@ static int prop_probes(prop_probe *out, int cap)
     out[k].set = SET_WHITE_TS;
     k++;
 
+    /* ЗАМЕРЫ ПРИЁМОВ СОСЕДНИХ СИСТЕМ (14.12.2026). Каждый вопрос меняет одну
+       вещь: где режется настоящее приветствие (первые 2 байта, перед именем,
+       середина имени, границы TLS-записей), как устроена фальшивка (сдвиг seq
+       в окне -10000 — умолчание zapret badseq; без ACK — fooling=datanoack;
+       IPv6 hop-by-hop/destination options; случайное имя и копия session id)
+       — и проверяет, пропускает ли коробка рукопожатие. Все идут до syndata:
+       проход любого выразим план датапата (кроме границ TLS-записей — там
+       отдельный зонд из двух записей). */
+    out[k].label = "разрез после двух байт";
+    snprintf(out[k].p.name, sizeof(out[k].p.name), "split-2");
+    out[k].p.split_pos = 2;
+    out[k].set = SET_SPLIT2;
+    k++;
+
+    out[k].label = "разрез перед именем";
+    snprintf(out[k].p.name, sizeof(out[k].p.name), "frag-by-sni");
+    out[k].p.split_sni_start = 1;
+    out[k].set = SET_SPLIT_SNI_START;
+    k++;
+
+    out[k].label = "разрез в середине имени";
+    snprintf(out[k].p.name, sizeof(out[k].p.name), "split-sni-mid");
+    out[k].p.split_sni_mid = 1;
+    out[k].set = SET_SPLIT_SNI_MID;
+    k++;
+
+    out[k].label = "границы TLS-записей";
+    snprintf(out[k].p.name, sizeof(out[k].p.name), "tlsrec");
+    out[k].set = SET_TLSREC;
+    k++;
+
+    out[k].label = "сдвиг seq фальшивки";
+    snprintf(out[k].p.name, sizeof(out[k].p.name), "badseq-window");
+    out[k].p.seq_shift = -10000;
+    out[k].set = SET_BADSEQ;
+    k++;
+
+    out[k].label = "фальшивка без ACK";
+    snprintf(out[k].p.name, sizeof(out[k].p.name), "fake-noack");
+    out[k].p.noack = 1;
+    out[k].set = SET_NOACK;
+    k++;
+
+    out[k].label = "фальшивка hop-by-hop";
+    snprintf(out[k].p.name, sizeof(out[k].p.name), "fake-hopbyhop");
+    out[k].p.hopbyhop = 1;
+    out[k].set = SET_HOPBYHOP;
+    k++;
+
+    out[k].label = "фальшивка destination options";
+    snprintf(out[k].p.name, sizeof(out[k].p.name), "fake-destopt");
+    out[k].p.destopt = 1;
+    out[k].set = SET_DESTOPT;
+    k++;
+
+    out[k].label = "фальшивка со случайным именем";
+    snprintf(out[k].p.name, sizeof(out[k].p.name), "fake-tlsmod-rnd");
+    out[k].p.decoy_hello = 1;
+    out[k].p.tls_mod = 1u; /* D2K_ARM_TLSMOD_RND */
+    out[k].set = SET_TLSMOD_RND;
+    k++;
+
+    out[k].label = "фальшивка с копией session id";
+    snprintf(out[k].p.name, sizeof(out[k].p.name), "fake-tlsmod-dupsid");
+    out[k].p.decoy_hello = 1;
+    out[k].p.tls_mod = 2u; /* D2K_ARM_TLSMOD_DUPSID */
+    out[k].set = SET_TLSMOD_DUPSID;
+    k++;
+
     /* SYN precedes the observed name in a live flow. Ask all questions
      * whose successful send can become a datapath plan before syndata
      * (owner decision 09.10.2026, plan items 2–3). */
@@ -283,6 +364,16 @@ static void apply_set(d2k_dprops *pr, prop_set s, int ok, const d2k_poison *p)
             if (p && p->badsum) { pr->validates_checksum = D2K_TRI_FALSE; }
         }
         break;
+    case SET_SPLIT2:        if (ok) { pr->split2_unblocks = D2K_TRI_TRUE; } break;
+    case SET_SPLIT_SNI_START: if (ok) { pr->sni_start_unblocks = D2K_TRI_TRUE; } break;
+    case SET_SPLIT_SNI_MID: if (ok) { pr->sni_mid_unblocks = D2K_TRI_TRUE; } break;
+    case SET_TLSREC:        if (ok) { pr->tlsrec_unblocks = D2K_TRI_TRUE; } break;
+    case SET_BADSEQ:        if (ok) { pr->accepts_badseq = D2K_TRI_TRUE; } break;
+    case SET_NOACK:         if (ok) { pr->accepts_fake_noack = D2K_TRI_TRUE; } break;
+    case SET_HOPBYHOP:      if (ok) { pr->accepts_fake_hopbyhop = D2K_TRI_TRUE; } break;
+    case SET_DESTOPT:       if (ok) { pr->accepts_fake_destopt = D2K_TRI_TRUE; } break;
+    case SET_TLSMOD_RND:    if (ok) { pr->accepts_fake_tlsmod_rnd = D2K_TRI_TRUE; } break;
+    case SET_TLSMOD_DUPSID:  if (ok) { pr->accepts_fake_tlsmod_dupsid = D2K_TRI_TRUE; } break;
     }
 }
 
@@ -312,6 +403,16 @@ static int8_t known_of(const d2k_box_props *k, prop_set s, int8_t *pass_v)
     case SET_DUP_DENSE:    *pass_v = D2K_PROP_YES; return k->counts_duplicates;
     case SET_OVERLAP_SNI:  *pass_v = D2K_PROP_YES; return k->overlap_covers_sni;
     case SET_URGENT:       *pass_v = D2K_PROP_NO;  return k->handles_urgent;
+    case SET_SPLIT2:       *pass_v = D2K_PROP_YES; return k->split2_unblocks;
+    case SET_SPLIT_SNI_START: *pass_v = D2K_PROP_YES; return k->sni_start_unblocks;
+    case SET_SPLIT_SNI_MID: *pass_v = D2K_PROP_YES; return k->sni_mid_unblocks;
+    case SET_TLSREC:       *pass_v = D2K_PROP_YES; return k->tlsrec_unblocks;
+    case SET_BADSEQ:       *pass_v = D2K_PROP_YES; return k->accepts_badseq;
+    case SET_NOACK:        *pass_v = D2K_PROP_YES; return k->accepts_fake_noack;
+    case SET_HOPBYHOP:     *pass_v = D2K_PROP_YES; return k->accepts_fake_hopbyhop;
+    case SET_DESTOPT:      *pass_v = D2K_PROP_YES; return k->accepts_fake_destopt;
+    case SET_TLSMOD_RND:   *pass_v = D2K_PROP_YES; return k->accepts_fake_tlsmod_rnd;
+    case SET_TLSMOD_DUPSID: *pass_v = D2K_PROP_YES; return k->accepts_fake_tlsmod_dupsid;
     /* Два вопроса пишут ДВА поля из ОДНОГО факта (разбор протокола — parses_l7
      * и сумму; ECH-приветствие под меткой — метку и parses_l7). По одному полю
      * исход такого вопроса не восстановим: parses_l7=да мог записать и сосед.
@@ -340,6 +441,16 @@ static void known_into(d2k_dprops *pr, prop_set s, int8_t v)
     case SET_DUP_DENSE:    pr->counts_duplicates = (d2k_tri)v; break;
     case SET_OVERLAP_SNI:  pr->overlap_covers_sni = (d2k_tri)v; break;
     case SET_URGENT:       pr->handles_urgent = (d2k_tri)v; break;
+    case SET_SPLIT2:       pr->split2_unblocks = (d2k_tri)v; break;
+    case SET_SPLIT_SNI_START: pr->sni_start_unblocks = (d2k_tri)v; break;
+    case SET_SPLIT_SNI_MID: pr->sni_mid_unblocks = (d2k_tri)v; break;
+    case SET_TLSREC:       pr->tlsrec_unblocks = (d2k_tri)v; break;
+    case SET_BADSEQ:       pr->accepts_badseq = (d2k_tri)v; break;
+    case SET_NOACK:        pr->accepts_fake_noack = (d2k_tri)v; break;
+    case SET_HOPBYHOP:     pr->accepts_fake_hopbyhop = (d2k_tri)v; break;
+    case SET_DESTOPT:      pr->accepts_fake_destopt = (d2k_tri)v; break;
+    case SET_TLSMOD_RND:   pr->accepts_fake_tlsmod_rnd = (d2k_tri)v; break;
+    case SET_TLSMOD_DUPSID: pr->accepts_fake_tlsmod_dupsid = (d2k_tri)v; break;
     case SET_PARSES_L7:
     case SET_WHITE_TS:     break;
     }
@@ -680,6 +791,36 @@ int d2k_run_properties_family(const uint8_t *ip4, uint8_t family, uint16_t port,
             p.decoy_len = d->len;
             decoy_cloned = d == &opt->decoy;
         }
+        /* ПРОПУСКИ НОВЫХ ВОПРОСОВ (14.12.2026). Якорный разрез без имени и
+           границы TLS-записей без имени не задаются; hopbyhop/destopt имеют
+           смысл только в IPv6 (на IPv4 датапат их отказывает); фальшивка с
+           tls_mod без пригодной приманки-приветствия не собирается. */
+        if ((pp[i].set == SET_SPLIT_SNI_START || pp[i].set == SET_SPLIT_SNI_MID) &&
+            (tr->sni_len <= 1 || tr->sni_off <= 0 ||
+             (size_t)(tr->sni_off + tr->sni_len) >= tr->len)) {
+            continue;
+        }
+        if (pp[i].set == SET_TLSREC) {
+            size_t cut;
+            if (tr->sni_len <= 1 || tr->sni_off <= 0 ||
+                (size_t)(tr->sni_off + tr->sni_len) >= tr->len ||
+                tr->len < 10 || tr->len > D2K_TRIGGER_MAX - 5) {
+                continue;
+            }
+            cut = (size_t)tr->sni_off + (size_t)tr->sni_len / 2;
+            if (cut < 9 || cut >= tr->len) { continue; }
+        }
+        if ((pp[i].set == SET_HOPBYHOP || pp[i].set == SET_DESTOPT) && family != 6) {
+            continue;
+        }
+        if (pp[i].set == SET_TLSMOD_RND || pp[i].set == SET_TLSMOD_DUPSID) {
+            const d2k_trigger *dm = d2k_opts_decoy(opt);
+            /* Правка формы фальшивки имеет смысл только на приветствии,
+               просящем TLS 1.3 (этого же требует план): иначе пакет формы
+               другой и вопрос потратил бы зонд на отказ исполнителя. */
+            if (!dm || dm->len < 10 || dm->sni_len <= 1 ||
+                !d2k_raw_tls13_hello(tr->payload, tr->len)) { continue; }
+        }
         /* Паузу и число копий кладём в наблюдение явно: без этого трасса
          * показывала «пауза=0мс» у зонда, который её честно выдерживает, и
          * читалась как поломка механизма. */
@@ -745,8 +886,17 @@ int d2k_run_properties_family(const uint8_t *ip4, uint8_t family, uint16_t port,
          * приёма, а не случайность сервера. Повторы кончаются, как только исход
          * решён: большинство набрано или уже недостижимо. */
         for (j = 0; j < opt->repeats; j++) {
-            int rc = d2k_raw_probe_poison_family(ip4, family, port, tr, &p, opt->timeout_ms, opt->mark,
-                                          &opt->cancel, err, sizeof(err));
+            int rc;
+            if (pp[i].set == SET_TLSREC) {
+                size_t cut = (size_t)tr->sni_off + (size_t)tr->sni_len / 2;
+                rc = d2k_raw_probe_tlsrec_family(ip4, family, port, tr, cut,
+                                                 opt->timeout_ms, opt->mark,
+                                                 &opt->cancel, err, sizeof(err));
+            } else {
+                rc = d2k_raw_probe_poison_family(ip4, family, port, tr, &p,
+                                                 opt->timeout_ms, opt->mark,
+                                                 &opt->cancel, err, sizeof(err));
+            }
             res->probes++;
             done++;
             d2k_raw_note_rc(res, family, rc);
@@ -919,6 +1069,67 @@ int d2k_compose_from_props(const d2k_dprops *pr, const uint8_t *ctl, size_t ctl_
         memset(&out[n], 0, sizeof(out[n]));
         snprintf(out[n].name, sizeof(out[n].name), "СОБРАНО: срочный байт");
         out[n].oob = 1;
+        n++;
+    }
+
+    /* Ответы новых вопросов (14.12.2026) собираются в ТУ ЖЕ посылку, которую
+       вопрос отправил на провод: чистый разрез, якорный разрез, фальшивка со
+       сдвигом seq/без ACK/с заголовком IPv6/с правкой формы. Без списка
+       перебора: проход вопроса — уже доказательство приёма на этой коробке. */
+    if (tri_yes(pr->split2_unblocks) && n < cap) {
+        memset(&out[n], 0, sizeof(out[n]));
+        snprintf(out[n].name, sizeof(out[n].name), "СОБРАНО: разрез +2");
+        out[n].split_pos = 2;
+        n++;
+    }
+    if (tri_yes(pr->sni_start_unblocks) && n < cap) {
+        memset(&out[n], 0, sizeof(out[n]));
+        snprintf(out[n].name, sizeof(out[n].name), "СОБРАНО: разрез перед именем");
+        out[n].split_sni_start = 1;
+        n++;
+    }
+    if (tri_yes(pr->sni_mid_unblocks) && n < cap) {
+        memset(&out[n], 0, sizeof(out[n]));
+        snprintf(out[n].name, sizeof(out[n].name), "СОБРАНО: разрез в середине имени");
+        out[n].split_sni_mid = 1;
+        n++;
+    }
+    if (tri_yes(pr->accepts_badseq) && n < cap) {
+        memset(&out[n], 0, sizeof(out[n]));
+        snprintf(out[n].name, sizeof(out[n].name), "СОБРАНО: сдвиг seq фальшивки");
+        out[n].seq_shift = -10000;
+        n++;
+    }
+    if (tri_yes(pr->accepts_fake_noack) && n < cap) {
+        memset(&out[n], 0, sizeof(out[n]));
+        snprintf(out[n].name, sizeof(out[n].name), "СОБРАНО: фальшивка без ACK");
+        out[n].noack = 1;
+        n++;
+    }
+    if (tri_yes(pr->accepts_fake_hopbyhop) && n < cap) {
+        memset(&out[n], 0, sizeof(out[n]));
+        snprintf(out[n].name, sizeof(out[n].name), "СОБРАНО: фальшивка hop-by-hop");
+        out[n].hopbyhop = 1;
+        n++;
+    }
+    if (tri_yes(pr->accepts_fake_destopt) && n < cap) {
+        memset(&out[n], 0, sizeof(out[n]));
+        snprintf(out[n].name, sizeof(out[n].name), "СОБРАНО: фальшивка destopt");
+        out[n].destopt = 1;
+        n++;
+    }
+    if (tri_yes(pr->accepts_fake_tlsmod_rnd) && n < cap) {
+        memset(&out[n], 0, sizeof(out[n]));
+        snprintf(out[n].name, sizeof(out[n].name), "СОБРАНО: фальшивка tlsmod rnd");
+        out[n].decoy_hello = 1;
+        out[n].tls_mod = 1u; /* RND */
+        n++;
+    }
+    if (tri_yes(pr->accepts_fake_tlsmod_dupsid) && n < cap) {
+        memset(&out[n], 0, sizeof(out[n]));
+        snprintf(out[n].name, sizeof(out[n].name), "СОБРАНО: фальшивка tlsmod dupsid");
+        out[n].decoy_hello = 1;
+        out[n].tls_mod = 2u; /* DUPSID */
         n++;
     }
 

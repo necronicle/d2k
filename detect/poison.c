@@ -44,7 +44,7 @@ int d2k_poison_has_fake(const d2k_poison *p)
      * autottl не получало даже одной копии фальшивки, и план не собирался
      * (поймано test_probe_plan на 12 входах). */
     return p->badsum || p->md5 || p->md5_ts || p->ttl > 0 || p->autottl ||
-           p->seq_shift != 0 || p->tcp_ts;
+           p->seq_shift != 0 || p->tcp_ts || p->noack || p->hopbyhop || p->destopt;
 }
 
 #define POISON_CAP 128
@@ -478,6 +478,9 @@ int d2k_arm_from_poison(const d2k_poison *p, d2k_arm *a, char *why, size_t whyca
     /* badseq zapret2: любой знаковый сдвиг номера, не только «вне окна»
        (byedpi --wrong-seq / zapret2 badseq-increment). Сдвиг задаётся планом
        записью poison seqshift=N; сборка больше не сводит всё к -66000. */
+    a->noack           = p->noack;
+    a->hopbyhop        = p->hopbyhop;
+    a->destopt         = p->destopt;
     a->seq_shift    = p->seq_shift;
     a->badsum       = p->badsum;
     a->md5          = p->md5;

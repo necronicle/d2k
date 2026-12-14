@@ -79,6 +79,18 @@ typedef struct {
        из 124 всех попаданий запасного перебора, а вопроса о нём в опросе не
        было — то есть это был главный промах классификатора (§0.1). */
     int8_t  handles_urgent;
+    /* Приёмы zapret2/byedpi/goodbyeDPI (замеры 14.12.2026): YES — этот
+       приём пропустил рукопожатие на этой коробке; NO — измеренный промах. */
+    int8_t  split2_unblocks;
+    int8_t  sni_start_unblocks;
+    int8_t  sni_mid_unblocks;
+    int8_t  tlsrec_unblocks;
+    int8_t  accepts_badseq;
+    int8_t  accepts_fake_noack;
+    int8_t  accepts_fake_hopbyhop;
+    int8_t  accepts_fake_destopt;
+    int8_t  accepts_fake_tlsmod_rnd;
+    int8_t  accepts_fake_tlsmod_dupsid;
     int8_t response_gate;          /* обычный ответ молчит: полный ACK либо ответ в малом окне */
     int8_t gate_carry;             /* пропуск переживает RST; NO — измеренный промах */
     int8_t gate_hello_own;         /* достаточно приветствия клиента */
