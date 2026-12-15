@@ -4699,13 +4699,14 @@ static void *worker_run(void *vp) {
         d2k_verify_quic_form_set(a_form_ok ? &a_form : NULL);
         /* The arm uses 2 × step for the handshake and 4 × step for the response. */
         d2k_verify_quic_full_response_set(require_full_quic ? 2 * quic_deadline : 0);
-        int a_snap_multi = quic_snap_replay_proof(t);
-        if (t->transport == 17 && (t->quic_ech || a_snap_multi)) {
-            /* QUIC с ECH или многодатаграммная пачка постквантового клиента:
-               свой d2k_qc не повторяет его формулы (а у WARP-эндпоинта GET /
-               вообще не отвечает) — кандидат проверяется повтором пачки
-               клиента под планом; для многодатаграммной пачки рукопожатием
-               считается ServerHello после Retry с токеном. */
+        int a_snap_multi = t->transport == 17 && quic_snap_is_multi(trig.bytes, trig.len);
+        int a_snap_replay = quic_snap_replay_proof(t);
+        if (t->transport == 17 && (t->quic_ech || a_snap_replay)) {
+            /* QUIC с ECH или многодатаграммная пачка постквантового клиента
+               при обрыве рукопожатия: свой d2k_qc не повторяет его формулы —
+               кандидат проверяется повтором пачки клиента под планом; для
+               многодатаграммной пачки рукопожатием считается ServerHello
+               после Retry с токеном. */
             vr = d2k_sched_quic_replay_ver_hook(a_use_fd, t->ip, t->port, trig.bytes,
                                                 trig.len, SCHED_VERIFY_STEP_MS);
         } else if (t->transport == 6 && t->ech_offer && t->ech_replay) {
@@ -4792,6 +4793,17 @@ static void *worker_run(void *vp) {
                                                (uint8_t)(t->transport == 17
                                                          ? D2K_SHAPE_UNKNOWN
                                                          : d2k_hello_shape(t->trig, t->trig_len)));
+        /* Свой зонд дошёл до рукопожатия, но прикладной обмен молчит? Для
+           многодатаграммного QUIC-клиента проверяем его же пачкой: у служб,
+           где HTTP/3 GET не является их запросом (например, туннельный
+           CONNECT), приложение родным зондом не измерить, а ServerHello на
+           ту же пачку под планом всё равно доказывает, что план снял обрыв. */
+        if (a_snap_multi && !t->quic_ech && vr.level == D2K_VER_HANDSHAKE) {
+            d2k_ver_result rv = d2k_sched_quic_replay_ver_hook(a_use_fd, t->ip, t->port,
+                                                               trig.bytes, trig.len,
+                                                               SCHED_VERIFY_STEP_MS);
+            if (rv.replay_proof && rv.level == D2K_VER_HANDSHAKE) vr = rv;
+        }
         if(encrypted_dns_task(t) && vr.level==D2K_VER_APPLICATION &&
            vr.budget!=D2K_BUDGET_PASSED && vr.budget!=D2K_BUDGET_CUT) {
             vr.level=D2K_VER_HANDSHAKE;
