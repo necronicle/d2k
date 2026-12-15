@@ -551,7 +551,8 @@ static int tls_connect_internal(int fd, const char *sni, int deadline_ms,
     }
     int64_t deadline = now_ms() + (deadline_ms > 0 ? deadline_ms : 8000);
 
-    uint8_t priv[32], pub[32], rnd[32];
+    uint8_t priv[32], pub[32], rnd[32], p256_priv[32], p256_pub[65];
+    int have_p256 = 0;
     if(seed) {
         memcpy(priv,seed->private_key,32);memcpy(pub,seed->public_key,32);memcpy(rnd,seed->random,32);
     } else {
@@ -604,6 +605,14 @@ static int tls_connect_internal(int fd, const char *sni, int deadline_ms,
     /* И 1.3, и 1.2, как браузер (поле 07.10.2026: сервера «только 1.2»
        отвечали тревогой 70). ECH — только 1.3 по определению. */
     cho.offer_tls12 = ech == NULL && io == NULL;
+    if (cho.offer_tls12 && !prepared && !form) {
+        if (d2k_p256_keypair(p256_priv, p256_pub) != 0) {
+            say(err, errcap, "ключ secp256r1 для приветствия не собрался");
+            free(t); return -1;
+        }
+        cho.pub_p256 = p256_pub;
+        have_p256 = 1;
+    }
     size_t ch_len;
     if (prepared) {
         ch_len=prepared->length-5;
@@ -639,6 +648,12 @@ static int tls_connect_internal(int fd, const char *sni, int deadline_ms,
     uint8_t sh[REC_MAX];
     size_t sh_len = 0;
     uint8_t type = 0;
+    uint8_t hrr_cookie[256];
+    size_t hrr_cookie_len = 0;
+    int use_p256 = 0;
+    int hrr_round = 0;
+    for (int round = 0; round < 2; round++) {
+    sh_len = 0;
     for (;;) {
         size_t part = 0;
         if (read_record(t, 0, &type, sh + sh_len, sizeof sh - sh_len, &part,
@@ -672,6 +687,87 @@ static int tls_connect_internal(int fd, const char *sni, int deadline_ms,
             free(t); return -1;
         }
         if (sh_len >= need) break;
+    }
+    /* HelloRetryRequest: сервер просит другой ключ (RFC 8446 §4.1.3).
+       Зонд, предлагающий TLS 1.2, обязан предлагать secp256r1 в
+       supported_groups; сервер вправе выбрать его через HRR. Без ветки
+       ответное ServerHello считалось «ключа X25519 нет», и план,
+       работающий на проводе, браковался. Один повтор: ключ P-256, та же
+       случайность/сессия, транскрипт — message_hash(ClientHello) + HRR. */
+    {
+        static const uint8_t hrr_magic[32] = {
+            0xCF,0x21,0xAD,0x74,0xE5,0x9A,0x61,0x11,0xBE,0x1D,0x8C,0x02,0x1E,0x65,0xB8,0x91,
+            0xC2,0xA2,0x11,0x16,0x7A,0xBB,0x8C,0x5E,0x07,0x9E,0x09,0xE2,0xC8,0xA8,0x33,0x9C};
+        if (sh_len >= 38 && memcmp(sh + 6, hrr_magic, 32) == 0) {
+            if (hrr_round || ech || t->form || prepared) {
+                say(err, errcap, "HelloRetryRequest: повтор невозможен в этом режиме");
+                free(t); return -1;
+            }
+            hrr_round = 1;
+            uint16_t hrr_suite = 0, hrr_group = 0;
+            size_t q = 4 + 2 + 32;
+            if (q + 1 > sh_len) { say(err, errcap, "HRR обрезан"); free(t); return -1; }
+            q += 1 + sh[q];
+            if (q + 5 > sh_len) { say(err, errcap, "HRR обрезан"); free(t); return -1; }
+            hrr_suite = (uint16_t)((sh[q] << 8) | sh[q + 1]); q += 3;
+            size_t extend = q + 2 + ((size_t)sh[q] << 8 | sh[q + 1]);
+            q += 2;
+            if (extend > sh_len) { say(err, errcap, "HRR: расширения обрезаны"); free(t); return -1; }
+            hrr_cookie_len = 0;
+            while (q + 4 <= extend) {
+                uint16_t et = (uint16_t)((sh[q] << 8) | sh[q + 1]);
+                uint16_t el = (uint16_t)((sh[q + 2] << 8) | sh[q + 3]);
+                q += 4;
+                if (q + el > extend) { break; }
+                if (et == 0x0033 && el == 2) {
+                    hrr_group = (uint16_t)((sh[q] << 8) | sh[q + 1]);
+                } else if (et == 0x002c && el >= 2) {
+                    size_t cl = ((size_t)sh[q] << 8) | sh[q + 1];
+                    if (cl > sizeof hrr_cookie || cl + 2 != el) {
+                        say(err, errcap, "HRR: cookie не помещается");
+                        free(t); return -1;
+                    }
+                    memcpy(hrr_cookie, sh + q + 2, cl);
+                    hrr_cookie_len = cl;
+                }
+                q += el;
+            }
+            if (hrr_suite != 0x1301) {
+                say(err, errcap, "HRR: шифр 0x%04x не поддержан", (unsigned)hrr_suite);
+                free(t); return -1;
+            }
+            if (hrr_group != 0x0017) {
+                say(err, errcap, "HRR: сервер просит группу 0x%04x, поддержан только secp256r1",
+                    (unsigned)hrr_group);
+                free(t); return -1;
+            }
+            if (d2k_p256_keypair(p256_priv, p256_pub) != 0) {
+                say(err, errcap, "HRR: ключ secp256r1 не собрался");
+                free(t); return -1;
+            }
+            uint8_t hash[32], mh[36];
+            d2k_sha256(tr, tr_len, hash);
+            mh[0] = 254; mh[1] = mh[2] = 0; mh[3] = 32;
+            memcpy(mh + 4, hash, 32);
+            memcpy(tr, mh, 36); tr_len = 36;
+            memcpy(tr + tr_len, sh, sh_len); tr_len += sh_len;
+            cho.ks_p256 = p256_pub;
+            cho.cookie = hrr_cookie_len ? hrr_cookie : NULL;
+            cho.cookie_len = hrr_cookie_len;
+            ch_len = d2k_t13_ch_build(&cho, ch, sizeof ch);
+            if (ch_len == 0) { say(err, errcap, "второе приветствие не собралось"); free(t); return -1; }
+            uint8_t rec2[5 + sizeof ch];
+            rec2[0] = REC_HANDSHAKE;
+            put16(rec2 + 1, 0x0303);
+            put16(rec2 + 3, (uint16_t)ch_len);
+            memcpy(rec2 + 5, ch, ch_len);
+            if (transport_write(t, rec2, 5 + ch_len, err, errcap) != 0) { free(t); return -1; }
+            memcpy(tr + tr_len, ch, ch_len); tr_len += ch_len;
+            use_p256 = 1;
+            continue;
+        }
+    }
+    break;
     }
     if (!ech && d2k_t13_sh_version(sh, sh_len) == 0x0303) {
         /* Транспорт измерения 1.2 не ведёт; форма клиента — ведёт: сервер
@@ -711,6 +807,28 @@ static int tls_connect_internal(int fd, const char *sni, int deadline_ms,
         if (form_shared(t, sh, sh_len, shared, &shared_len, err, errcap) != 0) {
             free(t);
             return -1;
+        }
+    } else if (use_p256 || have_p256) {
+        const uint8_t *peer = NULL;
+        size_t kl = 0;
+        uint16_t g = 0, suite = 0;
+        if (d2k_t13_sh_share(sh, sh_len, &g, &suite, &peer, &kl, err, errcap) != 0) {
+            free(t);
+            return -1;
+        }
+        if (g == 0x001d && kl == 32) {
+            if (d2k_x25519(shared, priv, peer) != 0) {
+                say(err, errcap, "общий секрет не посчитался (точка малого порядка)");
+                free(t); return -1;
+            }
+        } else if (g == 0x0017 && kl == 65) {
+            if (d2k_p256_ecdh(p256_priv, peer, shared) != 0) {
+                say(err, errcap, "ключ secp256r1 не сошёлся");
+                free(t); return -1;
+            }
+        } else {
+            say(err, errcap, "сервер выбрал группу 0x%04x, ключа которой нет", (unsigned)g);
+            free(t); return -1;
         }
     } else {
         const uint8_t *peer = NULL;

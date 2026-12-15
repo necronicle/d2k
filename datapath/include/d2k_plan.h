@@ -63,7 +63,10 @@
 #define D2K_EXEC_EMISSION_ORDER 21
 /* Version 22 adds an explicit, length-changing TLS record boundary. */
 #define D2K_EXEC_TLS_RECORD_BOUNDARY 22
-#define D2K_EXEC_VERSION D2K_EXEC_TLS_RECORD_BOUNDARY
+/* Version 23: порча-отказ по флагам и заголовкам (datanoack, hopbyhop,
+   destopt из zapret/zapret2). */
+#define D2K_EXEC_FOOL_FILTERS 23
+#define D2K_EXEC_VERSION D2K_EXEC_FOOL_FILTERS
 #define D2K_RECORD_BOUNDARY_SNI 0x8000u
 #define D2K_RECORD_BOUNDARY_VALUE 0x7fffu
 #define D2K_PLAN_PROTO_HTTP 4
@@ -142,6 +145,18 @@ typedef enum {
  * гипотеза профиля detect-tcp-v1, minexec=15. MD5-одиночка (бит 3) не
  * трогается. */
 #define D2K_POISON_MD5_TS     (1u << 5)
+/* ПОРЧА-ОТКАЗ ПО ФЛАГАМ И ЗАГОЛОВКАМ (приёмы zapret/zapret2, 14.12.2026):
+ *   NOACK    — снять флаг ACK у фальшивки с данными (fooling=datanoack):
+ *              сервер такой сегмент в установленном соединении не принимает
+ *              (nfq/darkmagic.c:143).
+ *   HOPBYHOP — IPv6-заголовок Hop-by-Hop перед TCP у фальшивки
+ *              (fooling=hopbyhop / desync=hopbyhop).
+ *   DESTOPT  — IPv6-заголовок Destination Options; бит лежит во втором байте
+ *              флагов (запись POISON длиной 13), потому что в одном байте
+ *              восьми бит уже не хватало. */
+#define D2K_POISON_NOACK      (1u << 6)
+#define D2K_POISON_HOPBYHOP   (1u << 7)
+#define D2K_POISON2_DESTOPT   (1u << 0)
 
 /* Защита потока от подделанных ответов. Не порча и не преобразование
  * исходящего: это решение о ЧУЖОМ входящем пакете, и потому отдельное поле.
@@ -185,6 +200,7 @@ typedef struct {
     uint8_t  autottl_min;
     uint8_t  autottl_max;
     uint8_t  poison;     /* биты D2K_POISON_* */
+    uint8_t  poison2;    /* биты D2K_POISON2_* (второй байт порчи) */
     int32_t  seq_shift;
     int32_t  ack_shift;
     uint8_t  wire_profile; /* 0 legacy, D2K_WIRE_DETECT_TCP measured raw TCP */

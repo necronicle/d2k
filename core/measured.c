@@ -8,6 +8,7 @@
 
 /* One serialized TCP measurement program, executed by detect and datapath. */
 #include "d2k_compose.h"
+#include "d2k_arm.h"
 #include "d2k_hello.h"
 #include "profiles/rx_fake.h"
 #include <stdarg.h>
@@ -153,9 +154,45 @@ int d2k_tcp_split_plan(size_t trigger_len, unsigned split, uint32_t gap_us,
     if (!seg) return -1;
     int n = snprintf(buf, cap,
         "d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\n"
-        "wire detect-tcp-v1\nsegment %u\nsplit payload_start +%u\norder forward\npace %u\n",
-        seg, split, (unsigned)gap_us);
-    return n > 0 && (size_t)n < cap ? 0 : -1;
+        "wire detect-tcp-v1\nsegment %u\nsplit payload_start +%u\norder forward\n",
+        seg, split);
+    if (n <= 0 || (size_t)n >= cap) return -1;
+    /* Пауза нулевой длины не пишется: грамматика плана ждёт положительное
+       число микросекунд, а не «ноль». Плечо без разноса (byedpi --split 2,
+       goodbyeDPI -e 2) — это просто разрез прямым порядком. */
+    if (gap_us > 0) {
+        int m = snprintf(buf + n, cap - (size_t)n, "pace %u\n", (unsigned)gap_us);
+        if (m <= 0 || (size_t)m >= cap - (size_t)n) return -1;
+    }
+    return 0;
+}
+
+/* Минимальная версия датапата для осей плеча: прежние числа не меняются,
+   новая ось tls_mod поднимает до 8 (запись FAKE), свежая форма — до 21. */
+static unsigned arm_minexec(const d2k_arm *a, unsigned base) {
+    unsigned m = base;
+    if (a->tls_mod && m < 8u) { m = 8u; }
+    if (a->md5 && m < 12u) { m = 12u; }
+    if (a->autottl && m < 13u) { m = 13u; }
+    if (a->md5_ts && m < 15u) { m = 15u; }
+    if ((a->tls_mod & D2K_ARM_TLSMOD_FRESH) && m < 21u) { m = 21u; }
+    /* Запись POISON с noack/hopbyhop/destopt требует исполнителя 23. */
+    if ((a->noack || a->hopbyhop || a->destopt) && m < 23u) { m = 23u; }
+    return m;
+}
+
+/* Текст tlsmod= для записи FAKE: грамматика plantlv знает ровно эти
+   сочетания; неизвестное — отказ, а не похожая строка. */
+static const char *arm_tlsmod_name(unsigned m) {
+    switch (m & (D2K_ARM_TLSMOD_RND | D2K_ARM_TLSMOD_DUPSID | D2K_ARM_TLSMOD_FRESH)) {
+    case D2K_ARM_TLSMOD_RND: return "rnd";
+    case D2K_ARM_TLSMOD_DUPSID: return "dupsid";
+    case (D2K_ARM_TLSMOD_RND | D2K_ARM_TLSMOD_DUPSID): return "rnd,dupsid";
+    case (D2K_ARM_TLSMOD_RND | D2K_ARM_TLSMOD_DUPSID | D2K_ARM_TLSMOD_FRESH):
+        return "rnd,dupsid,fresh";
+    case (D2K_ARM_TLSMOD_RND | D2K_ARM_TLSMOD_FRESH): return "rnd,fresh";
+    default: return NULL;
+    }
 }
 
 int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
@@ -166,10 +203,26 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
         in->decoy_len > sizeof in->decoy || in->sni_off > in->trigger_len ||
         in->sni_len > in->trigger_len - in->sni_off || a->repeats > 255 ||
         a->ttl > 255 || a->gap_ms > UINT32_MAX / 1000u) { return -1; }
+    /* Якорные разрезы имени (приёмы zapret2/byedpi) без имени в приветствии
+       не к чему привязать — отказ, а не догадка. */
+    if ((a->split_sni_mid || a->split_sni_start) &&
+        !(in->sni_off > 0 && in->sni_len > 1)) { return -1; }
+    if (a->tls_mod & ~(D2K_ARM_TLSMOD_RND | D2K_ARM_TLSMOD_DUPSID |
+                       D2K_ARM_TLSMOD_FRESH)) { return -1; }
+    /* FRESH правит последовательность дубликатов session id — она бывает
+       только у допущенных сборкой форм (rnd обязателен, minexec=21, как в
+       записи FAKE плана). */
+    if ((a->tls_mod & D2K_ARM_TLSMOD_FRESH) &&
+        !(a->tls_mod & D2K_ARM_TLSMOD_RND)) { return -1; }
+    /* Правка формы фальшивки (tlsmod) разбирает приманку как ClientHello:
+       тело фальшивки — ровно приманка, без набивки 2n; без приманки отказ. */
+    if (a->tls_mod && !in->decoy_len) { return -1; }
     if (a->split_pos && !a->badsum && !a->md5 && !a->repeats && !a->ttl &&
         !a->seq_out && !a->decoy_hello && !a->tcpts && !a->ipidzero &&
         !a->disorder && !a->disorder_pos && !a->between && !a->seqovl &&
-        !a->seqovl_hello && !a->oob) {
+        !a->seqovl_hello && !a->oob && !a->split_start1 && !a->split_sni_mid &&
+        !a->split_sni_start && !a->tls_mod && !a->seq_shift &&
+        !a->noack && !a->hopbyhop && !a->destopt) {
         return d2k_tcp_split_plan(in->trigger_len, a->split_pos, a->gap_ms * 1000u,
                                   send_cap, buf, cap);
     }
@@ -189,7 +242,10 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
         a->repeats == 8 && a->split_pos == 2 &&
         !a->md5 && !a->ttl && !a->seq_out && !a->gap_ms &&
         !a->disorder && !a->disorder_pos && !a->between && !a->seqovl &&
-        !a->seqovl_hello && !a->ipidzero && !a->oob) {
+        !a->seqovl_hello && !a->ipidzero && !a->oob &&
+        !a->split_start1 && !a->split_sni_mid && !a->split_sni_start &&
+        !a->no_split1 && !a->tls_mod && !a->seq_shift &&
+        !a->noack && !a->hopbyhop && !a->destopt) {
         if (!in->sni_off || in->sni_len <= 1) return -1;
         return template_plan(in->decoy, in->decoy_len, 2, a->tcpts, a->badsum,
                              a->autottl, send_cap, buf, cap);
@@ -198,7 +254,9 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
         if (!a->disorder || a->disorder_pos >= in->trigger_len || a->seqovl ||
             a->seqovl_hello || a->badsum || a->md5 || a->repeats || a->gap_ms || a->between ||
             a->ttl || a->seq_out || a->decoy_hello || a->tcpts || a->ipidzero ||
-            a->oob || a->split_pos) { return -1; }
+            a->oob || a->split_pos || a->split_start1 || a->split_sni_mid ||
+            a->split_sni_start || a->no_split1 || a->tls_mod || a->seq_shift ||
+            a->noack || a->hopbyhop || a->destopt) { return -1; }
         size_t plan_pos = 0;
         if (append_fmt(buf, cap, &plan_pos,
             "d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\n"
@@ -217,7 +275,10 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
         if (a->seqovl || a->seqovl_hello || a->badsum || a->md5 || a->repeats || a->gap_ms ||
             a->disorder || a->between || a->ttl || a->seq_out || a->decoy_hello ||
             a->tcpts || a->ipidzero || a->split_pos || in->sni_off == 0 || in->sni_len <= 1 ||
-            in->sni_off + in->sni_len > in->trigger_len) { return -1; }
+            in->sni_off + in->sni_len > in->trigger_len ||
+            a->split_start1 || a->split_sni_mid || a->split_sni_start ||
+            a->no_split1 || a->tls_mod || a->seq_shift ||
+            a->noack || a->hopbyhop || a->destopt) { return -1; }
         size_t pos = 0;
         return append_fmt(buf, cap, &pos,
             "d2k-plan 1 8\nid 00000000000000000000000000000000\nproto tcp tls\n"
@@ -235,7 +296,9 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
        плечо с одной этой осью не выпускало фальшивку вовсе и план не
        собирался (поймано test_probe_plan на 12 входах). */
     int fake = !between && (a->badsum || a->md5 || a->md5_ts || a->ttl ||
-                            a->autottl || a->seq_out || a->tcpts);
+                            a->autottl || a->seq_out || a->tcpts ||
+                            a->seq_shift != 0 || a->tls_mod != 0 ||
+                            a->noack || a->hopbyhop || a->destopt);
     int disorder = !between && a->disorder;
     /* raw.c prioritizes fake_between over disorder/seqovl; it uses SNI
      * START, not the old Plan builder's two cuts at 1 and SNI middle. */
@@ -254,7 +317,8 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
        для комбо там отсутствует — явный отказ, а не тихая потеря опций. С
        MD5-одиночкой комбо взаимоисключающи (один бит порчи на опции). */
     if (a->md5_ts && (between || a->md5)) { return -1; }
-    if (!fake && !between && !disorder && !ov && !a->disorder_pos && !a->split_pos) { return -1; }
+    if (!fake && !between && !disorder && !ov && !a->disorder_pos && !a->split_pos &&
+        !a->split_start1 && !a->split_sni_mid && !a->split_sni_start) { return -1; }
     /* ПРЕДЕЛ ОТПРАВКИ (задача 37, I2; поле 22.10.2026, issue #5/#7). Посылки
        плана режутся сегментом seg — тем же потолком, что у сырого отправителя
        замера (detect/raw.c, d2k_raw_set_segment_max), так что найденное
@@ -283,7 +347,10 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
      * другим расположением имени. Перекрытие при этом остаётся снятой
      * приманкой — именно её байты нужны для распознавания коробкой; якоря
      * входа, а не доказанная приманка, должны быть параметрическими. */
-    if (disorder && !fake && in->sni_off > 0 && in->sni_len > 1) {
+    if (disorder && !fake && in->sni_off > 0 && in->sni_len > 1 &&
+        !a->split_start1 && !a->split_sni_mid && !a->split_sni_start &&
+        !a->no_split1 && !a->tls_mod && !a->seq_shift &&
+        !a->noack && !a->hopbyhop && !a->destopt) {
         if (append_fmt(buf, cap, &pos,
             "d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\n"
             "wire detect-tcp-v1\ninput tls-sni\nsegment %u\n",
@@ -339,13 +406,13 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
         if (append_fmt(buf, cap, &pos,
             "d2k-plan 1 %u\nid 00000000000000000000000000000000\nproto tcp tls\n"
             "wire detect-tcp-v1\ninput tls-sni\nsegment %u\n",
-            a->md5_ts ? 15u : a->autottl ? 13u : a->md5 ? 12u : 5u, seg)) { return -1; }
+            arm_minexec(a, 5u), seg)) { return -1; }
     } else if (append_fmt(buf, cap, &pos,
         "d2k-plan 1 %u\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\n"
         "input %zu %zu %zu\nsegment %u\n",
-        a->md5_ts ? 15u : a->autottl ? 13u : a->md5 ? 12u : 4u,
+        arm_minexec(a, 4u),
         n, in->sni_off, in->sni_len, seg)) { return -1; }
-    size_t flen = between ? n - mid : 2 * n;
+    size_t flen = between ? n - mid : (a->tls_mod ? in->decoy_len : 2 * n);
     const uint8_t *prefix = in->decoy;
     size_t prefix_len = in->decoy_len;
     if (fake || between) {
@@ -363,7 +430,13 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
             if (a->tcpts && append_fmt(buf, cap, &pos, " tcpts")) { return -1; }
             if (a->tcpts_up && append_fmt(buf, cap, &pos, " tsup")) { return -1; }
             if (a->ipidzero && append_fmt(buf, cap, &pos, " ipidzero")) { return -1; }
-            if (a->seq_out && append_fmt(buf, cap, &pos, " seqshift=-66000")) { return -1; }
+            if (a->noack && append_fmt(buf, cap, &pos, " noack")) { return -1; }
+            if (a->hopbyhop && append_fmt(buf, cap, &pos, " hopbyhop")) { return -1; }
+            if (a->destopt && append_fmt(buf, cap, &pos, " destopt")) { return -1; }
+            if (a->seq_shift != 0 &&
+                append_fmt(buf, cap, &pos, " seqshift=%d", a->seq_shift)) { return -1; }
+            else if (a->seq_shift == 0 && a->seq_out &&
+                     append_fmt(buf, cap, &pos, " seqshift=-66000")) { return -1; }
         }
         if (append_fmt(buf, cap, &pos, "\n")) { return -1; }
     }
@@ -373,25 +446,43 @@ int d2k_arm_plan_measured_cap(const d2k_arm *a, const d2k_arm_input *in,
         } else if (measured_payload(buf, cap, &pos, 2, ov, prefix, prefix_len)) { return -1; }
         if (append_fmt(buf, cap, &pos, "seqovl payload=2 poison=0\n")) { return -1; }
     }
-    /* Only disorder splits at +1; plain overlap is one raw send. */
-    if (disorder &&
+    /* Разрезы настоящей нагрузки. Измеренные прежние плечи режут по +1 и
+       середине имени (disorder) — форма не меняется. Приёмы zapret2/byedpi
+       добавляют именованные якоря: мультиразрез «начало нагрузки + середина
+       имени» прямым порядком (fake,multisplit split-pos=1,midsld), разрез
+       перед именем (frag-by-sni/hostfakesplit) и снятие реза +1 у disorder
+       (multidisorder с одним разрезом по имени). */
+    int did1 = 0, didmid = 0;
+    if (disorder && !a->no_split1 &&
+        append_fmt(buf, cap, &pos, "split payload_start +1\n")) { return -1; }
+    if (disorder && !a->no_split1) { did1 = 1; }
+    if (a->split_start1 && !did1 &&
         append_fmt(buf, cap, &pos, "split payload_start +1\n")) { return -1; }
     /* Середина имени — ЯКОРЕМ, когда план параметричен: то же место на любом
        приветствии этой цели, включая приветствие собственного зонда. */
     if (disorder && param) {
         if (append_fmt(buf, cap, &pos, "split sni_middle +0\n")) { return -1; }
+        didmid = 1;
     } else if ((disorder || between) &&
         append_fmt(buf, cap, &pos, "split payload_start +%zu\n", mid)) { return -1; }
+    if (a->split_sni_mid && !didmid && param &&
+        append_fmt(buf, cap, &pos, "split sni_middle +0\n")) { return -1; }
+    if (a->split_sni_start && param &&
+        append_fmt(buf, cap, &pos, "split sni_start +0\n")) { return -1; }
     /* Семейство C: прямой разрез настоящей нагрузки после серии фальшивок,
        порядок прямой (голова первой). Составной template-план семейства C
        обработан выше; здесь общий фиксированный разрез. */
     if (a->split_pos &&
         append_fmt(buf, cap, &pos, "split payload_start +%u\n", a->split_pos)) { return -1; }
     if (fake || between) {
+        const char *tm = arm_tlsmod_name(a->tls_mod);
+        if (a->tls_mod && !tm) { return -1; }
         if (append_fmt(buf, cap, &pos,
-            "fake payload=1 poison=1 repeats=%u gap_us=%u place=%s\n",
+            "fake payload=1 poison=1 repeats=%u gap_us=%u place=%s",
             a->repeats ? a->repeats : 1u, between ? 0u : a->gap_ms * 1000u,
             between ? "between" : "before")) { return -1; }
+        if (tm && append_fmt(buf, cap, &pos, " tlsmod=%s", tm)) { return -1; }
+        if (append_fmt(buf, cap, &pos, "\n")) { return -1; }
     }
     if (append_fmt(buf, cap, &pos, "order %s\n", disorder ? "reverse" : "forward")) { return -1; }
     if ((disorder || between) && append_fmt(buf, cap, &pos, "pace 12000\n")) { return -1; }

@@ -74,6 +74,7 @@
 #include "d2k_volprops.h"
 #include "d2k_voice.h"
 #include "d2k_stunprobe.h"
+#include "d2k_udpreplay.h"
 
 #include "d2k_diagnostics.h"
 typedef struct d2k_sched d2k_sched;
@@ -359,6 +360,22 @@ typedef d2k_voice_res (*d2k_sched_voice_fn)(const d2k_voice_opt *opt);
 extern d2k_sched_voice_fn d2k_sched_voice_hook;
 typedef d2k_stun_probe_res (*d2k_sched_stun_fn)(const d2k_stun_probe_opt *opt);
 extern d2k_sched_stun_fn d2k_sched_stun_hook;
+/* ВОПРОС К UDP-ПОТОКУ ЧУЖОГО ПРОТОКОЛА (12.12.2026). У движка были вопросы
+ * только для известных классов (QUIC 443, STUN, голос Discord), и любой другой
+ * UDP-поток шёл в QUIC-лестницу, где спрашивать было нечего. Крючком по той же
+ * причине, что и остальные оракулы: тест обязан утверждать выбор вопроса, не
+ * выходя в сеть. NULL — вопроса нет, поток идёт прежним путём. */
+typedef d2k_udpreplay_res (*d2k_sched_udpreplay_fn)(const d2k_udpreplay_opt *opt);
+extern d2k_sched_udpreplay_fn d2k_sched_udpreplay_hook;
+
+/* КОНТРОЛЬ БЕЗ ПЛАНА (12.12.2026). «TCP установлен» под планом ничего не
+ * говорит о том, встаёт ли соединение на этом пути ВООБЩЕ: у полевого клиента
+ * WARP не было даже SYN-ACK, пока собственный зонд движка соединение получал.
+ * Отсюда отдельный вопрос к тому же адресу и порту без всякого плана: 1 — TCP
+ * встал, 0 — нет, -1 — спросить не удалось. Нужен ровно затем, чтобы вывод о
+ * месте блокировки опирался на два измерения, а не на одно. */
+typedef int (*d2k_sched_plain_tcp_fn)(const char *ip, uint16_t port, int family);
+extern d2k_sched_plain_tcp_fn d2k_sched_plain_tcp_hook;
 typedef d2k_stun_probe_res (*d2k_sched_stun_run_fn)(d2k_stun_socket *socket);
 extern d2k_sched_stun_run_fn d2k_sched_stun_run_hook;
 

@@ -85,6 +85,10 @@ int d2k_qsnap_sni(const d2k_qsnap *s, char *out, size_t cap);
    принимает их за повтор одного соединения и отвечает один раз (замер
    13.09.2026), и единогласие 3/3 становится недостижимым. 0 — успех. */
 int d2k_qsnap_recid(const d2k_qsnap *s, uint8_t *out, size_t cap, size_t *out_len);
+/* То же, но под Retry сервера: DCID — его SCID, token — выданный им токен. */
+int d2k_qsnap_retry(const d2k_qsnap *s, const uint8_t *dcid, size_t dcid_len,
+                    const uint8_t *token, size_t token_len,
+                    uint8_t *out, size_t cap, size_t *out_len);
 
 /* Форма пачки. 0 — успех, -1 — приветствие не собралось. */
 int d2k_qsnap_form(const d2k_qsnap *s, d2k_quic_form *f);

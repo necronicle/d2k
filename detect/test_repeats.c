@@ -27,6 +27,7 @@ static int transport_setsockopt(int, int, int, const void *, socklen_t);
 #define setsockopt transport_setsockopt
 #define d2k_raw_probe_handshake_as     fake_handshake
 #define d2k_raw_probe_poison_family    fake_poison
+#define d2k_raw_probe_tlsrec_family    fake_tlsrec
 #define d2k_raw_supported              fake_raw_supported
 #define d2k_raw_rst_fail_count         fake_rst_fail_count
 /* Настоящий вопрос определён в самом classify.c, поэтому подменяется место
@@ -193,6 +194,23 @@ int fake_poison(const uint8_t *ip, uint8_t family, uint16_t port, const d2k_trig
     }
     rc = pat_rc(pat, next_rep());
     if (rc < 0) { snprintf(err, errcap, "sendto: Operation not permitted"); }
+    return rc;
+}
+
+int fake_tlsrec(const uint8_t *ip, uint8_t family, uint16_t port,
+                const d2k_trigger *tr, size_t cut, int timeout_ms, uint32_t mark,
+                const d2k_detect_stop *cancel, char *err, size_t errcap)
+{
+    const char *pat = g_default;
+    int i, rc;
+    (void)ip; (void)family; (void)port; (void)tr; (void)cut;
+    (void)timeout_ms; (void)mark; (void)cancel;
+    g_poison_calls++;
+    for (i = 0; g_script && g_script[i].name; i++) {
+        if (strcmp(g_script[i].name, "tlsrec") == 0) { pat = g_script[i].pat; break; }
+    }
+    rc = pat_rc(pat, next_rep());
+    if (rc < 0) { snprintf(err, errcap, "TLS record question: send refused"); }
     return rc;
 }
 
@@ -495,15 +513,17 @@ static int after_count(const char *name)
      * и следующей цели той же коробки поиск не нужен вовсе. */
     /* MD5_TS remains a distinct question; full ladder misses add TTL 40 and 20. */
     static const struct { const char *n; int a; } A[] = {
-        {"youtube", 12}, {"rutracker", 80}, {"flaky", 14}, {"prop-l7", 18},
-        {"none-pass", 103}, {"selftest-fail", 10}, {"selftest-late", 14},
-        {"ctl-late", 13}, {"ctl-dead", 106}, {"ctl-dead-vouched", 106},
-        {"ctl-dead-hit", 15}, {"errors", 89},
+        {"youtube", 14}, {"rutracker", 86}, {"flaky", 16}, {"prop-l7", 20},
+        {"none-pass", 116}, {"selftest-fail", 10}, {"selftest-late", 16},
+        {"ctl-late", 15}, {"ctl-dead", 119}, {"ctl-dead-vouched", 119},
+        {"ctl-dead-hit", 17}, {"errors", 100},
         /* Задача 54: молчащий контроль добавляет ОДИН вопрос — нейтральный
          * байт; подтверждённый с первого раза, он стоит один зонд. Молчание
-         * адреса стоит три (единогласие) и снимает весь перебор отравлений. */
-        {"addr-silent", 12}, {"addr-silent-late", 107},
-        {"addr-ack-unseen", 105}, {"addr-ack-err", 106}};
+         * адреса стоит три (единогласие) и снимает весь перебор отравлений.
+         * Цена выросла на три отвеченных новых вопроса 14.12.2026 (разрез +2,
+         * сдвиг seq, фальшивка без ACK): по два зонда на промах большинством. */
+        {"addr-silent", 12}, {"addr-silent-late", 120},
+        {"addr-ack-unseen", 118}, {"addr-ack-err", 119}};
     size_t i;
     for (i = 0; i < sizeof A / sizeof A[0]; i++) {
         if (strcmp(A[i].n, name) == 0) { return A[i].a; }
@@ -616,21 +636,25 @@ static void test_syndata_last(void)
        111 целей из 124 попаданий запасного перебора по гистограмме) —
        оси `ip_autottl` и `tcp_ts_up` сняты полем 23.10.2026, см.
        test_unreachable_axes_not_asked. */
-    prop_probe pp[16];
-    int n = prop_probes(pp, 16);
-    CHECK(n == 13 && pp[n - 1].p.syn_data,
+    prop_probe pp[PROP_QUESTIONS];
+    int n = prop_probes(pp, PROP_QUESTIONS);
+    CHECK(n == 23 && pp[n - 1].p.syn_data,
           "syndata должен быть последним вопросом о свойствах");
     for (int i = 0; i < n - 1; i++) {
         CHECK(!pp[i].p.syn_data, "syndata перед выразимыми вопросами");
     }
-    /* Вопрос «приветствие под меткой» — после «плотной серии», перед syndata
-       (поле 10.10.2026, раздел «Предложение»). */
-    int white_at = -1, dense_at = -1;
+    /* Вопрос «приветствие под меткой» — после «плотной серии» (поле 10.10.2026);
+       затем новые замеры приёмов 14.12.2026, все до syndata. */
+    int white_at = -1, dense_at = -1, new_at = -1;
     for (int i = 0; i < n; i++) {
         if (pp[i].p.tcp_ts && pp[i].p.decoy_hello) { white_at = i; }
         if (!strcmp(pp[i].p.name, "badsum-x7")) { dense_at = i; }
+        if (!strcmp(pp[i].p.name, "split-2")) { new_at = i; }
     }
-    CHECK(white_at == n - 2, "«приветствие под меткой» не предпоследний (перед syndata)");
+    CHECK(white_at >= 0 && white_at < n - 2,
+          "«приветствие под меткой» не перед новыми замерами (перед syndata)");
+    CHECK(new_at == white_at + 1 && !strcmp(pp[n - 2].p.name, "fake-tlsmod-dupsid"),
+          "новые замеры не после «приветствия под меткой» или не перед syndata");
     CHECK(dense_at >= 0 && dense_at < white_at,
           "«приветствие под меткой» не после «плотной серии»");
 }
@@ -733,9 +757,9 @@ static void test_syndata_after_misses(void)
     /* Фикстура без имени: одиннадцать вопросов (с 23.10 добавился срочный
      * байт), десять промахов по два зонда под правилом большинства и два
      * прошедших повтора syndata, плюс восемь зондов базы и самопроверки. */
-    CHECK(r.probes == 30, "syndata: зондов %d, ждали 30", r.probes);
-    CHECK(r.nanswered == 11 && r.answered[r.nanswered - 1].syn_data,
-          "syndata не последний отвеченный вопрос");
+    CHECK(r.probes == 36, "syndata: зондов %d, ждали 36", r.probes);
+    CHECK(r.nanswered == 14 && r.answered[r.nanswered - 1].syn_data,
+          "syndata не последний отвеченный вопрос (%d)", r.nanswered);
     CHECK(r.props.inspects_syn == D2K_TRI_FALSE, "ответ SYN не записан");
 }
 
@@ -760,8 +784,8 @@ static void test_syndata_after_misses(void)
  * доходящую до конца списка. */
 static void test_unreachable_axes_not_asked(void)
 {
-    prop_probe pp[16];
-    int n = prop_probes(pp, 16);
+    prop_probe pp[PROP_QUESTIONS];
+    int n = prop_probes(pp, PROP_QUESTIONS);
     for (int i = 0; i < n; i++) {
         CHECK(strcmp(pp[i].p.name, "ts-up") != 0,
               "вопрос «метка первой» снят полем: не спрашивать");
@@ -787,17 +811,17 @@ static void test_props_fields(void)
      * majority rule each earlier miss costs two probes and the finding two.
      * С 23.10.2026 добавлен вопрос о срочном байте — он третий, и каждый из
      * этих трёх ответов теперь дороже на два зонда: MD5 22, seq 24, TS 26. */
-    CHECK(r.probes == 22, "MD5: зондов %d, ждали 22", r.probes);
+    CHECK(r.probes == 24, "MD5: зондов %d, ждали 24", r.probes);
     CHECK(r.props.inspects_syn == D2K_TRI_UNSET, "SYN спросили до MD5");
     fresh_process();
     run(&seq, &r);
     CHECK(r.props.validates_seq_window == D2K_TRI_FALSE, "окно seq: проход не записан");
-    CHECK(r.probes == 24, "seq: зондов %d, ждали 24", r.probes);
+    CHECK(r.probes == 26, "seq: зондов %d, ждали 26", r.probes);
     CHECK(r.props.validates_md5 == D2K_TRI_UNSET, "MD5 записан без прохода");
     fresh_process();
     run(&ts, &r);
     CHECK(r.props.validates_timestamps == D2K_TRI_FALSE, "метка времени: проход не записан");
-    CHECK(r.probes == 26, "TS: зондов %d, ждали 26", r.probes);
+    CHECK(r.probes == 28, "TS: зондов %d, ждали 28", r.probes);
     CHECK(r.props.counts_duplicates == D2K_TRI_UNSET, "дубликаты записаны без прохода");
 }
 
@@ -911,7 +935,7 @@ static void test_selftest_cache(void)
     CHECK(g_hs_calls == 1, "первый прогон: самопроверок %d, ждали 1", g_hs_calls);
     run(find_sc("youtube"), &r);
     CHECK(g_hs_calls == 0, "второй прогон: самопроверок %d, ждали 0", g_hs_calls);
-    CHECK(r.probes == 11, "второй прогон: зондов %d, ждали 11", r.probes);
+    CHECK(r.probes == 13, "второй прогон: зондов %d, ждали 13", r.probes);
     CHECK(find_obs(&r, "raw-selftest:кэш") != NULL, "трасса не говорит, что самопроверка из кэша");
     CHECK(find_obs(&r, "raw-selftest") == NULL, "в трассе зонд самопроверки, которого не было");
     CHECK(trace_probes(&r) == r.probes, "трасса показывает %d зондов, сделано %d",

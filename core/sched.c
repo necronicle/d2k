@@ -109,6 +109,7 @@
 #include "d2k_volume.h"
 #include "d2k_domain.h"
 #include "d2k_meas.h"
+#include "d2k_synth.h"
 
 /* --------------------------------------------------------------------
  * Пределы. Перенесены с Go-стороны (internal/controller/controller.go, блок
@@ -642,6 +643,23 @@ static d2k_voice_res voice_default(const d2k_voice_opt *opt) {
 }
 d2k_sched_voice_fn d2k_sched_voice_hook = voice_default;
 d2k_sched_stun_fn d2k_sched_stun_hook = d2k_stun_probe;
+/* Вопрос к UDP-потоку чужого протокола: по умолчанию настоящий прибор. */
+/* КОНТРОЛЬ БЕЗ ПЛАНА: встаёт ли TCP на этом пути вообще (12.12.2026).
+ * Соединение открывается и сразу закрывается: вопрос только в том, ответил ли
+ * адресат на SYN. План здесь не применяется — в этом весь смысл. */
+static int plain_tcp_connect(const char *ip, uint16_t port, int family) {
+    uint8_t local[16] = {0};
+    uint16_t local_port = 0;
+    int fd = -1;
+    d2k_hello h = {NULL, 0, NULL, 0, 0, 0};
+    int rc = d2k_props_contact_on_family(-1, ip, port, h, (uint8_t)family,
+                                         local, &local_port, &fd);
+    if (fd >= 0) { close(fd); }
+    return rc == 0 ? 1 : 0;
+}
+d2k_sched_plain_tcp_fn d2k_sched_plain_tcp_hook = plain_tcp_connect;
+
+d2k_sched_udpreplay_fn d2k_sched_udpreplay_hook = d2k_udpreplay;
 d2k_sched_stun_run_fn d2k_sched_stun_run_hook = d2k_stun_probe_run;
 d2k_sched_spawn_fn d2k_sched_spawn_hook = NULL;
 
@@ -2066,6 +2084,28 @@ struct d2k_sched {
     size_t       quic_shape_len[2];
     char         quic_shape_name[2][256];
     uint64_t     quic_shape_seq[2];
+    /* ВХОД ЧУЖОГО UDP — БАЙТЫ КЛИЕНТА КАК ЕСТЬ (12.12.2026).
+     *
+     * У потока, чей протокол движок не знает (поле: рукопожатие WireGuard,
+     * так работает клиент WARP), снимок QUIC не снимается: разбор Initial
+     * отвергает чужие байты первым шагом, и до сих пор такой поток уходил в
+     * QUIC-лестницу со СВОИМ Initial — то есть мерил не то, что шлёт клиент.
+     * Здесь лежит датаграмма клиента целиком (первая на поток, по семейству),
+     * и вопрос задаётся именно ею. Имя — адрес цели: у безымянного трафика
+     * другого имени нет и выдумывать его нельзя. */
+    uint8_t      udp_foreign[2][SCHED_TRIG_MAX];
+    size_t       udp_foreign_len[2];
+    char         udp_foreign_name[2][256];
+    /* ОТЛОЖЕННЫЙ ВОПРОС К ЧУЖОМУ UDP (12.12.2026). Событие снимка приходит
+       РАНЬШЕ, чем заводится задача, и повторно входить в разбор событий из
+       него нельзя (рекурсия по той же таблице). Поэтому адрес потока
+       откладывается и превращается в задачу на ближайшем тике. */
+    struct {
+        int      used;
+        uint8_t  family;
+        uint16_t low_port, high_port;
+        uint8_t  low_ip[16], high_ip[16];
+    } udp_ask[4];
     /* ПОСЛЕДНЯЯ СНЯТАЯ ФОРМА TCP — С ИМЕНЕМ, ЧЬЯ ОНА.
      *
      * Снимок приходит РАНЬШЕ подозрения: датапат сперва видит приветствие, а
@@ -3701,7 +3741,19 @@ static int fill_hellos(d2k_sched *s, task *t) {
            PROFILE, а не CLIENT. Контроль пересобирается из того же входа
            с другим именем (core/quichello.c). */
         if (t->trig_len == 0) {
-            if (t->by_addr) {
+            if (t->by_addr && s->udp_foreign_len[t->family == 6] > 0 &&
+                (!s->udp_foreign_name[t->family == 6][0] ||
+                 !strcmp(s->udp_foreign_name[t->family == 6], t->name))) {
+                /* БАЙТЫ КЛИЕНТА У АДРЕСНОЙ ЦЕЛИ (12.12.2026). Свой Initial
+                   здесь был бы подменой вопроса: клиент спрашивает одно, мы
+                   спрашивали бы другое. Гадать имя тоже нельзя — его нет. */
+                memcpy(t->trig, s->udp_foreign[t->family == 6],
+                       s->udp_foreign_len[t->family == 6]);
+                t->trig_len = s->udp_foreign_len[t->family == 6];
+                t->trig_snapped = 1;
+                say(s, "по %s (UDP) мерю байтами клиента (%zu байт): своего протокола "
+                       "движок не знает, подменять вопрос нечем", t->name, t->trig_len);
+            } else if (t->by_addr) {
                 /* Точный донорский режим для буквального IP: crypto/tls
                    создаёт новый ClientHello без SNI. Чужой снимок/его имя
                    сюда переносить нельзя, а IP нельзя кодировать как SNI. */
@@ -4413,6 +4465,38 @@ static int plain_trial_allowed(void *context) {
     return allowed;
 }
 
+/* ПОХОЖ ЛИ ВХОД КЛИЕНТА НА QUIC ВООБЩЕ.
+ *
+ * До 12.12.2026 любой UDP-поток шёл в QUIC-лестницу: у движка не было другого
+ * вопроса для UDP. На потоке чужого протокола (поле: рукопожатие WireGuard —
+ * так работает клиент WARP) лестница не могла спросить ничего по делу и
+ * заканчивалась «не измерено». Признак здесь ровно тот, который отличает QUIC
+ * на проводе (RFC 9000 §17.2), и ничего больше: пачка Initial из снимка
+ * (d2k_qsnap_is) либо датаграмма с длинным заголовком и ненулевой версией. */
+static int udp_input_is_quic(const uint8_t *p, size_t n) {
+    if (d2k_qsnap_is(p, n)) return 1;
+    if (!p || n < 7 || (p[0] & 0x80) == 0) return 0;
+    d2k_qw_hdr h;
+    if (d2k_qw_hdr_parse(p, n, 0, &h)) return 0;
+    return h.long_hdr && h.version != 0;
+}
+
+/* Многодатаграммная пачка QUIC клиента (постквантовый ClientHello):
+   проверка плана идёт повтором его же байтов, рукопожатие — ServerHello.
+   Только там, где собственный зонд уже упёрся в обрыв рукопожатия: на
+   обычной цели с ответом HTTP/3 сохраняется прикладное доказательство. */
+static int quic_snap_is_multi(const uint8_t *trig, size_t trig_len) {
+    d2k_qsnap q;
+    d2k_quic_form f;
+    return trig && trig_len && d2k_qsnap_is(trig, trig_len) &&
+           d2k_qsnap_parse(trig, trig_len, &q) == 0 &&
+           d2k_qsnap_form(&q, &f) == 0 && f.n > 1;
+}
+static int quic_snap_replay_proof(const task *t) {
+    return t->transport == 17 && t->arm.handshake_stall_seen &&
+           quic_snap_is_multi(t->trig, t->trig_len);
+}
+
 static void *worker_run(void *vp) {
     /* Квота процессора: расход считается по всему процессу, поэтому держать её
        обязан каждый поток, который работает, а не только главный круг. */
@@ -4615,9 +4699,13 @@ static void *worker_run(void *vp) {
         d2k_verify_quic_form_set(a_form_ok ? &a_form : NULL);
         /* The arm uses 2 × step for the handshake and 4 × step for the response. */
         d2k_verify_quic_full_response_set(require_full_quic ? 2 * quic_deadline : 0);
-        if (t->transport == 17 && t->quic_ech) {
-            /* QUIC с ECH: свой клиент ECH не повторит — кандидат проверяется
-               повтором пачки клиента под планом. */
+        int a_snap_multi = quic_snap_replay_proof(t);
+        if (t->transport == 17 && (t->quic_ech || a_snap_multi)) {
+            /* QUIC с ECH или многодатаграммная пачка постквантового клиента:
+               свой d2k_qc не повторяет его формулы (а у WARP-эндпоинта GET /
+               вообще не отвечает) — кандидат проверяется повтором пачки
+               клиента под планом; для многодатаграммной пачки рукопожатием
+               считается ServerHello после Retry с токеном. */
             vr = d2k_sched_quic_replay_ver_hook(a_use_fd, t->ip, t->port, trig.bytes,
                                                 trig.len, SCHED_VERIFY_STEP_MS);
         } else if (t->transport == 6 && t->ech_offer && t->ech_replay) {
@@ -5020,6 +5108,63 @@ static void *worker_run(void *vp) {
     /* Ответ базового вопроса (задача 32) — только тем же входом. */
     const d2k_base_seed *seed = t->seed_use && (t->seed.valid || t->seed.props_valid) &&
         t->seed_input == seed_input_of(trig.bytes, trig.len, t->ip, t->port) ? &t->seed : NULL;
+    if (t->transport == 17 && !udp_input_is_quic(trig.bytes, trig.len)) {
+        /* ЧУЖОЙ ПРОТОКОЛ НА UDP (12.12.2026). Вопрос один и он про то же,
+           что спросил клиент: уходят ли ЕГО байты и приходит ли на них
+           ответ. Ни протокола, ни плана здесь не выдумывается — у движка
+           для такого класса планов нет, и молчание не превращается в
+           «режут адрес»: контроля на имени у адресной цели по ТЗ нет, а
+           без контроля этот класс не доказывается. */
+        d2k_udpreplay_opt o;
+        memset(&o, 0, sizeof o);
+        o.ip = t->ip;
+        o.port = t->port;
+        o.bytes = trig.bytes;
+        o.len = trig.len;
+        o.mark = s->measure_mark;
+        o.wait_ms = 1500;
+        o.repeats = 3;
+        o.gap_ms = 250;
+        o.stop = &t->stop;
+        d2k_udpreplay_res rr = d2k_sched_udpreplay_hook(&o);
+        say(s, "по %s (UDP) вопрос для чужого протокола: отдаю байты клиента "
+               "как есть (%zu байт) на %s:%u, жду любой ответ, повторов %d",
+            t->name, trig.len, t->ip, (unsigned)t->port,
+            (int)(rr.attempted ? rr.attempted : 0));
+        pthread_mutex_lock(&s->mu);
+        memset(&t->res, 0, sizeof t->res);
+        if (rr.status == D2K_UDPREPLAY_ANSWERED) {
+            t->res.verdict = D2K_V_CLEAR;
+            snprintf(t->res.reason, sizeof t->res.reason,
+                     "чужой UDP: конец отвечает на байты клиента (ответ %zu байт); "
+                     "обходить нечего", rr.reply_len);
+            say(s, "по %s (UDP) ответ есть: %zu байт, обходить нечего",
+                t->name, rr.reply_len);
+        } else if (rr.status == D2K_UDPREPLAY_SILENT) {
+            t->res.verdict = D2K_V_INCONCLUSIVE;
+            snprintf(t->res.reason, sizeof t->res.reason,
+                     "чужой UDP: на байты клиента ответа нет ни на одном повторе "
+                     "(%d из %d); планов для этого класса у движка нет, «режут "
+                     "адрес» без контроля не утверждается",
+                     rr.answered, rr.attempted);
+            say(s, "по %s (UDP) на байты клиента молчит (%d из %d); плана для "
+                   "этого класса нет, вопрос остаётся свидетельством линии",
+                t->name, rr.answered, rr.attempted);
+        } else {
+            t->res.verdict = D2K_V_FLAKY;
+            snprintf(t->res.reason, sizeof t->res.reason,
+                     "чужой UDP: вопрос не состоялся (%s), ответа не спрашивали",
+                     rr.status == D2K_UDPREPLAY_NOTASK ? "негодный вход" : "сокет/метка/порт");
+            say(s, "по %s (UDP) вопрос не состоялся: %s", t->name,
+                rr.status == D2K_UDPREPLAY_NOTASK ? "негодный вход" : "сокет, метка или порт");
+        }
+        t->res_ready = 1;
+        pthread_mutex_unlock(&s->mu);
+        ssize_t ign = write(s->wake[1], "w", 1);
+        (void)ign;
+        return NULL;
+    }
+
     if (t->transport == 17) {
         /* Original Run owns both diagnosis and askArms, BEFORE properties,
            with one residual-aware address pool. Never restart search here. */
@@ -5258,6 +5403,42 @@ static unsigned task_budget(const d2k_sched *s, task *t) {
  * снимать вопрос никогда — стоит повторов на каждой цели коробки.
  *
  * Отпечаток ещё не набран (n_sig == 0) — узнавать нечем, знания нет. */
+/* СИНТЕЗ ПО УЖЕ ИЗМЕРЕННОМУ ВЕКТОРУ (12.12.2026).
+ *
+ * Когда коробка этой цели уже измерена (вектор лежит в каталоге и совпал по
+ * отпечатку), план можно не перебирать, а ВЫВЕСТИ: d2k_syn_compose делает шаги
+ * из свойств, d2k_syn_emit переводит их в текст исполнителя. Здесь это
+ * называется ВСЛУХ — и когда план собрался, и когда опоры не хватает: без
+ * строки в журнале синтез не отличить от молчания, а вердикт не связать с
+ * замером (ТЗ: один plan hash опыт не идентифицирует).
+ *
+ * Исполнение синтезированного плана пока идёт прежним путём (свои планы
+ * каталога и плечи): здесь только сборка и её обоснование, чтобы поле показало,
+ * ЧТО синтез говорит о живых коробках. */
+static void synth_announce(d2k_sched *s, task *t) {
+    if (!t->known_valid || t->transport != 6 || t->trig_len == 0) { return; }
+    d2k_syn_in in;
+    memset(&in, 0, sizeof in);
+    in.box = &t->known_props;
+    in.bytes_len = t->trig_len;
+    /* Начало нагрузки записи TLS — сразу за пятибайтным заголовком записи;
+       это строение протокола, а не подобранное число. Для не-TLS входа его
+       нет, и тогда перевод в якорь честно не состоится. */
+    in.payload_start_off = t->trig[0] == 0x16 && t->trig_len > 5 ? 5 : 0;
+    in.transport = t->transport;
+    d2k_syn_plan plan;
+    if (d2k_syn_compose(&in, &plan) != 0) {
+        say(s, "по %s синтез: опоры нет (%s)", t->name, plan.why);
+        return;
+    }
+    char text[512], err[240];
+    if (d2k_syn_emit(&in, &plan, text, sizeof text, err, sizeof err) != 0) {
+        say(s, "по %s синтез: план не собран — %s", t->name, err);
+        return;
+    }
+    say(s, "по %s синтез собрал план по замеру: %s", t->name, plan.why);
+}
+
 static void known_snapshot(d2k_sched *s, task *t) {
     t->known_valid = 0;
     memset(&t->known_props, 0, sizeof t->known_props);
@@ -5331,7 +5512,11 @@ static int start_worker(d2k_sched *s, task *t, task_job job) {
     if (job == JOB_VERIFY) { t->probe_fd = -1; }
     /* ЗНАНИЕ О КОРОБКЕ СНИМАЕТСЯ ЗДЕСЬ, В ГЛАВНОМ ПОТОКЕ, по той же причине,
        что и сокет вопроса выше: рабочий поток каталога не читает. */
-    if (job == JOB_CLASSIFY) { known_snapshot(s, t); }
+    if (job == JOB_CLASSIFY) {
+        known_snapshot(s, t);
+        /* Вектор известен — спрашиваем синтез до всякого перебора. */
+        synth_announce(s, t);
+    }
     t->job = job;
     t->worker_owner=s;
     t->quic_yield_request=t->quic_yield_waiting=t->quic_parked=0;
@@ -7762,6 +7947,50 @@ static const char *probes_word(int n) {
  * находит конкретное воздействие (перенесённый «Поиск по домену», detect/),
  * приносит его тут же, в d2k_vres.arm. Раньше здесь стоял только класс, и
  * найденное плечо было девать некуда. */
+/* ПЛАН СИНТЕЗА — ПЕРВЫМ КАНДИДАТОМ (12.12.2026).
+ *
+ * Когда коробка уже измерена, план выводится, а не перебирается. Встаёт он
+ * перед прочими кандидатами, но ПОСЛЕ найденного замером плеча: плечо — это
+ * измеренный ответ, и тратить бюджет зондов на вывод, имея его, незачем.
+ *
+ * Текст синтеза попадает в обычный список кандидатов, поэтому дальше он идёт
+ * ТЕМ ЖЕ путём, что все: установка по имени с привязкой к порту, подтверждение
+ * зондом, запись в каталог только после подтверждения (§10). Отдельного
+ * «доверенного» пути у синтеза нет и быть не должно.
+ *
+ * Возврат: 1 — кандидат поставлен, 0 — синтез ничего не дал (нет опоры, нет
+ * геометрии или нечем переводить). */
+static int synth_first_candidate(d2k_sched *s, task *t, const d2k_vres *r) {
+    if (t->transport != 6 || (r && r->have_arm)) { return 0; }
+    known_snapshot(s, t);
+    if (!t->known_valid || t->trig_len == 0) { return 0; }
+    d2k_syn_in in;
+    memset(&in, 0, sizeof in);
+    in.box = &t->known_props;
+    in.bytes_len = t->trig_len;
+    in.payload_start_off = t->trig[0] == 0x16 && t->trig_len > 5 ? 5 : 0;
+    in.transport = t->transport;
+    d2k_syn_plan plan;
+    if (d2k_syn_compose(&in, &plan) != 0) { return 0; }
+    char text[512], err[240];
+    if (d2k_syn_emit(&in, &plan, text, sizeof text, err, sizeof err) != 0) {
+        (void)err;
+        return 0;
+    }
+    size_t cap = sizeof t->plans / sizeof t->plans[0];
+    if (t->n_plans >= cap) { return 0; }
+    for (size_t i = t->n_plans; i > 0; i--) {
+        memcpy(t->plans[i], t->plans[i - 1], sizeof t->plans[0]);
+        memcpy(t->plan_boxes[i], t->plan_boxes[i - 1], sizeof t->plan_boxes[0]);
+    }
+    snprintf(t->plans[0], sizeof t->plans[0], "%s", text);
+    snprintf(t->plan_boxes[0], sizeof t->plan_boxes[0], "synth");
+    t->n_plans++;
+    say(s, "по %s первым кандидатом ставлю план синтеза (порог из замера): %s",
+        t->name, plan.why);
+    return 1;
+}
+
 static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
     d2k_verdict v = t->doh_trial && r->verdict==D2K_V_CLEAR ? D2K_V_INCONCLUSIVE : r->verdict;
     t->next_plan = 0;
@@ -8056,6 +8285,7 @@ static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
        сколько задано повторами, и засчитал только при единогласии. Ставить
        перед ним кандидатов, выведенных из вектора свойств, значило бы тратить
        бюджет зондов на догадки, имея на руках измеренный ответ. */
+    (void)synth_first_candidate(s, t, r);
     if (r->have_arm && t->n_plans < cap) {
         char text[sizeof t->plans[0]];
         int rc = d2k_arm_plan_measured_cap(&r->arm, &r->arm_input, s->send_cap,
@@ -13119,6 +13349,17 @@ static void remeasure_snapped(d2k_sched *s, task *t, const uint8_t *bytes, size_
     memset(t->arm_refuted, 0, sizeof t->arm_refuted);
     memset(&t->measured_props, 0, sizeof t->measured_props);
     t->rx_volume_next_variant = 0;
+    /* ЧАСТИЧНЫЙ РЕЗУЛЬТАТ И СЧЁТЧИКИ ПОВТОРОВ — ПРОШЛОГО ВХОДА (ревью Астры):
+       иначе «лучший оборванный» кандидат прежнего поиска попадал в
+       partial_finish() уже после перемера байтами снимка. */
+    t->partial_valid = 0;
+    t->partial_pk = 0;
+    t->partial_succ = 0;
+    t->partial_text[0] = '\0';
+    t->partial_box[0] = '\0';
+    t->ver_retry_for = 0;
+    t->ver_bare_retries = 0;
+    t->ver_arm_retries = 0;
     t->net_probing = 0;
     t->net_probe_next = 0;
     t->exec_refused = t->exec_probed = 0;
@@ -13198,6 +13439,38 @@ static void on_shape(d2k_sched *s, const d2k_ev *ev) {
        ARM_SHAPE в ctlsrv.c), и приветствие QUIC — это Initial, а не запись
        TLS: разбор TLS на нём возвращает отказ, и снимок молча пропадал. */
     char name[256];
+    if (ev->transport == 17 && !udp_input_is_quic(ev->shape, ev->shape_len)) {
+        /* ЧУЖОЙ ПРОТОКОЛ: снимка QUIC тут нет и быть не может, но байты
+           клиента — есть, и вопрос задаётся ими. Класть их в слот QUIC
+           нельзя (тот слот читают QUIC-задачи), поэтому свой. */
+        int f = ev->family == 6;
+        if (ev->shape_len > 0 && ev->shape_len <= sizeof s->udp_foreign[f]) {
+            memcpy(s->udp_foreign[f], ev->shape, ev->shape_len);
+            s->udp_foreign_len[f] = ev->shape_len;
+            snprintf(s->udp_foreign_name[f], sizeof s->udp_foreign_name[f], "%s", ev->name);
+            say(s, "снят вход чужого UDP: %zu байт клиента%s — этому потоку будет задан "
+                   "вопрос его байтами", ev->shape_len,
+                ev->name[0] ? "" : " (без имени, по адресу)");
+            /* Вопрос задаётся НЕ по догадке о молчании, а потому что байты
+               клиента у нас в руках. Заводим задачу на ближайшем тике. */
+            for (int k = 0; k < 4; k++) {
+                if (s->udp_ask[k].used && s->udp_ask[k].family == ev->family &&
+                    s->udp_ask[k].low_port == ev->low_port &&
+                    s->udp_ask[k].high_port == ev->high_port &&
+                    !memcmp(s->udp_ask[k].low_ip, ev->low_ip, 16)) { break; }
+                if (!s->udp_ask[k].used) {
+                    s->udp_ask[k].used = 1;
+                    s->udp_ask[k].family = ev->family;
+                    s->udp_ask[k].low_port = ev->low_port;
+                    s->udp_ask[k].high_port = ev->high_port;
+                    memcpy(s->udp_ask[k].low_ip, ev->low_ip, 16);
+                    memcpy(s->udp_ask[k].high_ip, ev->high_ip, 16);
+                    break;
+                }
+            }
+        }
+        return;
+    }
     if (ev->transport == 17) {
         /* ПАЧКА — ВЕСЬ ПОЛЁТ КЛИЕНТА (задача 66). Приветствие Chrome с
            постквантовым key_share едет двумя Initial, и датапат отдаёт их
@@ -13516,6 +13789,69 @@ static void budget_uncountable_note(d2k_sched *s, const task *t) {
 
 static int partial_finish(d2k_sched *s, task *t, int64_t now_ms);
 
+static int named_tls_probe(const task *t) {
+    return t->transport == 6 && !t->by_addr && !(t->ech_offer && t->ech_replay) &&
+           !encrypted_dns_task(t);
+}
+
+/* У повтора ECH нет ключей клиента, у DNS свой контракт проверки.
+   Для HTTPS версия появляется после успешного TLS; у зонда без HTTP
+   проверенный Finished сам доказывает сессию даже без номера версии. */
+static int named_tls_unconfirmed(d2k_sched *s, task *t, int64_t now_ms) {
+    if (!named_tls_probe(t)) return 0;
+    const d2k_ver_result *v = &t->ver;
+    /* Спрашиваем только о том случае, ради которого правило и введено: поток
+       ПРОВЕЗЁН, а TLS-сессия не состоялась (поле 12.12.2026 — пакеты и ответы
+       были, приложение не подключилось). Если потока не было вовсе, это
+       обычное «план не подтвердился»: там поиск обязан идти дальше по
+       кандидатам, а не закрывать задачу выводом о сессии, которой не с чего
+       было состояться. */
+    const int flowed = v->level == D2K_VER_APPLICATION ||
+                       (v->level == D2K_VER_HANDSHAKE && v->handshake_proof) ||
+                       v->budget == D2K_BUDGET_PASSED;
+    if (!flowed) { return 0; }
+    const char *outcome = "inconclusive", *why;
+    if (v->name_ok != 1) {
+        why = v->name_ok == 0 ? "сертификат не совпал с запрошенным именем"
+                              : "имя в сертификате не проверено";
+    } else if (!(v->level == D2K_VER_APPLICATION && v->negotiated_tls) &&
+               !(v->level == D2K_VER_HANDSHAKE && v->handshake_proof)) {
+        outcome = "stream-only";
+        /* Разные факты — разные диагнозы: сервер молчал вовсе (до рукопожатия
+           дело не дошло) или ответил и оборвался дальше. Для полевого случая
+           12.12.2026 (клиент WARP) первое означает, что режут на приветствии,
+           второе — что дальше по рукопожатию. */
+        static __thread char whybuf[256];
+        /* Второе измерение того же пути — без плана. Одно «TCP установлен под
+           планом» не отличает «коробка ломает содержимое» от «сюда не отвечает
+           никто»; поле 12.12.2026 дало ровно этот случай. */
+        const int plain = d2k_sched_plain_tcp_hook ? d2k_sched_plain_tcp_hook(t->ip, t->port, t->family) : -1;
+        const char *ctl = plain == 1 ? "без плана TCP: есть" :
+                          plain == 0 ? "без плана TCP: нет" : "без плана TCP: не спрашивалось";
+        /* ГДЕ РЕЖУТ — выводится из ДВУХ измерений: что было без плана и что
+           пришло в ответ на наше приветствие. Это и есть «место блокировки»,
+           которого не хватало: одна строка «TLS не состоялся» его не называла. */
+        const char *where =
+            plain == 0 ? "режут до TLS: соединения нет и без плана" :
+            plain == 1 && v->server_records == 0 ? "режут приветствие TLS: TCP есть, ответа нет" :
+            plain == 1 ? "обрыв после ответа сервера: TCP и часть TLS прошли" :
+            "место блокировки не определить: контроль без плана не спрашивался";
+        if (v->server_records == 0) {
+            snprintf(whybuf, sizeof whybuf,
+                     "поток прошёл, сервер не прислал ни байта TLS (приветствие не принято); %s; %s", ctl, where);
+        } else {
+            snprintf(whybuf, sizeof whybuf,
+                     "поток прошёл, сервер ответил %llu байт TLS, сессия не сложилась; %s; %s",
+                     (unsigned long long)v->server_records, ctl, where);
+        }
+        why = whybuf;
+    } else return 0;
+    search_report(s, t, now_ms, outcome, NULL, why);
+    trial_retire(s, t);
+    task_done(s, t);
+    return 1;
+}
+
 /* ОБРЫВ ПОСРЕДИ ПОВТОРОВ ПРИ ДОКАЗАННОМ ПРИМЕНЕНИИ (задача 55; ревью I-1,
    I-3). Ответ приложения был, план исполнился на потоке зонда, а поток не
    перенёс 2 × бюджет коробки — действие (a) поля 04.10. Кандидат не
@@ -13534,7 +13870,15 @@ static int partial_finish(d2k_sched *s, task *t, int64_t now_ms);
    зондов и 273 с, а плана не установлено вовсе. Смешивать два блока в один
    отказ нельзя — частичный результат записывается сразу (отметка «оборван»,
    повторная проверка после отдыха), объёмный блок остаётся открытым. */
+static int requeue_on_fresh_snapshot(d2k_sched *s, task *t);
+
 static void budget_cut_reject(d2k_sched *s, task *t, int64_t now_ms) {
+    /* Поздний снимок и на этом пути отменяет вывод по заготовке: иначе
+       частичный результат посчитан по входу, которого у клиента не было. */
+    if (requeue_on_fresh_snapshot(s, t)) return;
+    /* Иначе ответ чужого узла ухудшит бюджет прежней привязки и попадёт
+       в partial_finish как лучший частичный результат для этого имени. */
+    if (named_tls_unconfirmed(s, t, now_ms)) return;
     char cut_id[40]; uint8_t cut_wire[D2K_PLAN_ID_LEN];
     plan_ident(t->plans[t->next_plan - 1], cut_id, sizeof cut_id, cut_wire);
     /* Объёмный обрыв этой цели измерен — остановка потока принадлежит ему. */
@@ -13580,7 +13924,13 @@ static void budget_cut_reject(d2k_sched *s, task *t, int64_t now_ms) {
         const d2k_cat_plan *p = plan_by_id(&s->cat->boxes[bi], cut_id);
         if (p && p->successes > succ) succ = p->successes;
     }
-    if (!encrypted_dns_task(t) && (!t->partial_valid || t->ver.budget_packets > t->partial_pk ||
+    /* HTTP 403 — ОТКАЗ СЕРВЕРА, А НЕ ПРИЗНАК ОБХОДА. Полное тело страницы
+       ошибки доказывает доступность, но не восстановление ресурса; считать
+       такой поток «лучшим частичным обходом» значит выдать отказ за успех
+       (issue 32: xdaforums.com, 403 Cloudflare → probe-partial). 404 и прочие
+       коды не трогаем: там цена ошибки иная, и поведение закреплено тестом. */
+    if (!encrypted_dns_task(t) && t->ver.status != 403 &&
+        (!t->partial_valid || t->ver.budget_packets > t->partial_pk ||
         (t->ver.budget_packets == t->partial_pk && succ > t->partial_succ))) {
         t->partial_valid = 1;
         t->partial_pk = t->ver.budget_packets;
@@ -13607,8 +13957,17 @@ static void budget_cut_reject(d2k_sched *s, task *t, int64_t now_ms) {
        список), как у невыразимого приёма (78a70fd). */
     if (t->transport == 6 && t->search_owned && !t->owned_fallback && t->own_first != 2) {
         t->owned_fallback = 1;
-        say(s, "по %s приём замера снял рукопожатие, но поток режется бюджетом — это "
-               "частичный обход; ищу проходящий бюджет дальше, в запасном списке", t->name);
+        if (t->partial_valid) {
+            say(s, "по %s приём замера снял рукопожатие, но поток режется бюджетом — это "
+                   "частичный обход; ищу проходящий бюджет дальше, в запасном списке", t->name);
+        } else {
+            /* Кандидат оборван, но частичным не признан (например, ответ был
+               HTTP 403 — отказ сервера, а не ресурс). Продолжаем перебор, но
+               не выдаём прежний исход за частичный обход. */
+            say(s, "по %s приём замера снял рукопожатие, но поток оборван (HTTP %d) — "
+                   "частичным обходом не считаю; ищу проходящий бюджет дальше, "
+                   "в запасном списке", t->name, t->ver.status);
+        }
     }
     trial_retire(s, t);
     ver_close(t);
@@ -13773,8 +14132,26 @@ static void search_report(d2k_sched *s, task *t, int64_t now_ms,
     s->say_fn(s->say_ctx, line);
 }
 
+/* СНИМОК КЛИЕНТА ПРИШЁЛ, ПОКА ШЁЛ ЗОНД. Проверка заготовкой холодного
+   старта тогда ничего не доказывает о байтах клиента, а привязка профиля была
+   бы записана под чужой вход (issue 41: план подтверждён, клиентский QUIC-поток
+   без ответа). Снять кандидата, заменить вход снимком, искать заново — тот же
+   порядок, что в T_VERIFY_WAIT. Возвращает 1, если задача ушла на перемер. */
+static int requeue_on_fresh_snapshot(d2k_sched *s, task *t) {
+    if (t->transport != 17 || t->by_addr || t->reasked || t->trig_snapped ||
+        !t->trial_installed) return 0;
+    const uint8_t *qb; size_t ql; uint64_t qseq;
+    if (!quic_own_initial(s, t, &qb, &ql, &qseq) || qseq <= t->trial_shape_seq) return 0;
+    ver_close(t);
+    trial_retire(s, t);
+    remeasure_snapped(s, t, qb, ql);
+    return 1;
+}
+
 static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     if(newchain_task(s,t)) {t->stop=1;task_done(s,t);return;}
+    if (requeue_on_fresh_snapshot(s, t)) return;
+    if (named_tls_unconfirmed(s, t, now_ms)) return;
 
     /* A complete error page can prove HTTP reachability, not recovery of
      * the resource whose transfer was cut. Packet counts cannot upgrade it. */
@@ -13872,9 +14249,9 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
         trial_retire(s, t); ver_close(t); t->state = T_PLANNING;
         return;
     }
-    if (t->transport == 17 && t->quic_ech &&
+    if (t->transport == 17 && (t->quic_ech || quic_snap_replay_proof(t)) &&
         (!t->ver.replay_proof || t->ver.level != D2K_VER_HANDSHAKE)) {
-        say(s, "по %s QUIC-план для ECH не подтверждён: нет ответа на повтор пачки клиента",
+        say(s, "по %s QUIC-план не подтверждён: нет ServerHello на повтор пачки клиента",
             t->name);
         trial_retire(s, t); ver_close(t); t->state = T_PLANNING; return;
     }
@@ -16447,8 +16824,34 @@ static int synthesis_resume(d2k_sched *s,task *t)
     return 1;
 }
 
+/* ОТЛОЖЕННЫЙ ВОПРОС К ЧУЖОМУ UDP — ЗАДАЧЕЙ (12.12.2026).
+ * Разбираем на тике, а не из обработчика события: повторный вход в разбор
+ * событий по той же таблице запрещён. Подозрение здесь не догадка о молчании,
+ * а следствие того, что байты клиента уже сняты: вопрос задастся его байтами.
+ * Возврат: сколько задач завели. */
+static int udp_ask_drain(d2k_sched *s) {
+    int started = 0;
+    for (int k = 0; k < 4; k++) {
+        if (!s->udp_ask[k].used) { continue; }
+        d2k_ev su;
+        memset(&su, 0, sizeof su);
+        su.kind = D2K_EV_SUSPECT;
+        su.transport = 17;
+        su.code = D2K_SUSPECT_SILENT;
+        su.family = s->udp_ask[k].family;
+        su.low_port = s->udp_ask[k].low_port;
+        su.high_port = s->udp_ask[k].high_port;
+        memcpy(su.low_ip, s->udp_ask[k].low_ip, 16);
+        memcpy(su.high_ip, s->udp_ask[k].high_ip, 16);
+        s->udp_ask[k].used = 0;
+        on_suspect_as(s, &su, NULL, 1);
+        started++;
+    }
+    return started;
+}
 int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
     if (!s) { return 0; }
+    (void)udp_ask_drain(s);
     /* Привязка монотонных часов к стенным делается ПО ПЕРВОМУ ТИКУ, а не при
        заведении планировщика, и не своим вызовом clock_gettime. Причина: часы
        сюда приносит ВЫЗЫВАЮЩИЙ, и какие они — его дело. d2kc даёт
@@ -17875,8 +18278,12 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                ServerHello на те же байты под планом: тоже граница
                рукопожатия, и слабее предыдущей (своё рукопожатие не
                завершено); verify_confirm так его и записывает. */
+            int snap_multi_proof = t->transport == 17 &&
+                quic_snap_is_multi(t->trig, t->trig_len) &&
+                t->ver.replay_proof && t->ver.level == D2K_VER_HANDSHAKE;
             int wire_proof = t->transport == 17 && t->arm.handshake_stall_seen
-                ? t->ver.level == D2K_VER_APPLICATION && t->ver.body_complete
+                ? (t->ver.level == D2K_VER_APPLICATION && t->ver.body_complete) ||
+                  snap_multi_proof
                 : t->ver.level == D2K_VER_APPLICATION ||
                   ((t->ver.handshake_proof || t->ver.replay_proof) &&
                    t->ver.level == D2K_VER_HANDSHAKE);
@@ -17920,6 +18327,56 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                         for (size_t k = 0; k < t->ver_seen; k++) {
                             if (ev_matches_flow(&own, &t->ver_early[k])) { touched = 1; break; }
                         }
+                    }
+                    /* Не закрываем весь поиск: это исход только того кандидата,
+                       чьё применение к потоку зонда удалось подтвердить. */
+                    if (touched && named_tls_probe(t) && t->ver.level == D2K_VER_TRANSPORT &&
+                        !t->ver.local_limit && s->dropped_seen == t->ver_dropped0) {
+                        /* Здесь же называем МЕСТО: без контроля без плана одна
+                           строка «TCP установлен» не отличает «режут содержимое»
+                           от «на этом пути не отвечает никто» (поле WARP). */
+                        const int plain = d2k_sched_plain_tcp_hook
+                            ? d2k_sched_plain_tcp_hook(t->ip, t->port, t->family) : -1;
+                        const char *where = plain == 0 ? "режут до TLS: соединения нет и без плана"
+                            : plain == 1 ? "режут приветствие TLS: TCP есть, ответа нет"
+                            : "место блокировки не определить: контроль не спрашивался";
+                        /* ФОРМА БАЙТОВ КЛИЕНТА — чтобы сравнивать случаи, а не
+                           гадать: длина приветствия, есть ли имя и ECH, какой
+                           ALPN клиент просит. Всё это уже разбирается по
+                           координатам (hello.c), а не поиском подстрок. */
+                        /* Режим называем рядом с формой: без имени МЕРЯТЬ
+                           НОРМАЛЬНО (игры и вообще обращения к IP:порт так и
+                           живут), и путать «поток без имени» с «именованная
+                           цель, у которой имя потерялось» нельзя. */
+                        const char *mode = t->by_addr ? "адресный" : "по имени";
+                        char form[200];
+                        snprintf(form, sizeof form, "форма приветствия (режим: %s): "
+                                 "снятых байтов нет", mode);
+                        if (t->trig_len > 0) {
+                            size_t so = 0, sl = 0, al = 0;
+                            uint8_t alpn[96], ech_id = 0;
+                            int hs = d2k_hello_sni(t->trig, t->trig_len, &so, &sl);
+                            int ea = d2k_hello_ech_offer(t->trig, t->trig_len, &ech_id);
+                            int ap = d2k_hello_alpn(t->trig, t->trig_len, alpn, sizeof alpn, &al);
+                            /* SNI возвращает ноль при успехе, а отсутствие имени
+                               не отличает от ошибки разбора. У ECH и ALPN
+                               отрицательный ответ тоже не означает отсутствия. */
+                            int ah = ap > 0 && d2k_alpn_is_http(alpn, al);
+                            snprintf(form, sizeof form,
+                                     "форма приветствия (режим: %s): %zu байт, имя %s, ECH %s, "
+                                     "ALPN %s%s", mode, t->trig_len,
+                                     /* В адресном режиме имени нет ПО ЗАМЫСЛУ —
+                                        так и говорим, а не «не определено»:
+                                        разбор его тут и не должен найти. */
+                                     t->by_addr ? "нет (адресный режим)" :
+                                     (hs == 0 && sl) ? "есть" : "не определено",
+                                     ea < 0 ? "не определено" : ea ? "есть" : "нет",
+                                     ap < 0 ? "не определено" : ap ? (ah ? "http" : "не http") : "нет",
+                                     (ap > 0 && !ah) ? " (не HTTP-профиль)" : "");
+                        }
+                        say(s, "по %s план %zu: outcome=stream-only TCP установлен, TLS-сессия не "
+                               "состоялась (%s); %s; %s", t->name, t->next_plan,
+                            t->ver.reason, where, form);
                     }
                     /* ТОЛЬКО ПРИ D2K_VER_TRANSPORT, а не при любой неудаче.
                        Это подпись голого зонда: соединение встало, а приложение

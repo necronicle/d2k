@@ -36,12 +36,16 @@ d2k_ver_result d2k_verify_probe_form_on(int use_fd,const char *ip,uint16_t port,
     r.level=D2K_VER_TRANSPORT;
     char err[160]={0};d2k_tls *tls=NULL;
     if(d2k_tls_connect_form(r.fd,NULL,sni,form,form_len,deadline_ms,&tls,err,sizeof err)) {
+        /* Сервер мог успеть ответить (или не ответить вовсе) — это РАЗНЫЕ
+           факты, и молча схлопывать их в «сессия не состоялась» нельзя. */
+        if(tls)r.server_records=d2k_tls_rx_wire_bytes(tls);
         snprintf(r.reason,sizeof r.reason,"TLS-форма не завершила обмен: %.110s",err);
         if(tls)d2k_tls_free(tls);
         return r;
     }
     r.level=D2K_VER_HANDSHAKE;r.name_ok=d2k_tls_peer_name(tls);
     r.negotiated_tls=d2k_tls_version(tls);
+    r.server_records=d2k_tls_rx_wire_bytes(tls);
     if(r.name_ok!=1) {
         snprintf(r.reason,sizeof r.reason,"имя TLS-сервера не совпало с целью");
         d2k_tls_free(tls);return r;

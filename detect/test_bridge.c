@@ -642,9 +642,22 @@ int main(void)
     p.seq_shift = -66000;
     CHECK(d2k_arm_from_poison(&p, &arm, why, sizeof why) == 0);
     CHECK(arm.repeats == 1 && arm.seq_out);
+    /* badseq zapret2/byedpi: любой знаковый сдвиг выразим планом (запись
+       poison seqshift=N), а не только -66000 (14.12.2026). */
     p.seq_shift = -123;
-    CHECK(d2k_arm_from_poison(&p, &arm, why, sizeof why) != 0);
+    CHECK(d2k_arm_from_poison(&p, &arm, why, sizeof why) == 0);
+    CHECK(arm.seq_shift == -123 && arm.repeats == 1);
     p.seq_shift = 0;
+    p.noack = 1;
+    CHECK(d2k_arm_from_poison(&p, &arm, why, sizeof why) == 0);
+    CHECK(arm.noack && arm.repeats == 1);
+    p.noack = 0; p.hopbyhop = 1;
+    CHECK(d2k_arm_from_poison(&p, &arm, why, sizeof why) == 0);
+    CHECK(arm.hopbyhop && arm.repeats == 1);
+    p.hopbyhop = 0; p.destopt = 1;
+    CHECK(d2k_arm_from_poison(&p, &arm, why, sizeof why) == 0);
+    CHECK(arm.destopt && arm.repeats == 1);
+    p.destopt = 0;
     p.disorder = 1; p.disorder_pos = 2;
     CHECK(d2k_arm_from_poison(&p, &arm, why, sizeof why) == 0);
     CHECK(arm.disorder && arm.disorder_pos == 2);

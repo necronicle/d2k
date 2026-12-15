@@ -48,7 +48,7 @@ static int fails;
 /* --- стенд: UDP-сервер с режимами ответа ------------------------------- */
 
 enum { M_SILENT, M_BOUND, M_RETRY, M_RETRY_BADTAG, M_RETRY_FOREIGN, M_RETRY_NOTOKEN, M_RETRY_NOSCID,
-       M_RETRY_SCID_IS_DCID, M_VN, M_FAKE_KEYS, M_WRONG_CID };
+       M_RETRY_SCID_IS_DCID, M_RETRY_BIG, M_VN, M_FAKE_KEYS, M_WRONG_CID };
 
 #define MAX_SEEN 256
 static volatile int g_mode;
@@ -58,6 +58,12 @@ static size_t g_seen_token[MAX_SEEN]; /* длина токена Initial (пос
 static size_t g_seen_len[MAX_SEEN];
 static size_t g_seen_packet_len[MAX_SEEN];
 static int g_seen_zero_tail[MAX_SEEN];
+/* SCID и номер пакета Initial — для проверки неизменности после Retry
+   (RFC 9000 §17.2.5.2–3). */
+static uint8_t g_seen_scid[MAX_SEEN][20];
+static size_t g_seen_scid_len[MAX_SEEN];
+static int g_seen_pn_ok[MAX_SEEN];
+static uint64_t g_seen_pn[MAX_SEEN];
 static int g_seen_ours[MAX_SEEN];
 static int g_seen_split[MAX_SEEN]; /* первый кадр CRYPTO с ненулевым смещением */
 static volatile int g_seen_n;
@@ -126,6 +132,25 @@ static void *stand_run(void *arg) {
                     g_seen_token[g_seen_n] = th.token_len;g_seen_packet_len[g_seen_n]=th.packet_len;
                     g_seen_zero_tail[g_seen_n]=1;
                     for(size_t k=th.packet_len;k<(size_t)n;k++)if(buf[k])g_seen_zero_tail[g_seen_n]=0;
+                    g_seen_scid_len[g_seen_n] = th.scid_len <= sizeof g_seen_scid[0] ? th.scid_len : 0;
+                    if (g_seen_scid_len[g_seen_n])
+                        memcpy(g_seen_scid[g_seen_n], buf + th.scid_off, g_seen_scid_len[g_seen_n]);
+                    {
+                        uint8_t sec[32], plain[2048];
+                        d2k_qw_keys keys;
+                        size_t pl = 0;
+                        uint64_t pn = 0;
+                        if (d2k_qw_initial_secret(th.version, buf + th.dcid_off, th.dcid_len,
+                                                  D2K_QW_CLIENT, sec) == 0 &&
+                            d2k_qw_keys_from_secret(th.version, sec, &keys) == 0 &&
+                            th.packet_len <= sizeof plain &&
+                            d2k_qw_open(&keys, &th, buf, 0, plain, &pl, &pn) == 0) {
+                            g_seen_pn_ok[g_seen_n] = 1;
+                            g_seen_pn[g_seen_n] = pn;
+                        } else {
+                            g_seen_pn_ok[g_seen_n] = 0;
+                        }
+                    }
                 }
             }
             g_seen_n++;
@@ -171,6 +196,20 @@ static void *stand_run(void *arg) {
                 if (ol && g_mode == M_RETRY_BADTAG) out[ol - 1] ^= 0x01;
             }
             break;
+        case M_RETRY_BIG: {
+            /* Retry как у Cloudflare (поле 14.12.2026, WARP): свой SCID 20
+               байт, токен 45. Заголовок Initial с токеном длиннее 64 байт —
+               прежний буфер первого прохода его не вмещал, и Initial после
+               Retry не уходил вовсе («заголовок не собрался»). */
+            if (ours && h.token_len == 0) {
+                static const uint8_t rs[20] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20};
+                uint8_t tok[45];
+                for (size_t i = 0; i < sizeof tok; i++) tok[i] = (uint8_t)(0x40 + i);
+                ol = d2k_qw_retry_build(out, sizeof out, D2K_QW_V1, dcid, h.dcid_len,
+                                        scid, h.scid_len, rs, sizeof rs, tok, sizeof tok);
+            }
+            break;
+        }
         case M_VN:
             if (ours) {
                 size_t o = 0;
@@ -470,6 +509,10 @@ static void test_data_stage_follows_retry(uint16_t port) {
     struct timespec nap = {0, 50000000L};
     (void)nanosleep(&nap, NULL);
     int plain = 0, with_token = 0, decoys_before = 0, decoys_after_retry = 0;
+    uint8_t scid_plain[20], scid_retry[20];
+    size_t scid_plain_len = 0, scid_retry_len = 0;
+    int pn_plain_ok = 0, pn_retry_ok = 0;
+    uint64_t pn_plain = 0, pn_retry = 0;
     pthread_mutex_lock(&g_mu);
     for (int i = 0; i < g_seen_n; i++) {
         if (g_seen_port[i] != d.local_port) continue;
@@ -477,21 +520,71 @@ static void test_data_stage_follows_retry(uint16_t port) {
             if (with_token || plain) decoys_after_retry++; else decoys_before++;
             continue;
         }
-        if (g_seen_token[i] == 3) with_token++; else if (g_seen_token[i] == 0) plain++;
+        if (g_seen_token[i] == 3) {
+            with_token++;
+            if (!scid_retry_len) {
+                scid_retry_len = g_seen_scid_len[i];
+                memcpy(scid_retry, g_seen_scid[i], scid_retry_len);
+                pn_retry_ok = g_seen_pn_ok[i]; pn_retry = g_seen_pn[i];
+            }
+        } else if (g_seen_token[i] == 0) {
+            plain++;
+            if (!scid_plain_len) {
+                scid_plain_len = g_seen_scid_len[i];
+                memcpy(scid_plain, g_seen_scid[i], scid_plain_len);
+                pn_plain_ok = g_seen_pn_ok[i]; pn_plain = g_seen_pn[i];
+            }
+        }
     }
     pthread_mutex_unlock(&g_mu);
-    /* Датапат (session.c) пропускает Initial потока с уже применённым
-       планом как есть — и Initial после Retry тоже. Плечо обязано мерить то
-       же: воздействие только перед первым Initial. */
-    CHECK(decoys_before == 2 && decoys_after_retry == 0,
-          "после Retry Initial с токеном уходит без воздействия, как в датапате");
-    CHECK(strstr(d.note, "после Retry Initial без воздействия") != NULL,
-          "трасса говорит, что Initial после Retry без воздействия");
+    /* RFC 9000 §17.2.5.2: клиент не меняет свой SCID после Retry (сервер
+       может сверять по нему токен), §17.2.5.3: нумерация пакетов не
+       сбрасывается. */
+    CHECK(scid_plain_len > 0 && scid_retry_len == scid_plain_len &&
+          memcmp(scid_plain, scid_retry, scid_plain_len) == 0,
+          "после Retry клиентский SCID не изменён (RFC 9000 §17.2.5.2)");
+    CHECK(pn_plain_ok && pn_retry_ok && pn_retry == pn_plain + 1,
+          "после Retry номер пакета Initial продолжает нумерацию (RFC 9000 §17.2.5.3)");
+    /* Воздействие (две копии приманки) уходит перед КАЖДЫМ Initial — и на
+       первом полёте, и на Initial с токеном после Retry: иначе DPI видит
+       голый Initial с токеном и режет его (поле 14.12.2026, WARP). */
+    CHECK(decoys_before == 2 && decoys_after_retry == 2,
+          "после Retry Initial с токеном уходит с той же приманкой, что и первый");
+    CHECK(strstr(d.note, "воздействие перед каждым Initial, включая Retry") != NULL,
+          "трасса говорит, что воздействие уходит перед каждым Initial");
     CHECK(d.local_port && plain >= 1 && with_token >= 1,
           "этап данных идёт за верным Retry: Initial с его токеном на той же четвёрке");
     CHECK(d.verdict == D2K_QAD_NO_HANDSHAKE, "Retry без рукопожатия плечо не засчитывает");
     CHECK(strstr(d.note, "d2k_qc") && strstr(d.note, "/big.css"),
           "трасса этапа: каким приветствием и по какому пути");
+}
+
+/* Retry с большим токеном и длинным SCID сервера, как у Cloudflare (токен 45,
+   SCID 20): после Retry заголовок Initial с токеном длиннее 64 байт. Первый
+   проход сборки заголовка (для добивки) обязан его вмещать, иначе Initial
+   после Retry не уходит, а рукопожатия нет по нашей вине. */
+static void test_data_stage_follows_big_retry(uint16_t port) {
+    g_mode = M_RETRY_BIG;
+    seen_reset();
+    d2k_quic_arm_question q = quic5_question();
+    d2k_quic_arm_data d = d2k_quic_arm_data_hook(&q, TARGET, "/big.css", port, 100, 0);
+    struct timespec nap = {0, 50000000L};
+    (void)nanosleep(&nap, NULL);
+    int plain = 0, with_token = 0;
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < g_seen_n; i++) {
+        if (g_seen_port[i] != d.local_port || !g_seen_ours[i]) continue;
+        if (g_seen_token[i] == 45) with_token++;
+        else if (g_seen_token[i] == 0) plain++;
+    }
+    pthread_mutex_unlock(&g_mu);
+    CHECK(plain >= 1 && with_token >= 1,
+          "Retry с токеном 45 байт: Initial после Retry уходит целиком");
+    CHECK(strstr(d.reason, "не собрался") == NULL &&
+          strstr(d.note, "не собрался") == NULL,
+          "заголовок Initial с токеном Retry собирается (буфер первого прохода)");
+    CHECK(d.verdict == D2K_QAD_NO_HANDSHAKE,
+          "Retry с большим токеном без рукопожатия плечо не засчитывает");
 }
 
 #ifndef HEAD_API
@@ -632,6 +725,7 @@ int main(void) {
     test_ladder_with_data_stage();
     test_fresh_ports(port);
     test_data_stage_follows_retry(port);
+    test_data_stage_follows_big_retry(port);
     test_strategy_questions_on_wire(port);
 #endif
     d2k_quic_allow_local = old_local;

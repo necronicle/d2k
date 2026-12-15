@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "d2k_crypto.h"
+#include "d2k_mlkem.h"
 #include "d2k_tls13core.h"
 
 static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
@@ -81,6 +82,40 @@ static int ascii_lower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
 static int name_matches(const char *pat, size_t plen, const char *host) {
     size_t hlen = strlen(host);
     if (plen == 0 || hlen == 0) { return 0; }
+    /* Общий фронтенд: сертификат выпущен на служебное имя (masque.example),
+       а клиент пришёл на префиксную служебную метку того же имени
+       (consumer-masque.example) на том же фронтенде: это общее имя службы,
+       а не «чужое имя» и не заглушка коробки. Узкое правило: все метки
+       после первой совпадают, а первая метка запрошенного имени оканчивается
+       на "-<метка сертификата>"; голый домен и произвольные соседние имена
+       по-прежнему не принимаются. */
+    if (plen > 2 && pat[0] != '*') {
+        const char *pd = memchr(pat, '.', plen);
+        const char *hd = strchr(host, '.');
+        if (pd && hd) {
+            size_t pf = (size_t)(pd - pat);
+            size_t hf = (size_t)(hd - host);
+            size_t pr = plen - pf - 1;
+            size_t hr = strlen(hd + 1);
+            int same_parent = pr == hr && pr > 0;
+            if (same_parent) {
+                for (size_t i = 0; i < pr; i++) {
+                    if (ascii_lower((unsigned char)pd[1 + i]) !=
+                        ascii_lower((unsigned char)hd[1 + i])) { same_parent = 0; break; }
+                }
+            }
+            if (same_parent && memchr(pd + 1, '.', pr) != NULL &&
+                hf > pf + 1 && host[hf - pf - 1] == '-') {
+                size_t off = hf - pf;
+                int eq = 1;
+                for (size_t i = 0; i < pf; i++) {
+                    if (ascii_lower((unsigned char)host[off + i]) !=
+                        ascii_lower((unsigned char)pat[i])) { eq = 0; break; }
+                }
+                if (eq) { return 1; }
+            }
+        }
+    }
     if (plen > 2 && pat[0] == '*' && pat[1] == '.') {
         const char *dot = strchr(host, '.');
         if (!dot || dot == host) { return 0; }
@@ -249,7 +284,10 @@ size_t d2k_t13_ch_build(const d2k_t13_ch_opts *o, uint8_t *out, size_t cap) {
     put16(out + p, 2); p += 2; out[p++] = 1; out[p++] = 0;
 
     put16(out + p, 0x000a); p += 2;               /* supported_groups */
-    if (o->offer_tls12) {
+    if (o->pub_mlkem) {
+        put16(out + p, 4); p += 2; put16(out + p, 2); p += 2;
+        put16(out + p, 0x11ec); p += 2;           /* X25519MLKEM768 */
+    } else if (o->offer_tls12) {
         /* secp256r1 — ради TLS 1.2: обмен на ней и кривая сертификата
            (RFC 4492 §5.1). В 1.3 ключ один — X25519 (key_share ниже). */
         put16(out + p, 6); p += 2; put16(out + p, 4); p += 2;
@@ -310,6 +348,16 @@ size_t d2k_t13_ch_build(const d2k_t13_ch_opts *o, uint8_t *out, size_t cap) {
     put16(out + p, 0x002d); p += 2;               /* psk_key_exchange_modes */
     put16(out + p, 2); p += 2; out[p++] = 1; out[p++] = 1; /* psk_dhe_ke */
 
+    /* Cookie из HelloRetryRequest — второе приветствие обязано его вернуть
+       дословно (RFC 8446 §4.2.2). */
+    if (o->cookie && o->cookie_len) {
+        if (o->cookie_len > 0xFFFF || p + 4 + 2 + o->cookie_len > cap) { return 0; }
+        put16(out + p, 0x002c); p += 2;
+        put16(out + p, (uint16_t)(2 + o->cookie_len)); p += 2;
+        put16(out + p, (uint16_t)o->cookie_len); p += 2;
+        memcpy(out + p, o->cookie, o->cookie_len); p += o->cookie_len;
+    }
+
     /* Готовые байты дополнительных расширений. Через них едет
        quic_transport_parameters (0x0039): собирать их здесь значило бы
        затащить транспорт QUIC в общее ядро TLS. */
@@ -320,9 +368,35 @@ size_t d2k_t13_ch_build(const d2k_t13_ch_opts *o, uint8_t *out, size_t cap) {
     }
 
     put16(out + p, 0x0033); p += 2;               /* key_share */
-    put16(out + p, 38); p += 2; put16(out + p, 36); p += 2;
-    put16(out + p, 0x001d); p += 2; put16(out + p, 32); p += 2;
-    memcpy(out + p, pub, 32); p += 32;
+    if (o->pub_mlkem) {
+        /* Один гибридный ключ: ML-KEM-768 EK (1184) || X25519 pub (32). */
+        if (p + 4 + 2 + 2 + 2 + (D2K_MLKEM768_EK + 32) > cap) { return 0; }
+        put16(out + p, (uint16_t)(2 + 2 + 2 + D2K_MLKEM768_EK + 32)); p += 2;
+        put16(out + p, (uint16_t)(2 + 2 + D2K_MLKEM768_EK + 32)); p += 2;
+        put16(out + p, 0x11ec); p += 2;
+        put16(out + p, (uint16_t)(D2K_MLKEM768_EK + 32)); p += 2;
+        memcpy(out + p, o->pub_mlkem, D2K_MLKEM768_EK + 32); p += D2K_MLKEM768_EK + 32;
+    } else if (o->ks_p256) {
+        /* HRR попросил secp256r1: в key_share только эта группа, иначе
+           сервер снова увидит не тот ключ. */
+        if (p + 4 + 2 + 2 + 2 + 65 > cap) { return 0; }
+        put16(out + p, 71); p += 2; put16(out + p, 69); p += 2;
+        put16(out + p, 0x0017); p += 2; put16(out + p, 65); p += 2;
+        memcpy(out + p, o->ks_p256, 65); p += 65;
+    } else if (o->pub_p256) {
+        /* Два ключа сразу: X25519 и P-256. */
+        if (p + 4 + 2 + 36 + 69 > cap) { return 0; }
+        put16(out + p, 107); p += 2; put16(out + p, 105); p += 2;
+        put16(out + p, 0x001d); p += 2; put16(out + p, 32); p += 2;
+        memcpy(out + p, pub, 32); p += 32;
+        put16(out + p, 0x0017); p += 2; put16(out + p, 65); p += 2;
+        memcpy(out + p, o->pub_p256, 65); p += 65;
+    } else {
+        if (p + 38 > cap) { return 0; }
+        put16(out + p, 38); p += 2; put16(out + p, 36); p += 2;
+        put16(out + p, 0x001d); p += 2; put16(out + p, 32); p += 2;
+        memcpy(out + p, pub, 32); p += 32;
+    }
 
     /* ДОБИВКА ДО ДЛИНЫ ПРИВЕТСТВИЯ КЛИЕНТА (RFC 7685).
        Зонд подтверждения ходит СВОИМ приветствием — чужое сюда не годится,

@@ -24,7 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "d2k_plan.h"
+#include "d2k_plan_bridge.h"
 #include "plan_internal.h"
 #include "d2k_preflight_plan.h"
 
@@ -161,8 +161,8 @@ static int scan(const uint8_t *b, size_t len, struct counts *c,
             c->payloads++;
             break;
         case REC_POISON:
-            if (ln != 8 && ln != 12) { fail(err, errlen, "poison must be 8 or 12 bytes"); return -1; }
-            if (ln == 12 && rd16(b + 6) < 14) {
+            if (ln != 8 && ln != 12 && ln != 13) { fail(err, errlen, "poison must be 8, 12 or 13 bytes"); return -1; }
+            if (ln >= 12 && rd16(b + 6) < 14) {
                 fail(err, errlen, "ackshift requires minexec=14"); return -1;
             }
             if ((b[off + 3] & D2K_POISON_MD5) && rd16(b + 6) < 12) {
@@ -170,6 +170,17 @@ static int scan(const uint8_t *b, size_t len, struct counts *c,
             }
             if ((b[off + 3] & D2K_POISON_MD5_TS) && rd16(b + 6) < 15) {
                 fail(err, errlen, "md5ts требует minexec=15"); return -1;
+            }
+            if ((b[off + 3] & (D2K_POISON_NOACK | D2K_POISON_HOPBYHOP)) && rd16(b + 6) < D2K_EXEC_FOOL_FILTERS) {
+                fail(err, errlen, "noack/hopbyhop требуют minexec=23"); return -1;
+            }
+            if (ln == 13) {
+                if (rd16(b + 6) < D2K_EXEC_FOOL_FILTERS) {
+                    fail(err, errlen, "второй байт порчи требует minexec=23"); return -1;
+                }
+                if (b[off + 12] & ~D2K_POISON2_DESTOPT) {
+                    fail(err, errlen, "неизвестный бит второго байта порчи"); return -1;
+                }
             }
             c->poisons++;
             break;
@@ -331,6 +342,17 @@ static int check_refs(d2k_plan *p, char *err, size_t errlen) {
             (p->minexec < 15 || p->transport != 6 || p->wire_profile != D2K_WIRE_DETECT_TCP)) {
             fail(err, errlen, "md5ts требует minexec=15 и wire detect-tcp-v1 TCP");
             return -1;
+        }
+        /* Порча-отказ по флагам и заголовкам (zapret/zapret2): только
+           измеренный профиль TCP/TLS — сборщик проволоки правит заголовок
+           сам, а не копирует клиентские опции. */
+        if ((p->poisons[i].flags & (D2K_POISON_NOACK | D2K_POISON_HOPBYHOP)) ||
+            p->poisons[i].flags2) {
+            if (p->minexec < D2K_EXEC_FOOL_FILTERS || p->transport != 6 ||
+                p->wire_profile != D2K_WIRE_DETECT_TCP) {
+                fail(err, errlen, "noack/hopbyhop/destopt требуют minexec=23 и wire detect-tcp-v1 TCP");
+                return -1;
+            }
         }
     }
 
@@ -622,9 +644,10 @@ int d2k_plan_load(const uint8_t *buf, size_t len,
             po->id = rd16(v);
             po->ttl = v[2];
             po->flags = v[3];
+            po->flags2 = ln == 13 ? v[12] : 0;
             po->ts_up = (v[3] & D2K_POISON_TS_UP) ? 1 : 0;
             po->seq_shift = (int32_t)rd32(v + 4);
-            po->ack_shift = ln == 12 ? (int32_t)rd32(v + 8) : 0;
+            po->ack_shift = (ln == 12 || ln == 13) ? (int32_t)rd32(v + 8) : 0;
             break;
         }
         case REC_AUTOTTL: {
@@ -734,6 +757,138 @@ int d2k_plan_load(const uint8_t *buf, size_t len,
     return 0;
 }
 
+int d2k_plan_from_stream(const d2k_wire_program *program,
+                         const uint8_t *stream, size_t len,
+                         d2k_plan **out, char *err, size_t errlen) {
+    if (out) *out = NULL;
+    if (!out || !program || !stream || !len || !program->n ||
+        program->n > D2K_WIRE_MAX_SEG || program->n > D2K_WIRE_BATCH_MAX) {
+        fail(err, errlen, "нет входа или недопустимое число сегментов");
+        return -1;
+    }
+    size_t covered = 0, literals = 0;
+    for (size_t i = 0; i < program->n; i++) {
+        const d2k_wire_seg *s = &program->seg[i];
+        if (!s->len || s->urg > s->len || s->bad_checksum > 1) {
+            fail(err, errlen, "пустой сегмент, неверный указатель срочности или флаг суммы");
+            return -1;
+        }
+        if (s->src == D2K_WIRE_LITERAL) {
+            if (s->len > sizeof s->literal) {
+                fail(err, errlen, "литерал длиннее своего буфера");
+                return -1;
+            }
+            /* У литерала своего места в потоке нет (off == -1): он ложится
+             * приставкой к следующему срезу. Требуем, чтобы такой срез
+             * существовал и начинался ровно с текущего покрытия. */
+            if (s->off != -1 || i + 1 >= program->n ||
+                program->seg[i + 1].src != D2K_WIRE_FROM_STREAM ||
+                (size_t)program->seg[i + 1].off != covered) {
+                fail(err, errlen, "литерал без последующего среза на его месте");
+                return -1;
+            }
+            literals += s->len;
+        } else if (s->src == D2K_WIRE_FROM_STREAM) {
+            if (s->off < 0 || (size_t)s->off != covered || s->len > len - covered) {
+                fail(err, errlen, "срез вне входа или нарушен порядок смежных срезов");
+                return -1;
+            }
+            covered += s->len;
+        } else {
+            fail(err, errlen, "неизвестный источник байтов");
+            return -1;
+        }
+    }
+    /* Снимается весь оригинал: частичное покрытие потеряло бы остаток.
+     * После проверки обе длины ограничены числом и шириной сегментов. */
+    if (covered != len) {
+        fail(err, errlen, "срезы не покрывают вход целиком");
+        return -1;
+    }
+    d2k_plan *p = calloc(1, sizeof *p);
+    if (!p || !(p->exact = calloc(1, sizeof *p->exact + len + literals))) {
+        free(p);
+        fail(err, errlen, "нет памяти для плана потока");
+        return -1;
+    }
+    p->transport = 6;
+    /* ПРИСТАВКА — ЭТО ЛИТЕРАЛ ПЕРЕД СРЕЗОМ. Мост понимает две формы, и обе
+     * выражают одно: литерал ложится перед началом некоторого среза потока.
+     *   1) литерал первым, затем срез с нуля;
+     *   2) срез [0..N), затем литерал, затем срез [N..M).
+     * Во второй форме подстановка попадает В СЕРЕДИНУ потока — ровно туда, где
+     * измеренный диапазон решения и находится.
+     *
+     * Смысл приставки не меняется от формы: сегмент выходит с номером на её
+     * длину МЕНЬШЕ начала нагрузки (d2k_plan.h, поле pre), поэтому сторона,
+     * собирающая по номерам, эти байты выбрасывает, а читающая по порядку
+     * прихода кладёт их в поток. */
+    size_t n_stream = 0;
+    for (size_t i = 0; i < program->n; i++) {
+        if (program->seg[i].src == D2K_WIRE_FROM_STREAM) { n_stream++; }
+    }
+    if (!n_stream) {
+        fail(err, errlen, "в программе нет ни одного среза потока");
+        return -1;
+    }
+    struct d2k_stream_plan *x = p->exact;
+    x->n = n_stream;
+    x->len = len;
+    memcpy(x->data, stream, len);
+    uint8_t *dst = x->data + len;
+    size_t cov2 = 0, n = 0;
+    const d2k_wire_seg *pre_seg = NULL;
+    for (size_t i = 0; i < program->n; i++) {
+        const d2k_wire_seg *s = &program->seg[i];
+        if (s->src == D2K_WIRE_LITERAL) {
+            /* Литерал обязан стоять ПЕРЕД срезом, который начинается ровно
+               там, где кончилось покрытие: иначе приставке некуда лечь. */
+            if (pre_seg || i + 1 >= program->n ||
+                program->seg[i + 1].src != D2K_WIRE_FROM_STREAM ||
+                (size_t)program->seg[i + 1].off != cov2) {
+                fail(err, errlen, "литерал без последующего среза на его месте");
+                return -1;
+            }
+            pre_seg = s;
+            continue;
+        }
+        d2k_emit *e = &x->v[n];
+        e->len = s->len;
+        e->delay_us = s->delay_us;
+        e->ttl = s->ttl;
+        e->urgent = s->urg != 0;
+        e->urgent_ptr = s->urg;
+        e->poison = s->bad_checksum ? D2K_POISON_BADSUM : 0;
+        e->kind = D2K_EMIT_PAYLOAD;
+        e->seq = (uint32_t)s->off;
+        if (pre_seg) {
+            e->pre = memcpy(dst, pre_seg->literal, pre_seg->len);
+            e->pre_len = pre_seg->len;
+            dst += pre_seg->len;
+            /* Пауза приставки — это пауза ПЕРЕД этой посылкой; поля заголовка
+               приставки принадлежат тому же сегменту, поэтому переносятся. */
+            e->delay_us = pre_seg->delay_us;
+            if (pre_seg->ttl) { e->ttl = pre_seg->ttl; }
+            if (pre_seg->urg) { e->urgent = 1; e->urgent_ptr = pre_seg->urg; }
+            if (pre_seg->bad_checksum) { e->poison |= D2K_POISON_BADSUM; }
+            pre_seg = NULL;
+        }
+        cov2 += s->len;
+        n++;
+    }
+    if (pre_seg) {
+        fail(err, errlen, "литерал остался без среза — приставке некуда лечь");
+        return -1;
+    }
+    /* Сводный признак порчи считается по ГОТОВЫМ посылкам: приставка и
+       нагрузка могли добавить биты уже после первичного расчёта, и решение,
+       принятое по промежуточному значению, разошлось бы с полями действий. */
+    x->poison = 0;
+    for (size_t i = 0; i < x->n; i++) { x->poison |= x->v[i].poison; }
+    *out = p;
+    return 0;
+}
+
 void d2k_plan_free(d2k_plan *p) {
     if (!p) {
         return;
@@ -741,6 +896,7 @@ void d2k_plan_free(d2k_plan *p) {
     for (size_t i = 0; i < p->n_payloads; i++) {
         free(p->payloads[i].bytes);
     }
+    free(p->exact);
     free(p->payloads);
     free(p->poisons);
     free(p->splits);
@@ -753,7 +909,7 @@ uint8_t d2k_plan_poison_used(const d2k_plan *p) {
     if (!p) {
         return 0;
     }
-    uint8_t used = 0;
+    uint8_t used = p->exact ? p->exact->poison : 0;
     for (size_t i = 0; i < p->n_poisons; i++) {
         used |= p->poisons[i].flags;
     }
@@ -827,9 +983,9 @@ uint8_t d2k_plan_proto(const d2k_plan *p) {
 }
 
 int d2k_plan_stream_input(const d2k_plan *p) {
-    return p && p->transport == 6 &&
+    return p && p->transport == 6 && (p->exact || (
            (p->wire_profile == D2K_WIRE_DETECT_TCP || p->wire_profile == D2K_WIRE_TCP_TEMPLATE) &&
-           (p->input_tls || p->input_len);
+           (p->input_tls || p->input_len)));
 }
 
 const uint8_t *d2k_plan_id(const d2k_plan *p) {

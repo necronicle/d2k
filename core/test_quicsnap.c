@@ -91,6 +91,57 @@ int main(void) {
     CHECK(d2k_qsnap_recid(&s, re2, sizeof re2, &rl2) == 0 && rl2 == rl &&
           memcmp(re2, re, rl) != 0, "две перезапечатки дали один DCID");
 
+    /* --- ДОБИВКА ДАТАГРАММЫ ВНЕ ПАКЕТА (поле 14.12.2026, клиент WARP/quiche).
+       Первый Initial приходит пакетом короче датаграммы, остаток — нули вне
+       поля Length. Это форма датаграммы, а не мусор: перезапечатка обязана
+       пройти и сохранить и длину пакета, и нулевой хвост. Ненулевой хвост —
+       уже не добивка и отвергается. */
+    {
+        uint8_t d1p[1400];
+        memcpy(d1p, d1, l1);
+        memset(d1p + l1, 0, sizeof d1p - l1);
+        const uint8_t *pdg[2] = {d1p, d2};
+        size_t plen[2] = {sizeof d1p, l2};
+        uint8_t pblob[D2K_SHAPE_MAX];
+        size_t pbl = d2k_qsnap_pack(pdg, plen, 2, pblob, sizeof pblob);
+        d2k_qsnap ps;
+        CHECK(pbl > 0 && d2k_qsnap_parse(pblob, pbl, &ps) == 0,
+              "пачка с добивкой датаграммы не собралась");
+        uint8_t pre[D2K_SHAPE_MAX];
+        size_t prl = 0;
+        CHECK(d2k_qsnap_recid(&ps, pre, sizeof pre, &prl) == 0,
+              "пачка с добивкой вне пакета не перезапечатана");
+        CHECK(prl == pbl, "перезапечатка добивки изменила длину пачки");
+        d2k_qsnap pr;
+        CHECK(d2k_qsnap_parse(pre, prl, &pr) == 0 && pr.n == 2 &&
+              pr.len[0] == sizeof d1p && pr.len[1] == l2,
+              "перезапечатка добивки изменила форму датаграмм");
+        d2k_qw_hdr ph;
+        CHECK(d2k_qw_hdr_parse(pr.dg[0], pr.len[0], 0, &ph) == 0 && ph.packet_len == l1,
+              "перезапечатка добивки изменила длину пакета");
+        int tail_zero = 1;
+        for (size_t k = l1; k < pr.len[0]; k++) {
+            if (pr.dg[0][k]) tail_zero = 0;
+        }
+        CHECK(tail_zero, "хвост добивки перезапечатан не нулями");
+        uint8_t ch_p[8192];
+        size_t ch_pl = 0;
+        CHECK(d2k_qsnap_client_hello(&pr, ch_p, sizeof ch_p, &ch_pl) == 0 &&
+              ch_pl == chl && !memcmp(ch_p, ch, chl),
+              "перезапечатанная добивка не раскрывается в тот же ClientHello");
+        /* Ненулевой хвост — не добивка: такую датаграмму клиент не слал. */
+        d1p[l1 + 4] = 0x5a;
+        const uint8_t *bdg[1] = {d1p};
+        size_t blen[1] = {sizeof d1p};
+        uint8_t bb[D2K_SHAPE_MAX];
+        size_t bbl = d2k_qsnap_pack(bdg, blen, 1, bb, sizeof bb);
+        d2k_qsnap bs;
+        CHECK(bbl > 0 && d2k_qsnap_parse(bb, bbl, &bs) == 0,
+              "пачка с ненулевым хвостом не собралась");
+        CHECK(d2k_qsnap_recid(&bs, pre, sizeof pre, &prl) != 0,
+              "ненулевой хвост датаграммы перезапечатан как добивка");
+    }
+
     /* Coalesced Initial+Initial must not be half-rekeyed (Astra review B2). */
     {
         uint8_t combined[1500], second[256], body[20]={1}, secret[32];

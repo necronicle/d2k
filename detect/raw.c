@@ -157,6 +157,38 @@ int d2k_rst_rule_stale(const char *line, int *port, long *pid)
     return owner == 0 || !pid_alive(owner);
 }
 
+int d2k_raw_tls13_hello(const uint8_t *b, size_t n)
+{
+    if (!b || n < 44 || b[0] != 0x16 || b[1] != 3 || b[5] != 1) { return 0; }
+    size_t rec = ((size_t)b[3] << 8) | b[4];
+    if (rec + 5 > n || rec < 4) { return 0; }
+    size_t end = rec + 5, p = 9 + 2 + 32;
+    if (p >= end) { return 0; }
+    size_t sid = b[p]; p += 1 + sid;
+    if (p + 2 > end) { return 0; }
+    size_t cs = ((size_t)b[p] << 8) | b[p + 1]; p += 2 + cs;
+    if (p + 1 > end) { return 0; }
+    p += 1 + (size_t)b[p];
+    if (p + 2 > end) { return 0; }
+    size_t ext = ((size_t)b[p] << 8) | b[p + 1]; p += 2;
+    if (p + ext > end) { return 0; }
+    size_t eend = p + ext;
+    while (p + 4 <= eend) {
+        unsigned t = ((unsigned)b[p] << 8) | b[p + 1];
+        size_t l = ((size_t)b[p + 2] << 8) | b[p + 3];
+        p += 4;
+        if (p + l > eend) { return 0; }
+        if (t == 0x002bu && l >= 3 && b[p] + 1 <= l) {
+            size_t vl = b[p];
+            for (size_t i = 0; i + 1 < vl; i += 2) {
+                if (b[p + 1 + i] == 0x03 && b[p + 2 + i] == 0x04) { return 1; }
+            }
+        }
+        p += l;
+    }
+    return 0;
+}
+
 #if defined(__linux__) || defined(D2K_RAW_UNIT_TEST)
 
 #include <arpa/inet.h>
@@ -1375,6 +1407,11 @@ int d2k_raw_probe_handshake_as(const uint8_t *ip4, uint8_t family, uint16_t port
  * too long» на одном и том же EMSGSIZE); она снимается таблицей в
  * tests/compare.sh, а не подгонкой кода. */
 
+/* Клиентское приветствие просит TLS 1.3 (есть supported_versions с 0x0304):
+   план с правкой формы фальшивки (tlsmod=rnd|fresh) проверяет это поле, а
+   сырой зонд до сих пор его не заполнял — любая такая правка отказывала бы
+   «просит TLS 1.3». Разметка та же, что у datapath/tls.c. */
+
 /* The measured Plan is the program, not a second description reconstructed
  * after the experiment. Same compiler, parser, TLS modifiers, segmentation,
  * ordering and IP/TCP builder as the datapath. Only the sink differs. */
@@ -1413,6 +1450,7 @@ static int raw_send_program(raw_conn *c, const d2k_trigger *tr, const d2k_poison
     pkt.segment_cap = seg_max;
     pkt.emit_original = 1;
     pkt.have_sni = tr->sni_off > 0 && tr->sni_len > 0;
+    pkt.is_tls13 = d2k_raw_tls13_hello(tr->payload, tr->len);
     uint32_t stream_offset=c->seq-c->transport_base;
     if(c->transport.available && stream_offset<UINT32_C(0x80000000)) {
         pkt.have_stream_offset=1;pkt.stream_offset=stream_offset;
@@ -1454,7 +1492,9 @@ static int raw_send_program(raw_conn *c, const d2k_trigger *tr, const d2k_poison
         /* detect-tcp-v1 deliberately fixes the legacy window in wire.c.
          * A shaped episode overrides only that connection-local field. */
         if (c->data_window && c->data_window!=65535) {
-            size_t ihl=c->family==6 ? 40 : (b->packet[0]&15u)*4u;
+            size_t ext = ((out.v[i].poison & D2K_POISON_HOPBYHOP) ||
+                          (out.v[i].poison2 & D2K_POISON2_DESTOPT)) ? 8u : 0u;
+            size_t ihl=c->family==6 ? 40u+ext : (b->packet[0]&15u)*4u;
             uint8_t *tcp=b->packet+ihl;
             wr16(tcp+14,c->data_window);wr16(tcp+16,0);
             uint16_t sum=tcp_checksum_family(c->family,c->src,c->dst,tcp,n-ihl);
@@ -1651,6 +1691,49 @@ int d2k_raw_probe_poison_family(const uint8_t *ip, uint8_t family, uint16_t port
 {
     return d2k_raw_probe_observed(ip, family, port, tr, p, timeout_ms, mark,
                                   cancel, err, errcap, NULL);
+}
+
+int d2k_raw_probe_tlsrec_family(const uint8_t *ip, uint8_t family, uint16_t port,
+    const d2k_trigger *tr, size_t cut, int timeout_ms, uint32_t mark,
+    const d2k_detect_stop *cancel, char *err, size_t errcap)
+{
+    d2k_trigger *t2 = NULL;
+    uint8_t *buf = NULL;
+    size_t produced = 0;
+    const char *why = NULL;
+    int rc;
+    if (err && errcap) { err[0] = '\0'; }
+    if (!tr || tr->len < 10 || tr->len > sizeof tr->payload - 5 || !cut) {
+        if (err && errcap) { snprintf(err, errcap, "TLS record question: invalid input"); }
+        return -1;
+    }
+    t2 = malloc(sizeof *t2);
+    buf = malloc(sizeof tr->payload);
+    if (!t2 || !buf) {
+        if (err && errcap) { snprintf(err, errcap, "TLS record question: out of memory"); }
+        free(buf); free(t2);
+        return -1;
+    }
+    *t2 = *tr;
+    if (d2k_tls_record_boundary(tr->payload, tr->len, cut, buf, sizeof tr->payload,
+                                &produced, &why) != 0) {
+        if (err && errcap) {
+            snprintf(err, errcap, "TLS record question: %s",
+                     why ? why : "unsupported ClientHello");
+        }
+        free(buf); free(t2);
+        return -1;
+    }
+    memcpy(t2->payload, buf, produced);
+    t2->len = produced;
+    /* Смещение имени в новой раскладке делит имя между записями; для оценки
+       ответа сервера оно не нужно (ответ — ServerHello, а не имя). */
+    t2->sni_off = 0;
+    t2->sni_len = 0;
+    rc = d2k_raw_probe_program(ip, family, port, t2, D2K_RAW_TLS_IDENTITY,
+                               timeout_ms, mark, cancel, err, errcap, NULL);
+    free(buf); free(t2);
+    return rc;
 }
 
 #if defined(__linux__) || defined(D2K_RAW_UNIT_TEST)

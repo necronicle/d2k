@@ -44,7 +44,7 @@ int d2k_poison_has_fake(const d2k_poison *p)
      * autottl не получало даже одной копии фальшивки, и план не собирался
      * (поймано test_probe_plan на 12 входах). */
     return p->badsum || p->md5 || p->md5_ts || p->ttl > 0 || p->autottl ||
-           p->seq_shift != 0 || p->tcp_ts;
+           p->seq_shift != 0 || p->tcp_ts || p->noack || p->hopbyhop || p->destopt;
 }
 
 #define POISON_CAP 128
@@ -190,6 +190,43 @@ static void init_poisons(void)
        Its timestamp comes from the negotiated connection, not a fixed TS. */
     p = add("md5ts"); p->md5_ts = 1;
 
+    /* ПРИЁМЫ СОСЕДНИХ ANTI-DPI СИСТЕМ (14.12.2026, требование владельца:
+       «тырить всё из zapret, zapret2, byedpi, byebyeDPI, goodbyeDPI»).
+       Ни одного нового имени цели в списке нет — это варианты воздействия.
+
+       zapret2, документация (manual/readme):
+         --dpi-desync=fake,multisplit --dpi-desync-split-pos=1,midsld
+            --dpi-desync-fooling=md5sig
+         --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld
+            --dpi-desync-repeats=11 --dpi-desync-fooling=md5sig
+         --dpi-desync=fake,multidisorder --dpi-desync-split-pos=midsld
+            --dpi-desync-repeats=6 --dpi-desync-fooling=badseq,md5sig
+         --dpi-desync=hostfakesplit (поддельные имена + разрез по имени)
+       У D2K теперь есть оси: мультиразрез прямым порядком по {начало
+       нагрузки, середина имени}, снятие реза +1 у disorder, якорь начала
+       имени и tlsmod=rnd/dupsid у фальшивки (форма byedpi --fake-tls-mod
+       rand + zapret2 tls_mod). */
+    p = add("fake+multisplit-1+mid+md5-x6");
+    p->md5 = 1; p->repeats = 6; p->split_start1 = 1; p->split_sni_mid = 1;
+    p->decoy_hello = 1;
+    p = add("fake+multisplit-1+mid+md5-x11");
+    p->md5 = 1; p->repeats = 11; p->split_start1 = 1; p->split_sni_mid = 1;
+    p->decoy_hello = 1;
+    p = add("fake+multisplit-1+mid+badsum-x6");
+    p->badsum = 1; p->repeats = 6; p->split_start1 = 1; p->split_sni_mid = 1;
+    p->decoy_hello = 1;
+    p = add("fake+multidisorder-1+mid+md5-x11");
+    p->md5 = 1; p->repeats = 11; p->disorder = 1; p->decoy_hello = 1;
+    p = add("fake+multidisorder-mid+md5+badseq-x6");
+    p->md5 = 1; p->repeats = 6; p->disorder = 1; p->no_split1 = 1;
+    p->split_sni_mid = 1; p->seq_shift = -66000; p->decoy_hello = 1;
+    p = add("hostfakesplit-1+mid+md5-x6");
+    p->md5 = 1; p->repeats = 6; p->split_sni_start = 1; p->split_sni_mid = 1;
+    p->decoy_hello = 1;
+
+    p = add("split-2"); p->split_pos = 2;
+    p = add("frag-by-sni"); p->split_sni_start = 1;
+
 }
 
 const d2k_poison *d2k_poisons(int *n)
@@ -236,6 +273,44 @@ void d2k_note_props_miss(d2k_dprops *pr, const d2k_poison *p)
 }
 
 /* strategyForPoison переводит найденную разницу в термины nfqws2. */
+/* Дописывает к строке фальшивки измеренные признаки, включая приёмы
+   zapret/zapret2/byedpi 14.12.2026: повторы, метки, MD5/badseq, TTL,
+   порчу-отказ (datanoack, IPv6 hopbyhop/destopt) и явный tls_mod. */
+static void strat_add(char *buf, size_t cap, const char *s)
+{
+    size_t n = strlen(buf);
+    if (n + 1 >= cap) { return; }
+    snprintf(buf + n, cap - n, "%s", s);
+}
+
+static void strat_fake_tail(const d2k_poison *p, char *buf, size_t cap)
+{
+    char t[96];
+    if (p->repeats > 1) { snprintf(t, sizeof t, ":repeats=%d", p->repeats); strat_add(buf, cap, t); }
+    if (p->tcp_ts) { strat_add(buf, cap, ":tcp_ts=-1000"); }
+    if (p->tcp_ts_up) { strat_add(buf, cap, ":tcp_ts_up"); }
+    if (p->ip_id_zero) { strat_add(buf, cap, ":ip_id=zero"); }
+    if (p->noack) { strat_add(buf, cap, ":datanoack"); }
+    if (p->hopbyhop) { strat_add(buf, cap, ":ip6_hopbyhop"); }
+    if (p->destopt) { strat_add(buf, cap, ":ip6_destopt"); }
+    if (p->tls_mod) {
+        char tm[64] = ":tls_mod=";
+        int first = 1;
+        if (p->tls_mod & 1u) { strncat(tm, "rnd", sizeof tm - strlen(tm) - 1); first = 0; }
+        if (p->tls_mod & 2u) { strncat(tm, first ? "dupsid" : ",dupsid", sizeof tm - strlen(tm) - 1); first = 0; }
+        if (p->tls_mod & 4u) { strncat(tm, first ? "fresh" : ",fresh", sizeof tm - strlen(tm) - 1); }
+        strat_add(buf, cap, tm);
+    } else if (p->decoy_hello) {
+        strat_add(buf, cap, ":tls_mod=rnd,dupsid,sni=www.google.com");
+    }
+    if (p->badsum) { strat_add(buf, cap, ":badsum"); }
+    if (p->md5_ts) { strat_add(buf, cap, ":tcp_md5:tcp_ts:tcp_md5_first"); }
+    else if (p->md5) { strat_add(buf, cap, ":tcp_md5"); }
+    if (p->seq_shift != 0) { snprintf(t, sizeof t, ":tcp_seq=%ld", (long)p->seq_shift); strat_add(buf, cap, t); }
+    if (p->autottl) { snprintf(t, sizeof t, ":ip_autottl=%d,%u-%u", p->autottl_delta, p->autottl_min, p->autottl_max); strat_add(buf, cap, t); }
+    if (p->ttl > 0) { snprintf(t, sizeof t, ":ip_ttl=%d", p->ttl); strat_add(buf, cap, t); }
+}
+
 void d2k_strategy_for_poison(const d2k_poison *p, char *out, size_t cap)
 {
     char head[512];
@@ -245,8 +320,27 @@ void d2k_strategy_for_poison(const d2k_poison *p, char *out, size_t cap)
 
     out[0] = '\0';
 
+    if (p->record_boundary) {
+        snprintf(out, cap, "--d2k-desync=record-boundary:sni_middle");
+        return;
+    }
     if (p->syn_data) {
         snprintf(out, cap, "--lua-desync=syndata:payload=tls_client_hello:dir=out");
+        return;
+    }
+    /* Чистый или с фальшивкой прямой разрез нагрузки в позиции (split-2,
+       семейство C): позиция была измерена, обязана доехать до строки. */
+    if (p->split_pos > 0) {
+        if (d2k_poison_has_fake(p)) {
+            snprintf(head, sizeof head, "--lua-desync=fake:payload=tls_client_hello:dir=out:blob=fake_default_tls");
+            strat_fake_tail(p, head, sizeof head);
+            snprintf(out, cap,
+                     "%s --lua-desync=multisplit:payload=tls_client_hello:dir=out:pos=%d",
+                     head, p->split_pos);
+        } else {
+            snprintf(out, cap, "--lua-desync=multisplit:payload=tls_client_hello:dir=out:pos=%d",
+                     p->split_pos);
+        }
         return;
     }
     if (p->oob) {
@@ -334,6 +428,38 @@ void d2k_strategy_for_poison(const d2k_poison *p, char *out, size_t cap)
                  p->disorder_pos);
         return;
     }
+    /* Якорные разрезы имени и прямой мультиразрез (приёмы zapret2/byedpi):
+       позиции 1 / host / midsld и порядок (multisplit или multidisorder). */
+    if (p->split_start1 || p->split_sni_start || p->split_sni_mid) {
+        char pos[96] = "";
+        if (p->split_start1) { strncat(pos, "1", sizeof pos - strlen(pos) - 1); }
+        if (p->split_sni_start) {
+            if (pos[0]) { strncat(pos, ",", sizeof pos - strlen(pos) - 1); }
+            strncat(pos, "host", sizeof pos - strlen(pos) - 1);
+        }
+        if (p->split_sni_mid) {
+            if (pos[0]) { strncat(pos, ",", sizeof pos - strlen(pos) - 1); }
+            strncat(pos, "midsld", sizeof pos - strlen(pos) - 1);
+        }
+        snprintf(st, sizeof(st), "--lua-desync=%s:payload=tls_client_hello:dir=out:pos=%s",
+                 p->disorder ? "multidisorder" : "multisplit", pos);
+        if (d2k_poison_has_fake(p)) {
+            snprintf(f, sizeof(f), "--lua-desync=fake:payload=tls_client_hello:dir=out:blob=fake_default_tls");
+            strat_fake_tail(p, f, sizeof(f));
+            snprintf(out, cap, "%s %s", f, st);
+        } else {
+            snprintf(out, cap, "%s", st);
+        }
+        return;
+    }
+    /* Порча-отказ и правка формы фальшивки без разрезов (вопросы noack,
+       hopbyhop, destopt, tlsmod): строка обязана нести их флаги. */
+    if (p->noack || p->hopbyhop || p->destopt || p->tls_mod) {
+        snprintf(head, sizeof head, "--lua-desync=fake:payload=tls_client_hello:dir=out:blob=fake_default_tls");
+        strat_fake_tail(p, head, sizeof head);
+        snprintf(out, cap, "%s", head);
+        return;
+    }
     if (p->disorder) {
         snprintf(st, sizeof(st),
                  "--lua-desync=multidisorder:payload=tls_client_hello:dir=out:pos=1,midsld");
@@ -354,6 +480,13 @@ void d2k_strategy_for_poison(const d2k_poison *p, char *out, size_t cap)
             }
             if (p->repeats > 1) {
                 snprintf(t, sizeof(t), ":repeats=%d", p->repeats);
+                strncat(f, t, sizeof(f) - strlen(f) - 1);
+            }
+            if (p->md5) {
+                strncat(f, ":tcp_md5", sizeof(f) - strlen(f) - 1);
+            }
+            if (p->seq_shift != 0) {
+                snprintf(t, sizeof(t), ":tcp_seq=%ld", (long)p->seq_shift);
                 strncat(f, t, sizeof(f) - strlen(f) - 1);
             }
             snprintf(out, cap, "%s %s", f, st);
@@ -428,6 +561,10 @@ void d2k_strategy_for(int pos, char *out, size_t cap)
 int d2k_arm_from_poison(const d2k_poison *p, d2k_arm *a, char *why, size_t whycap)
 {
     memset(a, 0, sizeof(*a));
+    if (p->record_boundary) {
+        snprintf(why, whycap, "границы TLS-записей задаются отдельным планом record-boundary");
+        return -1;
+    }
     if (p->syn_data) {
         snprintf(why, whycap, "данные в SYN языком плана не выражаются");
         return -1;
@@ -438,11 +575,13 @@ int d2k_arm_from_poison(const d2k_poison *p, d2k_arm *a, char *why, size_t whyca
     /* The result crosses worker threads by value. Keep its display name
      * in d2k_vres.arm_name, not as a pointer into res.hit/the bridge stack. */
     a->name         = NULL;
-    if (p->seq_shift != 0 && p->seq_shift != -66000) {
-        snprintf(why, whycap, "сдвиг TCP seq %d не выражается флагом seq_out",
-                 (int)p->seq_shift);
-        return -1;
-    }
+    /* badseq zapret2: любой знаковый сдвиг номера, не только «вне окна»
+       (byedpi --wrong-seq / zapret2 badseq-increment). Сдвиг задаётся планом
+       записью poison seqshift=N; сборка больше не сводит всё к -66000. */
+    a->noack           = p->noack;
+    a->hopbyhop        = p->hopbyhop;
+    a->destopt         = p->destopt;
+    a->seq_shift    = p->seq_shift;
     a->badsum       = p->badsum;
     a->md5          = p->md5;
     a->md5_ts       = p->md5_ts;
@@ -479,6 +618,12 @@ int d2k_arm_from_poison(const d2k_poison *p, d2k_arm *a, char *why, size_t whyca
        Отличен от disorder_pos (обратный порядок) — едет своим полем, его
        исполняет d2k_arm_plan_measured через «split … + order forward». */
     a->split_pos    = p->split_pos > 0 ? (unsigned)p->split_pos : 0u;
+    /* Приёмы zapret2/byedpi: якорные разрезы имени и tlsmod фальшивки. */
+    a->split_start1   = p->split_start1;
+    a->split_sni_mid  = p->split_sni_mid;
+    a->split_sni_start = p->split_sni_start;
+    a->no_split1      = p->no_split1;
+    a->tls_mod        = p->tls_mod;
     if (p->seqovl_exact) {
         /* «Длиной в целое приветствие» — не число, а правило: сборщик кладёт
          * туда приманку целиком. Задать то же число вручную не то же самое —

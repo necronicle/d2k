@@ -24,6 +24,7 @@
 #define D2K_ARM_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct {
     const char *name;
@@ -59,7 +60,28 @@ typedef struct {
                                 (split payload_start +N, order forward) — так
                                 режет настоящее приветствие семейство C; 0 —
                                 нет. Отличен от disorder_pos (обратный порядок). */
+    /* ПРИЁМЫ zapret2/byedpi (14.12.2026): разрезы по якорям имени и правка
+       формы приветствия в фальшивке. Раньше меритель знал только absolute
+       split и «1 + середина имени» — многосегментный прямой разрез
+       (fake,multisplit split-pos=1,midsld) собрать было нечем. */
+    int         split_start1;    /* split payload_start +1 (начало нагрузки) */
+    int         split_sni_mid;   /* split sni_middle +0 (середина имени) */
+    int         split_sni_start; /* split sni_start +0 (перед именем) */
+    int         no_split1;       /* при disorder не резать по началу нагрузки
+                                    (multidisorder с одним разрезом по имени) */
+    int         noack;       /* фальшивка без ACK (fooling=datanoack zapret) */
+    int         hopbyhop;    /* IPv6 Hop-by-Hop у фальшивки (zapret hopbyhop) */
+    int         destopt;     /* IPv6 Destination Options у фальшивки */
+    int32_t     seq_shift;       /* badseq: знаковый сдвиг номера, 0 — нет */
+    unsigned    tls_mod;         /* правка формы фальшивки (D2K_ARM_TLSMOD_*) */
 } d2k_arm;
+
+/* Правка формы фальшивки (fake ... tlsmod=): те же биты, что у записи FAKE
+   плана (D2K_TLS_MOD_*), продублированы, чтобы detect не тянул заголовок
+   датапата. */
+#define D2K_ARM_TLSMOD_RND    (1u << 0)
+#define D2K_ARM_TLSMOD_DUPSID (1u << 1)
+#define D2K_ARM_TLSMOD_FRESH  (1u << 2)
 
 /* Owned decoy input. No borrowed pointers may cross worker results.
  * Trigger bytes stay with the caller; the raw trigger supports 16 KiB even

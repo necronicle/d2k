@@ -645,6 +645,27 @@ static int hold_owns(const hold_context *c, const uint8_t *p, size_t n) {
 }
 
 /* Socket boundary shared by all pieces of one original. */
+/* КОРТЕЖ КЛИЕНТСКОГО ПОТОКА ДЛЯ ЖУРНАЛА. Без него исполнение плана не
+   сопоставить с конкретным соединением: в жалобе 72 по строкам «план исполнен»
+   нельзя было понять, к какому потоку они относятся (разбор 13.12.2026).
+   Печатаем только то, что уже лежит в пакете; нет разбора — вопросительный
+   знак, а не выдуманный адрес. */
+static void log_flow_tuple(const d2k_nl_pkt *np, char *o, size_t cap) {
+    snprintf(o, cap, "?");
+    if (!np->have_payload || !np->payload || np->payload_len < 20) { return; }
+    const uint8_t *p = np->payload;
+    if ((p[0] >> 4) != 4) { return; }
+    const size_t ihl = (size_t)(p[0] & 0x0F) * 4;
+    if (ihl < 20 || np->payload_len < ihl + 8) { return; }
+    const uint8_t *src = p + 12, *dst = p + 16;
+    const uint8_t proto = p[9];
+    const uint8_t *sp = p + ihl, *dp = p + ihl + 2;
+    snprintf(o, cap, "%u.%u.%u.%u:%u->%u.%u.%u.%u:%u/%u",
+             src[0], src[1], src[2], src[3], (unsigned)((sp[0] << 8) | sp[1]),
+             dst[0], dst[1], dst[2], dst[3], (unsigned)((dp[0] << 8) | dp[1]),
+             (unsigned)proto);
+}
+
 typedef struct { d2k_raw *raw; char err[256]; } original_sender;
 static int send_original_piece(void *ctx, const uint8_t *p, size_t n) {
     original_sender *s = ctx;
@@ -3111,11 +3132,20 @@ int main(int argc, char **argv) {
                                     res.skipped ? res.skipped : "план исполнен",
                                     (unsigned)res.applied, res.n_out);
                         } else {
-                            fprintf(stderr, "d2kd: клиент QUIC replay головы имя=%s%s: %s; applied=%u emits=%zu\n",
-                                    res.flow_name,
-                                    res.shape_miss ? " (имя в таблице, формы QUIC нет)" : "",
-                                    res.skipped ? res.skipped : "план исполнен",
-                                    (unsigned)res.applied, res.n_out);
+                            {
+                                char tuple[64]; log_flow_tuple(&np, tuple, sizeof tuple);
+                                struct timespec lts; clock_gettime(CLOCK_REALTIME, &lts);
+                                struct tm ltm; localtime_r(&lts.tv_sec, &ltm);
+                                fprintf(stderr, "d2kd: клиент QUIC replay головы имя=%s%s: %s; "
+                                        "applied=%u emits=%zu план=%02x%02x%02x%02x время=%02d:%02d:%02d.%03ld поток=%s\n",
+                                        res.flow_name,
+                                        res.shape_miss ? " (имя в таблице, формы QUIC нет)" : "",
+                                        res.skipped ? res.skipped : "план исполнен",
+                                        (unsigned)res.applied, res.n_out,
+                                        res.plan_id[0], res.plan_id[1], res.plan_id[2], res.plan_id[3],
+                                        ltm.tm_hour, ltm.tm_min, ltm.tm_sec, lts.tv_nsec / 1000000L,
+                                        tuple);
+                            }
                         }
                     } else if (udp_how == D2K_UDP_PATH_LOST) {
                         /* A missing slot is an internal ownership failure, not

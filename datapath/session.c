@@ -2063,6 +2063,27 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
             ++fl->discord_bindings == 3) fl->discord_third_ns = now_ns;
     }
     if (!voice && !d2k_quic_is_initial(pkt + payload_off, payload_len)) {
+        /* БАЙТЫ КЛИЕНТА ДЛЯ ВОПРОСА ЧУЖОГО UDP (12.12.2026).
+         *
+         * Здесь поток, чей протокол движок не знает (поле: рукопожатие
+         * WireGuard — так работает клиент WARP). Снимка QUIC у него не будет
+         * никогда: разбор Initial отвергает чужие байты первым шагом, и до
+         * сих пор такой поток уходил в QUIC-лестницу, где спрашивать было
+         * нечего («не измерено»). Вопрос к нему строится из ТОЙ ЖЕ
+         * датаграммы, что прислал клиент, поэтому первую и отдаём — в слот
+         * снимка своего транспорта и семейства, один раз на поток. */
+        if (!fl->raw_shape_done && payload_len > 0) {
+            size_t rk = shape_slot(17, key.family == 6 ? 6 : 4);
+            if (payload_len <= sizeof s->shape[rk]) {
+                memcpy(s->shape[rk], pkt + payload_off, payload_len);
+                s->shape_len[rk] = payload_len;
+                s->shape_key[rk] = key;
+                s->shape_at[rk] = now_ns;
+                fl->raw_shape_done = 1;
+                d2k_journal_add(s->jrn, now_ns, &key, D2K_JRN_SHAPE, 0,
+                                (uint32_t)payload_len, NULL, NULL, 0, NULL);
+            }
+        }
         /* UDP БЕЗ РАСПОЗНАННОГО ПРОТОКОЛА (этап 16): опыт на ПРОДОЛЖЕНИИ
            самого клиента — точная запись опыта по 5-tuple этого потока
            (SET_ADDR_PROBE контроллера, trial ID, lease) или постоянный
@@ -2181,6 +2202,17 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
     uint8_t seen_shape = voice ? D2K_PLAN_SHAPE_VOICE : D2K_PLAN_SHAPE_QUIC;
     fl->client_shape = seen_shape;
 
+    /* БАЙТЫ КЛИЕНТА ДЛЯ ВОПРОСА ЧУЖОГО UDP (12.12.2026).
+     *
+     * Снимок QUIC здесь не снимается: разбор Initial отвергает чужие байты
+     * первым шагом, и поток без имени раньше уходил в QUIC-лестницу, где
+     * спрашивать было нечего («не измерено»). Класс трафика при этом живой —
+     * поле: рукопожатие WireGuard (клиент WARP). Вопрос к нему строится из
+     * ТОЙ ЖЕ датаграммы, что прислал клиент, поэтому её и отдаём: в слот
+     * снимка своего транспорта и семейства, один раз на поток.
+     *
+     * Гейт `!named` держит QUIC-путь нетронутым: у QUIC-потока имя есть, и он
+     * снимается прежней веткой ниже. */
     /* Внешний UDP hold уже сохранил эту датаграмму.  Пока ClientHello не
        собран, только накапливаем состояние; когда имя появилось, сообщаем
        владельцу hold, чтобы он взял ПЕРВУЮ исходную датаграмму и повторил её
@@ -3517,6 +3549,43 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         return 0;
     }
 
+    /* ВТОРОЕ ПРИВЕТСТВИЕ ПОСЛЕ HELLO RETRY REQUEST (RFC 8446 §4.1.4).
+       Сервер, которому клиент предложил TLS 1.2 и secp256r1, вправе
+       ответить HRR и попросить другой ключ; клиент шлёт второй ClientHello
+       с тем же SNI в новом потоке данных. План описывает «начало TLS», и
+       если не применить его ко второму приветствию, коробка режет CH2,
+       хотя CH1 прошёл: зонд видел HRR, отвечал и получал тишину. Поэтому
+       новое ClientHello на том же потоке (не повтор первого seq и после
+       завершения посылок; первая часть записи тоже годится — SNI уже в
+       первом сегменте, а хвост записи идёт следом своим seq) считается
+       самостоятельным началом. */
+    int hrr_hello = 0;
+    if (!observe_only && fwd && !http_hello &&
+        fl->saw_hello && fl->plan_done && !fl->sends_left && !fl->sends_failed &&
+        payload_len > 0 &&
+        in_seq > fl->hello_seq && (uint32_t)(in_seq - fl->hello_seq) < 65536u) {
+        /* Перед вторым ClientHello клиент может послать пустой CCS
+           (0x14, 6 байт) в том же сегменте: PICO/WARP склеивает их.
+           Ищем приветствие после ведущих записей CCS и сдвигаем SNI на
+           их длину — план считает разрезы от полной нагрузки. */
+        size_t tls_off = 0;
+        while (tls_off + 5 <= payload_len && pkt[payload_off + tls_off] == 0x14) {
+            size_t rl = ((size_t)pkt[payload_off + tls_off + 3] << 8) |
+                        pkt[payload_off + tls_off + 4];
+            if (rl > payload_len - tls_off - 5) { break; }
+            tls_off += 5 + rl;
+        }
+        if (payload_len > tls_off && pkt[payload_off + tls_off] == 0x16) {
+            d2k_tls_info hi;
+            memset(&hi, 0, sizeof hi);
+            d2k_tls_parse(pkt + payload_off + tls_off, payload_len - tls_off, &hi);
+            if (hi.is_client_hello && hi.have_sni) {
+                hi.sni_off += tls_off;
+                tls = hi;
+                hrr_hello = 1;
+            }
+        }
+    }
     /* Выбор плана по цели. Имя из приветствия точнее адреса и потому идёт
        первым; адрес — запасной ключ, за которым у CDN стоят сотни имён. */
     const d2k_plan *use = NULL;
@@ -3774,7 +3843,8 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         out->skipped = "TLS retry plan changed";
         return 0;
     }
-    if (fl->plan_done && !http_hello && !tls_retry && !raw_measured_new && !(composed && scoped_packet)) {
+    if (fl->plan_done && !http_hello && !tls_retry && !hrr_hello &&
+        !raw_measured_new && !(composed && scoped_packet)) {
         /* План описывает обработку начала соединения. Применить его дважды
            значит послать фальшивку в середину потока, где она уже ничего не
            значит, а вреда наделает. Исключение — следующий запрос HTTP на

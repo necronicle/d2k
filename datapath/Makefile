@@ -94,7 +94,16 @@ test-tls-record-packet: test_tls_record_packet
 # разъезжалась с обычной: разъехавшись, она проверяла бы не то дерево.
 TESTS   = test_resend test_preflight test_rawmeasure test_rawmeasure_wire test_flow_identity test_icmpguard test_addr test_hold test_udp_hold test_udp_release test_udp_path test_routemark test_capture test_plan_parse test_plan_apply test_tls test_wire test_wire_udp test_track test_session test_nat test_nl test_sched test_journal test_plans test_ctl test_stun_session test_quic_session test_ctq test_http80 test_http_hello test_http_trace
 TESTS += test_postnat_packet test_postnat_own test_postnat_alloc
-TESTS += test_dns_family
+TESTS += test_dns_family test_wire_bridge
+HDR += include/d2k_plan_bridge.h $(CORE_DIR)/include/d2k_wireplan.h
+
+.PHONY: test-wire-bridge
+check: test-wire-bridge
+test-wire-bridge: test_wire_bridge
+	./test_wire_bridge
+
+test_wire_bridge: test_wire_bridge.c $(CORE_DIR)/synth.c $(CORE_DIR)/wireplan.c plan_parse.o plan_apply.o wire_udp.o $(COREOBJ) $(HDR) $(CORE_DIR)/include/d2k_synth.h
+	$(CC) $(CFLAGS) -o $@ $(filter %.c %.o,$^) $(LDFLAGS)
 TESTS += test_tls_record_boundary test_tls_record_tcp test_tls_record_packet
 
 test_dns_family: test_dns_family.c dns_family.c include/d2k_dns_family.h

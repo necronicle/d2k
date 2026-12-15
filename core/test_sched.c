@@ -563,7 +563,8 @@ static size_t ver_last_wire;
 /* Что подменённый зонд говорит про имя сервера: -1 «сказать нечего» (так
    ведёт себя стенд без сертификата), 0 — измеренное несовпадение, 1 —
    совпадение. */
-static int ver_name_ok = -1;
+static int ver_name_ok = 1;
+static uint16_t ver_tls_version = 0x0304;
 
 /* Умеет ли подменённый зонд такой транспорт. Ноль — умеет (так он вёл себя
    всегда), единица — «не про кандидата, а про транспорт». */
@@ -589,6 +590,12 @@ static unsigned ver_good_split; /* stage-3 matrix: only this sent program reache
 static int sent_first_split_index(unsigned wanted_offset);
 
 static int quic_stall_fixture, quic_complete_fixture;
+static uint64_t ver_server_records;   /* сколько байт TLS «прислал» сервер в стенде */
+static int plain_tcp_answer;                 /* 1 — «TCP без плана есть», 0 — нет */
+static int stub_plain_tcp(const char *ip, uint16_t port, int family) {
+    (void)ip; (void)port; (void)family;
+    return plain_tcp_answer;
+}
 static d2k_ver_result stub_ver(int use_fd, const char *ip, uint16_t port, uint8_t transport,
                                const char *sni, int deadline_ms, size_t hello_wire,
                                uint8_t client_shape) {
@@ -624,7 +631,7 @@ static d2k_ver_result stub_ver(int use_fd, const char *ip, uint16_t port, uint8_
     /* «Сказать нечего», а не «чужое имя»: ноль здесь значил бы ИЗМЕРЕННОЕ
        несовпадение, и обнуление структуры молча отменяло бы все
        подтверждения теста. */
-    r.name_ok = ver_name_ok;
+    r.name_ok = -1;
     r.unsupported = ver_unsupported;
     r.cloudflare_challenge = ver_cloudflare_challenge;
     /* Сокета нет вовсе: ver_close планировщика на отрицательном дескрипторе
@@ -638,6 +645,11 @@ static d2k_ver_result stub_ver(int use_fd, const char *ip, uint16_t port, uint8_
     if (ver_good_split) {
         r.level = sent_first_split_index(ver_good_split) == ver_calls - 1
             ? D2K_VER_APPLICATION : D2K_VER_HANDSHAKE;
+    }
+    if (transport == 6 && r.level == D2K_VER_APPLICATION) {
+        r.name_ok = ver_name_ok;
+        r.negotiated_tls = ver_tls_version;
+        r.server_records = ver_server_records;
     }
     r.status = (r.level == D2K_VER_APPLICATION) ? 200 : 0;
     if (transport == 17 && r.level == D2K_VER_APPLICATION)
@@ -719,7 +731,7 @@ static d2k_ver_result stub_alpn_ver(int use_fd, const char *ip, uint16_t port,
     if (alpn_ver_seen_len) memcpy(alpn_ver_seen, alpn, alpn_ver_seen_len);
     d2k_ver_result r;
     memset(&r, 0, sizeof r);
-    r.fd = -1; r.name_ok = -1; r.family = 4;
+    r.fd = -1; r.name_ok = sni && *sni ? 1 : -1; r.family = 4;
     r.level = D2K_VER_HANDSHAKE;
     r.handshake_proof = 1;
     memcpy(r.local_ip4, ver_local_ip4, 4);
@@ -3247,6 +3259,130 @@ static void test_voice_watch(int fd, int answered) {
     d2k_catalog_free(&cU);
 }
 
+
+/* --- ВОПРОС К ЧУЖОМУ UDP (12.12.2026) -------------------------------------
+   Поток, чей протокол движок не знает (WireGuard/WARP), не имеет снимка
+   QUIC: разбор Initial отвергает его байты. Проверяется, что такие байты
+   СНИМАЮТСЯ отдельным слотом и что вопрос по адресной цели задаётся ИМИ, а
+   не выдуманным Initial. */
+static int udp_asks;
+static uint8_t udp_seen[2048];
+static size_t udp_seen_len;
+static d2k_udpreplay_res stub_udpreplay(const d2k_udpreplay_opt *o) {
+    d2k_udpreplay_res r;
+    memset(&r, 0, sizeof r);
+    udp_asks++;
+    if (o && o->bytes && o->len) {
+        udp_seen_len = o->len;
+        memcpy(udp_seen, o->bytes, o->len);
+        r.status = D2K_UDPREPLAY_ANSWERED;
+        r.attempted = 1;
+        r.answered = 1;
+        r.reply_len = 6;
+    } else {
+        r.status = D2K_UDPREPLAY_NOTASK;
+    }
+    return r;
+}
+
+static void test_foreign_udp_question(int *sv) {
+    static const uint8_t foreign_bytes[16] = {0x01, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef,
+                                              0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    d2k_catalog c = {0};
+    d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+    CHECK(s != NULL, "чужой UDP: планировщик не поднялся");
+    if (!s) return;
+    saidbuf[0] = '\0';
+    d2k_sched_set_say(s, collect_say, NULL);
+    udp_asks = 0; udp_seen_len = 0;
+    d2k_sched_udpreplay_hook = stub_udpreplay;
+    /* 1) Датепат отдаёт первый пакет потока: он не QUIC, но это байты
+          клиента — их и надо сохранить. */
+    d2k_ev sh;
+    memset(&sh, 0, sizeof sh);
+    sh.kind = D2K_EV_SHAPE;
+    sh.transport = 17;
+    sh.family = 6;
+    sh.low_port = htons(43017);
+    sh.high_port = htons(40000);
+    CHECK(inet_pton(AF_INET6, "::1", sh.low_ip) == 1, "стенд: адрес цели");
+    CHECK(inet_pton(AF_INET6, "2001:db8::9", sh.high_ip) == 1, "стенд: адрес клиента");
+    memcpy(sh.shape, foreign_bytes, sizeof foreign_bytes);
+    sh.shape_len = sizeof foreign_bytes;
+    snprintf(sh.name, sizeof sh.name, "%s", "::1");
+    d2k_sched_event(s, &sh);
+    CHECK(said("снят вход чужого UDP"), "чужой UDP: вход клиента не снят");
+    /* ВОПРОС ЗАДАЁТСЯ ПО СНЯТЫМ БАЙТАМ, а не по догадке о молчании: задача
+       заводится на ближайшем тике, без отдельного подозрения. */
+    spin(s, 4);
+    settle(s);
+    CHECK(udp_asks >= 1, "по снятым байтам вопрос не задан");
+    /* 2) Подозрение по адресной цели: вопрос обязан уйти байтами клиента. */
+    d2k_ev su = addr_quic_suspect(43017);
+    d2k_sched_event(s, &su);
+    settle(s);
+    CHECK(udp_asks >= 1, "чужой UDP: вопрос про байты клиента не задан");
+    CHECK(udp_seen_len == sizeof foreign_bytes &&
+          !memcmp(udp_seen, foreign_bytes, sizeof foreign_bytes),
+          "чужой UDP: вопрос задан не байтами клиента (подменён своим Initial)");
+    CHECK(said("мерю байтами клиента"), "чужой UDP: подмена входа не названа");
+    d2k_sched_udpreplay_hook = d2k_udpreplay;
+    d2k_sched_free(s);
+}
+
+/* ПЛАН СИНТЕЗА — ПЕРВЫМ КАНДИДАТОМ (12.12.2026).
+ *
+ * Вектор коробки известен и даёт исполнимый план: не собирает поток
+ * (reassembles=NO) и порог пересборки измерен (517) — значит резать надо на
+ * байте 516, что переводится в якорь payload_start. Проверяется, что
+ * планировщик ставит этот план ПЕРВЫМ кандидатом, а не перебирает каталог.
+ */
+static void test_synth_first(int *sv) {
+    d2k_catalog cS;
+    memset(&cS, 0, sizeof cS);
+    cS.boxes = calloc(1, sizeof *cS.boxes);
+    CHECK(cS.boxes != NULL, "синтез-первым: не удалось создать коробку");
+    if (!cS.boxes) { return; }
+    cS.n_boxes = 1;
+    d2k_cat_box *b = &cS.boxes[0];
+    snprintf(b->id, sizeof b->id, "box-synth-first");
+    b->fp.method = D2K_FP_METHOD;
+    b->fp.n_sig = 1;
+    snprintf(b->fp.sig[0].kind, sizeof b->fp.sig[0].kind, "rst");
+    b->fp.sig[0].ttl = 127;
+    b->fp.sig[0].tos = 0x88;
+    b->fp.sig[0].ipid = 54321;
+    b->n_props = 1;
+    b->props[0].p.reassembles = D2K_PROP_NO;
+    b->props[0].p.reasm_boundary = 517;
+    b->props[0].p.client_shape = 0;
+    b->props[0].measured_at = 1790000000;
+
+    d2k_sched *s = d2k_sched_new(&cS, sv[0], 0x2d);
+    CHECK(s != NULL, "синтез-первым: планировщик не поднялся");
+    if (s) {
+        saidbuf[0] = '\0';
+        d2k_sched_set_say(s, collect_say, NULL);
+        tcp_answer = D2K_V_PREFIX;
+        tcp_owns_search = 0;
+        tcp_found_arm = 0;
+        tcp_calls = 0;
+        tcp_wait_until_stop = 0;
+        tcp_release_waiters = 0;
+        d2k_ev h = ev_hello(6, 43011, "synth-first.test");
+        d2k_sched_event(s, &h);
+        d2k_ev su = ev_suspect(6, 43011);
+        d2k_sched_event(s, &su);
+        for (int i = 0; i < 60 && !said("ставлю план синтеза"); i++) { spin(s, 20); drain(); }
+        CHECK(said("ставлю план синтеза"),
+              "план синтеза не встал первым кандидатом");
+        CHECK(said("порог из замера"), "выбор синтеза не назван в журнале");
+        if (fails) { fprintf(stderr, "%s\n", saidbuf); }
+        d2k_sched_free(s);
+    }
+    d2k_catalog_free(&cS);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--rst-diagnostics-only")) return test_rst_diagnostics();
     if (test_rst_diagnostics()) return 1;
@@ -3302,7 +3438,12 @@ int main(int argc, char **argv) {
     int addr_only = argc == 2 && strcmp(argv[1], "--addr-only") == 0; /* только адресный TCP-путь (этап 11) */
     int retire_only = argc == 2 && strcmp(argv[1], "--retire-only") == 0;
     int recheck_only = argc == 2 && strcmp(argv[1], "--recheck-only") == 0;
+    int hello_sni_only = argc == 2 && strcmp(argv[1], "--hello-sni-only") == 0;
+    int tls_session_only = argc == 2 && strcmp(argv[1], "--tls-session-only") == 0;
     int lifecycle_only = argc == 2 && strcmp(argv[1], "--lifecycle-only") == 0;
+    int foreign_udp_only = argc == 2 && strcmp(argv[1], "--foreign-udp-only") == 0;
+    int synth_first_only = argc == 2 && strcmp(argv[1], "--synth-first-only") == 0;
+    d2k_sched_plain_tcp_hook = stub_plain_tcp;
     int own_first_only = argc == 2 && strcmp(argv[1], "--own-first-only") == 0;
     int measured_only = argc == 2 && strcmp(argv[1], "--measured-only") == 0;
     int unfit_only = argc == 2 && strcmp(argv[1], "--unfit-only") == 0;
@@ -3310,8 +3451,8 @@ int main(int argc, char **argv) {
     int ech_only = argc == 2 && strcmp(argv[1], "--ech-only") == 0;
     int measure_only = argc == 2 && strcmp(argv[1], "--measure-only") == 0; /* этап 23: оркестрация замера */
     int record_only = argc == 2 && strcmp(argv[1], "--record-candidate-only") == 0;
-    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !lifecycle_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
-        fprintf(stderr, "usage: test_sched [--voice-only|--rst-only|--admission-only|--question-only|--retire-only|--recheck-only|--lifecycle-only|--own-first-only|--measured-only|--ech-only|--addr-only|--measure-only]\n");
+    if (argc > 1 && !runtime_only && !record_only && !sync_report_only && !measure_only && !service_only && !watch_followup_only && !voice_only && !rx_only && !rst_only && !admission_only && !question_only && !shape_only && !groups_only && !retire_only && !recheck_only && !hello_sni_only && !tls_session_only && !lifecycle_only && !foreign_udp_only && !synth_first_only && !own_first_only && !measured_only && !unfit_only && !client_tcp_only && !ech_only && !addr_only) {
+        fprintf(stderr, "usage: test_sched [--voice-only|--rst-only|--admission-only|--question-only|--retire-only|--recheck-only|--hello-sni-only|--tls-session-only|--lifecycle-only|--own-first-only|--measured-only|--ech-only|--addr-only|--measure-only]\n");
         return 2;
     }
     /* Real default verifier, before replacing hooks: the Plan is scoped to
@@ -3375,6 +3516,16 @@ int main(int argc, char **argv) {
     }
     /* Полевое окно 30.11.2026: подтверждение обязано ставить привязку сразу. */
     test_confirm_installs_name_now(sv);
+    if (synth_first_only) {
+        test_synth_first(sv);
+        printf(fails ? "ПРОВАЛОВ: %d\n" : "план синтеза первым: все проверки прошли\n", fails);
+        close(sv[0]); close(sv[1]); return fails ? 1 : 0;
+    }
+    if (foreign_udp_only) {
+        test_foreign_udp_question(sv);
+        printf(fails ? "ПРОВАЛОВ: %d\n" : "вопрос к чужому UDP: все проверки прошли\n", fails);
+        close(sv[0]); close(sv[1]); return fails ? 1 : 0;
+    }
 
     if (measure_only) { stage23_measurement_tests(sv); printf(fails ? "ПРОВАЛОВ: %d\n" : "этап 23: все проверки прошли\n", fails); close(sv[0]); close(sv[1]); return fails ? 1 : 0; }
     if (record_only) {
@@ -3911,6 +4062,8 @@ int main(int argc, char **argv) {
     if (question_only) { goto question_test; }
     if (retire_only) { goto retire_test; }
     if (recheck_only) { goto recheck_test; }
+    if (hello_sni_only) { goto hello_sni_test; }
+    if (tls_session_only) { goto tls_session_test; }
     if (lifecycle_only) { goto lifecycle_test; }
     if (own_first_only) { goto own_first_test; }
     if (measured_only) { goto measured_test; }
@@ -5762,6 +5915,14 @@ rx_short_test:
                   "знание узнанной коробки не доехало до измерителя");
             CHECK(known_seen.validates_checksum == D2K_PROP_NO && known_seen.hops == 58,
                   "знание доехало до измерителя искажённым");
+            /* СИНТЕЗ ПО ЭТОМУ ЖЕ ВЕКТОРУ (12.12.2026). Вектор известен —
+               планировщик обязан спросить синтез и сказать вслух, что он
+               ответил: иначе синтез не отличить от молчания, а строка нужна
+               полю, чтобы увидеть, что он говорит о живых коробках. Вектор
+               здесь даёт мусор и TTL по измеренным хопам; формы текста у
+               мусора пока нет — значит в журнале должен быть отказ с
+               названной причиной, а не тишина. */
+            CHECK(said("синтез"), "планировщик не спросил синтез по известному вектору");
             if (fails) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s);
         }
@@ -16661,41 +16822,127 @@ restore_followup_test:
         }
         d2k_sched_free(s); d2k_catalog_free(&cB);
     }
-    ver_answer = D2K_VER_APPLICATION; ver_name_ok = -1;
+    ver_answer = D2K_VER_APPLICATION;
 
-    /* --- mismatch alone is diagnostic, not evidence of a block page ---- */
+hello_sni_test:
     {
-        /* Complete ordinary response from a shared/default TLS frontend. */
+        uint16_t saved_port = g_server_port;
+        d2k_sched_alpn_ver_fn saved_alpn = d2k_sched_alpn_ver_hook;
+        d2k_sched_alpn_ver_hook = stub_alpn_ver;
+        g_server_port = 443;
+        for (int addr = 0; addr <= 1; addr++) {
+            d2k_catalog c = {0};
+            d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+            CHECK(s != NULL, "не создан стенд проверки SNI");
+            if (!s) break;
+            saidbuf[0] = '\0';
+            d2k_sched_set_say(s, collect_say, NULL);
+            tcp_calls = ver_calls = ver_fail_first = 0;
+            tcp_last_wire = 0;
+            tcp_answer = D2K_V_PREFIX;
+            ver_answer = D2K_VER_TRANSPORT;
+            ver_answer_port = 40181;
+            forget_sent();
+            d2k_ev h = ev_hello(6, 40181, addr ? "" : "registration.example");
+            d2k_ev su = ev_suspect(6, 40181);
+            su.code = D2K_SUSPECT_RST;
+            d2k_sched_event(s, &h);
+            d2k_sched_event(s, &su);
+            spin_until_installed(s);
+            d2k_ev ap = ev_applied(6, 40181);
+            d2k_sched_event(s, &ap);
+            settle(s);
+            /* Ошибка разбора обрезанного снимка не доказывает отсутствие SNI. */
+            size_t off = 0, len = 0;
+            int full = tcp_calls && tcp_last_wire <= sizeof tcp_last_trig &&
+                       d2k_hello_complete(tcp_last_trig, tcp_last_wire);
+            CHECK(full, "не получено полное приветствие измерителя");
+            if (full) {
+                int rc = d2k_hello_sni(tcp_last_trig, tcp_last_wire, &off, &len);
+                if (addr) {
+                    CHECK(rc == -1, "адресному профилю приписано имя");
+                } else {
+                    CHECK(rc == 0 && len == strlen(h.name) && !memcmp(tcp_last_trig + off, h.name, len),
+                          "именованный профиль потерял SNI цели");
+                    char expected[128];
+                    snprintf(expected, sizeof expected, "форма приветствия (режим: по имени): %zu байт, имя есть,", tcp_last_wire);
+                    CHECK(said(expected), "журнал не показал SNI, найденный в приветствии");
+                }
+            }
+            d2k_sched_free(s);
+            d2k_catalog_free(&c);
+        }
+        g_server_port = saved_port;
+        d2k_sched_alpn_ver_hook = saved_alpn;
+    }
+    if (hello_sni_only) { goto voice_only_done; }
+
+tls_session_test: ;
+    /* Применение к нужному потоку и бюджет не заменяют ни TLS, ни SAN. */
+    static const struct {
+        d2k_ver_level level;
+        uint16_t tls;
+        int san;
+        const char *outcome, *reason;
+        uint64_t recs;
+    } tls_cases[] = {
+        {D2K_VER_TRANSPORT, 0, -1, "stream-only", "TLS-сессия не состоялась", 0},
+        {D2K_VER_APPLICATION, 0, 1, "stream-only", "приветствие не принято", 0},
+        {D2K_VER_APPLICATION, 0x0304, 0, "inconclusive", "сертификат не совпал", 0},
+        {D2K_VER_APPLICATION, 0x0304, -1, "inconclusive", "имя в сертификате не проверено", 0},
+        {D2K_VER_APPLICATION, 0x0303, 1, "probe-confirmed", NULL, 0},
+        {D2K_VER_APPLICATION, 0x0304, 1, "probe-confirmed", NULL, 0},
+        /* Сервер УСПЕЛ ответить (4096 байт TLS), а сессия не сложилась: это не
+           «приветствие не принято», а «оборвалось дальше» — причина обязана
+           называть байты, иначе два разных диагноза снова слипнутся. */
+        {D2K_VER_APPLICATION, 0, 1, "stream-only", "сервер ответил 4096 байт", 4096}
+    };
+    for (size_t i = 0; i < sizeof tls_cases / sizeof tls_cases[0]; i++) {
+        ver_tls_version = tls_cases[i].tls;
+        ver_name_ok = tls_cases[i].san;
+        ver_server_records = tls_cases[i].recs;
+        ver_budget_n = 1;
+        ver_budget_seq[0] = D2K_BUDGET_PASSED;
         d2k_catalog cN;
         memset(&cN, 0, sizeof cN);
         d2k_sched *s = d2k_sched_new(&cN, sv[0], 0x2d);
         saidbuf[0] = '\0';
         d2k_sched_set_say(s, collect_say, NULL);
         tcp_answer = D2K_V_PREFIX;
-        ver_answer = D2K_VER_APPLICATION;
+        ver_answer = tls_cases[i].level;
         ver_fail_first = 0;
         ver_answer_port = 40180;
         ver_calls = 0;
-        ver_name_ok = 0;                 /* ИЗМЕРЕННОЕ несовпадение */
         forget_sent();
 
         d2k_ev h = ev_hello(6, 40180, "подмена.цель");
         d2k_sched_event(s, &h);
         d2k_ev su = ev_suspect(6, 40180);
         d2k_sched_event(s, &su);
-        settle(s);
+        spin_until_installed(s);
         d2k_ev ap = ev_applied(6, 40180);
         d2k_sched_event(s, &ap);
-        run_out(s);
+        settle(s);
 
-        CHECK(said("сертификат не совпал"),
-              "несовпадение сертификата потеряло диагностическое предупреждение");
-        CHECK(binding_of(&cN, "подмена.цель", 6) != NULL,
-              "полный ответ и исполненный план отвергнуты только из-за имени сертификата");
-        ver_name_ok = -1;
+        char outcome[64];
+        snprintf(outcome, sizeof outcome, "outcome=%s", tls_cases[i].outcome);
+        CHECK(said(outcome), "не назван исход проверки TLS");
+        CHECK((binding_of(&cN, h.name, 6) != NULL) == (tls_cases[i].reason == NULL),
+              "привязка должна требовать TLS и совпадения имени");
+        if (tls_cases[i].reason) {
+            CHECK(said(tls_cases[i].reason), "нет причины отказа от подтверждения");
+            CHECK(!said("probe-confirmed") && !said("ПОДТВЕРЖДЕНО"), "ложное подтверждение");
+            if (tls_cases[i].recs == 0 && tls_cases[i].san == 1)
+                CHECK(said("без плана TCP: нет"),
+                      "вывод о месте блокировки не назвал контроль без плана");
+        }
         d2k_sched_free(s);
         d2k_catalog_free(&cN);
     }
+    ver_name_ok = 1;
+    ver_tls_version = 0x0304;
+    ver_budget_n = 0;
+    if (tls_session_only) { goto voice_only_done; }
 
     /* --- зонд ходит ДЛИНОЙ КЛИЕНТА, а не своей ------------------------- */
     {
@@ -19523,6 +19770,44 @@ own_first_test:
                 CHECK(bd && bd->budget == D2K_CAT_BUDGET_PASSED && !said("частичный обход: рукопожатие снято"),
                       "partial: частичный выбран вместо прошедшего бюджет");
             }
+            if (fails || getenv("T55_SHOW")) fprintf(stderr, "%s\n", saidbuf);
+            d2k_sched_free(s); d2k_catalog_free(&c);
+            ver_budget_n = 0; ver_budget_status = 200; ver_fail_after = 0;
+            tcp_owns_search = 0; tcp_answer = D2K_V_OPAQUE;
+        }
+
+        /* ---- ISSUE 32: HTTP 403 ОТ CLOUDFLARE НЕ СТАНОВИТСЯ ЧАСТИЧНЫМ ОБХОДОМ.
+           Полное тело страницы отказа доказывает доступность сервера, но не
+           восстановление ресурса. Раньше такой поток выбирался «лучшим
+           оборванным» по числу пакетов и подтверждался как probe-partial, хотя
+           приложение получало 403. Теперь он не засчитывается вовсе; 404 и
+           прочие коды остаются как были (сценарий выше). */
+        {
+            d2k_catalog c = {0};
+            tcp_owns_search = 1; tcp_found_arm = 0; tcp_answer = D2K_V_PREFIX;
+            ver_answer = D2K_VER_APPLICATION; ver_fail_first = 0;
+            ver_app_after_tcp_search = 0; base_blocked_answer = 1;
+            ver_budget_n = 1; ver_budget_seq[0] = D2K_BUDGET_CUT;
+            ver_budget_status = 403; ver_fail_after = 1;
+            d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+            saidbuf[0] = '\0';
+            d2k_sched_set_say(s, collect_say, NULL);
+            spin(s, 5); forget_sent();
+            base_calls = tcp_calls = ver_calls = vol_calls = 0;
+            uint16_t port = 42360;
+            ver_answer_port = port;
+            const char *name = "forbidden.partial.own";
+            d2k_ev h = ev_hello(6, port, name); d2k_sched_event(s, &h);
+            d2k_ev su = ev_suspect(6, port); d2k_sched_event(s, &su);
+            for (int i = 0; i < 400 && !said("цель отдыхает") && !said("не подтверждено"); i++) {
+                spin(s, 20);
+                d2k_ev ap = ev_applied(6, port); d2k_sched_event(s, &ap);
+                spin(s, 2);
+            }
+            CHECK(binding_of(&c, name, 6) == NULL,
+                  "issue 32: HTTP 403 подтверждён как обход (ложный probe-partial)");
+            CHECK(!said("частичный обход"),
+                  "issue 32: HTTP 403 засчитан частичным обходом");
             if (fails || getenv("T55_SHOW")) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s); d2k_catalog_free(&c);
             ver_budget_n = 0; ver_budget_status = 200; ver_fail_after = 0;

@@ -1078,6 +1078,26 @@ static int handle_props_key(jctx *j, const char *key, void *ctx, int depth, char
         return jparse_tri(j, &out->p.overlap_covers_sni, "properties.overlap_covers_sni", err, errcap);
     if (strcmp(key, "handles_urgent") == 0)
         return jparse_tri(j, &out->p.handles_urgent, "properties.handles_urgent", err, errcap);
+    if (strcmp(key, "split2_unblocks") == 0)
+        return jparse_tri(j, &out->p.split2_unblocks, "properties.split2_unblocks", err, errcap);
+    if (strcmp(key, "sni_start_unblocks") == 0)
+        return jparse_tri(j, &out->p.sni_start_unblocks, "properties.sni_start_unblocks", err, errcap);
+    if (strcmp(key, "sni_mid_unblocks") == 0)
+        return jparse_tri(j, &out->p.sni_mid_unblocks, "properties.sni_mid_unblocks", err, errcap);
+    if (strcmp(key, "tlsrec_unblocks") == 0)
+        return jparse_tri(j, &out->p.tlsrec_unblocks, "properties.tlsrec_unblocks", err, errcap);
+    if (strcmp(key, "accepts_badseq") == 0)
+        return jparse_tri(j, &out->p.accepts_badseq, "properties.accepts_badseq", err, errcap);
+    if (strcmp(key, "accepts_fake_noack") == 0)
+        return jparse_tri(j, &out->p.accepts_fake_noack, "properties.accepts_fake_noack", err, errcap);
+    if (strcmp(key, "accepts_fake_hopbyhop") == 0)
+        return jparse_tri(j, &out->p.accepts_fake_hopbyhop, "properties.accepts_fake_hopbyhop", err, errcap);
+    if (strcmp(key, "accepts_fake_destopt") == 0)
+        return jparse_tri(j, &out->p.accepts_fake_destopt, "properties.accepts_fake_destopt", err, errcap);
+    if (strcmp(key, "accepts_fake_tlsmod_rnd") == 0)
+        return jparse_tri(j, &out->p.accepts_fake_tlsmod_rnd, "properties.accepts_fake_tlsmod_rnd", err, errcap);
+    if (strcmp(key, "accepts_fake_tlsmod_dupsid") == 0)
+        return jparse_tri(j, &out->p.accepts_fake_tlsmod_dupsid, "properties.accepts_fake_tlsmod_dupsid", err, errcap);
     if (strcmp(key, "response_gate") == 0)
         return jparse_tri(j, &out->p.response_gate, "properties.response_gate", err, errcap);
     if (strcmp(key, "gate_carry") == 0)
@@ -1638,6 +1658,16 @@ static void write_props_elem(FILE *f, const void *e, int depth) {
     write_tri(f, depth + 1, "validates_timestamps", r->p.validates_timestamps);
     write_tri(f, depth + 1, "overlap_covers_sni", r->p.overlap_covers_sni);
     write_tri(f, depth + 1, "handles_urgent", r->p.handles_urgent);
+    write_tri(f, depth + 1, "split2_unblocks", r->p.split2_unblocks);
+    write_tri(f, depth + 1, "sni_start_unblocks", r->p.sni_start_unblocks);
+    write_tri(f, depth + 1, "sni_mid_unblocks", r->p.sni_mid_unblocks);
+    write_tri(f, depth + 1, "tlsrec_unblocks", r->p.tlsrec_unblocks);
+    write_tri(f, depth + 1, "accepts_badseq", r->p.accepts_badseq);
+    write_tri(f, depth + 1, "accepts_fake_noack", r->p.accepts_fake_noack);
+    write_tri(f, depth + 1, "accepts_fake_hopbyhop", r->p.accepts_fake_hopbyhop);
+    write_tri(f, depth + 1, "accepts_fake_destopt", r->p.accepts_fake_destopt);
+    write_tri(f, depth + 1, "accepts_fake_tlsmod_rnd", r->p.accepts_fake_tlsmod_rnd);
+    write_tri(f, depth + 1, "accepts_fake_tlsmod_dupsid", r->p.accepts_fake_tlsmod_dupsid);
     if (r->p.hops > 0) { wr_indent(f, depth + 1); fprintf(f, "\"hops\": %d,\n", r->p.hops); }
     if (r->p.reasm_boundary > 0) {
         wr_indent(f, depth + 1); fprintf(f, "\"reasm_boundary\": %d,\n", r->p.reasm_boundary);

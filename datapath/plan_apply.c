@@ -285,6 +285,7 @@ static int emit_fake(d2k_emit *e, const d2k_plan *p, const struct d2k_fake *f,
     if (po) {
         e->ttl = po->ttl;
         e->poison = po->flags;
+        e->poison2 = po->flags2;
         e->seq_shift = po->seq_shift;
         e->ack_shift = po->ack_shift;
         e->ts_up = po->ts_up;
@@ -332,6 +333,13 @@ size_t d2k_plan_max_emit(const d2k_plan *p) {
         return 0;
     }
     size_t max = 0;
+    if (p->exact) {
+        for (size_t i = 0; i < p->exact->n; i++) {
+            const d2k_emit *e = &p->exact->v[i];
+            if (e->kind == D2K_EMIT_FAKE && e->len > max) max = e->len;
+        }
+        return max ? max + emit_overhead(p, NULL) : 0;
+    }
     for (size_t i = 0; i < p->n_fakes; i++) {
         const struct d2k_payload *pl = d2k_find_payload(p, p->fakes[i].payload_id);
         if (!pl) {
@@ -380,6 +388,49 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
         return -1;
     }
     memset(out, 0, sizeof *out);
+    if (p->exact) {
+        const struct d2k_stream_plan *x = p->exact;
+        /* Одинаковой длины мало: литералы рассчитаны для конкретных байтов. */
+        if (!in->payload || in->payload_len != x->len ||
+            memcmp(in->payload, x->data, x->len)) {
+            out->refuse_why = "байты входа отличаются от программы";
+            return -1;
+        }
+        for (size_t i = 0; i < x->n; i++) {
+            /* Ограничение полезной части сегмента считается по ВСЕМУ, что
+               реально уйдёт на провод: приставка идёт перед нагрузкой в том же
+               сегменте, поэтому сравнение только по длине нагрузки пропускало бы
+               сегмент толще предела. */
+            if (in->segment_cap &&
+                (size_t)x->v[i].pre_len + x->v[i].len > in->segment_cap) {
+                out->refuse_why = "дробление изменило бы границы сегмента";
+                return -1;
+            }
+        }
+        out->v = malloc(x->n * sizeof *out->v);
+        if (!out->v) return -1;
+        for (size_t i = 0; i < x->n; i++) {
+            d2k_emit *e = &out->v[i];
+            *e = x->v[i];
+            if (e->kind == D2K_EMIT_PAYLOAD) e->bytes = in->payload + e->seq;
+            /* ПРИСТАВКА СДВИГАЕТ НОМЕР НАЗАД (d2k_plan.h, поле pre): сегмент
+               обязан выйти с номером на её длину меньше начала нагрузки, иначе
+               дальняя сторона не сочтёт её повтором, а положит в поток — и
+               получит не то, что мы описали. */
+            if (e->pre_len) {
+                if (in->seq < (uint32_t)e->pre_len) {
+                    out->refuse_why = "приставка длиннее доступного номера потока";
+                    return -1;
+                }
+                e->seq += in->seq - (uint32_t)e->pre_len;
+            } else {
+                e->seq += in->seq;
+            }
+        }
+        out->n = x->n;
+        out->fate = D2K_ORIG_DROP;
+        return 0;
+    }
     if (p->record_boundary_offset) {
         /* A length-changing plan requires ownership of every subsequent TCP
          * packet in both directions. Until that path is wired, never report
@@ -452,9 +503,23 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
          * SNI metadata is provided by the normal session TLS parser. */
         const uint8_t *b = in->payload;
         size_t n = in->payload_len;
+        size_t total = n;
+        /* Клиент вправе склеить пустую запись смены шифра (6 байт) со
+           следующим ClientHello (так шлёт WARP после HRR): вход плана —
+           приветствие после ведущих CCS, а SNI в in уже сдвинут на их
+           длину. Без этого второй ClientHello шёл без плана и коробка
+           рвала рукопожатие после ответа сервера. */
+        size_t off = 0;
+        while (off + 5 <= n && b[off] == 0x14) {
+            size_t rl = ((size_t)b[off + 3] << 8) | b[off + 4];
+            if (rl > n - off - 5) { break; }
+            off += 5 + rl;
+        }
+        b += off;
+        n -= off;
         if (n < 9 || n > D2K_ARM_TRIGGER_MAX || b[0] != 0x16 || b[1] != 3 || b[5] != 1 ||
             !in->have_sni || in->sni_len <= 1 || !in->sni_off ||
-            in->sni_off > n || in->sni_len > n - in->sni_off) {
+            in->sni_off > total || in->sni_len > total - in->sni_off) {
             out->refuse_why = !in->have_sni
                 ? "план считает от имени, а имени в этом пакете нет"
                 : "план считает от имени, а разметка имени негодна";
@@ -788,10 +853,23 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
             if (i == 0 && ovl && ovl->len > 0) {
                 e->pre = ovl->bytes;
                 e->pre_len = ovl->len;
+                /* Переход через ноль номера — тот же отказ, что в пути по
+                   программе отправки: одинаковое отношение seq и приставки
+                   обязано давать одинаковое решение в обоих исполнителях. */
+                if (in->seq < (uint32_t)ovl->len) {
+                    /* Отказ обязан освободить всё, что уже выделено: вызывающий
+                       при отказе ничего не чистит и ждёт пустой результат. */
+                    out->refuse_why = "приставка длиннее доступного номера потока";
+                    for (size_t k = 0; k < i; k++) { free(v[k].owned_bytes); }
+                    free(v); free(pts);
+                    out->v = NULL; out->n = 0;
+                    return -1;
+                }
                 e->seq = in->seq - (uint32_t)ovl->len;
                 if (ovl_po) {
                     e->ttl = ovl_po->ttl;
                     e->poison = ovl_po->flags;
+                    e->poison2 = ovl_po->flags2;
                     e->seq_shift = ovl_po->seq_shift;
                     e->ack_shift = ovl_po->ack_shift;
                     e->ts_up = ovl_po->ts_up;

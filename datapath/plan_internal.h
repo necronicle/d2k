@@ -90,6 +90,7 @@ struct d2k_poison {
     uint16_t id;
     uint8_t  ttl;
     uint8_t  flags;
+    uint8_t  flags2;   /* второй байт порчи (D2K_POISON2_*), 0 — записи нет */
     int32_t  seq_shift;
     int32_t  ack_shift;
     /* autottl: 1 — TTL считается на исполнении по TTL ответной стороны
@@ -121,7 +122,17 @@ struct d2k_seqovl {
     uint16_t poison_id;
 };
 
+/* У местного плана пауза и поля заголовка относятся к каждой посылке,
+ * поэтому общие параметры записей TLV не могут хранить их без потерь. */
+struct d2k_stream_plan {
+    size_t n, len;
+    uint8_t poison;
+    d2k_emit v[D2K_WIRE_BATCH_MAX]; /* seq пока относительный */
+    uint8_t data[]; /* контрольный вход, затем байты литералов */
+};
+
 struct d2k_plan {
+    struct d2k_stream_plan *exact;
     /* Installation metadata only; not serialized, hashed or executed. The
        table owns this object uniquely and snapshots it before replacement. */
     const void *binding_owner;

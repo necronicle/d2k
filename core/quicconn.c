@@ -34,6 +34,7 @@
 #include "d2k_quicconn.h"
 #include "d2k_quicwire.h"
 #include "d2k_tls13core.h"
+#include "d2k_mlkem.h"
 
 /* Типы кадров, которые этот модуль умеет назвать (RFC 9000 §19). Остальные
  * пропускаются по длине либо честно валят разбор — см. frames_in. */
@@ -117,6 +118,14 @@ struct d2k_qc {
     size_t   initial_scid_len;
     uint8_t  retry_token[D2K_QW_MAX_DGRAM];
     size_t   retry_token_len;
+    /* Гибридный обмен X25519MLKEM768 (группа 0x11ec): закрытый ключ ML-KEM
+       и отдельная пара X25519 для key_share. Сервер WARP-эндпоинта отвечает
+       handshake_failure на приветствие без постквантового key_share (поле
+       15.12.2026, H3 WARP), поэтому свой QUIC-клиент обязан предлагать
+       гибрид так же, как его предлагает живой клиент. */
+    uint8_t  hk_dk[D2K_MLKEM768_DK];
+    uint8_t  hk_x_priv[32];
+    int      hk_have;
     unsigned retry_count;
     int      retry_pending;
 
@@ -318,7 +327,11 @@ static size_t seal_level(d2k_qc *c, d2k_qw_level lvl, const uint8_t *payload,
                PADDING'а нужно: его длина зависит от длины заголовка, а та —
                от поля Length, то есть от длины тела. Два прохода дешевле, чем
                гадание. */
-            uint8_t probe[64];
+            /* Запас на весь заголовок с токеном Retry: у Cloudflare после
+               Retry DCID 20 байт и токен 45 (поле 14.12.2026, WARP) — в
+               прежние 64 байта заголовок не влезал, и Initial после Retry
+               молча не уходил («заголовок не собрался»). */
+            uint8_t probe[DGRAM_OUT];
             size_t h0 = d2k_qw_long_hdr_token(probe, sizeof probe, c->version, type,
                                               c->dcid, c->dcid_len,
                                               c->scid, c->scid_len,
@@ -628,6 +641,18 @@ static int frames_in(d2k_qc *c, d2k_qw_level lvl, const uint8_t *p, size_t n,
             if (d2k_qw_varint_read(p + i, n - i, &rlen, &w) != 0) { return -1; } i += w;
             if (rlen > n - i) { return -1; }
             i += (size_t)rlen;
+            /* КЛЮЧИ УРОВНЯ INITIAL ВЫВОДЯТСЯ ИЗ ОТКРЫТОГО DCID (RFC 9001 §5.2),
+               поэтому CONNECTION_CLOSE в пакете Initial может собрать любой
+               на пути — и ТСПУ этим пользуется: поле 14.12.2026 (WARP),
+               поддельный Initial (зарезервированные биты 01 — настоящий
+               QUIC так не шлёт, TTL 58) нёс закрытие с кодом 296
+               (CRYPTO_ERROR + alert 40) и обрывал зонд до рукопожатия.
+               Закрытию уровня Initial не верим: ждём дальше, как будто его
+               не было. Закрытие Handshake/App зашифровано ключами из ECDHE
+               и остаётся весомым. */
+            if (lvl == D2K_QW_LEVEL_INITIAL) {
+                break;
+            }
             c->closed = 1;
             say(err, errcap, "сервер закрыл соединение кодом %llu",
                 (unsigned long long)code);
@@ -847,6 +872,21 @@ static int first_flight(d2k_qc *c, const char *sni, const char *alpn, size_t pad
         say(err, errcap, "нет случайности: /dev/urandom недоступен");
         return -1;
     }
+    uint8_t hk_pub[D2K_MLKEM768_EK + 32];
+    {
+        uint8_t dz[64];
+        if (d2k_t13_random(dz, sizeof dz) != 0 ||
+            d2k_t13_random(c->hk_x_priv, sizeof c->hk_x_priv) != 0) {
+            say(err, errcap, "нет случайности для гибридного ключа");
+            return -1;
+        }
+        d2k_mlkem768_keygen(dz, dz + 32, hk_pub, c->hk_dk);
+        memset(dz, 0, sizeof dz);
+        if (d2k_x25519_base(hk_pub + D2K_MLKEM768_EK, c->hk_x_priv) != 0) {
+            say(err, errcap, "открытый X25519 для гибрида не посчитался"); return -1;
+        }
+        c->hk_have = 1;
+    }
     memcpy(c->initial_scid, c->scid, c->scid_len);
     c->initial_scid_len = c->scid_len;
     memcpy(c->odcid, c->dcid, c->dcid_len);
@@ -878,6 +918,7 @@ static int first_flight(d2k_qc *c, const char *sni, const char *alpn, size_t pad
     cho.sni = (sni && (inet_pton(AF_INET, sni, ip_target) == 1 ||
                        inet_pton(AF_INET6, sni, ip_target) == 1)) ? NULL : sni;
     cho.pub = pub;
+    cho.pub_mlkem = hk_pub;
     cho.random = rnd;
     cho.session_id_len = 0;      /* RFC 9001 §8.4: у QUIC он обязан быть пуст */
     cho.alpn = alpn ? alpn : "h3";
@@ -895,21 +936,22 @@ static int first_flight(d2k_qc *c, const char *sni, const char *alpn, size_t pad
 }
 
 /* Retry не является новым TLS-сеансом: клиент пересылает тот же ClientHello,
- * но с новым Destination CID сервера, новым своим SCID и token. Начальные
- * ключи выводятся заново из CID Retry, тогда как initial_source_connection_id
- * в уже собранном ClientHello остаётся SCID самого первого Initial. */
+ * но с новым Destination CID сервера и token. RFC 9000 §17.2.5.2 запрещает
+ * менять свой SCID после Retry (сервер может сверять по нему токен), а
+ * §17.2.5.3 — сбрасывать нумерацию пакетов: и то и другое сервер вправе
+ * счесть нарушением и оборвать соединение. Свой SCID и счётчик номеров
+ * Initial сохраняем, начальные ключи выводим заново из CID Retry;
+ * initial_source_connection_id в уже собранном ClientHello остаётся SCID
+ * самого первого Initial. */
 static int prepare_retry(d2k_qc *c, char *err, size_t errcap) {
     if (!c || !c->retry_pending || c->retry_count != 0 ||
         c->dcid_len == 0 || c->dcid_len > D2K_QW_CID_MAX) {
         say(err, errcap, "Retry нельзя применить к этому состоянию");
         return -1;
     }
-    c->scid_len = 8;
-    if (d2k_t13_random(c->scid, c->scid_len) != 0) {
-        say(err, errcap, "новый SCID Retry не собрался");
-        return -1;
-    }
+    uint64_t next_pn = c->lv[D2K_QW_LEVEL_INITIAL].next_pn;
     memset(c->lv, 0, sizeof c->lv);
+    c->lv[D2K_QW_LEVEL_INITIAL].next_pn = next_pn;
     uint8_t sec[32];
     if (d2k_qw_initial_secret(c->version, c->dcid, c->dcid_len,
                               D2K_QW_CLIENT, sec) != 0 ||
@@ -991,22 +1033,38 @@ static int send_first_initial(d2k_qc *c, const d2k_qc_opts *o,
 
 static int send_initial_flight(d2k_qc *c, const d2k_qc_opts *o,
                                const uint8_t *frame, size_t frame_len, size_t hello_len,
-                               int first, char *err, size_t errcap) {
-    if (!o->form || o->form->n <= 1) {
-        if (first) return send_first_initial(c, o, frame, frame_len, 1200, err, errcap);
+                               char *err, size_t errcap) {
+    /* Воздействие перед Initial — на КАЖДОЙ попытке, не только на первой:
+       после Retry (и в повторе по PTO) клиент шлёт новый Initial с токеном,
+       и для DPI это снова первый QUIC-пакет потока. Поле 14.12.2026 (WARP):
+       приманка перед первым Initial давала ответ, а Initial с токеном после
+       Retry без приманки молчал. */
+    d2k_quic_form auto_form;
+    const d2k_quic_form *form = o->form;
+    if ((!form || form->n <= 1) && o->pad_to == 0 && hello_len + 96 > 1200) {
+        /* Свой гибридный ClientHello шире одной датаграммы. Явно заданная
+           length-цель (pad_to) остаётся отказом, как и прежде; без неё
+           полёт делится на два Initial по 1200. */
+        auto_form.n = 2;
+        auto_form.dgram_len = 1200;
+        auto_form.ch_len = (uint16_t)(hello_len > 65535 ? 65535 : hello_len);
+        form = &auto_form;
+    }
+    if (!form || form->n <= 1) {
+        if (o->first_send) return send_first_initial(c, o, frame, frame_len, 1200, err, errcap);
         return send_level(c, D2K_QW_LEVEL_INITIAL, frame, frame_len, 1200, err, errcap);
     }
-    size_t parts = o->form->n > D2K_QSNAP_MAX_DGRAMS ? D2K_QSNAP_MAX_DGRAMS : o->form->n;
+    size_t parts = form->n > D2K_QSNAP_MAX_DGRAMS ? D2K_QSNAP_MAX_DGRAMS : form->n;
     size_t chunk = (hello_len + parts - 1) / parts;
-    size_t pad = o->form->dgram_len ? o->form->dgram_len : 1200;
-    /* Preserve CRYPTO offsets and datagram sizes after loss or Retry. The
-       effect being measured belongs exclusively to the first Initial. */
+    size_t pad = form->dgram_len ? form->dgram_len : 1200;
+    /* Preserve CRYPTO offsets and datagram sizes after loss or Retry; the
+       effect goes before the first datagram of each flight. */
     for (size_t off = 0; off < hello_len; off += chunk) {
         size_t len = hello_len - off < chunk ? hello_len - off : chunk;
         uint8_t part[2600];
         size_t plen = crypto_frame(part, sizeof part, off, c->transcript + off, len);
         if (!plen) return -2;
-        int rc = first && off == 0 ? send_first_initial(c, o, part, plen, pad, err, errcap)
+        int rc = off == 0 && o->first_send ? send_first_initial(c, o, part, plen, pad, err, errcap)
             : send_level(c, D2K_QW_LEVEL_INITIAL, part, plen, pad, err, errcap);
         if (rc != 0) return -2;
     }
@@ -1122,7 +1180,7 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
         }
     }
     size_t hello_len = c->tr_len;
-    int send_rc = send_initial_flight(c, o, frame, flen, hello_len, 1, err, errcap);
+    int send_rc = send_initial_flight(c, o, frame, flen, hello_len, err, errcap);
     if (send_rc != 0) { d2k_qc_close(c); return send_rc; }
 
     c->sent0_ms = now_ms();
@@ -1138,7 +1196,7 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
         if (r < 0) { d2k_qc_close(c); return -1; }
         if (r == 2) {
             if (prepare_retry(c, err, errcap) != 0 ||
-                send_initial_flight(c, o, frame, flen, hello_len, 0, err, errcap) != 0) {
+                send_initial_flight(c, o, frame, flen, hello_len, err, errcap) != 0) {
                 d2k_qc_close(c); return -1;
             }
             pto = now_ms() + 333;
@@ -1159,17 +1217,41 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
                 c->tr_len += msg_len;
                 cr->taken = off;
                 if (mt == D2K_T13_SERVER_HELLO) {
+                    uint16_t group = 0, suite = 0;
                     const uint8_t *peer = NULL;
-                    if (d2k_t13_sh_parse(body - 4, msg_len, &peer, err, errcap) != 0) {
+                    size_t peer_len = 0;
+                    if (d2k_t13_sh_share(body - 4, msg_len, &group, &suite, &peer,
+                                         &peer_len, err, errcap) != 0) {
                         d2k_qc_close(c); return -1;
                     }
-                    uint8_t shared[32], c_hs[32], s_hs[32];
-                    if (d2k_x25519(shared, priv, peer) != 0) {
-                        say(err, errcap, "общий секрет не посчитался");
+                    if (suite != 0x1301) {
+                        say(err, errcap, "сервер выбрал шифр 0x%04x, а QUIC-клиент "
+                            "собирает ключи только для 0x1301", (unsigned)suite);
                         d2k_qc_close(c); return -1;
                     }
-                    if (d2k_t13_schedule_hs(shared, c->transcript, c->tr_len,
-                                            c_hs, s_hs, c->hs_secret) != 0 ||
+                    uint8_t shared[64], c_hs[32], s_hs[32];
+                    size_t shared_len = 0;
+                    if (group == 0x11ec && peer_len == D2K_MLKEM768_CT + 32 && c->hk_have) {
+                        d2k_mlkem768_decaps(c->hk_dk, peer, shared);
+                        if (d2k_x25519(shared + 32, c->hk_x_priv,
+                                       peer + D2K_MLKEM768_CT) != 0) {
+                            say(err, errcap, "общий X25519 гибрида не посчитался");
+                            d2k_qc_close(c); return -1;
+                        }
+                        shared_len = 64;
+                    } else if (group == 0x001d && peer_len == 32) {
+                        if (d2k_x25519(shared, priv, peer) != 0) {
+                            say(err, errcap, "общий секрет не посчитался");
+                            d2k_qc_close(c); return -1;
+                        }
+                        shared_len = 32;
+                    } else {
+                        say(err, errcap, "сервер выбрал группу 0x%04x, ключа которой нет",
+                            (unsigned)group);
+                        d2k_qc_close(c); return -1;
+                    }
+                    if (d2k_t13_schedule_hs_ikm(shared, shared_len, c->transcript, c->tr_len,
+                                                c_hs, s_hs, c->hs_secret) != 0 ||
                         d2k_qw_keys_from_secret(c->version, c_hs,
                                                 &c->lv[D2K_QW_LEVEL_HANDSHAKE].tx) != 0 ||
                         d2k_qw_keys_from_secret(c->version, s_hs,
@@ -1253,7 +1335,7 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
             if (++tries > 3) { break; }
             pto = now_ms() + (333 << tries);
             if (!sh_done) {
-                (void)send_initial_flight(c, o, frame, flen, hello_len, 0, err, errcap);
+                (void)send_initial_flight(c, o, frame, flen, hello_len, err, errcap);
             }
         }
     }

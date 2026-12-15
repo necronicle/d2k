@@ -391,6 +391,45 @@ int main(void) {
         CHECK(d2k_wire_build(&c, &e, out, sizeof out) == 0,
               "PAWS fake без исходного timestamp выдан за применимый");
     }
+    /* Приёмы zapret/zapret2 (14.12.2026): fooling=datanoack и IPv6-заголовки
+       расширения hopbyhop/destopt. Проверяется сам вид пакета: флаг ACK у
+       фальшивки, следующий заголовок IPv6, длина и отказ на IPv4. */
+    {
+        d2k_conn c = {0};
+        d2k_emit e = {0};
+        uint8_t out[128], data[] = {0x16, 3, 1};
+        c.family = 4; c.ttl = 64; c.window = 1000; c.ip_id = 1;
+        c.src_port = 0x1234; c.dst_port = 443;
+        e.seq = 1; e.bytes = data; e.len = sizeof data;
+        e.wire_profile = D2K_WIRE_DETECT_TCP;
+        e.kind = D2K_EMIT_FAKE; e.poison = D2K_POISON_NOACK;
+        size_t n = d2k_wire_build(&c, &e, out, sizeof out);
+        CHECK(n == 20 + 20 + sizeof data, "noack: длина");
+        CHECK(n && (out[33] & 0x10) == 0 && (out[33] & 0x08),
+              "noack: у фальшивки с данными не снят ACK");
+        e.kind = D2K_EMIT_PAYLOAD;
+        n = d2k_wire_build(&c, &e, out, sizeof out);
+        CHECK(n && (out[33] & 0x10), "noack: у настоящих байт снят ACK");
+
+        d2k_conn v6 = {0};
+        v6.family = 6; v6.ttl = 64; v6.window = 1000;
+        v6.src_port = 0x1234; v6.dst_port = 443;
+        e.kind = D2K_EMIT_FAKE; e.poison = D2K_POISON_HOPBYHOP; e.poison2 = 0;
+        n = d2k_wire_build(&v6, &e, out, sizeof out);
+        CHECK(n == 40 + 8 + 20 + sizeof data, "hopbyhop: длина не учла заголовок расширения");
+        if (n) {
+            CHECK(out[6] == 0 && out[40] == 6 && out[41] == 0 &&
+                  rd16(out + 4) == n - 40,
+                  "hopbyhop: следующий заголовок IPv6 или длина неверны");
+            CHECK(rd16(out + 40 + 8 + 16) != 0, "hopbyhop: сумма TCP не посчитана");
+        }
+        CHECK(d2k_wire_build(&c, &e, out, sizeof out) == 0,
+              "hopbyhop: на IPv4 выдан пакет");
+        e.poison = 0; e.poison2 = D2K_POISON2_DESTOPT;
+        n = d2k_wire_build(&v6, &e, out, sizeof out);
+        CHECK(n == 40 + 8 + 20 + sizeof data && out[6] == 60 && out[40] == 6,
+              "destopt: заголовок IPv6 неверен");
+    }
     check_golden();
 
     if (fails) {
