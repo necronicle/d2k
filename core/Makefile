@@ -945,9 +945,9 @@ cross: hello_profiles.inc tcp1620_whitelist.inc
 		d2kvoice.c voice.c voice_discovery.c stun.c net4.c tls13core.c crypto.c x25519.c meas.c $(filter-out d2kvoice.c voice.c voice_discovery.c stun.c net4.c tls13core.c crypto.c x25519.c meas.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
 	@echo "== test_quicprobe целиком =="
 	@$(ZIG) cc -target aarch64-linux-musl $(CFLAGS) -o /tmp/d2k-core-test_quicprobe-a64 \
-		test_quicprobe.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c hello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c quicconn.c h3.c $(filter-out test_quicprobe.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c hello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c quicconn.c h3.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
+		test_quicprobe.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c hello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c quicconn.c mlkem.c keccak.c h3.c $(filter-out test_quicprobe.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c hello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c quicconn.c h3.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
 	@$(MIPSEL_CC) $(CFLAGS) -o /tmp/d2k-core-test_quicprobe-mipsel \
-		test_quicprobe.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c hello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c quicconn.c h3.c $(filter-out test_quicprobe.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c hello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c quicconn.c h3.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
+		test_quicprobe.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c hello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c quicconn.c mlkem.c keccak.c h3.c $(filter-out test_quicprobe.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c hello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c quicconn.c h3.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
 	@echo "== original QUIC arm regressions целиком =="
 	@set -e; for t in test_ipfrag test_quic_original_arms test_quic_run_order test_quic_fresh_repeats test_quic_arm_data test_quic_strategy test_quic_split; do \
 		$(ZIG) cc -target aarch64-linux-musl $(CFLAGS) -o /tmp/d2k-core-$$t-a64 $$t.c $(SRC) $(filter-out $$t.c $(SRC) $$t.c $(SRC),$(UDP_ENGINE_SRC)) -lpthread; \
@@ -955,9 +955,9 @@ cross: hello_profiles.inc tcp1620_whitelist.inc
 	done
 	@echo "== test_quic_arms целиком =="
 	@$(ZIG) cc -target aarch64-linux-musl $(CFLAGS) -o /tmp/d2k-core-test_quic_arms-a64 \
-		test_quic_arms.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c compose.c measured.c hello.c plantlv.c link.c quicconn.c h3.c $(filter-out test_quic_arms.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c compose.c measured.c hello.c plantlv.c link.c quicconn.c h3.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
+		test_quic_arms.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c compose.c measured.c hello.c plantlv.c link.c quicconn.c mlkem.c keccak.c h3.c $(filter-out test_quic_arms.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c compose.c measured.c hello.c plantlv.c link.c quicconn.c h3.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
 	@$(MIPSEL_CC) $(CFLAGS) -o /tmp/d2k-core-test_quic_arms-mipsel \
-		test_quic_arms.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c compose.c measured.c hello.c plantlv.c link.c quicconn.c h3.c $(filter-out test_quic_arms.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c compose.c measured.c hello.c plantlv.c link.c quicconn.c h3.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
+		test_quic_arms.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c compose.c measured.c hello.c plantlv.c link.c quicconn.c mlkem.c keccak.c h3.c $(filter-out test_quic_arms.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c props.c quicprobe.c quicsnap_reseal.c quicarms.c ipfrag.c net4.c quichello.c tls13core.c x25519.c quic.c quicwire.c crypto.c meas.c compose.c measured.c hello.c plantlv.c link.c quicconn.c h3.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
 	@echo "== test_hello целиком =="
 	@$(ZIG) cc -target aarch64-linux-musl $(CFLAGS) -o /tmp/d2k-core-test_hello-a64 \
 		test_hello.c hello.c -lpthread || exit 1
@@ -965,9 +965,9 @@ cross: hello_profiles.inc tcp1620_whitelist.inc
 		test_hello.c hello.c -lpthread || exit 1
 	@echo "== test_quichello целиком =="
 	@$(ZIG) cc -target aarch64-linux-musl $(CFLAGS) -o /tmp/d2k-core-test_quichello-a64 \
-		test_quichello.c quichello.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c hello.c tls13core.c crypto.c x25519.c quicconn.c meas.c -lpthread || exit 1
+		test_quichello.c quichello.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c hello.c tls13core.c crypto.c x25519.c quicconn.c mlkem.c keccak.c meas.c -lpthread || exit 1
 	@$(MIPSEL_CC) $(CFLAGS) -o /tmp/d2k-core-test_quichello-mipsel \
-		test_quichello.c quichello.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c hello.c tls13core.c crypto.c x25519.c quicconn.c meas.c -lpthread || exit 1
+		test_quichello.c quichello.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c hello.c tls13core.c crypto.c x25519.c quicconn.c mlkem.c keccak.c meas.c -lpthread || exit 1
 	@echo "== test_catalog целиком =="
 	@$(ZIG) cc -target aarch64-linux-musl $(CFLAGS) -o /tmp/d2k-core-test_catalog-a64 \
 		test_catalog.c catalog.c groups.c domain.c plantlv.c -lpthread || exit 1
@@ -1329,16 +1329,16 @@ test_quicconn6: test_quicconn6.c quicconn.o mlkem.o keccak.o quicwire.o compose.
 
 # Includes quicconn.c itself: the retransmit timer is connection state, and
 # the test needs a ready 1-RTT connection without a live server.
-test_quicconn_rtx: test_quicconn_rtx.c quicconn.c quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o $(HDR)
-	$(CC) $(CFLAGS) -o $@ $< quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o $(TEST_LDFLAGS)
+test_quicconn_rtx: test_quicconn_rtx.c quicconn.c quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o mlkem.o keccak.o $(HDR)
+	$(CC) $(CFLAGS) -o $@ $< quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o mlkem.o keccak.o $(TEST_LDFLAGS)
 
 .PHONY: test-quicconn-rtx
 check: test-quicconn-rtx
 test-quicconn-rtx: test_quicconn_rtx
 	./test_quicconn_rtx
 
-test_quicconn_fc: test_quicconn_fc.c quicconn.c quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_quicconn_fc.c quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o $(TEST_LDFLAGS)
+test_quicconn_fc: test_quicconn_fc.c quicconn.c quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o mlkem.o keccak.o $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_quicconn_fc.c quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o mlkem.o keccak.o $(TEST_LDFLAGS)
 
 .PHONY: test-quicconn-fc
 test-quicconn-fc: test_quicconn_fc
@@ -1349,8 +1349,8 @@ TESTS += test_quicconn_fc
 # Задача 29: предел потоков, объявленный СЕРВЕРОМ (транспортные параметры и
 # MAX_STREAMS), обязан останавливать нас самих. Включает quicconn.c ради связи
 # с ключами без живого сервера — как test_quicconn_fc.
-test_quicconn_streams: test_quicconn_streams.c quicconn.c quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_quicconn_streams.c quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o $(TEST_LDFLAGS)
+test_quicconn_streams: test_quicconn_streams.c quicconn.c quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o mlkem.o keccak.o $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_quicconn_streams.c quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o mlkem.o keccak.o $(TEST_LDFLAGS)
 
 .PHONY: test-quicconn-streams
 test-quicconn-streams: test_quicconn_streams
@@ -1580,7 +1580,7 @@ san-http-live: /tmp/d2k-san-http-live
 	$(CC) $(SANFLAGS) -o /tmp/d2k-san-udp-runtime test_udp_runtime.c $(UDP_SESSION_SRC) $(filter-out udpruntime.c,$(UDP_ENGINE_SRC)) quicarms.c quichello.c hello.c tls13core.c x25519.c meas.c -lpthread
 .PHONY: /tmp/d2k-san-quic-sink
 /tmp/d2k-san-quic-sink: hello_profiles.inc
-	$(CC) $(SANFLAGS) -o /tmp/d2k-san-quic-sink test_quic_sink.c $(UDP_SESSION_SRC) $(filter-out udpruntime.c,$(UDP_ENGINE_SRC)) quicarms.c quichello.c hello.c tls13core.c x25519.c meas.c quicconn.c h3.c net4.c props.c quicsnap_reseal.c -lpthread
+	$(CC) $(SANFLAGS) -o /tmp/d2k-san-quic-sink test_quic_sink.c $(UDP_SESSION_SRC) $(filter-out udpruntime.c,$(UDP_ENGINE_SRC)) quicarms.c quichello.c hello.c tls13core.c x25519.c meas.c quicconn.c mlkem.c keccak.c h3.c net4.c props.c quicsnap_reseal.c -lpthread
 .PHONY: /tmp/d2k-san-http-runtime
 /tmp/d2k-san-http-runtime: hello_profiles.inc
 	$(CC) $(SANFLAGS) -o /tmp/d2k-san-http-runtime test_http_runtime.c httpsearch.c $(UDP_SESSION_SRC) ../datapath/session.c $(filter-out udpruntime.c udpplan.c,$(UDP_ENGINE_SRC)) $(HTTP_READ_SRC) ../synthesis/http_compose.c ../synthesis/http_props.c -lpthread
@@ -1592,7 +1592,7 @@ san-http-live: /tmp/d2k-san-http-live
 cross: cross-runtime-gates
 cross-runtime-gates: hello_profiles.inc
 	@for t in test_udp_runtime test_quic_sink; do \
-		extra=""; if test "$$t" = test_quic_sink; then extra="quicconn.c h3.c net4.c props.c quicsnap_reseal.c"; fi; \
+		extra=""; if test "$$t" = test_quic_sink; then extra="quicconn.c mlkem.c keccak.c h3.c net4.c props.c quicsnap_reseal.c"; fi; \
 		$(ZIG) cc -target aarch64-linux-musl $(CFLAGS) -o /tmp/d2k-$$t-a64 $$t.c $(UDP_SESSION_SRC) quicarms.c quichello.c hello.c tls13core.c x25519.c meas.c $$extra $(filter-out udpruntime.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1; \
 		$(MIPSEL_CC) $(CFLAGS) -o /tmp/d2k-$$t-mipsel $$t.c $(UDP_SESSION_SRC) quicarms.c quichello.c hello.c tls13core.c x25519.c meas.c $$extra $(filter-out udpruntime.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1; \
 	done

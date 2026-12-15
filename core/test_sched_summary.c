@@ -348,6 +348,9 @@ static void tx_ladder_requires_volume_proof(int passed) {
     t->state = T_VERIFY; t->res_ready = 1;
     memset(&t->ver, 0, sizeof t->ver); t->ver.fd = -1;
     t->ver.level = D2K_VER_APPLICATION; t->ver.name_ok = 1;
+    /* Синтетический короткий 403 идёт через состоявшуюся TLS-сессию:
+       иначе правило TCP-по-имени закрывает задачу до проверки бюджета. */
+    t->ver.negotiated_tls = 1;
     t->ver.status = 403; t->ver.body_bytes = t->ver.body_expected = 4540;
     t->ver.body_complete = t->ver.body_framing_valid = 1;
     t->ver.budget = passed ? D2K_BUDGET_PASSED : D2K_BUDGET_NOT_APPLICABLE;
@@ -1084,6 +1087,9 @@ static void synthesis_missing_owner_cannot_confirm(d2k_sched *s) {
     strcpy(t->plans[0],"d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\nsplit payload_start +1\norder forward\n");
     t->ver.level=D2K_VER_APPLICATION;t->ver.status=200;
     t->ver.body_complete=1;t->ver_ok=1;
+    /* Иначе правило состоявшейся TLS-сессии по имени закрывает задачу
+       раньше проверки синтеза, и тест проверял бы не отсутствие владельца. */
+    t->ver.name_ok=1; t->ver.negotiated_tls=1;
     verify_confirm(s,t,1000);
     CHECK(t->state==T_PLANNING);
     CHECK(!t->bound_plan_id[0]);
