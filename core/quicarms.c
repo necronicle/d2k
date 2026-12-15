@@ -217,7 +217,12 @@ d2k_quic_arm d2k_quic_original_arms(d2k_quic_arm_context *c) {
        оставлен (на другой коробке правило может отличаться), но стоит в конце:
        когда донорская приманка работает, он не стоит ни одного зонда. */
     static const int step1[D2K_QUIC_BLOBS]={0,1,2,3,4,5};
-    for(int i=0;i<D2K_QUIC_BLOBS;i++) {
+    /* Многодатаграммный ClientHello: одиночная приманка (и повтор ×6)
+       проходит этап данных зонда, но живой клиент с ней туннель не
+       поднимает; полевой рабочий план несёт полный повтор ×11. Для такой
+       формы начинаем сразу с него, не тратя опыты на слабые копии. */
+    int multi_form_orig = c && c->form && c->form->n > 1;
+    for(int i=0;i<D2K_QUIC_BLOBS && !multi_form_orig;i++) {
         int b=step1[i];
         /* 0x00…0 ×1 — ровно вопрос «остаточное разрешение»; на него уже есть
            решающее «нет» (задача 40), второй раз он исхода не изменит. */
@@ -228,6 +233,7 @@ d2k_quic_arm d2k_quic_original_arms(d2k_quic_arm_context *c) {
     const int candidates[2]={0,3};
     const int repeats[]={D2K_QUIC_COPIES_A,D2K_QUIC_COPIES_B};
     for(int i=0;i<2;i++) for(size_t j=0;j<2;j++) {
+        if(multi_form_orig && repeats[j] != D2K_QUIC_COPIES_B) continue;
         if(ask(c,&r,candidates[i],repeats[j],0,0,0,&measured)) {
             chosen=candidates[i]; r.copies=repeats[j]; goto selected;
         }
@@ -369,7 +375,12 @@ d2k_quic_arm d2k_quic_strategy_arms(d2k_quic_arm_context *c) {
     d2k_quic_arm_question benign={0};
     benign.blob=d2k_quic_benign; benign.blob_len=D2K_QUIC_BENIGN_LEN;
     benign.copies=1; benign.benign=1;
-    r.clearance=strategy_ask(c,&r,&benign,
+    /* Многодатаграммный ClientHello: безобидная датаграмма проходит этап
+       данных в зонде, но живой клиент с ней не поднимает туннель — вопрос
+       о ней не решает исход, идём к приманкам, которые проверяет поле. */
+    int multi_form = c && c->form && c->form->n > 1;
+    if (multi_form) r.clearance = D2K_PROP_NO;
+    else r.clearance=strategy_ask(c,&r,&benign,
         "остаточное разрешение: безобидная датаграмма первой, затем Initial",
         &r.clearance_asked);
     if(r.clearance==D2K_PROP_YES) {
