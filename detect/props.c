@@ -248,6 +248,7 @@ static int prop_probes(prop_probe *out, int cap)
 
     out[k].label = "границы TLS-записей";
     snprintf(out[k].p.name, sizeof(out[k].p.name), "tlsrec");
+    out[k].p.record_boundary = 1;
     out[k].set = SET_TLSREC;
     k++;
 
@@ -1092,6 +1093,12 @@ int d2k_compose_from_props(const d2k_dprops *pr, const uint8_t *ctl, size_t ctl_
         memset(&out[n], 0, sizeof(out[n]));
         snprintf(out[n].name, sizeof(out[n].name), "СОБРАНО: разрез в середине имени");
         out[n].split_sni_mid = 1;
+        n++;
+    }
+    if (tri_yes(pr->tlsrec_unblocks) && n < cap) {
+        memset(&out[n], 0, sizeof(out[n]));
+        snprintf(out[n].name, sizeof(out[n].name), "СОБРАНО: границы TLS-записей");
+        out[n].record_boundary = 1;
         n++;
     }
     if (tri_yes(pr->accepts_badseq) && n < cap) {

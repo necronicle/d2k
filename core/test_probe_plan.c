@@ -11,6 +11,7 @@
  * questions automatically enter this test without a second handwritten list. */
 #include "d2k_compose.h"
 #include "d2k_wire.h"
+#include "d2k_tls_record_boundary.h"
 #include "d2k_plantlv.h"
 #include "d2k_plan.h"
 #include "d2k_detect.h"
@@ -380,10 +381,11 @@ int main(void) {
         dpr.accepts_fake_destopt = D2K_TRI_TRUE;
         dpr.accepts_fake_tlsmod_rnd = D2K_TRI_TRUE;
         dpr.accepts_fake_tlsmod_dupsid = D2K_TRI_TRUE;
+        dpr.tlsrec_unblocks = D2K_TRI_TRUE;
         n = d2k_compose_from_props(&dpr, ctl, sizeof ctl, outs, 16);
         int seen_split2 = 0, seen_sni_start = 0, seen_sni_mid = 0;
         int seen_badseq = 0, seen_noack = 0, seen_hbh = 0, seen_dst = 0;
-        int seen_rnd = 0, seen_fresh = 0;
+        int seen_rnd = 0, seen_fresh = 0, seen_rec = 0;
         for (int i = 0; i < n; i++) {
             if (outs[i].split_pos == 2 && !outs[i].badsum) { seen_split2 = 1; }
             if (outs[i].split_sni_start && !outs[i].split_pos) { seen_sni_start = 1; }
@@ -394,13 +396,46 @@ int main(void) {
             if (outs[i].destopt) { seen_dst = 1; }
             if (outs[i].tls_mod == 1u && outs[i].decoy_hello) { seen_rnd = 1; }
             if (outs[i].tls_mod == 2u && outs[i].decoy_hello) { seen_fresh = 1; }
+            if (outs[i].record_boundary) { seen_rec = 1; }
         }
         if (!(seen_split2 && seen_sni_start && seen_sni_mid && seen_badseq &&
-              seen_noack && seen_hbh && seen_dst && seen_rnd && seen_fresh)) {
-            fprintf(stderr, "сборка из новых свойств потеряла приём (n=%d: %d%d%d%d%d%d%d%d%d)\n",
+              seen_noack && seen_hbh && seen_dst && seen_rnd && seen_fresh && seen_rec)) {
+            fprintf(stderr, "сборка из новых свойств потеряла приём (n=%d: %d%d%d%d%d%d%d%d%d%d)\n",
                     n, seen_split2, seen_sni_start, seen_sni_mid, seen_badseq,
-                    seen_noack, seen_hbh, seen_dst, seen_rnd, seen_fresh);
+                    seen_noack, seen_hbh, seen_dst, seen_rnd, seen_fresh, seen_rec);
             failures++;
+        }
+        /* Приём «границы TLS-записей» выражается отдельным планом
+           record-boundary с разрезом в середине имени; плечо его отвергает. */
+        {
+            d2k_poison rp = {0};
+            d2k_arm ra;
+            char rwhy[160];
+            rp.record_boundary = 1;
+            if (d2k_arm_from_poison(&rp, &ra, rwhy, sizeof rwhy) == 0) {
+                fprintf(stderr, "tlsrec: плечо приняло запись record-boundary\n");
+                failures++;
+            }
+            const char *recplan =
+                "d2k-plan 1 22\nid 00000000000000000000000000000000\n"
+                "proto tcp tls\nrecord-boundary sni+5\norder forward\n";
+            uint8_t rt[D2K_PLAN_TLV_MAX];
+            size_t rtn = 0;
+            char rerr[200];
+            d2k_plan *R = NULL;
+            if (d2k_plan_text_to_tlv(recplan, rt, sizeof rt, &rtn, rerr, sizeof rerr) != 0 ||
+                d2k_plan_load(rt, rtn, &R, rerr, sizeof rerr) != 0) {
+                fprintf(stderr, "tlsrec: план record-boundary не собрался: %s\n", rerr);
+                failures++;
+            } else {
+                uint16_t off = 0;
+                int st = d2k_plan_record_boundary_at(R, 170, 11, &off);
+                if (st != 1 || off != 175) {
+                    fprintf(stderr, "tlsrec: разрез record-boundary sni+5 дал %d/%u\n", st, (unsigned)off);
+                    failures++;
+                }
+                d2k_plan_free(R);
+            }
         }
     }
     /* tlsmod-вопросы: настоящее приветствие TLS 1.3 распознаётся как 1.3
@@ -416,6 +451,27 @@ int main(void) {
             if (!d2k_raw_tls13_hello(real.payload, real.len)) {
                 fprintf(stderr, "tlsmod: TLS 1.3 ClientHello не распознан\n");
                 failures++;
+            }
+            /* Приём «границы TLS-записей»: приветствие режется на две записи
+               в середине имени; вторая запись несёт верный заголовок длины. */
+            {
+                size_t cut = (size_t)real.sni_off + (size_t)real.sni_len / 2;
+                uint8_t two[4096];
+                size_t produced = 0;
+                const char *why = NULL;
+                if (real.sni_len <= 1 || real.sni_off <= 0 || cut < 9 || cut >= real.len ||
+                    d2k_tls_record_boundary(real.payload, real.len, cut, two, sizeof two,
+                                            &produced, &why) != 0 ||
+                    produced != real.len + 5) {
+                    fprintf(stderr, "tlsrec: приветствие не разложено на две записи (%s)\n",
+                            why ? why : "длина");
+                    failures++;
+                } else if (two[0] != 0x16 || ((size_t)two[3] << 8 | two[4]) != cut - 5 ||
+                           two[cut] != 0x16 ||
+                           ((size_t)two[cut + 3] << 8 | two[cut + 4]) != real.len - cut) {
+                    fprintf(stderr, "tlsrec: заголовки двух записей неверны\n");
+                    failures++;
+                }
             }
             prop_probe pq[PROP_QUESTIONS];
             int qn = prop_probes(pq, PROP_QUESTIONS);
@@ -457,6 +513,36 @@ int main(void) {
                 d2k_actions_free(&acts);
                 d2k_plan_free(plan);
             }
+        }
+    }
+    /* Строка стратегии для журнала/совместимости доносит новые оси
+       (15.12.2026): разрез, якоря, порча-отказ, tlsmod и record-boundary. */
+    {
+        struct { d2k_poison p; const char *need; const char *forbid; } sc[7];
+        memset(sc, 0, sizeof sc);
+        sc[0].p.split_pos = 2; sc[0].need = "pos=2";
+        sc[1].p.split_sni_start = 1; sc[1].need = "pos=host"; sc[1].forbid = "midsld";
+        sc[2].p.noack = 1; sc[2].need = "datanoack";
+        sc[3].p.hopbyhop = 1; sc[3].need = "ip6_hopbyhop";
+        sc[4].p.destopt = 1; sc[4].need = "ip6_destopt";
+        sc[5].p.tls_mod = 1u; sc[5].p.decoy_hello = 1; sc[5].need = "tls_mod=rnd";
+        sc[6].p.record_boundary = 1; sc[6].need = "record-boundary";
+        for (int i = 0; i < 7; i++) {
+            char sp[512];
+            d2k_strategy_for_poison(&sc[i].p, sp, sizeof sp);
+            if (!strstr(sp, sc[i].need) || !sp[0] ||
+                (sc[i].forbid && strstr(sp, sc[i].forbid))) {
+                fprintf(stderr, "строка стратегии %d не описывает приём: %s\n", i, sp);
+                failures++;
+            }
+        }
+        d2k_poison dp = {0};
+        char sp[512];
+        dp.tls_mod = 2u; dp.decoy_hello = 1; dp.md5 = 1; dp.split_start1 = 1; dp.split_sni_mid = 1;
+        d2k_strategy_for_poison(&dp, sp, sizeof sp);
+        if (!strstr(sp, "tls_mod=dupsid") || !strstr(sp, "pos=1,midsld")) {
+            fprintf(stderr, "строка стратегии мультиразреза неверна: %s\n", sp);
+            failures++;
         }
     }
     /* Поля новых вопросов пишутся по проходу, читаются как знание и

@@ -1116,8 +1116,17 @@ static int sweep_poisons(const char *host, const char *port, const d2k_trigger *
             for (i = 0; !replayed && i < opt->repeats; i++) {
                 if (d2k_detect_stopped(&opt->cancel)) break;
                 err[0] = '\0';
-                int rc = d2k_raw_probe_poison_family(ip4, family, pnum, tr, &cands[k], opt->timeout_ms,
-                                              opt->mark, &opt->cancel, err, sizeof(err));
+                int rc;
+                if (cands[k].record_boundary) {
+                    size_t cut = (size_t)tr->sni_off + (size_t)tr->sni_len / 2;
+                    rc = d2k_raw_probe_tlsrec_family(ip4, family, pnum, tr, cut,
+                                                     opt->timeout_ms, opt->mark,
+                                                     &opt->cancel, err, sizeof(err));
+                } else {
+                    rc = d2k_raw_probe_poison_family(ip4, family, pnum, tr, &cands[k],
+                                                     opt->timeout_ms, opt->mark,
+                                                     &opt->cancel, err, sizeof(err));
+                }
                 res->probes++;
                 done++;
                 d2k_raw_note_rc(res, family, rc);

@@ -130,6 +130,9 @@ static int plannable_hit(const d2k_poison *p, void *ctx)
     d2k_arm a;
     char why[120];
     size_t n;
+    /* Границы TLS-записей выражаются отдельным планом record-boundary
+       (программа собирается в sched_tcp), не плечом d2k_arm. */
+    if (p->record_boundary) { return 1; }
     if (d2k_arm_from_poison(p, &a, why, sizeof why) == 0) { return 1; }
     if (!u->first[0]) {
         snprintf(u->first, sizeof u->first, "%s", p->name);
@@ -647,6 +650,27 @@ static d2k_vres sched_tcp(const char *ip, uint16_t port,
      * «подтверждена» нельзя: на непомеченном зонде «обходить нечего» было бы
      * самоподтверждающимся (см. d2k_verdict.h). */
     out.marked = 0;
+    if (res.has_hit && res.hit.record_boundary) {
+        /* Приём «границы TLS-записей»: план record-boundary с тем же разрезом,
+           что мерил вопрос/собранный кандидат (середина имени). */
+        if (tr.sni_off >= 9 && tr.sni_len > 2 &&
+            tr.sni_len / 2 >= 1 && tr.sni_len / 2 < tr.sni_len) {
+            int n = snprintf(out.program, sizeof out.program,
+                "d2k-plan 1 22\nid 00000000000000000000000000000000\n"
+                "proto tcp tls\nrecord-boundary sni+%d\norder forward\n",
+                tr.sni_len / 2);
+            if (n > 0 && (size_t)n < sizeof out.program) {
+                out.program_len = (size_t)n;
+                snprintf(out.arm_name, sizeof(out.arm_name), "%s", res.hit.name);
+                snprintf(out.arm_path, sizeof(out.arm_path), "%s", res.path);
+                return out;
+            }
+        }
+        snprintf(out.reason, sizeof out.reason,
+                 "приём «%s» сработал, но границы TLS-записей не выразить: у цели нет "
+                 "пригодных координат имени", res.hit.name);
+        return out;
+    }
     if (res.has_hit) {
         char why[160];
         int converted = d2k_arm_from_poison(&res.hit, &out.arm, why, sizeof(why));

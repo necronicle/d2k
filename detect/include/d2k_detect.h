@@ -203,6 +203,10 @@ typedef struct {
                               не принимает, коробка, флаги не сверяющая, берёт. */
     int     hopbyhop;      /* IPv6-заголовок Hop-by-Hop перед TCP у фальшивки. */
     int     destopt;       /* IPv6-заголовок Destination Options перед TCP. */
+    int     record_boundary; /* приём «границы TLS-записей»: приветствие целиком
+                                в двух TLS-записях (план record-boundary, не
+                                плечо d2k_arm). */
+
     int     split_start1;   /* мультиразрез: начало нагрузки (pos=1) */
     int     split_sni_mid;  /* мультиразрез: середина имени (midsld) */
     int     split_sni_start;/* разрез перед именем (frag-by-sni/hostfakesplit) */
