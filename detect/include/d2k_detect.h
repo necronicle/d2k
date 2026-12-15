@@ -735,6 +735,7 @@ void d2k_note_props_miss(d2k_dprops *pr, const d2k_poison *p);
 int d2k_run_properties(const uint8_t ip4[4], uint16_t port,
                        const d2k_trigger *tr, const d2k_opts *opt,
                        d2k_result *res, d2k_poison *hit);
+int d2k_compose_composite_needed(const d2k_dprops *pr, d2k_poison *out, int cap);
 int d2k_compose_from_props(const d2k_dprops *pr, const uint8_t *ctl, size_t ctl_len,
                            d2k_poison *out, int cap);
 

@@ -999,6 +999,68 @@ static int tri_yes(d2k_tri t) { return t == D2K_TRI_TRUE; }
  * Правила размещения взяты из дампов боевых плеч, а не из головы: фальшивка
  * идёт отдельной посылкой ПЕРЕД перекрытием, приманкой служит целое
  * приветствие, а не огрызок, и число копий имеет порог. */
+/* КОГДА НУЖЕН СОСТАВНОЙ ПРИЁМ (15.12.2026).
+ *
+ * Одиночный зонд отвечает за ОДНУ ось: либо где/как разорвать настоящее
+ * приветствие (разрез, границы записей, срочный байт), либо чем испортить
+ * буфер пересборки (фальшивка с порчей: сумма, MD5, seq, TTL, метка,
+ * tls_mod, перекрытие). Коробка, которая пересобирает поток И разбирает L7
+ * (parses_l7 = TRUE), после одиночного разреза сшивает ClientHello обратно, а
+ * одиночную фальшивку либо глотает без последствий, либо настоящее приветствие
+ * всё равно несёт имя. Тогда нужны ОБЕ оси сразу: фальшивка с принятой порчей
+ * (коробка её глотает, сервер выбрасывает) плюс прямой мультиразрез в якорях
+ * имени (поток коробки и поток сервера расходятся). Поле #25: одиночные
+ * split-2/frag-by-sni/split-sni-mid = 0/3, а fake+multisplit-1,mid+md5 ×6
+ * проходит. Условие: L7 разбирается, хоть одна ось порчи измерена как
+ * принятая, а чистый TCP-разрез сам не проходит (иначе он и был бы ответом). */
+int d2k_compose_composite_needed(const d2k_dprops *pr, d2k_poison *out, int cap)
+{
+    int l7 = tri_yes(pr->parses_l7);
+    int poison_ok =
+        tri_no(pr->validates_checksum) || tri_no(pr->validates_md5) ||
+        tri_no(pr->validates_seq_window) || tri_no(pr->validates_timestamps) ||
+        tri_no(pr->tolerates_left_overlap) || tri_no(pr->tolerates_reorder) ||
+        tri_yes(pr->overlap_covers_sni) || tri_no(pr->handles_urgent) ||
+        tri_yes(pr->accepts_badseq) || tri_yes(pr->accepts_fake_noack) ||
+        tri_yes(pr->accepts_fake_tlsmod_rnd) || tri_yes(pr->accepts_fake_tlsmod_dupsid) ||
+        tri_yes(pr->accepts_fake_hopbyhop) || tri_yes(pr->accepts_fake_destopt);
+    int tcp_split_ok = tri_yes(pr->split2_unblocks) ||
+                       tri_yes(pr->sni_start_unblocks) ||
+                       tri_yes(pr->sni_mid_unblocks);
+    d2k_poison c;
+    int n = 0;
+    if (!out || cap <= 0 || !l7 || !poison_ok || tcp_split_ok) { return 0; }
+    memset(&c, 0, sizeof c);
+    /* Точный замеренный рецепт zapret/zapret2 для такой коробки:
+       фальшивка-приветствие с принятой порчей (MD5, если коробка её не
+       сверяет; иначе битая сумма) ×6 + мультиразрез по 1,midsld. */
+    snprintf(c.name, sizeof(c.name), "СОСТАВНОЙ: fake+multisplit-1,mid+md5x6");
+    c.decoy_hello = 1;
+    c.split_start1 = 1;
+    c.split_sni_mid = 1;
+    c.repeats = tri_yes(pr->counts_duplicates) ? 7 : 6;
+    /* MD5 — проверенный рецепт zapret; неизвестное свойство не запрет:
+       спрашиваем с MD5, как только коробка не доказала, что его сверяет. */
+    if (pr->validates_md5 != D2K_TRI_TRUE) { c.md5 = 1; }
+    else if (pr->validates_checksum != D2K_TRI_TRUE) { c.badsum = 1; }
+    else if (tri_no(pr->validates_seq_window) || tri_yes(pr->accepts_badseq)) {
+        c.seq_shift = -10000;
+    }
+    out[n++] = c;
+    if (n < cap && (tri_yes(pr->accepts_fake_tlsmod_rnd) ||
+                    tri_yes(pr->accepts_fake_tlsmod_dupsid) ||
+                    tri_yes(pr->accepts_fake_noack) || tri_yes(pr->accepts_badseq))) {
+        d2k_poison e = c;
+        snprintf(e.name, sizeof(e.name), "СОСТАВНОЙ: fake+multisplit-1,mid+оси");
+        if (tri_yes(pr->accepts_fake_tlsmod_rnd)) { e.tls_mod |= 1u; }
+        if (tri_yes(pr->accepts_fake_tlsmod_dupsid)) { e.tls_mod |= 2u; }
+        if (tri_yes(pr->accepts_badseq)) { e.seq_shift = -10000; }
+        if (tri_yes(pr->accepts_fake_noack)) { e.noack = 1; }
+        out[n++] = e;
+    }
+    return n;
+}
+
 int d2k_compose_from_props(const d2k_dprops *pr, const uint8_t *ctl, size_t ctl_len,
                            d2k_poison *out, int cap)
 {
@@ -1006,6 +1068,10 @@ int d2k_compose_from_props(const d2k_dprops *pr, const uint8_t *ctl, size_t ctl_
     int n = 0, i;
 
     memset(&base, 0, sizeof(base));
+    /* Составной нужен раньше одиночных: если измерение доказало, что коробка
+       пересобирает поток и разбирает L7, а чистый разрез не берёт, одиночные
+       кандидаты этого класса уже проиграли по построению. */
+    n = d2k_compose_composite_needed(pr, out, cap);
     /* Битую сумму пробуем и когда свойство НЕ ИЗМЕРЕНО: раньше здесь стояло
      * «нет», которое при «не измерено» давало ложь и выключало единственный
      * признак, работающий на коробках, не сверяющих сумму. */

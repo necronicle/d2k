@@ -1011,6 +1011,42 @@ static void candidate_save(const d2k_opts *opt, const d2k_poison *p, const d2k_o
                       obs->pass, obs->fail);
 }
 
+/* Дополняет измеренный вектор знаниями о коробке из каталога (сессия
+   доспроса): уже отвеченный ранее признак не теряется между прогонами и
+   участвует в решении «нужен ли составной приём». */
+static void merge_known_box(const d2k_box_props *k, d2k_dprops *pr)
+{
+    if (!k) { return; }
+#define KF(field, kfield) \
+    if (pr->field == D2K_TRI_UNSET && k->kfield != D2K_PROP_UNKNOWN) { \
+        pr->field = (d2k_tri)k->kfield; \
+    }
+    KF(reassembles, reassembles);
+    KF(parses_l7, parses_l7);
+    KF(validates_checksum, validates_checksum);
+    KF(tolerates_reorder, tolerates_reorder);
+    KF(tolerates_left_overlap, tolerates_left_overlap);
+    KF(counts_duplicates, counts_duplicates);
+    KF(inspects_syn, inspects_syn);
+    KF(validates_md5, validates_md5);
+    KF(validates_seq_window, validates_seq_window);
+    KF(validates_timestamps, validates_timestamps);
+    KF(overlap_covers_sni, overlap_covers_sni);
+    KF(handles_urgent, handles_urgent);
+    KF(split2_unblocks, split2_unblocks);
+    KF(sni_start_unblocks, sni_start_unblocks);
+    KF(sni_mid_unblocks, sni_mid_unblocks);
+    KF(tlsrec_unblocks, tlsrec_unblocks);
+    KF(accepts_badseq, accepts_badseq);
+    KF(accepts_fake_noack, accepts_fake_noack);
+    KF(accepts_fake_hopbyhop, accepts_fake_hopbyhop);
+    KF(accepts_fake_destopt, accepts_fake_destopt);
+    KF(accepts_fake_tlsmod_rnd, accepts_fake_tlsmod_rnd);
+    KF(accepts_fake_tlsmod_dupsid, accepts_fake_tlsmod_dupsid);
+#undef KF
+    if (pr->hop_ttl <= 0 && k->hops > 0) { pr->hop_ttl = k->hops; }
+}
+
 static int sweep_poisons(const char *host, const char *port, const d2k_trigger *tr,
                          const d2k_opts *opt, d2k_result *res, d2k_poison *hit,
                          int64_t limit_ms)
@@ -1082,6 +1118,66 @@ static int sweep_poisons(const char *host, const char *port, const d2k_trigger *
     if (opt->only[0] == '\0') {
         if (d2k_run_properties_family(ip4, family, pnum, tr, opt, res, hit, limit_ms)) {
             if (d2k_opts_acceptable(opt, hit)) {
+                /* Одиночный проход — ещё не весь ответ, если по измеренному
+                   вектору видно, что нужен составной приём (см.
+                   d2k_compose_composite_needed: L7 разбирается, порча
+                   принята, чистый разрез не берёт). Сначала спрашиваем
+                   составной на проводе; его проход и отдаём плану. */
+                d2k_dprops eff = res->props;
+                merge_known_box(&opt->known, &eff);
+                d2k_poison comp[2];
+                int nc = d2k_compose_composite_needed(&eff, comp, 2);
+                if (nc == 0) {
+                    /* Одиночный проход — одна ось. Для коробки, которая
+                       пересобирает поток (на это уже указал сам проход:
+                       срочный байт, перекрытие, метка, MD5...), пробуем
+                       составной из принятой оси порчи и мультиразреза имени;
+                       он сильнее одиночного и переживает смену приветствия
+                       приложения (ALPN, длина). Проход составного — отдаём
+                       его плану. */
+                    d2k_dprops force;
+                    memset(&force, 0, sizeof force);
+                    force = eff;
+                    force.parses_l7 = D2K_TRI_TRUE;
+                    nc = d2k_compose_composite_needed(&force, comp, 2);
+                }
+                const d2k_trigger *dm = d2k_opts_decoy(opt);
+                for (int ci = 0; ci < nc && dm && dm->len >= 10; ci++) {
+                    if (d2k_opts_skipped(opt, comp[ci].name) ||
+                        !d2k_opts_acceptable(opt, &comp[ci])) { continue; }
+                    comp[ci].decoy = dm->payload;
+                    comp[ci].decoy_len = dm->len;
+                    d2k_obs *obs = d2k_trace_add(res, "свойство:составной по измеренной коробке");
+                    int pass = 0, done = 0, local_err = 0;
+                    char cerr[160];
+                    memset(cerr, 0, sizeof cerr);
+                    for (int j = 0; j < opt->repeats; j++) {
+                        if (d2k_detect_stopped(&opt->cancel)) { break; }
+                        int rc = d2k_raw_probe_poison_family(ip4, family, pnum, tr, &comp[ci],
+                                                             opt->timeout_ms, opt->mark,
+                                                             &opt->cancel, cerr, sizeof cerr);
+                        res->probes++;
+                        done++;
+                        d2k_raw_note_rc(res, family, rc);
+                        if (rc < 0) {
+                            local_err = 1;
+                            if (!obs->err[0]) { snprintf(obs->err, sizeof obs->err, "%s", cerr); }
+                            break;
+                        }
+                        if (rc > 0) { pass++; }
+                        if (d2k_prop_majority(pass, opt->repeats) ||
+                            !d2k_prop_majority(pass + (opt->repeats - done), opt->repeats)) { break; }
+                    }
+                    obs->pass = pass;
+                    obs->fail = done - pass;
+                    if (opt->on_obs) { opt->on_obs(opt->on_obs_ctx, obs); }
+                    if (!local_err && d2k_prop_majority(pass, opt->repeats)) {
+                        *hit = comp[ci];
+                        res->props = eff;
+                        snprintf(res->path, sizeof(res->path), "составной");
+                        return 1;
+                    }
+                }
                 snprintf(res->path, sizeof(res->path), "свойство");
                 return 1;
             }
@@ -1092,7 +1188,9 @@ static int sweep_poisons(const char *host, const char *port, const d2k_trigger *
         }
         {
             const d2k_trigger *d = d2k_opts_decoy(opt);
-            ncands = d2k_compose_from_props(&res->props, d->payload, d->len, cands, 8);
+            d2k_dprops eff = res->props;
+            merge_known_box(&opt->known, &eff);
+            ncands = d2k_compose_from_props(&eff, d->payload, d->len, cands, 8);
         }
         for (k = 0; k < ncands; k++) {
             d2k_obs *obs;

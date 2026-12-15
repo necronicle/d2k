@@ -515,6 +515,41 @@ int main(void) {
             }
         }
     }
+    /* КОГДА НУЖЕН СОСТАВНОЙ ПРИЁМ (15.12.2026): L7 разбирается, порча
+       принята, чистый TCP-разрез не берёт — тогда рецепт fake+multisplit-1,
+       mid+md5x6 идёт первым; если чистый разрез уже берёт, составной не
+       подмешивается. */
+    {
+        d2k_dprops cp;
+        d2k_poison co[2];
+        int cn;
+        memset(&cp, 0, sizeof cp);
+        cp.parses_l7 = D2K_TRI_TRUE;
+        cp.validates_md5 = D2K_TRI_FALSE;
+        cp.validates_checksum = D2K_TRI_FALSE;
+        cp.split2_unblocks = D2K_TRI_FALSE;
+        cp.sni_start_unblocks = D2K_TRI_FALSE;
+        cp.sni_mid_unblocks = D2K_TRI_FALSE;
+        cn = d2k_compose_composite_needed(&cp, co, 2);
+        if (cn < 1 || !co[0].decoy_hello || !co[0].split_start1 ||
+            !co[0].split_sni_mid || !co[0].md5 || co[0].repeats != 6) {
+            fprintf(stderr, "составной по измеренной коробке не собран (%d)\n", cn);
+            failures++;
+        }
+        cp.accepts_badseq = D2K_TRI_TRUE;
+        cp.accepts_fake_noack = D2K_TRI_TRUE;
+        cp.accepts_fake_tlsmod_rnd = D2K_TRI_TRUE;
+        cn = d2k_compose_composite_needed(&cp, co, 2);
+        if (cn != 2 || !co[1].tls_mod || co[1].seq_shift != -10000 || !co[1].noack) {
+            fprintf(stderr, "составной с принятыми осями не собран (%d)\n", cn);
+            failures++;
+        }
+        cp.split2_unblocks = D2K_TRI_TRUE;
+        if (d2k_compose_composite_needed(&cp, co, 2) != 0) {
+            fprintf(stderr, "составной подмешан, когда чистый разрез уже проходит\n");
+            failures++;
+        }
+    }
     /* Строка стратегии для журнала/совместимости доносит новые оси
        (15.12.2026): разрез, якоря, порча-отказ, tlsmod и record-boundary. */
     {

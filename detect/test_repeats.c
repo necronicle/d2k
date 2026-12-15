@@ -513,10 +513,10 @@ static int after_count(const char *name)
      * и следующей цели той же коробки поиск не нужен вовсе. */
     /* MD5_TS remains a distinct question; full ladder misses add TTL 40 and 20. */
     static const struct { const char *n; int a; } A[] = {
-        {"youtube", 12}, {"rutracker", 86}, {"flaky", 14}, {"prop-l7", 18},
-        {"none-pass", 116}, {"selftest-fail", 10}, {"selftest-late", 14},
-        {"ctl-late", 13}, {"ctl-dead", 119}, {"ctl-dead-vouched", 119},
-        {"ctl-dead-hit", 15}, {"errors", 100},
+        {"youtube", 14}, {"rutracker", 86}, {"flaky", 16}, {"prop-l7", 20},
+        {"none-pass", 116}, {"selftest-fail", 10}, {"selftest-late", 16},
+        {"ctl-late", 15}, {"ctl-dead", 119}, {"ctl-dead-vouched", 119},
+        {"ctl-dead-hit", 17}, {"errors", 100},
         /* Задача 54: молчащий контроль добавляет ОДИН вопрос — нейтральный
          * байт; подтверждённый с первого раза, он стоит один зонд. Молчание
          * адреса стоит три (единогласие) и снимает весь перебор отравлений.
@@ -811,17 +811,17 @@ static void test_props_fields(void)
      * majority rule each earlier miss costs two probes and the finding two.
      * С 23.10.2026 добавлен вопрос о срочном байте — он третий, и каждый из
      * этих трёх ответов теперь дороже на два зонда: MD5 22, seq 24, TS 26. */
-    CHECK(r.probes == 22, "MD5: зондов %d, ждали 22", r.probes);
+    CHECK(r.probes == 24, "MD5: зондов %d, ждали 24", r.probes);
     CHECK(r.props.inspects_syn == D2K_TRI_UNSET, "SYN спросили до MD5");
     fresh_process();
     run(&seq, &r);
     CHECK(r.props.validates_seq_window == D2K_TRI_FALSE, "окно seq: проход не записан");
-    CHECK(r.probes == 24, "seq: зондов %d, ждали 24", r.probes);
+    CHECK(r.probes == 26, "seq: зондов %d, ждали 26", r.probes);
     CHECK(r.props.validates_md5 == D2K_TRI_UNSET, "MD5 записан без прохода");
     fresh_process();
     run(&ts, &r);
     CHECK(r.props.validates_timestamps == D2K_TRI_FALSE, "метка времени: проход не записан");
-    CHECK(r.probes == 26, "TS: зондов %d, ждали 26", r.probes);
+    CHECK(r.probes == 28, "TS: зондов %d, ждали 28", r.probes);
     CHECK(r.props.counts_duplicates == D2K_TRI_UNSET, "дубликаты записаны без прохода");
 }
 
@@ -935,7 +935,7 @@ static void test_selftest_cache(void)
     CHECK(g_hs_calls == 1, "первый прогон: самопроверок %d, ждали 1", g_hs_calls);
     run(find_sc("youtube"), &r);
     CHECK(g_hs_calls == 0, "второй прогон: самопроверок %d, ждали 0", g_hs_calls);
-    CHECK(r.probes == 11, "второй прогон: зондов %d, ждали 11", r.probes);
+    CHECK(r.probes == 13, "второй прогон: зондов %d, ждали 13", r.probes);
     CHECK(find_obs(&r, "raw-selftest:кэш") != NULL, "трасса не говорит, что самопроверка из кэша");
     CHECK(find_obs(&r, "raw-selftest") == NULL, "в трассе зонд самопроверки, которого не было");
     CHECK(trace_probes(&r) == r.probes, "трасса показывает %d зондов, сделано %d",
