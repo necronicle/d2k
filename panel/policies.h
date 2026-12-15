@@ -80,6 +80,7 @@ static int policy_list(const d2k_panel_config *cfg,int client,policy_item *items
         int nullfd=open("/dev/null",O_WRONLY);if(nullfd>=0){dup2(nullfd,STDERR_FILENO);close(nullfd);}
         if(client>2)close(client);
         if(cfg&&cfg->listener_fd>2)close(cfg->listener_fd);
+        if(cfg&&cfg->proxy_fd>2)close(cfg->proxy_fd);
         if(openwrt){
             if(cfg && cfg->service_path)
                 execl(cfg->service_path,cfg->service_path,"openwrt-policies",(char*)NULL);
@@ -256,7 +257,7 @@ static const policy_item *policy_resolve(const policy_item *items,size_t count,c
 static __attribute__((noinline)) int api_policies(int fd,const d2k_panel_config *cfg,const char *req,const char *method) {
     int post=!strcmp(method,"POST");
     if(!post&&strcmp(method,"GET"))return response(fd,405,"Method Not Allowed","text/plain","method not allowed\n",19);
-    if(post&&(!cfg||!cfg->control_enabled||!d2k_panel_same_origin(req)))return policy_reply(fd,403,"Управление разрешено только с этой панели");
+    if(post&&(!cfg||!cfg->control_enabled||!d2k_panel_same_origin(cfg, req)))return policy_reply(fd,403,"Управление разрешено только с этой панели");
     if(!cfg||!cfg->config_path)return policy_reply(fd,503,"Конфигурация недоступна");
     char selected[256];int exclude=0;if(policy_config_read(cfg->config_path,selected,sizeof selected,&exclude))return policy_reply(fd,503,"Не удалось прочитать выбранную политику");
     policy_item items[POLICY_MAX];size_t count=0;

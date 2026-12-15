@@ -20,7 +20,7 @@ static int parse(const char *text) {
     char unknown[UNKNOWN_MAX][UNKNOWN_KEY_MAX]; size_t count = 0;
     int queue = 0, exists = 0;
     int rc = read_config(path, mode, sizeof mode, listen, sizeof listen,
-                         state, sizeof state, &queue, 0, 0, 0, 0, unknown, &count, &exists);
+                         state, sizeof state, &queue, 0, 0, 0, 0, unknown, &count, &exists, NULL);
     unlink(path); return rc;
 }
 int main(void) {

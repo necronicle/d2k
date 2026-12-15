@@ -87,10 +87,12 @@ clean-config-values:
 
 test-cli: d2kpanel
 	node test_cli.cjs
+	node test_keendns.cjs
 
 test: test_server d2kpanel test-js
 	./test_server
 	node test_cli.cjs
+	node test_keendns.cjs
 
 clean:
 	rm -f test_server test_server_san d2kpanel

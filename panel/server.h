@@ -39,6 +39,9 @@ typedef struct {
     int dirty;
     int control_enabled;
     int listener_fd;
+    int proxy_fd;
+    const char *keen_host; /* set only for the dedicated loopback socket */
+    const char *keen_backend;
 } d2k_panel_config;
 
 /* Reap the bounded background service command without blocking HTTP. */

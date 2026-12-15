@@ -202,6 +202,7 @@ static int response(int fd, int code, const char *reason, const char *type,
 
 static int header_value(const char *req, const char *wanted,
                         const char **value, size_t *value_len) {
+    int found = 0;
     const char *line = strstr(req, "\r\n");
     if (!line) { return 0; }
     line += 2;
@@ -217,14 +218,36 @@ static int header_value(const char *req, const char *wanted,
             while (finish > start && (finish[-1] == ' ' || finish[-1] == '\t')) { finish--; }
             *value = start;
             *value_len = (size_t)(finish - start);
-            return 1;
+            if (strcasecmp(wanted,"Host") && strcasecmp(wanted,"Origin")) return 1;
+            if (found) return 0;
+            found = 1;
         }
         line = end + 2;
     }
-    return 0;
+    return found;
 }
 
-int d2k_panel_same_origin(const char *req) {
+static int matches(const char *s, size_t n, const char *expected) {
+    return expected && n == strlen(expected) && !strncasecmp(s, expected, n);
+}
+
+static int keen_host_ok(const d2k_panel_config *cfg, const char *req) {
+    const char *h;
+    size_t n;
+    if (!header_value(req, "Host", &h, &n)) return 0;
+    /* Keenetic may forward the public authority or rewrite it to upstream. */
+    return matches(h,n,cfg->keen_host) || matches(h,n,cfg->keen_backend) ||
+           matches(h,n,"127.0.0.1") ||
+           (n > 4 && !memcmp(h+n-4, ":443", 4) && matches(h,n-4,cfg->keen_host));
+}
+
+static int d2k_panel_same_origin(const d2k_panel_config *cfg, const char *req) {
+  if (cfg->keen_host) {
+    const char *source;
+    size_t n;
+    return header_value(req, "Origin", &source, &n) && n > 8 &&
+           !memcmp(source,"https://",8) && matches(source+8,n-8,cfg->keen_host);
+  }
   const char *host = NULL, *origin = NULL;
   size_t host_len = 0, origin_len = 0;
   if (!header_value(req, "Host", &host, &host_len) ||
@@ -246,6 +269,7 @@ static int run_service_action(const d2k_panel_config *cfg, const char *action, i
     if (pid == 0) {
         close(client);
         if (cfg->listener_fd > 2) close(cfg->listener_fd);
+        if (cfg->proxy_fd > 2) close(cfg->proxy_fd);
         signal(SIGTERM, SIG_DFL); signal(SIGINT, SIG_DFL);
         pid_t worker = fork();
         if (worker < 0) _exit(125);
@@ -371,7 +395,7 @@ static int api_control(int fd, const d2k_panel_config *cfg, const char *req,
         return response(fd, 404, "Not Found", "application/json; charset=utf-8",
                         body, sizeof body - 1);
     }
-    if (!cfg || !cfg->control_enabled || !d2k_panel_same_origin(req)) {
+    if (!cfg || !cfg->control_enabled || !d2k_panel_same_origin(cfg, req)) {
       static const char body[] = "{\"ok\":false,\"message\":\"Управление "
                                  "разрешено только с этой панели\"}";
       return response(fd, 403, "Forbidden", "application/json; charset=utf-8",
@@ -1157,7 +1181,7 @@ static int api_diagnostics(int fd,const d2k_panel_config *cfg,const char *req,
                            const char *method,const char *action) {
     const char *dir=cfg&&cfg->diagnostics_dir?cfg->diagnostics_dir:D2K_DIAG_DIR;
     if(!strcmp(method,"POST")) {
-        if(!cfg||!cfg->control_enabled||!d2k_panel_same_origin(req))
+        if(!cfg||!cfg->control_enabled||!d2k_panel_same_origin(cfg, req))
             return diagnostic_response(fd,403,"Forbidden","application/json","{\"error\":\"same-origin control required\"}",sizeof "{\"error\":\"same-origin control required\"}"-1);
         if(strcmp(action,"enable")&&strcmp(action,"disable"))
             return diagnostic_response(fd,400,"Bad Request","application/json","{}",2);
@@ -1201,6 +1225,8 @@ static int dispatch_request(int fd, const d2k_panel_config *cfg, const char *req
         (strcmp(version, "HTTP/1.1") != 0 && strcmp(version, "HTTP/1.0") != 0)) {
         return response(fd, 400, "Bad Request", "text/plain; charset=utf-8", "bad request\n", 12);
     }
+    if (cfg && cfg->keen_host && !keen_host_ok(cfg, req))
+        return response(fd, 403, "Forbidden", "text/plain", "", 0);
     char *query = strchr(path, '?');
     if (query) { *query++ = '\0'; }
     if (!strcmp(path,"/api/policies")) return api_policies(fd,cfg,req,method);

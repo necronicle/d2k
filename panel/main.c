@@ -77,7 +77,7 @@ static char *trim(char *s) {
 
 static int known_key(const char *key) {
     static const char *const keys[] = {
-        "SCHEMA", "MODE", "PANEL_LISTEN", "STATE_DIR", "QUEUE_NUM",
+        "SCHEMA", "MODE", "PANEL_LISTEN", "PANEL_KEENDNS", "STATE_DIR", "QUEUE_NUM",
         "CONTROL_SOCKET", "DECOY_SNI", "MARK", "PROBE_MARK", "FLOWS",
         "STATS_SEC", "HEAL_EVERY", "LOGMAX", "LOGKEEP", "LOG_EVERY", "D2K_RUNTIME_DIR", "PORTS",
         "CONNBYTES", "VOICE_PORTS", "VOICE_CONNBYTES", "TG_ENABLED",
@@ -163,7 +163,7 @@ static int read_config(const char *path, char *mode, size_t mode_cap,
                        char *state_dir, size_t state_cap, int *queue,
                        int cli_mode, int cli_listen, int cli_state, int cli_queue,
                        char unknown[UNKNOWN_MAX][UNKNOWN_KEY_MAX], size_t *n_unknown,
-                       int *exists) {
+                       int *exists, char *keendns) {
     FILE *f = fopen(path, "r");
     if (!f) {
         if (errno == ENOENT) { *exists = 0; return 0; }
@@ -186,6 +186,11 @@ static int read_config(const char *path, char *mode, size_t mode_cap,
         *eq++ = '\0';
         char *key = trim(p), *value = trim(eq);
         if (!known_key(key)) { remember_unknown(unknown, n_unknown, key); continue; }
+        if (!strcmp(key, "PANEL_KEENDNS")) {
+            if (keendns && (normalize_shell_value(value) || copy_value(keendns, 260, value)))
+                keendns[0] = 0;
+            continue;
+        }
         if (strcmp(key, "SCHEMA") && strcmp(key, "MODE") &&
             strcmp(key, "PANEL_LISTEN") && strcmp(key, "STATE_DIR") &&
             strcmp(key, "QUEUE_NUM")) continue;
@@ -276,6 +281,35 @@ static int listen_socket(const char *addr) {
     return listener;
 }
 
+/* Keenetic terminates HTTPS and authenticates the user. Never resolve the
+ * public DNS name for bind(), even when the setting is malformed. */
+static int keen_listener(const char *setting, char host[254], char backend[32]) {
+    char port[6];
+    if (!*setting) return -1;
+    if (*setting == '[' || split_listen(setting, host, 254, port, sizeof port) ||
+        port[0] == '0' || strspn(port, "0123456789") != strlen(port) ||
+        atoi(port) < 1024) goto invalid;
+    size_t label = 0, dots = 0;
+    for (const char *p = host; *p; ++p) {
+        if (*p == '.') {
+            if (!label || p[-1] == '-') goto invalid;
+            ++dots;
+            label = 0;
+            continue;
+        }
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') ||
+              (*p == '-' && label))) goto invalid;
+        if (++label > 63) goto invalid;
+    }
+    if (dots != 3 || !label || host[strlen(host)-1] == '-' ||
+        !strpbrk(strrchr(host, '.') + 1, "abcdefghijklmnopqrstuvwxyz")) goto invalid;
+    snprintf(backend, 32, "127.0.0.1:%s", port);
+    return listen_socket(backend);
+invalid:
+    say("PANEL_KEENDNS: ожидается имя четвёртого уровня и порт 1024–65535");
+    return -1;
+}
+
 static int is_loopback_addr(const char *addr) {
     char host[256], port[16];
     if (split_listen(addr, host, sizeof host, port, sizeof port) != 0) { return 0; }
@@ -310,6 +344,7 @@ static int serve(const char *listen_addr, const char *live_path, const char *ass
     const char *unknown_ptrs[UNKNOWN_MAX];
     size_t n_unknown = 0;
     int config_exists = 0;
+    char keendns[260] = "";
     char config_mode[32];
     char config_listen[256];
     char config_state[512];
@@ -319,7 +354,7 @@ static int serve(const char *listen_addr, const char *live_path, const char *ass
     if (read_config(config_path, config_mode, sizeof config_mode,
                     config_listen, sizeof config_listen,
                     config_state, sizeof config_state, &queue,
-                    1, 1, 1, 1, unknown, &n_unknown, &config_exists) != 0) {
+                    1, 1, 1, 1, unknown, &n_unknown, &config_exists, keendns) != 0) {
         say("не прочитать конфигурацию %s", config_path);
         return 1;
     }
@@ -375,15 +410,23 @@ static int serve(const char *listen_addr, const char *live_path, const char *ass
     printf("d2kpanel %s\nhttp://%s/\n", D2K_PANEL_VERSION, listen_addr);
     fflush(stdout);
 
+    char host[254], backend[32];
+    int proxy = keen_listener(keendns, host, backend);
+    cfg.proxy_fd = proxy;
+    struct pollfd ready[] = {{.fd=listener, .events=POLLIN}, {.fd=proxy, .events=POLLIN}};
+    int last = 1;
     while (!stop_requested) {
         (void)d2k_runtime_heartbeat(health_path, NULL, 0, 1, 1);
         d2k_panel_health_tick(&cfg);
         d2k_panel_control_tick();
-        struct pollfd ready = { .fd = listener, .events = POLLIN };
-        int pr = poll(&ready, 1, 1000);
+        int pr = poll(ready, 2, 1000);
         if (pr == 0 || (pr < 0 && errno == EINTR)) continue;
         if (pr < 0) { say("poll: %s", strerror(errno)); break; }
-        int client = accept(listener, NULL, NULL);
+        if (ready[1-last].revents & POLLIN) last = 1-last;
+        if (!(ready[last].revents & POLLIN)) break;
+        struct sockaddr_storage peer;
+        socklen_t len = sizeof peer;
+        int client = accept(ready[last].fd, (struct sockaddr *)&peer, &len);
         if (client < 0) {
             if (errno == EINTR) { continue; }
             if (stop_requested) { break; }
@@ -392,6 +435,13 @@ static int serve(const char *listen_addr, const char *live_path, const char *ass
             (void)nanosleep(&pause, NULL);
             continue;
         }
+        if (last && (peer.ss_family != AF_INET ||
+            ((struct sockaddr_in *)&peer)->sin_addr.s_addr != htonl(0x7f000001u))) {
+            close(client);
+            continue;
+        }
+        cfg.keen_host = last ? host : NULL;
+        cfg.keen_backend = last ? backend : NULL;
         struct timeval timeout = { .tv_sec = 5, .tv_usec = 0 };
         (void)fcntl(client, F_SETFD, FD_CLOEXEC);
         (void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
@@ -399,6 +449,7 @@ static int serve(const char *listen_addr, const char *live_path, const char *ass
         (void)d2k_panel_handle_fd(client, &cfg);
         close(client);
     }
+    if (proxy >= 0) close(proxy);
     close(listener);
     return 0;
 }
@@ -498,7 +549,7 @@ int main(int argc, char **argv) {
         if (read_config(config_path, mode, sizeof mode, listen_addr, sizeof listen_addr,
                         state_dir, sizeof state_dir, &queue,
                         cli_mode, cli_listen, cli_state, cli_queue,
-                        unknown, &n_unknown, &exists) != 0) {
+                        unknown, &n_unknown, &exists, NULL) != 0) {
             say("не разобрать конфигурацию %s", config_path);
             return 1;
         }

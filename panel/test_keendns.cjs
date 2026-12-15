@@ -1,0 +1,75 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+const assert = require('node:assert/strict');
+const net = require('node:net');
+const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
+const dir = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'd2k-kdns-'));
+const name = 'd2k.home.keenetic.pro';
+const origin = 'https://' + name;
+async function reserve() {
+  const server = net.createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return server;
+}
+function request(port, host, source, path = '/api/control/stop', extra = '') {
+  return new Promise((resolve, reject) => {
+    const s = net.createConnection(port, '127.0.0.1');
+    s.setTimeout(2000, () => s.destroy(new Error('timeout')));
+    let reply = '';
+    s.on('error', reject);
+    s.on('data', data => { reply += data; });
+    s.on('end', () => resolve(Number(reply.split(' ')[1])));
+    s.on('connect', () => s.write((source === null ? 'GET ' : 'POST ') + path +
+      ' HTTP/1.1\r\nHost: ' + host + '\r\n' + (source ? 'Origin: ' + source + '\r\n' : '') +
+      extra + 'Content-Length: 0\r\n\r\n'));
+  });
+}
+async function main() {
+  const a = await reserve(), b = await reserve();
+  const lan = a.address().port, remote = b.address().port;
+  a.close(); b.close();
+  fs.writeFileSync(dir + '/stub', '#!/bin/sh\necho "$1" >> "$0.calls"\n', {mode: 0o700});
+  for (const value of ['', '*.' + name, name]) {
+    fs.writeFileSync(dir + '/config', 'PANEL_LISTEN=127.0.0.1:' + lan + '\n' +
+      (value ? 'PANEL_KEENDNS=' + value + ':' + remote + '\n' : ''));
+    const child = spawn('./d2kpanel', ['serve','--config',dir+'/config','--service',dir+'/stub',
+      '--state-dir',dir,'--assets','../internal/web/assets'], {stdio:'inherit'});
+    try {
+      for (let i=0; i<50; ++i) {
+        try { assert.equal(await request(lan,'localhost',null,'/'),200); break; }
+        catch(e) { if (e.code !== 'ECONNREFUSED' || i===49) throw e; }
+        await new Promise(r=>setTimeout(r,30));
+      }
+      assert.equal(await request(lan,name,origin),403);
+      if (value !== name) {
+        await assert.rejects(request(remote,name,null,'/'),{code:'ECONNREFUSED'});
+        continue;
+      }
+      assert.equal(await request(remote,name,null,'/'),200);
+      assert.equal(await request(remote,'127.0.0.1:'+remote,null,'/api/status'),200);
+      assert.equal(await request(remote,name+'.invalid',null,'/'),403);
+      for (const p of ['/api/control/stop','/api/policies','/api/diagnostics?enable']) {
+        for (const o of ['', 'null','http://'+name,origin+'.invalid',origin+':444'])
+          assert.equal(await request(remote,name,o,p,'X-Forwarded-Proto: https\r\n'),403);
+      }
+      assert.equal(await request(remote,name,origin,undefined,'Origin: https://other.invalid\r\n'),403);
+      assert.equal(await request(remote,name,origin,undefined,'Host: other.invalid\r\n'),403);
+      assert.equal(fs.existsSync(dir + '/stub.calls'), false);
+      assert.equal(await request(remote,name,origin),202);
+      for (let i=0; i<50 && !fs.existsSync(dir + '/stub.calls'); ++i)
+        await new Promise(r=>setTimeout(r,30));
+      assert.equal(fs.readFileSync(dir + '/stub.calls','utf8').trim(),'engine-stop');
+      assert.equal(await request(lan,name,origin),403);
+    } finally {
+      if (child.exitCode === null) { const done = once(child,'exit'); child.kill(); await done; }
+    }
+  }
+}
+main().finally(()=>fs.rmSync(dir,{recursive:true,force:true}));
