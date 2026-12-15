@@ -89,6 +89,17 @@ typedef struct {
        «только 1.2» иначе отвечает тревогой 70 (поле 07.10.2026), а
        договорившийся на 1.2 доводится d2k_tls12_resume. QUIC и ECH — 0. */
     int offer_tls12;
+    /* Второе приветствие после HelloRetryRequest (RFC 8446 §4.1.4):
+       key_share — запрошенная сервером группа P-256 (65 байт открытой
+       точки), cookie — cookie из HRR, если сервер его дал. Первое
+       приветствие эти поля не задаёт. */
+    const uint8_t *ks_p256;
+    /* Дополнительный key_share P-256 в ПЕРВОМ приветствии (рядом с X25519):
+       сервер, предпочитающий secp256r1 (Cloudflare отвечает на X25519-only
+       HelloRetryRequest), выбирает его сразу, без второго ClientHello. */
+    const uint8_t *pub_p256;
+    const uint8_t *cookie;
+    size_t cookie_len;
 } d2k_t13_ch_opts;
 
 /* Собирает ClientHello. Возвращает длину сообщения или 0 при отказе. */

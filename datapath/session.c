@@ -3545,6 +3545,29 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         return 0;
     }
 
+    /* ВТОРОЕ ПРИВЕТСТВИЕ ПОСЛЕ HELLO RETRY REQUEST (RFC 8446 §4.1.4).
+       Сервер, которому клиент предложил TLS 1.2 и secp256r1, вправе
+       ответить HRR и попросить другой ключ; клиент шлёт второй ClientHello
+       с тем же SNI в новом потоке данных. План описывает «начало TLS», и
+       если не применить его ко второму приветствию, коробка режет CH2,
+       хотя CH1 прошёл: зонд видел HRR, отвечал и получал тишину. Поэтому
+       новое ClientHello на том же потоке (не повтор первого seq и после
+       завершения посылок; первая часть записи тоже годится — SNI уже в
+       первом сегменте, а хвост записи идёт следом своим seq) считается
+       самостоятельным началом. */
+    int hrr_hello = 0;
+    if (!observe_only && fwd && !http_hello &&
+        fl->saw_hello && fl->plan_done && !fl->sends_left && !fl->sends_failed &&
+        payload_len > 0 && pkt[payload_off] == 0x16 &&
+        in_seq > fl->hello_seq && (uint32_t)(in_seq - fl->hello_seq) < 65536u) {
+        d2k_tls_info hi;
+        memset(&hi, 0, sizeof hi);
+        d2k_tls_parse(pkt + payload_off, payload_len, &hi);
+        if (hi.is_client_hello && hi.have_sni) {
+            tls = hi;
+            hrr_hello = 1;
+        }
+    }
     /* Выбор плана по цели. Имя из приветствия точнее адреса и потому идёт
        первым; адрес — запасной ключ, за которым у CDN стоят сотни имён. */
     const d2k_plan *use = NULL;
@@ -3802,7 +3825,8 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         out->skipped = "TLS retry plan changed";
         return 0;
     }
-    if (fl->plan_done && !http_hello && !tls_retry && !raw_measured_new && !(composed && scoped_packet)) {
+    if (fl->plan_done && !http_hello && !tls_retry && !hrr_hello &&
+        !raw_measured_new && !(composed && scoped_packet)) {
         /* План описывает обработку начала соединения. Применить его дважды
            значит послать фальшивку в середину потока, где она уже ничего не
            значит, а вреда наделает. Исключение — следующий запрос HTTP на

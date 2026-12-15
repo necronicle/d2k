@@ -310,6 +310,16 @@ size_t d2k_t13_ch_build(const d2k_t13_ch_opts *o, uint8_t *out, size_t cap) {
     put16(out + p, 0x002d); p += 2;               /* psk_key_exchange_modes */
     put16(out + p, 2); p += 2; out[p++] = 1; out[p++] = 1; /* psk_dhe_ke */
 
+    /* Cookie из HelloRetryRequest — второе приветствие обязано его вернуть
+       дословно (RFC 8446 §4.2.2). */
+    if (o->cookie && o->cookie_len) {
+        if (o->cookie_len > 0xFFFF || p + 4 + 2 + o->cookie_len > cap) { return 0; }
+        put16(out + p, 0x002c); p += 2;
+        put16(out + p, (uint16_t)(2 + o->cookie_len)); p += 2;
+        put16(out + p, (uint16_t)o->cookie_len); p += 2;
+        memcpy(out + p, o->cookie, o->cookie_len); p += o->cookie_len;
+    }
+
     /* Готовые байты дополнительных расширений. Через них едет
        quic_transport_parameters (0x0039): собирать их здесь значило бы
        затащить транспорт QUIC в общее ядро TLS. */
@@ -320,9 +330,27 @@ size_t d2k_t13_ch_build(const d2k_t13_ch_opts *o, uint8_t *out, size_t cap) {
     }
 
     put16(out + p, 0x0033); p += 2;               /* key_share */
-    put16(out + p, 38); p += 2; put16(out + p, 36); p += 2;
-    put16(out + p, 0x001d); p += 2; put16(out + p, 32); p += 2;
-    memcpy(out + p, pub, 32); p += 32;
+    if (o->ks_p256) {
+        /* HRR попросил secp256r1: в key_share только эта группа, иначе
+           сервер снова увидит не тот ключ. */
+        if (p + 4 + 2 + 2 + 2 + 65 > cap) { return 0; }
+        put16(out + p, 71); p += 2; put16(out + p, 69); p += 2;
+        put16(out + p, 0x0017); p += 2; put16(out + p, 65); p += 2;
+        memcpy(out + p, o->ks_p256, 65); p += 65;
+    } else if (o->pub_p256) {
+        /* Два ключа сразу: X25519 и P-256. */
+        if (p + 4 + 2 + 36 + 69 > cap) { return 0; }
+        put16(out + p, 107); p += 2; put16(out + p, 105); p += 2;
+        put16(out + p, 0x001d); p += 2; put16(out + p, 32); p += 2;
+        memcpy(out + p, pub, 32); p += 32;
+        put16(out + p, 0x0017); p += 2; put16(out + p, 65); p += 2;
+        memcpy(out + p, o->pub_p256, 65); p += 65;
+    } else {
+        if (p + 38 > cap) { return 0; }
+        put16(out + p, 38); p += 2; put16(out + p, 36); p += 2;
+        put16(out + p, 0x001d); p += 2; put16(out + p, 32); p += 2;
+        memcpy(out + p, pub, 32); p += 32;
+    }
 
     /* ДОБИВКА ДО ДЛИНЫ ПРИВЕТСТВИЯ КЛИЕНТА (RFC 7685).
        Зонд подтверждения ходит СВОИМ приветствием — чужое сюда не годится,
