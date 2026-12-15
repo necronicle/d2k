@@ -45,7 +45,7 @@ int main(void)
     /* Structurally complete SH, TLS1.3 selected, deliberately unsupported
        cipher. Every fragmentation must reach the same cipher rejection. */
     uint8_t sh[50]={2,0,0,46,3,3};
-    sh[38]=0;sh[39]=0x13;sh[40]=2;sh[41]=0;
+    sh[38]=0;sh[39]=0x13;sh[40]=4;sh[41]=0;
     sh[42]=0;sh[43]=6;sh[44]=0;sh[45]=43;sh[46]=0;sh[47]=2;
     sh[48]=3;sh[49]=4;
     d2k_tls_probe_seed *seed=d2k_tls_probe_seed_new();CHECK(seed!=NULL);
@@ -58,7 +58,7 @@ int main(void)
         transport t={.fd=fd[0]};d2k_tls_io io={&t,stream_read,stream_write};
         char err[256]={0};d2k_tls *tls=NULL;
         CHECK(d2k_tls_connect_probe(&io,seed,"example.test",300,1200,NULL,0,&tls,err,sizeof err)<0);
-        CHECK(strstr(err,"0x1302")!=NULL && t.hello_len==1200);
+        CHECK(strstr(err,"0x1304")!=NULL && t.hello_len==1200);
         CHECK(t.hello_len==prepared_len && !memcmp(t.hello,prepared,prepared_len));
         if(!repeat){memcpy(first,t.hello,t.hello_len);first_len=t.hello_len;}
         else CHECK(first_len==t.hello_len && !memcmp(first,t.hello,first_len));
@@ -76,7 +76,7 @@ int main(void)
             CHECK(d2k_tls_connect_io(&io,"example.test",300,0,NULL,0,&tls,err,sizeof err)<0);
             CHECK(t.writes==1 && t.reads>1);
         } else CHECK(d2k_tls_connect(fd[0],"example.test",300,0,&tls,err,sizeof err)<0);
-        CHECK(strstr(err,"0x1302")!=NULL);
+        CHECK(strstr(err,"0x1304")!=NULL);
         d2k_tls_free(tls);close(fd[0]);close(fd[1]);
     }
     /* A complete record is not necessarily a complete handshake message.
@@ -86,7 +86,7 @@ int main(void)
         record(fd[1],sh,sizeof sh-1);shutdown(fd[1],SHUT_WR);
         char err[256]={0};d2k_tls *tls=NULL;
         CHECK(d2k_tls_connect(fd[0],"example.test",300,0,&tls,err,sizeof err)<0);
-        CHECK(err[0] && !strstr(err,"0x1302"));
+        CHECK(err[0] && !strstr(err,"0x1304"));
         d2k_tls_free(tls);close(fd[0]);close(fd[1]);
     }
     puts(fails?

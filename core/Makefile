@@ -1360,7 +1360,7 @@ TESTS += test_quicconn_streams
 
 # Поле 04.10 (rua.gr): воспроизведение обрыва своим запросом мерится бюджетом
 # коробки. Включает quicconn.c ради связи с ключами без живого сервера.
-REPRO_OBJS = props.o quicarms.o quicprobe.o quicsnap.o quicsnap_reseal.o ipfrag.o net4.o quichello.o hello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o h3.o compose.o measured.o link.o
+REPRO_OBJS = props.o quicarms.o quicprobe.o quicsnap.o quicsnap_reseal.o ipfrag.o net4.o quichello.o hello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o h3.o compose.o measured.o link.o mlkem.o keccak.o
 test_quic_repro_budget: test_quic_repro_budget.c quicconn.c $(REPRO_OBJS) $(HDR)
 	$(CC) $(CFLAGS) -o $@ test_quic_repro_budget.c $(REPRO_OBJS) $(TEST_LDFLAGS)
 

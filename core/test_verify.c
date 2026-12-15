@@ -317,9 +317,15 @@ static int parse_client_hello(const uint8_t *ch, size_t len,
         uint16_t et = get16(ch + q), el = get16(ch + q + 2);
         q += 4;
         if (q + el > ext_end) { break; }
-        if (et == 0x0033 && el >= 38 && get16(ch + q) == 36 &&
-            get16(ch + q + 2) == 0x001d && get16(ch + q + 4) == 32) {
-            *peer_pub = ch + q + 6;
+        if (et == 0x0033 && el >= 2 && (size_t)get16(ch + q) + 2 <= el) {
+            size_t k = q + 2, kend = q + 2 + get16(ch + q);
+            while (k + 4 <= kend) {
+                uint16_t g = get16(ch + k), kl = get16(ch + k + 2);
+                k += 4;
+                if (k + kl > kend) break;
+                if (g == 0x001d && kl == 32) *peer_pub = ch + k;
+                k += kl;
+            }
         }
         q += el;
     }
@@ -1179,7 +1185,7 @@ int main(int argc,char **argv) {
             { "чужой.пример",  "стенд.пример", 0,  "чужое имя" },
             { "*.пример",      "стенд.пример", 1,  "подстановочная первая метка" },
             { "*.пример",      "пример",       0,  "подстановка не покрывает голый домен" },
-            { "masque.example", "consumer-masque.example", 1,
+            { "masque.example.com", "consumer-masque.example.com", 1,
               "общий фронтенд: префиксная служебная метка" },
             { "example.com",   "api-example.com", 0,
               "соседнее имя с дефисом без общей зоны не принимается" },
