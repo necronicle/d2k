@@ -9888,7 +9888,8 @@ static void remember_measured_path(d2k_sched *s, const task *t) {
     d2k_resource measured;
     memset(&measured, 0, sizeof measured);
     snprintf(measured.host, sizeof measured.host, "%s", t->name);
-    snprintf(measured.path, sizeof measured.path, "%s", t->vol.measured_path);
+    snprintf(measured.path, sizeof measured.path, "%.*s",
+             (int)(sizeof measured.path - 1), t->vol.measured_path);
     size_t slot = 8;
     for (size_t j = 0; j < 8; j++)
         if (!strcmp(s->resources[j].ref.host, measured.host)) { slot = j; break; }
