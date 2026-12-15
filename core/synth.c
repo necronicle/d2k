@@ -223,7 +223,7 @@ int d2k_syn_program_replace(const d2k_syn_in *in, const d2k_syn_model *m,
                             "длины полей записи поедут");
         return -1;
     }
-    char line[240];
+    char line[512];
     snprintf(line, sizeof line,
              "решение коробки: байты %ld..%ld (%ld шт.), перекрытие допустимо → "
              "подставляю %zu байт и отдаю настоящие %zu байт потока поверх",
