@@ -52,7 +52,7 @@ MIPS_CC    ?= mips-unknown-linux-gnu-gcc
 MIPS_BE_ZIG ?= -target mips-linux-musleabi -mcpu=mips32+soft_float
 MIPS_LE_ZIG ?= -target mipsel-linux-musleabi -mcpu=mips32+soft_float
 
-SRC     = ../synthesis/verification.c stun.c net4.c voice.c voice_discovery.c meas.c verdict.c crypto.c quicsnap.c quicsnap_reseal.c verify_quic_replay.c quicwire.c tls13core.c quicconn.c h3.c quic.c quicprobe.c quicarms.c ipfrag.c props.c hello.c catalog.c match.c compose.c measured.c link.c plantlv.c x25519.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c volume.c sched.c udpreplay.c synth.c cpuquota.c stunprobe.c stuntrial.c quichello.c verify.c
+SRC     = ../synthesis/verification.c stun.c net4.c voice.c voice_discovery.c meas.c verdict.c crypto.c quicsnap.c quicsnap_reseal.c verify_quic_replay.c quicwire.c tls13core.c quicconn.c h3.c quic.c quicprobe.c quicarms.c ipfrag.c props.c hello.c catalog.c match.c compose.c measured.c link.c plantlv.c x25519.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c volume.c sched.c udpreplay.c synth.c wireplan.c cpuquota.c stunprobe.c stuntrial.c quichello.c verify.c
 SRC += ../datapath/dns_family.c
 cpuquota.o: cpuquota.c include/d2k_cpuquota.h
 	$(CC) $(CFLAGS) -c -o $@ $<

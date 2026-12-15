@@ -178,7 +178,7 @@ int d2k_raw_tls13_hello(const uint8_t *b, size_t n)
         size_t l = ((size_t)b[p + 2] << 8) | b[p + 3];
         p += 4;
         if (p + l > eend) { return 0; }
-        if (t == 0x002bu && l >= 3 && b[p] + 1 <= l) {
+        if (t == 0x002bu && l >= 3 && (size_t)b[p] + 1 <= l) {
             size_t vl = b[p];
             for (size_t i = 0; i + 1 < vl; i += 2) {
                 if (b[p + 1 + i] == 0x03 && b[p + 2 + i] == 0x04) { return 1; }
