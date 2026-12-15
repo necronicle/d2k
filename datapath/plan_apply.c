@@ -503,9 +503,23 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
          * SNI metadata is provided by the normal session TLS parser. */
         const uint8_t *b = in->payload;
         size_t n = in->payload_len;
+        size_t total = n;
+        /* Клиент вправе склеить пустую запись смены шифра (6 байт) со
+           следующим ClientHello (так шлёт WARP после HRR): вход плана —
+           приветствие после ведущих CCS, а SNI в in уже сдвинут на их
+           длину. Без этого второй ClientHello шёл без плана и коробка
+           рвала рукопожатие после ответа сервера. */
+        size_t off = 0;
+        while (off + 5 <= n && b[off] == 0x14) {
+            size_t rl = ((size_t)b[off + 3] << 8) | b[off + 4];
+            if (rl > n - off - 5) { break; }
+            off += 5 + rl;
+        }
+        b += off;
+        n -= off;
         if (n < 9 || n > D2K_ARM_TRIGGER_MAX || b[0] != 0x16 || b[1] != 3 || b[5] != 1 ||
             !in->have_sni || in->sni_len <= 1 || !in->sni_off ||
-            in->sni_off > n || in->sni_len > n - in->sni_off) {
+            in->sni_off > total || in->sni_len > total - in->sni_off) {
             out->refuse_why = !in->have_sni
                 ? "план считает от имени, а имени в этом пакете нет"
                 : "план считает от имени, а разметка имени негодна";

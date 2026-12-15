@@ -103,7 +103,11 @@ static int ask_q(d2k_quic_arm_context *c, d2k_quic_arm *r, d2k_quic_arm_question
     /* Для обрыва Handshake на многодатаграммном ClientHello проверяем сразу
        полный обмен той же формы. Фильтр задаёт вопрос одним Initial и видит
        только ответ на него, который не различает это состояние. */
-    int full_probe = c->measured_only && c->need_complete && c->form &&
+    if (c->snap && c->snap_len && !q->control) {
+        q->snap = c->snap;
+        q->snap_len = c->snap_len;
+    }
+    int full_probe = c->need_complete && c->form &&
                      c->form->n > 1 && !q->control && c->data;
     if (!full_probe) {
         int sent=0;

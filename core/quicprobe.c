@@ -1551,6 +1551,245 @@ static int64_t qp_now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000L;
 }
 
+
+/* ---- Пробник снимка многодатаграммного приветствия ----------------------
+ *
+ * WARP-эндпоинт принимает только постквантовый ClientHello и отвечает
+ * Retry, а после второго Initial без прикрытия коробка молчит; свой
+ * d2k_qc с гибридным ключом проходит иную форму приветствия и коробкой
+ * не задевается. Поэтому подтверждение плана для такой формы идёт ЕГО
+ * ЖЕ снимком: свежий DCID, приманка вопроса перед головой полёта на
+ * каждом Initial (включая Retry-повтор), а рукопожатием считается
+ * расшифрованный серверный Initial с CRYPTO ServerHello — не Retry и не
+ * CONNECTION_CLOSE. */
+static int qp_snap_read_vi(const uint8_t *p, size_t n, size_t *o, uint64_t *v) {
+    size_t w = 0;
+    if (d2k_qw_varint_read(p + *o, n - *o, v, &w) != 0) return -1;
+    *o += w;
+    return 0;
+}
+
+static int qp_snap_frames_hello(const uint8_t *pl, size_t n) {
+    size_t o = 0;
+    while (o < n) {
+        uint64_t ft = 0;
+        size_t w = 0;
+        if (d2k_qw_varint_read(pl + o, n - o, &ft, &w) != 0) return 0;
+        o += w;
+        if (ft == 0) { while (o < n && pl[o] == 0) o++; continue; }
+        if (ft == 1) continue;
+        if (ft == 2 || ft == 3) {
+            uint64_t v = 0, rc = 0, fr = 0;
+            if (qp_snap_read_vi(pl, n, &o, &v) || qp_snap_read_vi(pl, n, &o, &v) ||
+                qp_snap_read_vi(pl, n, &o, &rc) || qp_snap_read_vi(pl, n, &o, &fr)) return 0;
+            for (uint64_t i = 0; i < rc; i++) {
+                if (qp_snap_read_vi(pl, n, &o, &v) || qp_snap_read_vi(pl, n, &o, &v)) return 0;
+            }
+            if (ft == 3) for (int i = 0; i < 3; i++)
+                if (qp_snap_read_vi(pl, n, &o, &v)) return 0;
+            continue;
+        }
+        if (ft == 6) {
+            uint64_t off = 0, len = 0;
+            if (qp_snap_read_vi(pl, n, &o, &off) || qp_snap_read_vi(pl, n, &o, &len)) return 0;
+            if (len > n - o) return 0;
+            if (off == 0 && len >= 1 && pl[o] == 0x02) return 1;
+            o += (size_t)len;
+            continue;
+        }
+        if (ft == 0x1c || ft == 0x1d) return 0;
+        return 0;
+    }
+    return 0;
+}
+
+/* 1 — Retry (rscid/tok заполнены), 2 — серверный Initial с ServerHello,
+   0 — не то (чужой/не расшифровался/ACK/Close/…). */
+static int qp_snap_reply(const uint8_t *p, size_t n,
+                         const uint8_t *cur_dcid, size_t cur_dcid_len,
+                         uint32_t version,
+                         uint8_t rscid[D2K_QW_CID_MAX], size_t *rscid_len,
+                         uint8_t *tok, size_t *tok_len) {
+    d2k_qw_hdr h;
+    if (d2k_qw_hdr_parse(p, n, 0, &h) != 0 || !h.long_hdr || h.version != version)
+        return 0;
+    if (h.type == D2K_QW_LT_RETRY) {
+        if (h.scid_len == 0 || h.scid_len > D2K_QW_CID_MAX || h.token_len > 512 ||
+            h.scid_off + h.scid_len > n || h.token_off + h.token_len > n)
+            return 0;
+        memcpy(rscid, p + h.scid_off, h.scid_len);
+        *rscid_len = h.scid_len;
+        memcpy(tok, p + h.token_off, h.token_len);
+        *tok_len = h.token_len;
+        return 1;
+    }
+    if (h.type != D2K_QW_LT_INITIAL || h.packet_len > n ||
+        h.length_claimed > 2048 || h.pn_offset + h.length_claimed > n)
+        return 0;
+    uint8_t sec[32];
+    d2k_qw_keys k;
+    if (d2k_qw_initial_secret(version, cur_dcid, cur_dcid_len, D2K_QW_SERVER, sec) != 0 ||
+        d2k_qw_keys_from_secret(version, sec, &k) != 0)
+        return 0;
+    d2k_qw_hdr qh;
+    memset(&qh, 0, sizeof qh);
+    qh.long_hdr = 1; qh.version = h.version; qh.type = D2K_QW_LT_INITIAL;
+    qh.dcid_off = h.dcid_off; qh.dcid_len = h.dcid_len;
+    qh.pn_offset = h.pn_offset; qh.length_claimed = h.length_claimed;
+    qh.packet_len = h.pn_offset + h.length_claimed;
+    uint8_t plain[2048];
+    size_t plain_len = 0;
+    if (d2k_qw_open(&k, &qh, p, 0, plain, &plain_len, NULL) != 0) return 0;
+    return qp_snap_frames_hello(plain, plain_len) ? 2 : 0;
+}
+
+static int qp_snap_send_pack(int fd, const d2k_quic_arm_question *q,
+                             const uint8_t *pack_bytes, size_t pack_len,
+                             uint32_t mark) {
+    d2k_qsnap pk;
+    if (d2k_qsnap_parse(pack_bytes, pack_len, &pk) != 0 || pk.n == 0) return -1;
+    int rc = 0;
+    int need_plan = (q->blob && q->blob_len) || q->udplen || q->split;
+    if (need_plan) {
+        char plan[16384];
+        if (d2k_quic_question_plan(q, plan, sizeof plan) != 0) return -1;
+        if (d2k_udp_plan_send(fd, plan, pk.dg[0], pk.len[0], mark) != 0) return -1;
+    } else if (send(fd, pk.dg[0], pk.len[0], 0) != (ssize_t)pk.len[0]) {
+        return -1;
+    }
+    for (size_t i = 1; i < pk.n; i++) {
+        if (send(fd, pk.dg[i], pk.len[i], 0) != (ssize_t)pk.len[i]) return -1;
+    }
+    return rc;
+}
+
+/* Ждёт ответ на наш Initial до deadline; возвращает 1 Retry, 2 ServerHello,
+   0 — срок вышел/не то, -1 — локальная ошибка сокета. */
+static int qp_snap_wait(int fd, int64_t deadline,
+                        const uint8_t *cur_dcid, size_t cur_dcid_len,
+                        uint32_t version,
+                        uint8_t rscid[D2K_QW_CID_MAX], size_t *rscid_len,
+                        uint8_t *tok, size_t *tok_len) {
+    uint8_t buf[2048];
+    for (;;) {
+        int64_t left = deadline - qp_now_ms();
+        if (left <= 0) return 0;
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        int pr = poll(&pfd, 1, (int)(left > 1000 ? 1000 : left));
+        if (pr < 0) { if (errno == EINTR) continue; return -1; }
+        if (pr == 0) continue;
+        if (pfd.revents & POLLERR) return 0;
+        for (;;) {
+            ssize_t rn = recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+            if (rn <= 0) break;
+            int kind = qp_snap_reply(buf, (size_t)rn, cur_dcid, cur_dcid_len,
+                                     version, rscid, rscid_len, tok, tok_len);
+            if (kind) return kind;
+        }
+    }
+}
+
+/* Одна попытка: свежий DCID, приманка перед головой, при Retry — повтор
+   с токеном и снова приманка перед головой. 1 — ServerHello получен. */
+static int qp_snap_once(const char *addr, uint16_t port,
+                        const d2k_quic_arm_question *q, uint32_t wait_ms,
+                        uint32_t mark, int *marked, int *send_err) {
+    d2k_qsnap snap;
+    if (d2k_qsnap_parse(q->snap, q->snap_len, &snap) != 0 || snap.n == 0) {
+        *send_err = 1; return 0;
+    }
+    uint8_t packbuf[2 * D2K_QSNAP_MAX_DGRAMS * 1500 + 64];
+    size_t packlen = 0;
+    if (d2k_qsnap_recid(&snap, packbuf, sizeof packbuf, &packlen) != 0) {
+        *send_err = 1; return 0;
+    }
+    d2k_qsnap cur;
+    if (d2k_qsnap_parse(packbuf, packlen, &cur) != 0 || cur.n == 0) {
+        *send_err = 1; return 0;
+    }
+    d2k_qw_hdr first;
+    if (d2k_qw_hdr_parse(cur.dg[0], cur.len[0], 0, &first) != 0 || !first.long_hdr) {
+        *send_err = 1; return 0;
+    }
+    uint8_t cur_dcid[D2K_QW_CID_MAX];
+    size_t cur_dcid_len = first.dcid_len;
+    if (cur_dcid_len == 0 || cur_dcid_len > sizeof cur_dcid) { *send_err = 1; return 0; }
+    memcpy(cur_dcid, cur.dg[0] + first.dcid_off, cur_dcid_len);
+    uint32_t version = first.version;
+    uint8_t dst[16];
+    int family = qp_addr_parse(addr, dst);
+    if (!family) { *send_err = 1; return 0; }
+    struct sockaddr_storage a;
+    memset(&a, 0, sizeof a);
+    socklen_t alen;
+    if (family == AF_INET6) {
+        struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&a;
+        v6->sin6_family = AF_INET6; v6->sin6_port = htons(port);
+        memcpy(&v6->sin6_addr, dst, 16); alen = sizeof *v6;
+    } else {
+        struct sockaddr_in *v4 = (struct sockaddr_in *)&a;
+        v4->sin_family = AF_INET; v4->sin_port = htons(port);
+        memcpy(&v4->sin_addr, dst, 4); alen = sizeof *v4;
+    }
+    int mk = (mark == 0);
+    int fd = qp_open_fresh(family, (struct sockaddr *)&a, alen, 0, mark, &mk);
+    if (marked) *marked = mk;
+    if (fd < 0) { *send_err = 1; return 0; }
+    if (qp_snap_send_pack(fd, q, packbuf, packlen, mark) != 0) {
+        close(fd); *send_err = 1; return 0;
+    }
+    uint32_t w = wait_ms ? wait_ms : 500;
+    int64_t deadline = qp_now_ms() + w;
+    uint8_t rscid[D2K_QW_CID_MAX], tok[600];
+    size_t rscid_len = 0, tok_len = 0;
+    int got = 0;
+    for (int phase = 0; phase < 2; phase++) {
+        got = qp_snap_wait(fd, deadline, cur_dcid, cur_dcid_len, version,
+                           rscid, &rscid_len, tok, &tok_len);
+        if (got == 2) break;
+        if (got == 1 && phase == 0) {
+            if (d2k_qsnap_retry(&cur, rscid, rscid_len, tok, tok_len,
+                                packbuf, sizeof packbuf, &packlen) != 0)
+                break;
+            memcpy(cur_dcid, rscid, rscid_len);
+            cur_dcid_len = rscid_len;
+            if (qp_snap_send_pack(fd, q, packbuf, packlen, mark) != 0) {
+                close(fd); *send_err = 1; return 0;
+            }
+            deadline = qp_now_ms() + w;
+            continue;
+        }
+        break;
+    }
+    close(fd);
+    return got == 2;
+}
+
+/* Снимок клиента, 3 повтора на свежих сокетах. */
+static void qp_snap_probe(const d2k_quic_arm_question *q, uint16_t port,
+                          uint32_t wait_ms, uint32_t mark,
+                          d2k_quic_arm_data *out) {
+    int pass = 0, marked = 0, send_err = 0;
+    for (int i = 0; i < D2K_QUIC_REPEATS; i++) {
+        int mk = 0;
+        if (qp_snap_once(q->addr, port, q, wait_ms, mark, &mk, &send_err) != 0)
+            pass++;
+        if (i == 0) marked = mk;
+        else if (!mk) marked = 0;
+        if (send_err) break;
+    }
+    (void)marked;
+    if (send_err) {
+        out->verdict = D2K_QAD_NOT_RUN;
+        snprintf(out->reason, sizeof out->reason, "снимок не ушёл на провод");
+        return;
+    }
+    out->app_bytes = pass ? 1 : 0;
+    out->verdict = pass == D2K_QUIC_REPEATS ? D2K_QAD_PASS : D2K_QAD_NO_HANDSHAKE;
+    snprintf(out->reason, sizeof out->reason,
+             "снимок клиента: ServerHello %d/%d", pass, D2K_QUIC_REPEATS);
+}
+
 static d2k_quic_arm_data quic_arm_data(const d2k_quic_arm_question *q, const char *sni,
     const char *path, uint16_t port, uint32_t wait_ms, uint32_t mark) {
     d2k_quic_arm_data d;
@@ -1558,6 +1797,14 @@ static d2k_quic_arm_data quic_arm_data(const d2k_quic_arm_question *q, const cha
     d.verdict = D2K_QAD_NOT_RUN;
     snprintf(d.reason, sizeof d.reason, "этап данных не начат");
     if (!q || q->control || !q->addr || !sni || !sni[0]) return d;
+    if (q->snap && q->snap_len && q->form && q->form->n > 1) {
+        snprintf(d.note, sizeof d.note,
+                 "снимок клиента %u × %u байт, приманка перед каждым Initial",
+                 q->form->n, q->form->dgram_len);
+        qp_snap_probe(q, port, wait_ms ? wait_ms : D2K_QUIC_RTT_WAIT_FLOOR_MS,
+                      mark, &d);
+        return d;
+    }
     qp_arm_action a;
     memset(&a, 0, sizeof a);
     a.q = q;
@@ -2379,6 +2626,16 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
     char arm_path[sizeof ((d2k_quic_arm *)0)->probe_path] = "";
     int arm_split_unfit = 0, data_cut = 0;
     int prefer_known_handshake = 0, handshake_replay_only = 0;
+    /* Форма и снимок клиента из триггера — для ВСЕХ веток стратегии, а не
+       только базовой: многодатаграммное приветствие WARP иначе попадало в
+       ветку без form/snap, и вопросы шли одиночным фильтром без этапа. */
+    d2k_qsnap trig_snap;
+    d2k_quic_form trig_form;
+    int trig_has_form = trigger.bytes && trigger.len &&
+        d2k_qsnap_is(trigger.bytes, trigger.len) &&
+        d2k_qsnap_parse(trigger.bytes, trigger.len, &trig_snap) == 0 &&
+        d2k_qsnap_form(&trig_snap, &trig_form) == 0;
+    const uint8_t *trig_snap_ptr = (trig_has_form && trig_form.n > 1) ? trigger.bytes : NULL;
     unsigned arm_budget = 0;
     unsigned profile_blob = 0, profile_copies = 0;
     if(arm) {
@@ -2711,8 +2968,13 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                     d2k_qsnap snap;
                     d2k_quic_form form;
                     if (d2k_qsnap_parse(trigger.bytes, trigger.len, &snap) == 0 &&
-                        d2k_qsnap_form(&snap, &form) == 0)
+                        d2k_qsnap_form(&snap, &form) == 0) {
                         dq.form = &form;
+                        if (form.n > 1) {
+                            dq.snap = trigger.bytes;
+                            dq.snap_len = trigger.len;
+                        }
+                    }
                     else {
                         uint8_t hello[2048];
                         size_t hello_len = 0;
@@ -2750,10 +3012,18 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                         reason_set(&r, "Initial отвечает (%d/%d), оба прямых HTTP/3-зонда без "
                                    "рукопожатия", base.pass, D2K_QUIC_REPEATS);
                         if (!prefer_known_handshake && data_cut != 2 && budget_left(&start)) {
+                            /* Для многодатаграммного ClientHello стратегия идёт
+                               сразу полным обменом d2k_qc формы клиента (ask_q,
+                               full_probe), поэтому запасной перебор приманок
+                               должен быть доступен: именно quic5 ×11 поднимает
+                               WARP H3 после handshake_failure без него. */
+                            int multi_form = trig_has_form && trig_form.n > 1;
                             d2k_quic_arm_context context = {.pool=pool, .n_pool=1, .marked=all_marked,
                                 .can_ask=arm_budget_left, .limit_user=&start, .spent=arm_budget_spent,
                                 .path=arm_path[0]?arm_path:NULL, .no_split=arm_split_unfit,
-                                .need_complete=1, .measured_only=1, .form=dq.form,
+                                .need_complete=1, .measured_only=multi_form ? 0 : 1,
+                                .form=trig_has_form?&trig_form:dq.form,
+                                .snap=trig_snap_ptr, .snap_len=trig_snap_ptr?trigger.len:0,
                                 .profile_blob=profile_blob, .profile_copies=profile_copies};
                             *arm = d2k_quic_strategy_measure(&context, port, trigger, control,
                                                              dyn_wait, mark);
@@ -2899,7 +3169,9 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                             .spent=arm_budget_spent,
                             .path=arm_path[0]?arm_path:NULL,
                             .no_split=arm_split_unfit,
-                            .need_complete=1, .budget_pk=dq.budget_pk, .form=dq.form};
+                            .need_complete=1, .budget_pk=dq.budget_pk,
+                            .form=trig_has_form?&trig_form:dq.form,
+                            .snap=trig_snap_ptr, .snap_len=trig_snap_ptr?trigger.len:0};
                         arm->data_cut_seen = 1;
                         if (data_cut == 2) {
                             /* Перепроверка перед снятием запрета QUIC: нужен
@@ -2978,7 +3250,9 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                                 .can_ask=arm_budget_left, .limit_user=&start,
                                 .spent=arm_budget_spent,
                                 .path=arm_path[0]?arm_path:NULL,
-                                .no_split=arm_split_unfit};
+                                .no_split=arm_split_unfit,
+                                .form=trig_has_form?&trig_form:NULL,
+                                .snap=trig_snap_ptr, .snap_len=trig_snap_ptr?trigger.len:0};
                             if (budget_left(&start)) {
                                 /* Задача 40: сначала вопросы стратегии
                                    (остаточное разрешение, разрез CRYPTO),

@@ -4481,6 +4481,22 @@ static int udp_input_is_quic(const uint8_t *p, size_t n) {
     return h.long_hdr && h.version != 0;
 }
 
+/* Многодатаграммная пачка QUIC клиента (постквантовый ClientHello):
+   проверка плана идёт повтором его же байтов, рукопожатие — ServerHello.
+   Только там, где собственный зонд уже упёрся в обрыв рукопожатия: на
+   обычной цели с ответом HTTP/3 сохраняется прикладное доказательство. */
+static int quic_snap_is_multi(const uint8_t *trig, size_t trig_len) {
+    d2k_qsnap q;
+    d2k_quic_form f;
+    return trig && trig_len && d2k_qsnap_is(trig, trig_len) &&
+           d2k_qsnap_parse(trig, trig_len, &q) == 0 &&
+           d2k_qsnap_form(&q, &f) == 0 && f.n > 1;
+}
+static int quic_snap_replay_proof(const task *t) {
+    return t->transport == 17 && t->arm.handshake_stall_seen &&
+           quic_snap_is_multi(t->trig, t->trig_len);
+}
+
 static void *worker_run(void *vp) {
     /* Квота процессора: расход считается по всему процессу, поэтому держать её
        обязан каждый поток, который работает, а не только главный круг. */
@@ -4683,9 +4699,13 @@ static void *worker_run(void *vp) {
         d2k_verify_quic_form_set(a_form_ok ? &a_form : NULL);
         /* The arm uses 2 × step for the handshake and 4 × step for the response. */
         d2k_verify_quic_full_response_set(require_full_quic ? 2 * quic_deadline : 0);
-        if (t->transport == 17 && t->quic_ech) {
-            /* QUIC с ECH: свой клиент ECH не повторит — кандидат проверяется
-               повтором пачки клиента под планом. */
+        int a_snap_multi = quic_snap_replay_proof(t);
+        if (t->transport == 17 && (t->quic_ech || a_snap_multi)) {
+            /* QUIC с ECH или многодатаграммная пачка постквантового клиента:
+               свой d2k_qc не повторяет его формулы (а у WARP-эндпоинта GET /
+               вообще не отвечает) — кандидат проверяется повтором пачки
+               клиента под планом; для многодатаграммной пачки рукопожатием
+               считается ServerHello после Retry с токеном. */
             vr = d2k_sched_quic_replay_ver_hook(a_use_fd, t->ip, t->port, trig.bytes,
                                                 trig.len, SCHED_VERIFY_STEP_MS);
         } else if (t->transport == 6 && t->ech_offer && t->ech_replay) {
@@ -14235,9 +14255,9 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
         trial_retire(s, t); ver_close(t); t->state = T_PLANNING;
         return;
     }
-    if (t->transport == 17 && t->quic_ech &&
+    if (t->transport == 17 && (t->quic_ech || quic_snap_replay_proof(t)) &&
         (!t->ver.replay_proof || t->ver.level != D2K_VER_HANDSHAKE)) {
-        say(s, "по %s QUIC-план для ECH не подтверждён: нет ответа на повтор пачки клиента",
+        say(s, "по %s QUIC-план не подтверждён: нет ServerHello на повтор пачки клиента",
             t->name);
         trial_retire(s, t); ver_close(t); t->state = T_PLANNING; return;
     }
@@ -18255,8 +18275,12 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                ServerHello на те же байты под планом: тоже граница
                рукопожатия, и слабее предыдущей (своё рукопожатие не
                завершено); verify_confirm так его и записывает. */
+            int snap_multi_proof = t->transport == 17 &&
+                quic_snap_is_multi(t->trig, t->trig_len) &&
+                t->ver.replay_proof && t->ver.level == D2K_VER_HANDSHAKE;
             int wire_proof = t->transport == 17 && t->arm.handshake_stall_seen
-                ? t->ver.level == D2K_VER_APPLICATION && t->ver.body_complete
+                ? (t->ver.level == D2K_VER_APPLICATION && t->ver.body_complete) ||
+                  snap_multi_proof
                 : t->ver.level == D2K_VER_APPLICATION ||
                   ((t->ver.handshake_proof || t->ver.replay_proof) &&
                    t->ver.level == D2K_VER_HANDSHAKE);

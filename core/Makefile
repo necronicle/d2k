@@ -573,11 +573,11 @@ test-quic-split: test_quic_split
 check: test-quic-split
 TESTS += test_quic_split
 
-test_quicprobe: test_quicprobe.c props.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o quichello.o hello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o quicconn.o h3.o $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_quicprobe.c props.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o quichello.o hello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o quicconn.o h3.o $(TEST_LDFLAGS)
+test_quicprobe: test_quicprobe.c props.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o quichello.o hello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o quicconn.o mlkem.o keccak.o h3.o $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_quicprobe.c props.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o quichello.o hello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o quicconn.o mlkem.o keccak.o h3.o $(TEST_LDFLAGS)
 
-test_quic_arms: ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c test_quic_arms.c props.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o quichello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o compose.o measured.o hello.o plantlv.o link.o quicconn.o h3.o $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_quic_arms.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c props.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o quichello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o compose.o measured.o hello.o plantlv.o link.o quicconn.o h3.o $(TEST_LDFLAGS)
+test_quic_arms: ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c test_quic_arms.c props.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o quichello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o compose.o measured.o hello.o plantlv.o link.o quicconn.o mlkem.o keccak.o h3.o $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_quic_arms.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c props.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o quichello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o compose.o measured.o hello.o plantlv.o link.o quicconn.o mlkem.o keccak.o h3.o $(TEST_LDFLAGS)
 
 test_p256: test_p256.c p256.o tls13core.o crypto.o x25519.o $(HDR)
 	$(CC) $(CFLAGS) -o $@ test_p256.c p256.o tls13core.o crypto.o x25519.o $(TEST_LDFLAGS)
@@ -608,8 +608,8 @@ d2kvoice: d2kvoice.c voice.o voice_discovery.o stun.o net4.o tls13core.o crypto.
 test_voice: test_voice.c voice.o voice_discovery.o stun.o net4.o tls13core.o crypto.o x25519.o meas.o $(HDR)
 	$(CC) $(CFLAGS) -o $@ test_voice.c voice.o voice_discovery.o stun.o net4.o tls13core.o crypto.o x25519.o meas.o $(TEST_LDFLAGS)
 
-test_quichello: test_quichello.c quichello.o quicsnap.o quicsnap_reseal.o quic.o quicwire.o hello.o tls13core.o crypto.o x25519.o quicconn.o meas.o $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_quichello.c quichello.o quicsnap.o quicsnap_reseal.o quic.o quicwire.o hello.o tls13core.o crypto.o x25519.o quicconn.o meas.o $(TEST_LDFLAGS)
+test_quichello: test_quichello.c quichello.o quicsnap.o quicsnap_reseal.o quic.o quicwire.o hello.o tls13core.o crypto.o x25519.o quicconn.o mlkem.o keccak.o meas.o $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_quichello.c quichello.o quicsnap.o quicsnap_reseal.o quic.o quicwire.o hello.o tls13core.o crypto.o x25519.o quicconn.o mlkem.o keccak.o meas.o $(TEST_LDFLAGS)
 
 test_catalog: test_catalog.c catalog.o groups.o domain.o $(HDR)
 	$(CC) $(CFLAGS) -o $@ test_catalog.c catalog.o groups.o domain.o $(TEST_LDFLAGS)
@@ -687,16 +687,16 @@ test-quichello: test_quichello
 test-quicprobe: test_quicprobe
 	./test_quicprobe
 
-test_quic_fresh_repeats: test_quic_fresh_repeats.c props.o quicarms.o quicprobe.o quicsnap.o quicsnap_reseal.o ipfrag.o net4.o quichello.o hello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o quicconn.o h3.o $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_quic_fresh_repeats.c props.o quicarms.o quicprobe.o quicsnap.o quicsnap_reseal.o ipfrag.o net4.o quichello.o hello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o quicconn.o h3.o $(TEST_LDFLAGS)
+test_quic_fresh_repeats: test_quic_fresh_repeats.c props.o quicarms.o quicprobe.o quicsnap.o quicsnap_reseal.o ipfrag.o net4.o quichello.o hello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o quicconn.o mlkem.o keccak.o h3.o $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_quic_fresh_repeats.c props.o quicarms.o quicprobe.o quicsnap.o quicsnap_reseal.o ipfrag.o net4.o quichello.o hello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o quicconn.o mlkem.o keccak.o h3.o $(TEST_LDFLAGS)
 
 test-quic-fresh-repeats: test_quic_fresh_repeats
 	./test_quic_fresh_repeats
 
 # Задача 39: честный замер плеча QUIC — ответ только на наш Initial, данные
 # после рукопожатия, свежая четвёрка. Свой стенд на 127.0.0.1.
-test_quic_arm_data: test_quic_arm_data.c props.o quicarms.o quicprobe.o quicsnap.o quicsnap_reseal.o ipfrag.o net4.o quichello.o hello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o quicconn.o h3.o $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_quic_arm_data.c props.o quicarms.o quicprobe.o quicsnap.o quicsnap_reseal.o ipfrag.o net4.o quichello.o hello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o quicconn.o h3.o $(TEST_LDFLAGS)
+test_quic_arm_data: test_quic_arm_data.c props.o quicarms.o quicprobe.o quicsnap.o quicsnap_reseal.o ipfrag.o net4.o quichello.o hello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o quicconn.o mlkem.o keccak.o h3.o $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_quic_arm_data.c props.o quicarms.o quicprobe.o quicsnap.o quicsnap_reseal.o ipfrag.o net4.o quichello.o hello.o tls13core.o x25519.o quic.o quicwire.o crypto.o meas.o quicconn.o mlkem.o keccak.o h3.o $(TEST_LDFLAGS)
 
 test-quic-arm-data: test_quic_arm_data
 	./test_quic_arm_data
@@ -1239,20 +1239,20 @@ check: test-model-plan
 test-model-plan: test_model_plan
 	./test_model_plan
 
-test-sched: test_sched sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o
+test-sched: test_sched sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o mlkem.o keccak.o quicwire.o h3.o
 	./test_sched
 
-test-rst-trigger: test_sched sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o
+test-rst-trigger: test_sched sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o mlkem.o keccak.o quicwire.o h3.o
 	./test_sched --rst-only
 
-test-voice-sched: test_sched sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o
+test-voice-sched: test_sched sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o mlkem.o keccak.o quicwire.o h3.o
 	./test_sched --voice-only
 
 # Все режимы test_sched входят в check (задача 44, раунд 1): режим --groups-only
 # месяц стоял красным, потому что check его не запускал.
 SCHED_MODES = --voice-only --rst-only --rx-volume-only --admission-only --question-only --shape-only --groups-only --retire-only --recheck-only --lifecycle-only --own-first-only --measured-only --ech-only --measure-only --record-candidate-only
 .PHONY: test-sched-modes
-test-sched-modes: test_sched sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o quicwire.o h3.o
+test-sched-modes: test_sched sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o quichello.o plantlv.o verify.o tls12.o p256.o quicconn.o mlkem.o keccak.o quicwire.o h3.o
 	@for m in $(SCHED_MODES); do echo "== test_sched $$m =="; ./test_sched $$m || exit 1; done
 
 # verify.o tls12.o quicconn.o quicwire.o h3.o — с 12.09 планировщик испытывает кандидата САМ (d2k_sched_ver_hook,
@@ -1324,8 +1324,8 @@ test_verify: test_verify.c verify.o tls12.o p256.o quicconn.o quicwire.o h3.o co
 test-verify: test_verify
 	./test_verify
 
-test_quicconn6: test_quicconn6.c quicconn.o quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o $(HDR)
-	$(CC) $(CFLAGS) -o $@ $< quicconn.o quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o $(TEST_LDFLAGS)
+test_quicconn6: test_quicconn6.c quicconn.o mlkem.o keccak.o quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o $(HDR)
+	$(CC) $(CFLAGS) -o $@ $< quicconn.o mlkem.o keccak.o quicwire.o compose.o measured.o hello.o meas.o link.o tls13core.o x25519.o crypto.o $(TEST_LDFLAGS)
 
 # Includes quicconn.c itself: the retransmit timer is connection state, and
 # the test needs a ready 1-RTT connection without a live server.
@@ -1556,8 +1556,8 @@ test-http-live: test_http_live
 TESTS += test_quic_sink
 check: test-quic-sink
 .PHONY: test-quic-sink
-test_quic_sink: test_quic_sink.c test_udp_runtime.c quicprobe.c udpruntime.c $(UDP_SESSION_SRC) libd2k_udp.a quicsnap.o quicsnap_reseal.o quicarms.o quichello.o hello.o tls13core.o x25519.o meas.o quicconn.o h3.o net4.o props.o
-	$(CC) $(CFLAGS) -o $@ test_quic_sink.c $(UDP_SESSION_SRC) quicsnap.o quicsnap_reseal.o quicarms.o quichello.o hello.o tls13core.o x25519.o meas.o quicconn.o h3.o net4.o props.o $(TEST_LDFLAGS)
+test_quic_sink: test_quic_sink.c test_udp_runtime.c quicprobe.c udpruntime.c $(UDP_SESSION_SRC) libd2k_udp.a quicsnap.o quicsnap_reseal.o quicarms.o quichello.o hello.o tls13core.o x25519.o meas.o quicconn.o mlkem.o keccak.o h3.o net4.o props.o
+	$(CC) $(CFLAGS) -o $@ test_quic_sink.c $(UDP_SESSION_SRC) quicsnap.o quicsnap_reseal.o quicarms.o quichello.o hello.o tls13core.o x25519.o meas.o quicconn.o mlkem.o keccak.o h3.o net4.o props.o $(TEST_LDFLAGS)
 test-quic-sink: test_quic_sink
 	./test_quic_sink
 

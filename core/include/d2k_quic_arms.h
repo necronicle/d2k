@@ -35,6 +35,12 @@ typedef struct {
        2 × budget_pk датаграмм или сервер не замолчит (PING). */
     unsigned budget_pk;
     const d2k_quic_form *form;
+    /* Многодатаграммное приветствие ТОГО клиента (QSN): для целей вроде
+       WARP-эндпоинта, где сервер отклоняет чужой ClientHello (нужен
+       X25519MLKEM768), проверка плана воспроизводит именно его полёт и
+       считает рукопожатием ответ ServerHello, а не любой Initial. */
+    const uint8_t *snap;
+    size_t snap_len;
 } d2k_quic_arm_question;
 
 /* БЕЗОБИДНАЯ ДАТАГРАММА ВОПРОСА «ОСТАТОЧНОЕ РАЗРЕШЕНИЕ» (задача 40).
@@ -134,6 +140,8 @@ typedef struct {
     /* Вопросы IP-фрагментации уже заданы стратегией (оба её ответа «нет»):
        перебор askArms их не повторяет. */
     int frag_answered;
+    const uint8_t *snap; /* QSN многодатаграммного приветствия, если есть */
+    size_t snap_len;
     int split_failed; /* plain split measured NO, permits adaptive fake x split */
     int ttl_pair_answered; /* post-handshake quic5 x2 TTL3 already measured */
     /* Финальное ревью core, I1: разрез CRYPTO клиенту неприменим (ClientHello

@@ -3558,14 +3558,28 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
     int hrr_hello = 0;
     if (!observe_only && fwd && !http_hello &&
         fl->saw_hello && fl->plan_done && !fl->sends_left && !fl->sends_failed &&
-        payload_len > 0 && pkt[payload_off] == 0x16 &&
+        payload_len > 0 &&
         in_seq > fl->hello_seq && (uint32_t)(in_seq - fl->hello_seq) < 65536u) {
-        d2k_tls_info hi;
-        memset(&hi, 0, sizeof hi);
-        d2k_tls_parse(pkt + payload_off, payload_len, &hi);
-        if (hi.is_client_hello && hi.have_sni) {
-            tls = hi;
-            hrr_hello = 1;
+        /* Перед вторым ClientHello клиент может послать пустой CCS
+           (0x14, 6 байт) в том же сегменте: PICO/WARP склеивает их.
+           Ищем приветствие после ведущих записей CCS и сдвигаем SNI на
+           их длину — план считает разрезы от полной нагрузки. */
+        size_t tls_off = 0;
+        while (tls_off + 5 <= payload_len && pkt[payload_off + tls_off] == 0x14) {
+            size_t rl = ((size_t)pkt[payload_off + tls_off + 3] << 8) |
+                        pkt[payload_off + tls_off + 4];
+            if (rl > payload_len - tls_off - 5) { break; }
+            tls_off += 5 + rl;
+        }
+        if (payload_len > tls_off && pkt[payload_off + tls_off] == 0x16) {
+            d2k_tls_info hi;
+            memset(&hi, 0, sizeof hi);
+            d2k_tls_parse(pkt + payload_off + tls_off, payload_len - tls_off, &hi);
+            if (hi.is_client_hello && hi.have_sni) {
+                hi.sni_off += tls_off;
+                tls = hi;
+                hrr_hello = 1;
+            }
         }
     }
     /* Выбор плана по цели. Имя из приветствия точнее адреса и потому идёт

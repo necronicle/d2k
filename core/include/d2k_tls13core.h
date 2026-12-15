@@ -98,6 +98,11 @@ typedef struct {
        сервер, предпочитающий secp256r1 (Cloudflare отвечает на X25519-only
        HelloRetryRequest), выбирает его сразу, без второго ClientHello. */
     const uint8_t *pub_p256;
+    /* Гибридный key_share X25519MLKEM768 (группа 0x11ec): 1184 байта
+       открытого ключа ML-KEM-768, затем 32 байта X25519. Пятибайтовый
+       заголовок расширения собирает d2k_t13_ch_build; закрытый ключ ML-KEM
+       остаётся у вызывающего. */
+    const uint8_t *pub_mlkem;
     const uint8_t *cookie;
     size_t cookie_len;
 } d2k_t13_ch_opts;
