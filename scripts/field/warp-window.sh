@@ -62,7 +62,9 @@ cleanup() {
     esac
     # Связь: три попытки по 6 с. Человеку важно видеть, вернулся ли интернет.
     ok=0
-    for i in 1 2 3; do
+    attempt=0
+    while [ "$attempt" -lt 3 ]; do
+        attempt=$((attempt + 1))
         code=$(curl -s -m 6 -o /dev/null -w '%{http_code}' https://example.com/ 2>/dev/null || echo 000)
         if [ "$code" = "200" ]; then ok=1; break; fi
         sleep 2
