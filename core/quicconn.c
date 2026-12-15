@@ -493,12 +493,20 @@ static void tp_server_ee(d2k_qc *c, const uint8_t *body, size_t blen) {
 /* Разбирает кадры расшифрованного пакета уровня lvl.
  * 0 — разобрано, -1 — встречен кадр, о котором мы не можем рассуждать. */
 static int frames_in(d2k_qc *c, d2k_qw_level lvl, const uint8_t *p, size_t n,
-                     char *err, size_t errcap) {
+                     char *err, size_t errcap, int *ignored_initial_close,
+                     int *meaningful) {
     size_t i = 0;
+    *ignored_initial_close = 0;
+    *meaningful = 0;
     while (i < n) {
         uint64_t t = 0; size_t w = 0;
         if (d2k_qw_varint_read(p + i, n - i, &t, &w) != 0) { return -1; }
         i += w;
+        if (!(t == FR_PADDING || t == FR_PING ||
+              ((t == FR_CONN_CLOSE_Q || t == FR_CONN_CLOSE_A) &&
+               lvl == D2K_QW_LEVEL_INITIAL))) {
+            *meaningful = 1;
+        }
         if (getenv("D2K_QC_TRACE")) {
             fprintf(stderr, "[кадр] уровень %d тип 0x%llx\n", (int)lvl,
                     (unsigned long long)t);
@@ -651,6 +659,7 @@ static int frames_in(d2k_qc *c, d2k_qw_level lvl, const uint8_t *p, size_t n,
                не было. Закрытие Handshake/App зашифровано ключами из ECDHE
                и остаётся весомым. */
             if (lvl == D2K_QW_LEVEL_INITIAL) {
+                *ignored_initial_close = 1;
                 break;
             }
             c->closed = 1;
@@ -818,11 +827,28 @@ static int recv_dgram(d2k_qc *c, int wait_ms, char *err, size_t errcap) {
            узнавать старый идентификатор, и МОЛЧА не работало у тех, кто выдаёт
            свой: рукопожатие сходилось, а прикладные пакеты сервер не принимал
            и повторял свой флайт до истечения времени. */
+        uint8_t old_dcid[D2K_QW_CID_MAX];
+        size_t old_dcid_len = c->dcid_len <= sizeof old_dcid ? c->dcid_len : 0;
+        int old_peer_cid_fixed = c->peer_cid_fixed;
+        if (old_dcid_len) memcpy(old_dcid, c->dcid, old_dcid_len);
         if (h.long_hdr && !c->peer_cid_fixed && h.scid_len > 0 &&
             h.scid_len <= D2K_QW_CID_MAX) {
             memcpy(c->dcid, buf + off + h.scid_off, h.scid_len);
             c->dcid_len = h.scid_len;
             c->peer_cid_fixed = 1;
+        }
+        int ignored_initial_close = 0, meaningful = 0;
+        if (frames_in(c, lvl, plain, plen, err, errcap,
+                      &ignored_initial_close, &meaningful) != 0) { return -1; }
+        if (lvl == D2K_QW_LEVEL_INITIAL && ignored_initial_close && !meaningful) {
+            /* Поддельный Initial с одним CONNECTION_CLOSE не существует для
+               соединения: не фиксируем его SCID (иначе настоящий Retry после
+               него отбрасывается), не считаем ACK и пакет приёма. */
+            if (old_dcid_len) memcpy(c->dcid, old_dcid, old_dcid_len);
+            c->dcid_len = old_dcid_len;
+            c->peer_cid_fixed = old_peer_cid_fixed;
+            off += h.packet_len;
+            continue;
         }
         if (!L->have_rx || pn > L->largest_rx) { L->largest_rx = pn; }
         L->have_rx = 1;
@@ -836,7 +862,6 @@ static int recv_dgram(d2k_qc *c, int wait_ms, char *err, size_t errcap) {
            измеренное «наши пакеты до сервера не доходят», а не «не успели». */
         L->rx_pkts++;
         any = 1;
-        if (frames_in(c, lvl, plain, plen, err, errcap) != 0) { return -1; }
         off += h.packet_len;
     }
     return any;

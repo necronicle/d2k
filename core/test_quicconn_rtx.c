@@ -234,6 +234,59 @@ int main(void) {
         close(server);
     }
 
+    /* Initial с одним CONNECTION_CLOSE не существует для соединения: его
+       ключи выводит любой на пути, поэтому ни SCID, ни счётчики пакета
+       такого Initial не меняют состояние, а следующий настоящий Retry
+       по-прежнему принимается. */
+    {
+        int server = -1;
+        d2k_qc *c = app_conn(&server);
+        c->scid_len = 8; memset(c->scid, 0x11, 8);
+        c->odcid_len = 8; memset(c->odcid, 0x22, 8);
+        memcpy(c->dcid, c->odcid, 8); c->dcid_len = 8;
+        uint8_t sec[32];
+        CHECK(d2k_qw_initial_secret(c->version, c->odcid, 8, D2K_QW_SERVER, sec) == 0,
+              "server initial secret");
+        CHECK(d2k_qw_keys_from_secret(c->version, sec,
+              &c->lv[D2K_QW_LEVEL_INITIAL].rx) == 0, "client initial rx keys");
+        d2k_qc srv;
+        memset(&srv, 0, sizeof srv);
+        srv.version = c->version;
+        memcpy(srv.dcid, c->scid, 8); srv.dcid_len = 8;
+        static const uint8_t sscid[8] = {0x77,0x77,0x77,0x77,0x77,0x77,0x77,0x77};
+        memcpy(srv.scid, sscid, 8); srv.scid_len = 8;
+        srv.lv[D2K_QW_LEVEL_INITIAL].tx = c->lv[D2K_QW_LEVEL_INITIAL].rx;
+        uint8_t frame[4] = {FR_CONN_CLOSE_Q, 0, 0, 0};
+        uint8_t pkt[1300];
+        char e[200];
+        size_t n = seal_level(&srv, D2K_QW_LEVEL_INITIAL, frame, sizeof frame,
+                              1200, pkt, sizeof pkt, e, sizeof e);
+        CHECK(n >= 1200, "fake Initial with CONNECTION_CLOSE sealed");
+        struct sockaddr_in ca; socklen_t cl = sizeof ca;
+        assert(getsockname(c->fd, (struct sockaddr *)&ca, &cl) == 0);
+        CHECK(sendto(server, pkt, n, 0, (struct sockaddr *)&ca, cl) == (ssize_t)n,
+              "fake Initial sent");
+        CHECK(recv_dgram(c, 500, e, sizeof e) == 0,
+              "ignored Initial CONNECTION_CLOSE is not a received packet");
+        CHECK(!c->peer_cid_fixed && c->lv[D2K_QW_LEVEL_INITIAL].rx_pkts == 0 &&
+              !c->lv[D2K_QW_LEVEL_INITIAL].ack_due,
+              "ignored Initial CONNECTION_CLOSE leaves no state");
+        CHECK(c->dcid_len == 8 && c->dcid[0] == 0x22,
+              "ignored Initial CONNECTION_CLOSE keeps DCID");
+        uint8_t rb[256];
+        size_t rl = d2k_qw_retry_build(rb, sizeof rb, D2K_QW_V1,
+                                       c->odcid, 8, c->scid, 8,
+                                       sscid, sizeof sscid,
+                                       (const uint8_t *)"tok", 3);
+        CHECK(rl > 0, "retry fixture after fake close");
+        CHECK(sendto(server, rb, rl, 0, (struct sockaddr *)&ca, cl) == (ssize_t)rl,
+              "valid Retry sent after fake close");
+        CHECK(recv_dgram(c, 500, e, sizeof e) == 2 && c->retry_pending == 1,
+              "valid Retry after ignored Initial CONNECTION_CLOSE is taken");
+        d2k_qc_close(c);
+        close(server);
+    }
+
     if (!fails) { puts("QUIC: request retransmit timer survives sliced reads"); }
     return fails != 0;
 }
