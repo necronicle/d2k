@@ -1854,6 +1854,7 @@ static d2k_quic_arm_data quic_arm_data(const d2k_quic_arm_question *q, const cha
     o.deadline_ms = (int)(2u * step);
     o.pad_to = filter_ch;
     o.form = q->form;
+    o.hybrid_mlkem = q->form && q->form->n > 1;
     o.mark = mark;
     o.first_send = qp_arm_first_send;
     o.first_send_user = &a;

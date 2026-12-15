@@ -862,8 +862,8 @@ static size_t crypto_frame(uint8_t *out, size_t cap, uint64_t off,
    d2k_qc_connect, чтобы тот же первый Initial можно было получить БАЙТАМИ
    (d2k_qc_first_initial) — не второй сборкой рядом, а этой же. */
 static int first_flight(d2k_qc *c, const char *sni, const char *alpn, size_t pad_to,
-                        uint8_t priv[32], uint8_t *frame, size_t cap, size_t *flen,
-                        char *err, size_t errcap) {
+                        int hybrid, uint8_t priv[32], uint8_t *frame, size_t cap,
+                        size_t *flen, char *err, size_t errcap) {
     c->dcid_len = c->scid_len = 8;
     uint8_t pub[32], rnd[32];
     if (d2k_t13_random(c->dcid, c->dcid_len) != 0 ||
@@ -873,7 +873,7 @@ static int first_flight(d2k_qc *c, const char *sni, const char *alpn, size_t pad
         return -1;
     }
     uint8_t hk_pub[D2K_MLKEM768_EK + 32];
-    {
+    if (hybrid) {
         uint8_t dz[64];
         if (d2k_t13_random(dz, sizeof dz) != 0 ||
             d2k_t13_random(c->hk_x_priv, sizeof c->hk_x_priv) != 0) {
@@ -918,7 +918,7 @@ static int first_flight(d2k_qc *c, const char *sni, const char *alpn, size_t pad
     cho.sni = (sni && (inet_pton(AF_INET, sni, ip_target) == 1 ||
                        inet_pton(AF_INET6, sni, ip_target) == 1)) ? NULL : sni;
     cho.pub = pub;
-    cho.pub_mlkem = hk_pub;
+    cho.pub_mlkem = hybrid ? hk_pub : NULL;
     cho.random = rnd;
     cho.session_id_len = 0;      /* RFC 9001 §8.4: у QUIC он обязан быть пуст */
     cho.alpn = alpn ? alpn : "h3";
@@ -982,7 +982,7 @@ int d2k_qc_first_initial(const char *sni, uint8_t *out, size_t cap, size_t *out_
     size_t flen = 0;
     char err[128];
     int rc = -1;
-    if (first_flight(c, sni, NULL, 0, priv, frame, sizeof frame, &flen, err, sizeof err) == 0) {
+    if (first_flight(c, sni, NULL, 0, 0, priv, frame, sizeof frame, &flen, err, sizeof err) == 0) {
         uint8_t pkt[DGRAM_OUT];
         size_t n = seal_level(c, D2K_QW_LEVEL_INITIAL, frame, flen, 1200,
                               pkt, sizeof pkt, err, sizeof err);
@@ -1087,8 +1087,8 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
     size_t flen = 0;
     /* Длина приветствия — из формы клиента, когда она известна. */
     size_t want_ch = (o->form && o->form->ch_len) ? (size_t)o->form->ch_len : o->pad_to;
-    if (first_flight(c, o->sni, o->alpn, want_ch, priv, frame, sizeof frame, &flen,
-                     err, errcap) != 0) {
+    if (first_flight(c, o->sni, o->alpn, want_ch, o->hybrid_mlkem, priv, frame,
+                     sizeof frame, &flen, err, errcap) != 0) {
         d2k_qc_close(c); return -2;
     }
 

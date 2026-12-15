@@ -609,6 +609,7 @@ san-force:
 	@set -e; t=$*; \
 		extra=; if [ "$$t" = test_quic_session ] || [ "$$t" = test_stun_session ] || [ "$$t" = test_udp_path ]; then extra="$(CORE_DIR)/quichello.c $(CORE_DIR)/tls13core.c $(CORE_DIR)/x25519.c"; fi; \
 		if [ "$$t" = test_session ] || [ "$$t" = test_preflight_wiring ]; then extra="$(CORE_DIR)/plantlv.c"; fi; \
+		if [ "$$t" = test_wire_bridge ]; then extra="$(CORE_DIR)/synth.c $(CORE_DIR)/wireplan.c"; fi; \
 		sources="$(SRC)"; if [ "$$t" = test_postnat_alloc ]; then sources="postnat_packet.c"; fi; \
 		if [ "$$t" = test_plan_alloc ]; then sources="$(filter-out plan_parse.c,$(SRC))"; fi; \
 		if [ "$$t" = test_exp_peers ]; then sources="$(filter-out ctl.c,$(SRC))"; fi; \

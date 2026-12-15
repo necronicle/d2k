@@ -272,7 +272,8 @@ int main(void) {
                 failures++; continue;
             }
             zin.trigger_len = ztr.len; zin.sni_off = ztr.sni_off; zin.sni_len = ztr.sni_len;
-            zin.decoy_len = p.decoy_len; memcpy(zin.decoy, p.decoy, p.decoy_len);
+            zin.decoy_len = p.decoy_len;
+            if (p.decoy_len && p.decoy) memcpy(zin.decoy, p.decoy, p.decoy_len);
             if (d2k_arm_plan_measured(&za, &zin, ztext, sizeof ztext) != 0) {
                 fprintf(stderr, "%s: план не собрался\n", zc[k].name); failures++; continue;
             }
