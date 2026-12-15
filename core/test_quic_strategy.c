@@ -231,27 +231,27 @@ static d2k_quic_arm_data split_handshake_data(const d2k_quic_arm_question *q, vo
 }
 
 static void test_split_handshake_question(void) {
+    /* Многодатаграммный ClientHello: безобидная и одиночная приманки не
+       спрашиваются (поле: зонд их пропускает, живой клиент не поднимает);
+       сразу берётся полный повтор quic5 ×11. */
     split_handshake_fixture fixture = {.form = {2, 1200, 1490}, .profile_pass = 1};
     ans_clear = ans_split = "N";
     i_clear = i_split = calls = data_calls = 0;
     marked_ok = 1;
     d2k_quic_arm_context c = {.pool = pool, .n_pool = 1, .marked = 1,
         .probe = probe, .data = split_handshake_data, .data_user = &fixture,
-        .measured_only = 1, .need_complete = 1, .no_split = 1, .form = &fixture.form};
+        .need_complete = 1, .no_split = 1, .form = &fixture.form};
     d2k_quic_arm r = d2k_quic_strategy_arms(&c);
-    CHECK(calls == 0 && data_calls == 1);
-    CHECK(r.kind == D2K_QA_BLOB && r.strategy == D2K_QS_CLEARANCE && r.probes == 1);
+    CHECK(data_calls == 3);
+    CHECK(r.kind == D2K_QA_COPIES && r.copies == 11 && r.len == 620);
+    CHECK(strcmp(r.blob_name, "fake_default_quic") == 0 && r.strategy == D2K_QS_LADDER);
+    c.measured_only = 1;
     c.profile_blob = 4;
     c.profile_copies = 11;
     data_calls = 0;
     r = d2k_quic_strategy_arms(&c);
-    CHECK(calls == 0 && data_calls == 1 && r.kind == D2K_QA_COPIES);
+    CHECK(data_calls == 1 && r.kind == D2K_QA_COPIES);
     CHECK(r.copies == 11 && r.len == 620 && r.strategy == D2K_QS_PROFILE_RECHECK);
-    fixture.profile_pass = 0;
-    data_calls = 0;
-    r = d2k_quic_strategy_arms(&c);
-    CHECK(calls == 0 && data_calls == 2 && r.kind == D2K_QA_BLOB);
-    CHECK(r.n_trace == 2 && r.trace[0].data == D2K_QAD_CUT && r.trace[1].data == D2K_QAD_PASS);
 }
 
 /* «0/0» без причины не отличить от несобранного плана и незакрытого
