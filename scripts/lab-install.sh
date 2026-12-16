@@ -172,6 +172,10 @@ mkdir -p /tmp/d2k-install-bin
 LAN_TEST_IP=$(hostname -I | awk '{print $1}')
 [ -n "$LAN_TEST_IP" ] || fail "не определить IPv4 контейнера для проверки LAN-панели"
 export LAN_TEST_IP
+# Отдельный LAN-клиент в том же сетевом пространстве контейнера.
+# С адреса самого роутера панель ожидает авторизованный прокси KeenDNS.
+LAN_CLIENT_IP=192.0.2.99
+ip addr add "$LAN_CLIENT_IP/32" dev lo
 cat > /tmp/d2k-install-bin/ip <<'IP'
 #!/bin/sh
 case "$*" in
@@ -223,7 +227,7 @@ check_manual_dns() {
     done
 }
 panel_curl() {
-    curl --connect-to "127.0.0.1:8091:$LAN_TEST_IP:8091" "$@"
+    curl --interface "$LAN_CLIENT_IP" --connect-to "127.0.0.1:8091:$LAN_TEST_IP:8091" "$@"
 }
 
 # СНИМОК ЧИСТОЙ СИСТЕМЫ. По нему проверяются и остановка, и удаление: обе
@@ -290,6 +294,8 @@ while [ "$i" -lt 30 ]; do
     sleep 0.1
 done
 [ "$PANEL_OK" = 1 ] || fail "C-панель не отдала /api/status"
+[ "$(curl -sS --noproxy '*' --interface "$LAN_TEST_IP" -o /dev/null -w '%{http_code}' "http://$LAN_TEST_IP:8091/api/status")" = 403 ] ||
+    fail "панель разрешила прокси без авторизации KeenDNS"
 grep -q '"snapshot"' /tmp/d2k-panel-status.json || fail "API не вернул status snapshot"
 grep -q '"controls_enabled":true' /tmp/d2k-panel-status.json || fail "loopback-панель не включила управление сервисом"
 grep -q '"telegram_enabled":true' /tmp/d2k-panel-status.json || fail "API считает включённый Telegram выключенным"
