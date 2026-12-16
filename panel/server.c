@@ -200,6 +200,8 @@ static int response(int fd, int code, const char *reason, const char *type,
     return response_ex(fd, code, reason, type, NULL, body, len);
 }
 
+static int access_restricted(const d2k_panel_config *cfg);
+
 static int header_value(const char *req, const char *wanted,
                         const char **value, size_t *value_len) {
     int found = 0;
@@ -218,7 +220,8 @@ static int header_value(const char *req, const char *wanted,
             while (finish > start && (finish[-1] == ' ' || finish[-1] == '\t')) { finish--; }
             *value = start;
             *value_len = (size_t)(finish - start);
-            if (strcasecmp(wanted,"Host") && strcasecmp(wanted,"Origin")) return 1;
+            if (strcasecmp(wanted,"Host") && strcasecmp(wanted,"Origin") &&
+                strcasecmp(wanted,"Sec-Fetch-Site") && strcasecmp(wanted,"X-D2K-Panel")) return 1;
             if (found) return 0;
             found = 1;
         }
@@ -231,22 +234,57 @@ static int matches(const char *s, size_t n, const char *expected) {
     return expected && n == strlen(expected) && !strncasecmp(s, expected, n);
 }
 
+static int keen_domain(const char *h, size_t n) {
+    static const char *const zones[] = {
+        "keenetic.pro","keenetic.com","keenetic.net","keenetic.io","keenetic.cloud",
+        "keenetic.link","keenetic.name","mykeenetic.net","mykeenetic.com","mykeenetic.ru",
+        "netcraze.pro","netcraze.com","netcraze.net","netcraze.io","netcraze.cloud",
+        "netcraze.link","crazedns.ru","crazedns.com","crazedns.net"
+    };
+    if (n > 253) return 0;
+    for (int k=0;k<2;k++) {
+        const char *dot=memchr(h,'.',n);
+        if (!dot || dot==h || dot-h>63 || *h=='-' || dot[-1]=='-') return 0;
+        while(h<dot) {
+            char c=*h++;
+            if (c!='-' && !(c>='a' && c<='z') && !(c>='A' && c<='Z') &&
+                !(c>='0' && c<='9')) return 0;
+            n--;
+        }
+        h++; n--;
+    }
+    for(size_t i=0;i<sizeof zones/sizeof zones[0];i++)
+        if(matches(h,n,zones[i])) return 1;
+    return 0;
+}
+
 static int keen_host_ok(const d2k_panel_config *cfg, const char *req) {
     const char *h;
     size_t n;
-    if (!header_value(req, "Host", &h, &n)) return 0;
-    /* Keenetic may forward the public authority or rewrite it to upstream. */
-    return matches(h,n,cfg->keen_host) || matches(h,n,cfg->keen_backend) ||
-           matches(h,n,"127.0.0.1") ||
-           (n > 4 && !memcmp(h+n-4, ":443", 4) && matches(h,n-4,cfg->keen_host));
+    if (!header_value(req,"Host",&h,&n)) return 0;
+    if (matches(h,n,cfg->keen_backend) || matches(h,n,"127.0.0.1")) return 1;
+    if (n>4 && !memcmp(h+n-4,":443",4)) n-=4;
+    return *cfg->keen_host ? matches(h,n,cfg->keen_host) : keen_domain(h,n);
 }
 
 static int d2k_panel_same_origin(const d2k_panel_config *cfg, const char *req) {
   if (cfg->keen_host) {
-    const char *source;
-    size_t n;
-    return header_value(req, "Origin", &source, &n) && n > 8 &&
-           !memcmp(source,"https://",8) && matches(source+8,n-8,cfg->keen_host);
+    const char *source=NULL,*site=NULL,*proof=NULL,*host=NULL;
+    size_t n=0,m=0,p=0,h=0;
+    int has_site=header_value(req,"Sec-Fetch-Site",&site,&m);
+    if (site && (!has_site || !matches(site,m,"same-origin"))) return 0;
+    int marker=header_value(req,"X-D2K-Panel",&proof,&p) && matches(proof,p,"1");
+    /* Some proxies strip Origin. Never replace a conflicting or duplicate
+     * Origin with another signal. No CORS permissions on these endpoints. */
+    if (!header_value(req,"Origin",&source,&n)) return !source && marker && has_site;
+    if (n<=8 || memcmp(source,"https://",8)) return 0;
+    source+=8; n-=8;
+    if (*cfg->keen_host) return matches(source,n,cfg->keen_host);
+    if (!keen_domain(source,n) || !header_value(req,"Host",&host,&h)) return 0;
+    if (matches(host,h,cfg->keen_backend) || matches(host,h,"127.0.0.1"))
+        return marker && has_site;
+    if (h>4 && !memcmp(host+h-4,":443",4)) h-=4;
+    return n==h && !strncasecmp(source,host,n);
   }
   const char *host = NULL, *origin = NULL;
   size_t host_len = 0, origin_len = 0;
@@ -669,6 +707,8 @@ static void append_snapshot(panel_buf *b, const d2k_panel_config *cfg,
     buf_json_string(b, cfg_path);
     buf_printf(b, ",\"config_exists\":%s,\"mode\":", cfg && cfg->config_exists ? "true" : "false");
     buf_json_string(b, mode);
+    if (cfg && cfg->keen_host)
+        buf_printf(b,",\"keendns\":true,\"keendns_only\":%s",access_restricted(cfg)?"true":"false");
     buf_puts(b, ",\"panel_listen\":"); buf_json_string(b, panel_listen);
     buf_printf(b, ",\"controls_enabled\":%s", cfg && cfg->control_enabled ? "true" : "false");
     d2k_panel_control_tick();
@@ -1219,16 +1259,95 @@ static int api_diagnostics(int fd,const d2k_panel_config *cfg,const char *req,
     free(body);return rc;
 }
 
+/* The proxy owns authentication. Require every matching loopback upstream
+ * to have auth, even if several web applications point to the same port.
+ * Read live settings only for proxy requests. Never log or persist them. */
+static int protected_upstream(int fd,const d2k_panel_config *cfg) {
+    const size_t cap=512*1024;
+    char *text=malloc(cap);
+    if (!text) return 0;
+    int ok=0;
+    if (!panel_query(cfg,fd,0,"show running-config",text,cap)) {
+        char *save=NULL;
+        int block=0,auth=0,target=0;
+        for (char *line=strtok_r(text,"\n",&save);;line=strtok_r(NULL,"\n",&save)) {
+            if (!line || (*line!=' ' && *line!='\t')) {
+                if (block && target) {
+                    if (!auth) { ok=0; break; }
+                    ok=1;
+                }
+                if (!line) break;
+                block=!strncmp(line,"ip http proxy ",14);
+                target=auth=0;
+                continue;
+            }
+            if (!block) continue;
+            line+=strspn(line," \t");
+            line[strcspn(line,"\r")]=0;
+            if (!strcmp(line,"auth")) auth=1;
+            if (!strcmp(line,"no auth")) auth=0;
+            char ip[64],port[6],tail;
+            if (sscanf(line,"upstream http %63s %5[0-9] %c",ip,port,&tail)==2 &&
+                !strcmp(ip,"127.0.0.1") && !strcmp(port,strrchr(cfg->keen_backend,':')+1))
+                target=1;
+        }
+    }
+    free(text);
+    return ok;
+}
+
+static int access_path(const d2k_panel_config *cfg,char path[1024]) {
+    return cfg && cfg->config_path && *cfg->config_path &&
+           snprintf(path,1024,"%s.keendns-only",cfg->config_path)<1024;
+}
+
+static int access_restricted(const d2k_panel_config *cfg) {
+    char path[1024];
+    struct stat st;
+    return access_path(cfg,path) && (!lstat(path,&st) || errno!=ENOENT);
+}
+
+static int api_access(int fd,const d2k_panel_config *cfg,const char *req,
+                      const char *method,const char *query) {
+    char path[1024];
+    if (strcmp(method,"POST") || !cfg || !cfg->keen_host || !cfg->control_enabled ||
+        !d2k_panel_same_origin(cfg,req) || !access_path(cfg,path))
+        return response(fd,403,"Forbidden","text/plain","",0);
+    int rc;
+    if (query && !strcmp(query,"restrict")) {
+        int f=open(path,O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);
+        rc=f<0 ? (errno==EEXIST ? 0 : -1) : close(f);
+    } else if (query && !strcmp(query,"open")) {
+        rc=unlink(path);
+        if (rc && errno==ENOENT) rc=0;
+    } else return response(fd,400,"Bad Request","text/plain","",0);
+    if (rc || access_restricted(cfg)!=!strcmp(query,"restrict"))
+        return response(fd,500,"Internal Server Error","text/plain","",0);
+    return response(fd,200,"OK","application/json","{\"ok\":true}",11);
+}
+
 static int dispatch_request(int fd, const d2k_panel_config *cfg, const char *req) {
     char method[8], path[256], version[16];
     if (sscanf(req, "%7s %255s %15s", method, path, version) != 3 ||
         (strcmp(version, "HTTP/1.1") != 0 && strcmp(version, "HTTP/1.0") != 0)) {
         return response(fd, 400, "Bad Request", "text/plain; charset=utf-8", "bad request\n", 12);
     }
-    if (cfg && cfg->keen_host && !keen_host_ok(cfg, req))
+    if (cfg && !cfg->keen_host) {
+        const char *host;
+        size_t n;
+        if (header_value(req,"Host",&host,&n)) {
+            const char *port=memchr(host,':',n);
+            if (keen_domain(host,port ? (size_t)(port-host) : n))
+                return response(fd,403,"Forbidden","text/plain","Use KeenDNS loopback",20);
+        }
+    }
+    if (cfg && cfg->keen_host && (!keen_host_ok(cfg, req) || !protected_upstream(fd,cfg)))
+        return response(fd,403,"Forbidden","text/plain","KeenDNS auth required",21);
+    if ((!cfg || !cfg->keen_host) && access_restricted(cfg))
         return response(fd, 403, "Forbidden", "text/plain", "", 0);
     char *query = strchr(path, '?');
     if (query) { *query++ = '\0'; }
+    if (!strcmp(path,"/api/access")) return api_access(fd,cfg,req,method,query);
     if (!strcmp(path,"/api/policies")) return api_policies(fd,cfg,req,method);
     if (!strcmp(path,"/api/diagnostics"))
         return api_diagnostics(fd,cfg,req,method,query?query:"status");

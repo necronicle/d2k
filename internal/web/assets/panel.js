@@ -548,7 +548,7 @@
     var win = this.win, ctrl = typeof AbortController === "function" ? new AbortController() : null;
     var timer = win.setTimeout(function () { if (ctrl) ctrl.abort(); }, 5000);
     return win.fetch(path, {
-      headers: headers, method: post ? "POST" : "GET", cache: "no-store", credentials: "same-origin",
+      headers: post ? Object.assign({}, headers, { "X-D2K-Panel": "1" }) : headers, method: post ? "POST" : "GET", cache: "no-store", credentials: "same-origin",
       signal: ctrl ? ctrl.signal : undefined
     }).then(function (r) {
       return r.json().then(function (data) { return { ok: r.ok, code: r.status, data: data || {} }; },
@@ -751,7 +751,27 @@
   App.prototype.renderMast = function (m) {
     var doc = this.doc;
     var host = this.$("host");
-    host.textContent = str(m.snap.panel_listen);
+    host.textContent = (this.win.location && this.win.location.host) || str(m.snap.panel_listen);
+    var access = this.$("keen-access"), toggle = this.$("keen-only"), self = this;
+    if (access && toggle && !this.accessBusy) {
+      access.hidden = !m.snap.keendns;
+      toggle.checked = !!m.snap.keendns_only;
+      toggle.disabled = access.hidden;
+      toggle.onchange = function () {
+        var restrict = toggle.checked, result = self.$("keen-result");
+        self.accessBusy = toggle.disabled = true;
+        result.textContent = "Сохранение…";
+        self.updateRequest("/api/access?" + (restrict ? "restrict" : "open"), true)
+          .then(function (reply) {
+            if (!reply.ok || !reply.data.ok) throw new Error();
+            self.m.snap.keendns_only = restrict;
+            result.textContent = restrict ? "Прямой вход закрыт." : "Прямой вход из домашней сети открыт без пароля.";
+          }).catch(function () {
+            toggle.checked = !restrict;
+            result.textContent = "Сохранение не подтверждено. Обновите страницу.";
+          }).finally(function () { self.accessBusy = toggle.disabled = false; self.poll(); });
+      };
+    }
     var state = this.$("engine-state");
     var lamp = state.querySelector(".lamp");
     lamp.setAttribute("data-tone", m.lamp);
@@ -926,7 +946,7 @@
     this.pending = action;
     this.renderActions();
     this.renderTelegram(this.m, true);
-    this.win.fetch("/api/control/" + ENDPOINTS[action], { method: "POST", cache: "no-store" })
+    this.win.fetch("/api/control/" + ENDPOINTS[action], { method: "POST", headers: { "X-D2K-Panel": "1" }, cache: "no-store" })
       .then(function (r) {
         return r.json().catch(function () { return {}; }).then(function (body) {
           if (body.action) self.lastAction = str(body.action);

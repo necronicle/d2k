@@ -70,8 +70,8 @@ static int policy_openwrt_parse(char *text,policy_item *items,size_t *count) {
     }
     return 0;
 }
-static int policy_list(const d2k_panel_config *cfg,int client,policy_item *items,size_t *count) {
-    int openwrt=access("/etc/openwrt_release",F_OK)==0;
+static int panel_query(const d2k_panel_config *cfg,int client,int openwrt,
+                       const char *command,char *text,size_t capacity) {
     int pipes[2];if(pipe(pipes)<0)return -1;
     pid_t pid=fork();if(pid<0){close(pipes[0]);close(pipes[1]);return -1;}
     if(!pid){
@@ -86,20 +86,21 @@ static int policy_list(const d2k_panel_config *cfg,int client,policy_item *items
                 execl(cfg->service_path,cfg->service_path,"openwrt-policies",(char*)NULL);
             _exit(127);
         }
-        execlp("ndmc","ndmc","-c","show ip policy",(char*)NULL);_exit(127);
+        if (!strcmp(command,"show running-config") && setenv("LD_LIBRARY_PATH","",1)) _exit(125);
+        execlp("ndmc","ndmc","-c",command,(char*)NULL);_exit(127);
     }
     (void)setpgid(pid,pid);
-    close(pipes[1]);char text[32768];size_t used=0;int ok=0,status=0;
+    close(pipes[1]);size_t used=0;int ok=0,status=0;
     long long deadline=monotonic_ms()+1500;
     for(;;){
         long long left=deadline-monotonic_ms();if(left<=0)break;
         struct pollfd p={.fd=pipes[0],.events=POLLIN};int rc=poll(&p,1,(int)left);
         if(rc<0&&errno==EINTR)continue;
         if(rc<=0)break;
-        ssize_t n=read(pipes[0],text+used,sizeof text-1-used);
+        ssize_t n=read(pipes[0],text+used,capacity-1-used);
         if(n<0&&errno==EINTR)continue;
         if(n<0)break;
-        if(!n){ok=1;break;}used+=(size_t)n;if(used==sizeof text-1)break;
+        if(!n){ok=1;break;}used+=(size_t)n;if(used==capacity-1)break;
     }
     close(pipes[0]);
     if(!ok)(void)kill(-pid,SIGKILL);
@@ -113,6 +114,12 @@ static int policy_list(const d2k_panel_config *cfg,int client,policy_item *items
     (void)kill(-pid,SIGKILL);
     if(!ok||!WIFEXITED(status)||WEXITSTATUS(status))return -1;
     text[used]=0;
+    return 0;
+}
+static int policy_list(const d2k_panel_config *cfg,int client,policy_item *items,size_t *count) {
+    int openwrt=access("/etc/openwrt_release",F_OK)==0;
+    char text[32768];
+    if(panel_query(cfg,client,openwrt,"show ip policy",text,sizeof text))return -1;
     if(openwrt)return policy_openwrt_parse(text,items,count);
     return policy_parse(text,items,count);
 }

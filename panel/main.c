@@ -410,8 +410,20 @@ static int serve(const char *listen_addr, const char *live_path, const char *ass
     printf("d2kpanel %s\nhttp://%s/\n", D2K_PANEL_VERSION, listen_addr);
     fflush(stdout);
 
-    char host[254], backend[32];
-    int proxy = keen_listener(keendns, host, backend);
+    char host[254] = "", backend[32];
+    int proxy = -1;
+    if (*keendns) {
+        /* Existing installations retain their explicit upstream until migration. */
+        proxy = keen_listener(keendns, host, backend);
+    } else if (access("/etc/openwrt_release", F_OK) != 0) {
+        char address[256], port[6];
+        if (!split_listen(listen_addr,address,sizeof address,port,sizeof port) &&
+            strcmp(address,"127.0.0.1") && strcmp(address,"localhost") &&
+            strcmp(address,"0.0.0.0") && strcmp(address,"::")) {
+            snprintf(backend,sizeof backend,"127.0.0.1:%s",port);
+            proxy = listen_socket(backend);
+        }
+    }
     cfg.proxy_fd = proxy;
     struct pollfd ready[] = {{.fd=listener, .events=POLLIN}, {.fd=proxy, .events=POLLIN}};
     int last = 1;

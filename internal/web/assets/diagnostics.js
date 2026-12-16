@@ -69,7 +69,7 @@
     }
     toggle.addEventListener("click", function () {
       if (busy) return; busy = true; toggle.disabled = true;
-      root.fetch("/api/diagnostics?" + (enabled ? "disable" : "enable"), { method: "POST", cache: "no-store" }).then(function (r) {
+      root.fetch("/api/diagnostics?" + (enabled ? "disable" : "enable"), { method: "POST", headers: { "X-D2K-Panel": "1" }, cache: "no-store" }).then(function (r) {
         if (!r.ok) throw new Error("HTTP " + r.status);
         return refresh();
       }).catch(function () { status.textContent = "Не удалось переключить сбор. Требуется доступ к управлению этой панелью."; })
