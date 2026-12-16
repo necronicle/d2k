@@ -279,7 +279,12 @@ jobs:
         # A container cannot load kernel modules; the installer requires them.
         run: sudo modprobe -a nfnetlink_queue xt_NFQUEUE xt_connbytes xt_multiport xt_mark xt_connmark xt_conntrack xt_addrtype xt_comment ip6table_mangle
       - name: Lifecycle in a disposable container
-        run: sh scripts/lab-install.sh
+        # Public gcc:14 must not depend on Docker Hub credentials from the runner image.
+        run: |
+          set -eu
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          sh scripts/lab-install.sh
 
   integration-panel:
     name: Integration — panel in Chrome
