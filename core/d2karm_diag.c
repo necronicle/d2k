@@ -131,7 +131,7 @@ int main(int argc, char **argv) {
         const d2k_quic_arm_step *s = &arm.trace[i];
         printf("шаг %zu %s [%s] %d/%d %s%s%s\n", i + 1, s->label,
                s->addr[0] ? s->addr : "-", s->answered, s->sent, note_of(s),
-               s->data ? "; " : "", s->data ? s->data_note : "");
+               s->data_note[0] ? "; " : "", s->data_note);
     }
     if (arm.reason[0]) printf("причина: %s\n", arm.reason);
     return 0;

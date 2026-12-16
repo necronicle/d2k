@@ -107,6 +107,23 @@ static void test_initial_retransmission(void) {
 
 int main(void) {
     test_initial_retransmission();
+    {
+        int fd;
+        d2k_qc *qc = app_conn(&fd);
+        char msg[160] = {0};
+        const uint8_t early[] = {FR_CONN_CLOSE_Q, 0x41, 0x28, 0, 0};
+        const uint8_t required[] = {FR_CONN_CLOSE_Q, 0x41, 0x74, 0, 0};
+        int ignored, meaningful;
+        (void)frames_in(qc, D2K_QW_LEVEL_INITIAL, early, sizeof early,
+                        msg, sizeof msg, &ignored, &meaningful);
+        CHECK(!qc->closed && !qc->cert_required && qc->initial_closes == 1 &&
+              qc->initial_close_code == 296, "Initial close is diagnostic only");
+        CHECK(frames_in(qc, D2K_QW_LEVEL_HANDSHAKE, required, sizeof required,
+                        msg, sizeof msg, &ignored, &meaningful) < 0 &&
+              strstr(msg, "certificate_required"), "TLS certificate_required is explicit");
+        d2k_qc_close(qc);
+        close(fd);
+    }
     char err[200];
 #ifdef SO_NOSIGPIPE
     /* A local socket setup failure must not become a measured network failure.

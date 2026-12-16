@@ -34,6 +34,7 @@
 #include "d2k_quicconn.h"
 #include "d2k_quicwire.h"
 #include "d2k_tls13core.h"
+#include "d2k_quic_finish.h"
 #include "d2k_mlkem.h"
 
 /* Типы кадров, которые этот модуль умеет назвать (RFC 9000 §19). Остальные
@@ -134,6 +135,9 @@ struct d2k_qc {
     int      peer_cid_fixed;   /* SCID сервера принят как адрес ответа */
     int      peer_name;
     int      closed;
+    int      cert_required;
+    unsigned initial_closes;
+    uint64_t initial_close_code;
 
     uint8_t  transcript[CRYPTO_BUF];
     size_t   tr_len;
@@ -659,10 +663,20 @@ static int frames_in(d2k_qc *c, d2k_qw_level lvl, const uint8_t *p, size_t n,
                не было. Закрытие Handshake/App зашифровано ключами из ECDHE
                и остаётся весомым. */
             if (lvl == D2K_QW_LEVEL_INITIAL) {
+                /* Diagnostic only. The origin of an Initial is not authenticated. */
+                if (t == FR_CONN_CLOSE_Q) {
+                    c->initial_closes++;
+                    c->initial_close_code = code;
+                }
                 *ignored_initial_close = 1;
                 break;
             }
             c->closed = 1;
+            if (t == FR_CONN_CLOSE_Q && code == 0x100 + 116) {
+                c->cert_required = 1;
+                say(err, errcap, "TLS certificate_required (372)");
+                return -1;
+            }
             say(err, errcap, "сервер закрыл соединение кодом %llu",
                 (unsigned long long)code);
             return -1;
@@ -1212,7 +1226,7 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
     int64_t deadline = now_ms() + (o->deadline_ms > 0 ? o->deadline_ms : 5000);
     int64_t pto = now_ms() + 333;      /* RFC 9002 §6.2.2: стартовый RTT до замера */
     int tries = 0;
-    int sh_done = 0, hs_keys = 0;
+    int sh_done = 0, hs_keys = 0, cert_requested = 0;
 
     while (now_ms() < deadline) {
         int left = (int)(deadline - now_ms());
@@ -1307,6 +1321,14 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
                    и больше нигде: дальше о них говорят только кадры
                    MAX_STREAMS / MAX_DATA (задача 29). */
                 if (mt == D2K_T13_ENCRYPTED_EXT) { tp_server_ee(c, body, blen); }
+                if (mt == 13) { /* TLS 1.3 CertificateRequest, initial handshake */
+                    if (cert_requested || blen < 3 || body[0] != 0 ||
+                        3u + ((unsigned)body[1] << 8) + body[2] != blen) {
+                        say(err, errcap, "invalid CertificateRequest");
+                        d2k_qc_close(c); return -1;
+                    }
+                    cert_requested = 1;
+                }
                 if (mt == D2K_T13_CERTIFICATE && o->sni && o->sni[0]) {
                     c->peer_name = d2k_t13_cert_name_ok(body, blen, o->sni);
                 }
@@ -1337,18 +1359,29 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
                 say(err, errcap, "прикладные ключи не собрались");
                 d2k_qc_close(c); return -1;
             }
-            uint8_t verify[32];
-            if (d2k_t13_finished_mac(c->c_hs_secret, c->transcript, c->tr_len, verify) != 0) {
+            uint8_t fin[44], fr[64];
+            size_t len = qc_finish(c->c_hs_secret, c->transcript, c->tr_len,
+                                   sizeof c->transcript, cert_requested, fin);
+            if (!len) {
                 say(err, errcap, "подтверждение не собралось");
                 d2k_qc_close(c); return -1;
             }
-            uint8_t fin[4 + 32];
-            fin[0] = D2K_T13_FINISHED; fin[1] = 0; fin[2] = 0; fin[3] = 32;
-            memcpy(fin + 4, verify, 32);
-            uint8_t fr[64];
-            size_t fn = crypto_frame(fr, sizeof fr, 0, fin, sizeof fin);
+            size_t fn = crypto_frame(fr, sizeof fr, 0, fin, len);
             if (fn == 0 || send_level(c, D2K_QW_LEVEL_HANDSHAKE, fr, fn, 0, err, errcap) != 0) {
                 d2k_qc_close(c); return -1;
+            }
+            /* An optional CertificateRequest can succeed without credentials.
+               Wait for the server verdict within the original deadline. */
+            while (cert_requested && !c->handshake_done) {
+                int remain = (int)(deadline - now_ms());
+                if (remain <= 0) {
+                    say(err, errcap, "нет HANDSHAKE_DONE после CertificateRequest");
+                    d2k_qc_close(c); return -1;
+                }
+                if (recv_dgram(c, remain, err, errcap) < 0) {
+                    int rc = c->cert_required ? D2K_QC_CERT_REQUIRED : -1;
+                    d2k_qc_close(c); return rc;
+                }
             }
             *out = c;
             return 0;
@@ -1385,7 +1418,10 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
         uint64_t ini = c->lv[D2K_QW_LEVEL_INITIAL].rx_pkts;
         uint64_t hs = c->lv[D2K_QW_LEVEL_HANDSHAKE].rx_pkts;
         size_t hs_crypto = c->lv[D2K_QW_LEVEL_HANDSHAKE].crypto.high;
-        if (hs == 0 && ini >= 2) {
+        if (!hs && c->initial_closes) {
+            say(err, errcap, "Initial CLOSE ×%u, код %llu (источник не подтверждён), нет Handshake",
+                c->initial_closes, (unsigned long long)c->initial_close_code);
+        } else if (hs == 0 && ini >= 2) {
             say(err, errcap, "наши пакеты до сервера не доходят: он повторяет Initial ×%llu, "
                              "Handshake не пришёл", (unsigned long long)ini);
         } else if (hs == 0) {

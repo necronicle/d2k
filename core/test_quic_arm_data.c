@@ -400,6 +400,12 @@ static d2k_quic_arm_data fixed_data(const d2k_quic_arm_question *q, void *u) {
     d2k_quic_arm_data d;
     memset(&d, 0, sizeof d);
     d.verdict = g_data_verdict;
+    if (d.verdict == D2K_QAD_NO_HANDSHAKE) {
+        strcpy(d.reason, "handshake deadline");
+        strcpy(d.note, "client profile");
+    } else if (d.verdict == D2K_QAD_NOT_RUN) {
+        strcpy(d.reason, "TLS certificate_required (372)");
+    }
     d.app_bytes = g_data_verdict == D2K_QAD_PASS ? 3000 : 6144;
     return d;
 }
@@ -424,6 +430,21 @@ static void test_ladder_with_data_stage(void) {
     int cut_steps = 0;
     for (size_t i = 0; i < r.n_trace; i++) cut_steps += r.trace[i].data == D2K_QAD_CUT;
     CHECK(cut_steps == g_data_calls, "трасса несёт исход этапа данных");
+
+    g_data_verdict = D2K_QAD_NOT_RUN;
+    r = d2k_quic_original_arms(&c);
+    CHECK(r.n_trace && r.trace[0].not_measured == 3 && r.incomplete &&
+          r.trace[0].data == D2K_QAD_NOT_RUN &&
+          strstr(r.trace[0].data_note, "certificate_required"),
+          "certificate refusal is unmeasured and keeps its reason");
+
+    g_data_verdict = D2K_QAD_NO_HANDSHAKE;
+    r = d2k_quic_original_arms(&c);
+    CHECK(r.n_trace && r.trace[0].answered == 3 &&
+          r.trace[0].data == D2K_QAD_NO_HANDSHAKE &&
+          strstr(r.trace[0].data_note, "handshake deadline") &&
+          strstr(r.trace[0].data_note, "client profile"),
+          "QUIC: после 3/3 потеряна причина отказа рукопожатия");
 
     g_data_verdict = D2K_QAD_PASS; g_calls = g_data_calls = 0;
     r = d2k_quic_original_arms(&c);
@@ -712,7 +733,26 @@ static void test_length_runtime(uint16_t port){
     pthread_mutex_unlock(&g_mu);
 }
 
+#ifndef HEAD_API
+#include "d2k_quic_finish.h"
+static void test_certificate_request(void) {
+    uint8_t secret[32]={0}, tr[12]={20,0,0,0}, out[44]={0}, mac[32];
+    const uint8_t empty[]={11,0,0,4,0,0,0,0};
+    CHECK(qc_finish(secret,tr,4,sizeof tr,0,out)==36 && out[0]==20,
+          "no unsolicited Certificate");
+    CHECK(qc_finish(secret,tr,4,sizeof tr,1,out)==44 &&
+          !memcmp(out,empty,8) && out[8]==20, "Certificate precedes Finished");
+    memcpy(tr+4,empty,8);
+    CHECK(!d2k_t13_finished_mac(secret,tr,sizeof tr,mac) &&
+          !memcmp(mac,out+12,32),"Finished covers empty Certificate");
+    CHECK(!qc_finish(secret,tr,4,11,1,out),"no space for Certificate");
+}
+#endif
+
 int main(void) {
+#ifndef HEAD_API
+    test_certificate_request();
+#endif
     int old_local = d2k_quic_allow_local;
     d2k_quic_allow_local = 1;
     uint16_t port = stand_start();

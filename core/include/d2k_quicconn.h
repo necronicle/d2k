@@ -84,6 +84,9 @@ typedef struct {
     void       *first_send_user;
 } d2k_qc_opts;
 
+/* Server requires client authentication. No application test is possible. */
+#define D2K_QC_CERT_REQUIRED (-3)
+
 /* Поднимает соединение и доводит рукопожатие до прикладных ключей.
  * 0 — готово, -1 — отказ с причиной в err; -2 — локальный отказ
  * сборки первого полёта или настройки сокета (метка или SO_NOSIGPIPE),

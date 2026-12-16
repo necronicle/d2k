@@ -152,14 +152,29 @@ static int ask_q(d2k_quic_arm_context *c, d2k_quic_arm *r, d2k_quic_arm_question
     }
     step->data=(int)d.verdict; step->data_bytes=d.app_bytes;
     /* Измеренное направление обрыва идёт в трассу шага: иначе единственный
-       измеряемый признак этого класса в журнале не виден вовсе (d.reason
-       сюда не попадает). Направление стоит ПЕРВЫМ и граница заметки задана
+       измеряемый признак этого класса в журнале не виден вовсе. Направление стоит ПЕРВЫМ и граница заметки задана
        явно: буферы одного размера, и «%s%s» и усекло бы хвост, и дало бы
        -Werror=format-truncation у mipsel-gcc (поймано cross-runtime-gates). */
     if (d.oneway) {
         static const char head[] = "наше исходящее заглушено; ";
         snprintf(step->data_note,sizeof step->data_note,"%s%.*s",head,
                  (int)(sizeof step->data_note - sizeof head),d.note);
+    } else if ((d.verdict == D2K_QAD_NO_HANDSHAKE || d.verdict == D2K_QAD_NOT_RUN) && d.reason[0]) {
+        /* Preserve the actual connect error before the optional profile.
+           A successful Initial does not identify the failed handshake step. */
+        size_t len = strlen(d.reason);
+        if (len >= sizeof step->data_note) len = sizeof step->data_note - 1;
+        memcpy(step->data_note, d.reason, len);
+        size_t room = sizeof step->data_note - len - 1;
+        if (room > 2 && d.note[0]) {
+            size_t n = strlen(d.note);
+            if (n > room - 2) n = room - 2;
+            while (n && ((unsigned char)d.note[n] & 0xc0) == 0x80) n--;
+            memcpy(step->data_note + len, "; ", 2);
+            memcpy(step->data_note + len + 2, d.note, n);
+            len += n + 2;
+        }
+        step->data_note[len] = 0;
     } else {
         snprintf(step->data_note,sizeof step->data_note,"%s",d.note);
     }

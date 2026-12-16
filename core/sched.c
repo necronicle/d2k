@@ -1861,6 +1861,13 @@ typedef struct {
     task *owner;
 } sched_preflight_lease;
 
+/* One name can serve several QUIC endpoints. A snapshot is evidence
+   only for its server, even when the next connection uses a new client port. */
+typedef struct {
+    char ip[INET6_ADDRSTRLEN];
+    uint16_t port;
+} quic_endpoint;
+
 struct d2k_sched {
     dns_address_name dns_names[SCHED_SEEN];
     family_dns_client family_clients[64];
@@ -1980,7 +1987,7 @@ struct d2k_sched {
        заготовкой без ECH — она коробку проходит, и поиск кончался ложным
        «напрямую проходит». */
     struct { char name[256]; uint8_t bytes[SCHED_TRIG_MAX]; size_t len;
-             uint8_t family; uint8_t ech; int64_t observed_ms; } quic_named[16];
+             uint8_t family; uint8_t ech; int64_t observed_ms; quic_endpoint endpoint; } quic_named[16];
     size_t quic_named_next;
     /* ИМЕНА, ЧЕЙ КЛИЕНТ ШЛЁТ QUIC ClientHello ШИРЕ ДАТАГРАММЫ (финальное
        ревью core, I1): снимок пришёл обрывком (on_shape). Разрез CRYPTO
@@ -2083,6 +2090,7 @@ struct d2k_sched {
     uint8_t      quic_shape[2][SCHED_TRIG_MAX];
     size_t       quic_shape_len[2];
     char         quic_shape_name[2][256];
+    quic_endpoint quic_shape_endpoint[2];
     uint64_t     quic_shape_seq[2];
     /* ВХОД ЧУЖОГО UDP — БАЙТЫ КЛИЕНТА КАК ЕСТЬ (12.12.2026).
      *
@@ -3290,7 +3298,12 @@ static void preflight_dns_reconcile(d2k_sched *,const uint8_t *,uint8_t,
     const uint8_t *,uint32_t,int64_t);
 #include "sched_dns.inc"
 
-static int quic_named_find(const d2k_sched *, const char *, uint8_t);
+static int quic_endpoint_matches(const quic_endpoint *ep, const char *ip, uint16_t port) {
+    /* Legacy SHAPE events may have no endpoint. */
+    return !ep->port || (ep->port == port && !strcmp(ep->ip,ip));
+}
+
+static int quic_named_find(const d2k_sched *, const char *, uint8_t, const char *, uint16_t);
 
 static int cooldown_blocks(d2k_sched *s, const char *name, uint8_t transport,
                            uint8_t family, uint8_t signal_code, const d2k_ev *event,
@@ -3299,12 +3312,16 @@ static int cooldown_blocks(d2k_sched *s, const char *name, uint8_t transport,
     target_cooldown *c = cooldown_find(s, name, transport, family);
     if (!c) { return 0; }
     if (s->now_ms >= c->until_ms) { return 0; }
-    if (event && c->quic_handshake_stall && !c->quic_handshake_retry &&
-        (signal_code != c->signal_code ||
-         !ev_matches_flow(event, &c->quic_stalled_flow) ||
-         (!c->quic_had_snapshot && quic_named_find(s, name, family) >= 0))) {
-        c->quic_handshake_retry = 1;
-        return 0;
+    if (event && c->quic_handshake_stall && !c->quic_handshake_retry) {
+        char ip[INET6_ADDRSTRLEN] = "";
+        uint16_t port = 0;
+        server_of(event,ip,sizeof ip,&port);
+        if (signal_code != c->signal_code ||
+            !ev_matches_flow(event, &c->quic_stalled_flow) ||
+            (!c->quic_had_snapshot && quic_named_find(s,name,family,ip,port) >= 0)) {
+            c->quic_handshake_retry = 1;
+            return 0;
+        }
     }
     /* A direct TCP result only covers the endpoint actually checked. */
     if (event && transport == 6 && !c->challenge && !c->exhausted) {
@@ -3664,10 +3681,12 @@ static int quic_pack_ech(const uint8_t *b, size_t n) {
     return d2k_hello_ech_offer(rec, chl + 5, NULL) == 1;
 }
 
-static int quic_named_find(const d2k_sched *s, const char *name, uint8_t family) {
+static int quic_named_find(const d2k_sched *s, const char *name, uint8_t family,
+                           const char *ip, uint16_t port) {
     for (size_t k = 0; k < sizeof s->quic_named / sizeof s->quic_named[0]; k++)
         if (s->quic_named[k].len && s->quic_named[k].family == family &&
             !strcmp(s->quic_named[k].name, name) &&
+            quic_endpoint_matches(&s->quic_named[k].endpoint,ip,port) &&
             s->quic_named[k].observed_ms + 600000 >= s->now_ms) return (int)k;
     return -1;
 }
@@ -3766,7 +3785,8 @@ static int fill_hellos(d2k_sched *s, task *t) {
                переписываем в нём имя: форма — свойство клиента, а не цели
                (см. quic_shape в структуре планировщика). Признак «форма
                измерена» НЕ ставится: измерена она не здесь. */
-            int own = quic_named_find(s, t->name, t->family ? t->family : 4);
+            int own = quic_named_find(s, t->name, t->family ? t->family : 4, t->ip, t->port);
+            int same_name = !strcmp(s->quic_shape_name[t->family == 6], t->name);
             if (own >= 0) {
                 /* Пачка ЭТОГО имени за последние 10 минут — вход клиента. */
                 memcpy(t->trig, s->quic_named[own].bytes, s->quic_named[own].len);
@@ -3775,7 +3795,8 @@ static int fill_hellos(d2k_sched *s, task *t) {
                 say(s, "по %s мерю снятой пачкой этого имени (%zu байт%s)", t->name,
                     t->trig_len, s->quic_named[own].ech ? ", с ECH" : "");
             } else if (s->quic_shape_len[t->family == 6] > 0 &&
-                strcmp(s->quic_shape_name[t->family == 6], t->name) == 0) {
+                       same_name && quic_endpoint_matches(&s->quic_shape_endpoint[t->family == 6],
+                                                         t->ip, t->port)) {
                 memcpy(t->trig, s->quic_shape[t->family == 6], s->quic_shape_len[t->family == 6]);
                 t->trig_len = s->quic_shape_len[t->family == 6];
                 t->trig_snapped = 1;
@@ -3792,7 +3813,7 @@ static int fill_hellos(d2k_sched *s, task *t) {
                                            &t->trig_len) != 0) { return -1; }
                 say(s, "по %s последний QUIC-снимок — пачка чужого имени, её не "
                        "переименовать; мерю собственным Initial (PROFILE)", t->name);
-            } else if (s->quic_shape_len[t->family == 6] > 0) {
+            } else if (!same_name && s->quic_shape_len[t->family == 6] > 0) {
                 int used_sample = 0;
                 if (d2k_quic_prepare_target(s->quic_shape[t->family == 6], s->quic_shape_len[t->family == 6],
                                             t->name, t->trig, sizeof t->trig,
@@ -8141,7 +8162,7 @@ static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
                 step->answered>0 ? "неустойчиво, не засчитано" : "не прошло";
             say(s, "по %s (QUIC) %s, адрес %s: %d/%d, %s%s%s", t->name,
                 step->label, step->addr[0]?step->addr:"—", step->answered,step->sent,note,
-                step->data?"; ":"", step->data?step->data_note:"");
+                step->data_note[0] ? "; " : "", step->data_note);
         }
         /* ТРИ РАЗНЫХ ИСХОДА, И ИХ НЕЛЬЗЯ СЛИВАТЬ В ОДИН.
            «Не нашлось» — это про коробку и бюджет: перебор дошёл до конца и
@@ -13254,7 +13275,8 @@ static int quic_own_initial(const d2k_sched *s, const task *t,
     }
     int f = t->family == 6;
     if (s->quic_shape_len[f] > 0 && s->quic_shape_len[f] <= sizeof t->trig &&
-        strcmp(s->quic_shape_name[f], t->name) == 0) {
+        strcmp(s->quic_shape_name[f], t->name) == 0 &&
+        quic_endpoint_matches(&s->quic_shape_endpoint[f],t->ip,t->port)) {
         *bytes = s->quic_shape[f]; *len = s->quic_shape_len[f]; *seq = s->quic_shape_seq[f];
         return 1;
     }
@@ -13425,6 +13447,9 @@ static void quic_note_multi(d2k_sched *s, const char *name, uint8_t family) {
 }
 
 static void on_shape(d2k_sched *s, const d2k_ev *ev) {
+    quic_endpoint endpoint = {0};
+    if (ev->transport == 17)
+        server_of(ev, endpoint.ip, sizeof endpoint.ip, &endpoint.port);
     if (ev->shape_len == 0 || ev->shape_len > sizeof s->tasks[0]->trig) { return; }
     if (ev->transport == 6 && !d2k_hello_complete(ev->shape, ev->shape_len)) {
         say(s, "снимок TCP (%zu байт) не содержит целого ClientHello — "
@@ -13513,6 +13538,7 @@ static void on_shape(d2k_sched *s, const d2k_ev *ev) {
             snprintf(s->quic_named[slot].name, sizeof s->quic_named[slot].name, "%s", name);
             memcpy(s->quic_named[slot].bytes, ev->shape, ev->shape_len);
             s->quic_named[slot].len = ev->shape_len;
+            s->quic_named[slot].endpoint = endpoint;
             s->quic_named[slot].family = fam;
             s->quic_named[slot].ech = (uint8_t)ech;
             s->quic_named[slot].observed_ms = s->now_ms;
@@ -13604,6 +13630,7 @@ static void on_shape(d2k_sched *s, const d2k_ev *ev) {
         memcpy(s->quic_shape[ev->family == 6], ev->shape, ev->shape_len);
         s->quic_shape_len[ev->family == 6] = ev->shape_len;
         memcpy(s->quic_shape_name[ev->family == 6], name, strlen(name) + 1);
+        s->quic_shape_endpoint[ev->family == 6] = endpoint;
         s->quic_shape_seq[ev->family == 6]++;
     }
     /* Форма TCP сохраняется ВМЕСТЕ С ИМЕНЕМ и тоже ДО поиска задач: подозрение
@@ -13627,6 +13654,8 @@ static void on_shape(d2k_sched *s, const d2k_ev *ev) {
     for (size_t i = 0; i < s->task_count; i++) {
         task *t = s->tasks[i];
         if (t->family != (ev->family ? ev->family : 4)) { continue; }
+        if (ev->transport == 17 && t->transport == 17 &&
+            !quic_endpoint_matches(&endpoint,t->ip,t->port)) continue;
         if (ev->transport == 17 && t->transport == 17 && t->state != T_FREE &&
             t->state != T_WATCHING && t->state != T_SHAPE_WAIT &&
             !t->trig_snapped && !t->reasked && ev->shape_len <= sizeof t->snap &&

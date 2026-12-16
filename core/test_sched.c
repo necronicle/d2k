@@ -7066,11 +7066,11 @@ admission_only_run:
         d2k_catalog_free(&cW);
     }
 
-    /* SHAPE, пришедший ПОКА ИДЁТ QUIC Run, относится к тому же имени и
+    /* SHAPE, пришедший ПОКА ИДЁТ QUIC Run, относится к той же цели и
        обязан запустить ровно один повтор после завершения текущего вопроса.
        Нельзя менять вход активного опыта; повтор обязан получить реальные
        байты события, а не пересобранный профиль с тем же SNI. */
-    {
+    for (int alternate = 0; alternate < 3; ++alternate) {
         d2k_catalog empty = {0};
         d2k_sched *s = d2k_sched_new(&empty, sv[0], 0x2d);
         saidbuf[0] = '\0';
@@ -7081,8 +7081,11 @@ admission_only_run:
         snapshot_entered = snapshot_release = snapshot_ok = 0;
         quic_answer = D2K_V_CLEAR;
         d2k_ev h = ev_hello(17, 40005, "late.quic.example");
+        h.low_port = 443;
         d2k_sched_event(s, &h);
         d2k_ev su = ev_suspect(17, 40005);
+        su.low_port = 443;
+        su.code = D2K_SUSPECT_SILENT;
         d2k_sched_event(s, &su);
         pthread_mutex_lock(&snapshot_mu);
         struct timespec snapshot_deadline;
@@ -7099,6 +7102,11 @@ admission_only_run:
         d2k_ev sh;
         CHECK(quic_shape(&sh, "late.quic.example") == 0,
               "поздний QUIC снимок не собрался");
+        memcpy(sh.low_ip, h.low_ip, 16);
+        memcpy(sh.high_ip, h.high_ip, 16);
+        sh.high_port = 40006;
+        sh.low_port = alternate == 1 ? 500 : h.low_port;
+        if (alternate == 2) sh.low_ip[3]++;
         d2k_sched_event(s, &sh);
         pthread_mutex_lock(&snapshot_mu);
         snapshot_release = 1;
@@ -7106,11 +7114,15 @@ admission_only_run:
         pthread_mutex_unlock(&snapshot_mu);
         settle(s);
         CHECK(snapshot_ok, "поздний SHAPE изменил байты уже идущего QUIC-опыта");
-        CHECK(quic_calls == 2,
-              "снимок QUIC во время ASKING не вызвал ровно один повтор измерения");
-        CHECK(quic_seen_trigger_lens[1] == sh.shape_len &&
-              memcmp(quic_seen_triggers[1], sh.shape, sh.shape_len) == 0,
-              "повтор QUIC-измерения не получил точные байты позднего снимка");
+        if (alternate) {
+            CHECK(quic_calls == 1, "QUIC: снимок другого порта или адреса подменил вход активного замера");
+        } else {
+            CHECK(quic_calls == 2,
+                  "снимок QUIC во время ASKING не вызвал ровно один повтор измерения");
+            CHECK(quic_seen_trigger_lens[1] == sh.shape_len &&
+                  memcmp(quic_seen_triggers[1], sh.shape, sh.shape_len) == 0,
+                  "повтор QUIC-измерения не получил точные байты позднего снимка");
+        }
         d2k_sched_free(s);
         d2k_catalog_free(&empty);
         snapshot_enabled = 0;

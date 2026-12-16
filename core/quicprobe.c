@@ -1864,7 +1864,7 @@ static d2k_quic_arm_data quic_arm_data(const d2k_quic_arm_question *q, const cha
     int connect_rc = d2k_qc_connect(&o, &c, err, sizeof err);
     d.local_port = a.local_port;
     if (connect_rc != 0) {
-        if (connect_rc == -2 || !a.initial_out) {
+        if (connect_rc == D2K_QC_CERT_REQUIRED || connect_rc == -2 || !a.initial_out) {
             snprintf(d.reason, sizeof d.reason, "этап данных не состоялся: %.120s", err);
             return d;
         }
