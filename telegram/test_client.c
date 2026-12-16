@@ -56,6 +56,10 @@ int fixture_secret(const char *name,uint16_t port,const char *ip,const char *roo
 }
 
 int fixture_tcp(const char *ip,uint16_t port,unsigned timeout) {
+    if(timeout==2500){
+        assert(port==443 && !strcmp(ip,"57.144.34.192"));
+        return open("/dev/null",O_RDWR);
+    }
     assert(connections<3);
     if(scenario==CUSTOM)assert(!strcmp(ip,"192.0.2.10") && port==8443 && timeout==10000);
     else assert(!strcmp(ip,official_ips[0]) && port==443 && timeout==5000);
@@ -65,6 +69,11 @@ int fixture_tcp(const char *ip,uint16_t port,unsigned timeout) {
 
 int fixture_tls(SSL_CTX *ctx,int fd,const char *host,const char *sni,
                 enum tg_tls_mode mode,SSL **out) {
+    if(!strcmp(host,"scontent-hel3-1.cdninstagram.com")){
+        assert(!strcmp(host,sni) && mode==TG_TLS_DEFAULT);
+        if(scenario==CERTIFICATE)return TG_SECURITY_ERROR;
+        *out=SSL_new(ctx);assert(*out);return 0;
+    }
     assert(fd>=0 && !strcmp(host,scenario==CUSTOM?"custom.test":official_ws_name) && !strcmp(sni,host));
     enum tg_tls_mode expected=TG_TLS_DEFAULT;
     if((scenario==SHORT_SESSION && connections==2) || scenario==FRESH)expected=TG_TLS_SHORT13;
@@ -315,6 +324,13 @@ static void test_general_handoff(void) {
 }
 
 int main(void) {
+    const char *edge="scontent-hel3-1.cdninstagram.com", *ip="57.144.34.192";
+    assert(meta_edge(NULL,ip,NULL)==0);
+    assert(meta_edge("cdninstagram.com.invalid",ip,"../files/tg-roots.pem")==2);
+    assert(meta_edge(edge,ip,"../files/tg-roots.pem")==0);
+    scenario=CERTIFICATE;
+    assert(meta_edge(edge,ip,"../files/tg-roots.pem")==1);
+    scenario=FRESH;
     char path[512],observer[512];assert(mkdtemp(fixture_dir));
     snprintf(observer,sizeof(observer),"%s/health",fixture_dir);health_path=observer;
     test_general_publish();

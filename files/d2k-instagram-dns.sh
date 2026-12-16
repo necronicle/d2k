@@ -134,6 +134,91 @@ snapshot() {
             if(!seen[h FS $4]++) print h,$4
         }' > "$work/current"
 }
+# Query spare regional nodes only for an active CDN. They never become
+# managed names merely by appearing in the reply.
+REGIONAL='scontent-fra9-1.cdninstagram.com scontent-arn2-1.cdninstagram.com scontent-hel3-1.cdninstagram.com'
+regional_pool() {
+    use_region=0
+    for node in $HOSTS; do
+        case "$node" in scontent-*.cdninstagram.com|video-*.cdninstagram.com|static-*.cdninstagram.com) use_region=1; break;; esac
+    done
+    [ "$use_region" = 1 ] || return 0
+    for node in $REGIONAL; do
+        case " $requested_pool " in *" $node "*) continue;; esac
+        [ "$request_count" -lt 32 ] && [ $((${#body} + ${#node} + 5)) -le 2048 ] || break
+        body="$body,\"$node\""
+        requested_pool="$requested_pool $node"
+        request_count=$((request_count+1))
+    done
+}
+
+# Test each unique IP once per refresh, retry a failed TCP connection once.
+# A certificate is specific to the requested name and never shared across it.
+reachable() {
+    case " $down " in *" $1 "*) return 1;; esac
+    case " $up " in *" $1 "*) return 0;; esac
+    if d2ktg --meta-tcp "$1" || d2ktg --meta-tcp "$1"; then
+        up="$up $1"
+        return 0
+    fi
+    down="$down $1"
+    return 1
+}
+
+select_edges() {
+    ca=/opt/etc/ssl/certs/ca-certificates.crt
+    [ -r "$ca" ] || ca=/etc/ssl/certs/ca-certificates.crt
+    up=''; down=''; picked=''
+    # Only names with a current, in-range answer are eligible. Prefer our
+    # installed address, then native answers, then other nodes of this family.
+    printf '%s\n' "$filtered" | awk -v active="$HOSTS" -v regional="$REGIONAL" '
+        function family(h) {
+            if(h ~ /[.]fbcdn[.]net$/) return "fbcdn"
+            if(h ~ /[.]cdninstagram[.]com$/) return "cdn"
+            return "instagram"
+        }
+        FILENAME==ARGV[1]{old[$1,++count[$1]]=$2;next}
+        NF==2 {host[++n]=$1; ip[n]=$2; has[$1]=1}
+        END {
+            r=split(regional,region," ")
+            m=split(active,names,/[[:space:]]+/)
+            for(i=1;i<=m;i++){
+                h=names[i]; if(!has[h])continue
+                for(j=1;j<=count[h];j++){
+                    a=old[h,j]
+                    if(!seen[h,a]++)print h,a,"prior"
+                }
+                for(j=1;j<=n;j++)
+                    if(host[j]==h && !seen[h,ip[j]]++)print h,ip[j],"native"
+                if(family(h)=="cdn")
+                    for(k=1;k<=r;k++)
+                        for(j=1;j<=n;j++)
+                            if(host[j]==region[k] && !seen[h,ip[j]]++)print h,ip[j],"reserve"
+                for(j=1;j<=n;j++)
+                    if(family(host[j])==family(h) && !seen[h,ip[j]]++)print h,ip[j],"reserve"
+            }
+        }' "$work/owned" - > "$work/options" || return 1
+    : > "$work/target"
+    while read -r name addr kind; do
+        [ "$picked" != "$name" ] || continue
+        if [ "$kind" = prior ]; then is_meta_ip "$addr" || continue; fi
+        reachable "$addr" || continue
+        # A rotating DNS answer or a failed TLS probe alone cannot evict
+        # an installed pin. Check the certificate only before borrowing.
+        if [ "$kind" = reserve ]; then
+            d2ktg --meta-cert "$name" "$addr" "$ca" || continue
+            log "проверен резервный адрес $name $addr"
+        fi
+        printf '%s %s\n' "$name" "$addr" >> "$work/target" || return 1
+        picked=$name
+    done < "$work/options"
+    filtered=$(cat "$work/target") || return 1
+    if [ -z "$filtered" ]; then
+        log 'нет доступных адресов, текущие записи сохранены'
+        return 1
+    fi
+}
+
 reconcile() {
     work=$(mktemp -d /tmp/d2k-meta.XXXXXX) || return 1
     trap 'rm -rf "$work"' EXIT
@@ -146,11 +231,7 @@ reconcile() {
         awk 'FILENAME==ARGV[1]{seen[$0]=1;next} ($1 FS $2) in seen {print $1,$2}' \
             "$work/before" "$MANIFEST" > "$work/owned"
     fi
-    printf '%s\n' "$filtered" | awk -v fixed="$BUILTIN_HOSTS" '
-        BEGIN {n=split(fixed,h," ");for(i=1;i<=n;i++) base[h[i]]=1}
-        !($1 in base) && $1~/^(scontent|video|static)[.-]/ && ++count[$1]>2 {next}
-        NF==2 {print}
-    ' > "$work/target"
+    select_edges || return 1
     awk 'FILENAME==ARGV[1]{seen[$0]=1;next} !($0 in seen)' "$work/before" "$work/target" > "$work/add"
     if [ -s "$work/add" ]; then
         # Repeated rejections must not accumulate speculative claims.
@@ -264,8 +345,11 @@ refresh() {
     case "$RELAY_AUTHORITY" in *:*) RELAY_PORT=${RELAY_AUTHORITY##*:};; esac
     RESOLVE_IP=
     case "$RELAY_HOST" in *.nip.io) _nip=${RELAY_HOST%.nip.io}; case "$_nip" in *[!0-9.]*|*..*|.*|*.) ;; *.*.*.*.*) ;; *.*.*.*) RESOLVE_IP=$_nip;; esac;; esac
+    requested_pool=$HOSTS
+    request_count=0
     body='{"hosts":['; first=1
-    for host in $HOSTS; do [ "$first" = 1 ] || body="$body,"; body="$body\"$host\""; first=0; done
+    for host in $HOSTS; do request_count=$((request_count+1)); [ "$first" = 1 ] || body="$body,"; body="$body\"$host\""; first=0; done
+    regional_pool
     body="$body]}"
     attempts=${D2K_RESOLVE_ATTEMPTS:-3}
     attempt=1
@@ -297,7 +381,7 @@ refresh() {
     esac
     parsed=$(printf '%s' "$response" | sed -e 's/.*"results":{//' -e 's/}}$//' -e 's/\],/\n/g' -e 's/\]$//' | awk '{n1=index($0,"\"");if(!n1)next;r=substr($0,n1+1);n2=index(r,"\"");if(!n2)next;h=substr(r,1,n2-1);ips=substr(r,n2+1);gsub(/[^0-9.,]/,"",ips);n=split(ips,a,",");for(i=1;i<=n;i++)if(a[i]~/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)print h" "a[i]}')
     [ -n "$parsed" ] || { log 'не удалось разобрать ответ VPS'; return 1; }
-    filtered=$(printf '%s\n' "$parsed" | awk -v hosts="$HOSTS" '
+    filtered=$(printf '%s\n' "$parsed" | awk -v hosts="$requested_pool" '
         BEGIN {
             n=split(hosts, names, /[[:space:]]+/)
             for(i=1;i<=n;i++) requested[names[i]]=1

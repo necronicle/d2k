@@ -218,7 +218,16 @@ case "$*" in
 esac
 exec /usr/bin/curl "$@"
 CURL
-chmod +x /tmp/d2k-test-bin/ndmc /tmp/d2k-test-bin/curl
+# The resolver above is synthetic. Its two addresses must not require WAN.
+cat > /tmp/d2k-test-bin/d2ktg <<'EDGE'
+#!/bin/sh
+case "$*" in
+    "--meta-tcp 157.240.9.174"|"--meta-tcp 157.240.9.175") exit 0 ;;
+    --meta-*) exit 1 ;;
+    *) exec /opt/sbin/d2ktg "$@" ;;
+esac
+EDGE
+chmod +x /tmp/d2k-test-bin/d2ktg /tmp/d2k-test-bin/ndmc /tmp/d2k-test-bin/curl
 printf 'ip host www.instagram.com 157.240.9.175\nip host instagram.com 203.0.113.10\nip host unrelated.example 192.0.2.7\nip host notinstagram.com 203.0.113.10\nip host web.whatsapp.com 192.0.2.20\n' > /tmp/d2k-ndmc-state
 export D2K_STUB_PATH=/tmp/d2k-test-bin
 check_manual_dns() {

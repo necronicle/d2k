@@ -93,11 +93,42 @@ EOF
 cat > "$TMP/bin/d2ktg" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$CURL_CALLS"
+case "$1" in
+    --meta-tcp) case " ${DEAD:-} " in *" $2 "*) exit 1;; *) exit 0;; esac ;;
+    --meta-cert) [ "$3" = "${CERT_OK:-}" ] && exit 0; exit 1 ;;
+esac
 exit 2
 EOF
 chmod +x "$TMP/bin/ndmc" "$TMP/bin/curl" "$TMP/bin/openssl" "$TMP/bin/d2ktg"
 export D2K_Z2K_PINS="$TMP/foreign"
 printf 'old.facebook.com 192.0.2.1\n' > "$D2K_Z2K_PINS"
+regional_test() {
+    export D2K_DIR="$TMP/edge" D2K_RUNTIME_DIR="$TMP/edge" D2K_STUB_PATH="$TMP/bin"
+    export NDMC_STATE="$TMP/edge.ndm" NDMC_CALLS="$TMP/edge.calls" CURL_CALLS="$TMP/edge.curl"
+    export D2K_META_RANGES="$TMP/d2k/files/meta-ranges.txt" D2K_RESOLVE_ATTEMPTS=1
+    mkdir -p "$D2K_DIR/state"
+    h=scontent-hel3-1.cdninstagram.com
+    echo "$h" > "$D2K_DIR/live.json.meta-hosts"
+    echo "ip host $h 157.240.205.63" > "$NDMC_STATE"
+    echo "$h 157.240.205.63" > "$D2K_DIR/state/instagram-ip-hosts.tsv"
+    edge_reply='{"results":{"instagram.com":[],"static.cdninstagram.com":["157.240.0.63"],"scontent-hel3-1.cdninstagram.com":["157.240.205.63"],"scontent-fra9-1.cdninstagram.com":["57.144.34.191","57.144.34.192"],"static.xx.fbcdn.net":["157.240.0.6"]}}'
+    export DEAD="157.240.205.63" CERT_OK="57.144.34.192"
+    RESOLVE_BODY="$edge_reply" sh "$SCRIPT" refresh
+    grep -Fxq "ip host $h 57.144.34.192" "$NDMC_STATE" || fail "hel3 did not get verified fra9"
+    grep -q '"scontent-fra9-1.cdninstagram.com"' "$CURL_CALLS" || fail "no regional answer requested"
+    ! grep -Eq 'fra9|205.63|34.191' "$NDMC_STATE" || fail "reserve, dead or mismatched IP pinned"
+    grep -Fq -- "--meta-cert $h 57.144.34.192" "$CURL_CALLS" || fail "wrong certificate hostname"
+    ! grep -Fq -- "--meta-cert $h 157.240.0.63" "$CURL_CALLS" || fail "generic CDN checked before regional media"
+    ! grep -Fq -- "--meta-cert $h 157.240.0.6" "$CURL_CALLS" || fail "borrowed fbcdn for Instagram"
+    : > "$NDMC_CALLS"
+    DEAD='' CERT_OK='' RESOLVE_BODY="$edge_reply" sh "$SCRIPT" refresh
+    [ ! -s "$NDMC_CALLS" ] || fail "working replacement churn"
+    DEAD="157.240.205.63 57.144.34.192" CERT_OK='' RESOLVE_BODY="$edge_reply" sh "$SCRIPT" refresh
+    [ ! -s "$NDMC_CALLS" ] || fail "lost prior pin when all replacements failed"
+    grep -Fxq "$h" "$D2K_DIR/state/instagram-dns-pending" || fail "no retry on failure"
+}
+(regional_test)
+ok "independent regional CDN replacement and stable pin"
 (
     export D2K_DIR="$TMP/full" D2K_RUNTIME_DIR="$TMP/full" D2K_STUB_PATH="$TMP/bin"
     export NDMC_STATE="$TMP/full/state.txt" NDMC_CALLS="$TMP/full/calls" CURL_CALLS="$TMP/full/curl"
@@ -136,9 +167,9 @@ EOS
         done
         RESOLVE_BODY="$body}}"
         sh "$SCRIPT" refresh
-        [ "$(grep -c 'xx.fbcdn.net ' "$NDMC_STATE")" = 8 ] || fail "media cap"
+        [ "$(grep -c 'xx.fbcdn.net ' "$NDMC_STATE")" = 4 ] || fail "media cap"
         ! grep -Eq 'netseer|scontent-5|203.0.113.9|old.facebook.com 192.0.2.2|157.240.0.60' "$NDMC_STATE" || fail "stale pins"
-        [ "$(wc -l < "$NDMC_STATE")" -eq 16 ] || fail "unexpected pin count"
+        [ "$(wc -l < "$NDMC_STATE")" -eq 12 ] || fail "unexpected pin count"
         tail -11 "$TMP/before" | grep -Ev '203.0.113.9|old.facebook.com 192.0.2.2|157.240.0.60' | while read -r line; do grep -Fxq "$line" "$NDMC_STATE" || fail "protected $line"; done
     done
     ! grep -q whatsapp "$D2K_DIR/state/instagram-ip-hosts.tsv" "$CURL_CALLS" || fail "WhatsApp still managed"
@@ -169,15 +200,11 @@ env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$TMP/d2k" D2K_CONFIG="$TMP/d2k/config" \
     D2K_INSTAGRAM_LOG="$TMP/refresh.log" sh "$SCRIPT" refresh || fail "refresh failed"
 
 grep -q '^ip host instagram.com 157.240.9.174$' "$TMP/ndmc-state" || { cat "$TMP/refresh.log" >&2; cat "$TMP/ndmc-calls" >&2; fail "VPS Instagram address was not added"; }
-grep -q '^ip host instagram.com 157.240.9.176$' "$TMP/ndmc-state" || fail "second live Instagram edge was not added"
-for ip in 157.240.9.177 157.240.9.178; do
-    grep -q "^ip host instagram.com $ip$" "$TMP/ndmc-state" || fail "working direct address was lost: $ip"
-done
+[ "$(grep -c '^ip host instagram.com ' "$TMP/ndmc-state")" = 1 ] || fail "more than one live edge"
 grep -q '^ip host notinstagram.com 203.0.113.10$' "$TMP/ndmc-state" || fail "pre-existing user mapping was changed"
 grep -q '^ip host www.instagram.com 157.240.9.175$' "$TMP/ndmc-state" || fail "identical pre-existing mapping was lost"
 ! grep -q '8.8.8.8\|not-instagram.example' "$TMP/ndmc-calls" || fail "untrusted or non-Instagram answer reached ndmc"
 grep -q '^instagram.com 157.240.9.174$' "$TMP/d2k/state/instagram-ip-hosts.tsv" || fail "ownership manifest omitted added address"
-grep -q '^instagram.com 157.240.9.176$' "$TMP/d2k/state/instagram-ip-hosts.tsv" || fail "ownership manifest omitted second added address"
 ! grep -q '^www.instagram.com ' "$TMP/d2k/state/instagram-ip-hosts.tsv" || fail "pre-existing mapping was incorrectly claimed"
 ! grep -qi 'X-Z2K-Auth\|hmac\|test-secret\|old-secret' "$TMP/curl-calls" || fail "d2k resolver request still carries z2k HMAC authentication"
 [ ! -e "$TMP/openssl-key" ] || fail "refresh still computes an HMAC with openssl"
@@ -214,12 +241,11 @@ ok "default resolver is d2k's own C /resolve on port 9443 without authentication
 : > "$TMP/curl-calls"
 env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$TMP/d2k" D2K_CONFIG="$TMP/d2k/config" \
     D2K_META_RANGES="$TMP/d2k/files/meta-ranges.txt" D2K_RELAY_URL=https://resolve.example/resolve \
-    VPS_IP1=157.240.9.180 VPS_IP2=157.240.9.181 \
+    DEAD=157.240.9.174 VPS_IP1=157.240.9.180 VPS_IP2=157.240.9.181 \
     NDMC_STATE="$TMP/ndmc-state" NDMC_CALLS="$TMP/ndmc-calls" CURL_CALLS="$TMP/curl-calls" \
     OPENSSL_KEY="$TMP/openssl-key" D2K_INSTAGRAM_LOG="$TMP/replace.log" sh "$SCRIPT" refresh \
     || fail "refresh could not replace old D2K-owned pairs"
 grep -q '^ip host instagram.com 157.240.9.180$' "$TMP/ndmc-state" || fail "new edge was not installed"
-grep -q '^ip host instagram.com 157.240.9.181$' "$TMP/ndmc-state" || fail "second new edge was not installed"
 ! grep -q '^ip host instagram.com 157.240.9.174$\|^ip host instagram.com 157.240.9.176$' "$TMP/ndmc-state" || fail "stale D2K-owned edges survived replacement"
 grep -q '^ip host notinstagram.com 203.0.113.10$' "$TMP/ndmc-state" || fail "replacement removed a user-owned record"
 grep -q '^instagram.com 157.240.9.180$' "$TMP/d2k/state/instagram-ip-hosts.tsv" || fail "manifest lacks the refreshed edge"
@@ -227,7 +253,7 @@ grep -q '^instagram.com 157.240.9.180$' "$TMP/d2k/state/instagram-ip-hosts.tsv" 
 ok "successful refresh replaces stale D2K-owned pairs without touching user DNS"
 
 cp "$TMP/ndmc-state" "$TMP/before-add-failure"
-if env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$TMP/d2k" NDMC_FAIL_ADD=1 \
+if env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$TMP/d2k" NDMC_FAIL_ADD=1 DEAD=157.240.9.180 \
     D2K_RELAY_URL=https://resolve.example/resolve VPS_IP1=157.240.9.182 VPS_IP2=157.240.9.183 \
     NDMC_STATE="$TMP/ndmc-state" NDMC_CALLS="$TMP/ndmc-calls" CURL_CALLS="$TMP/curl-calls" \
     OPENSSL_KEY="$TMP/openssl-key" D2K_INSTAGRAM_LOG="$TMP/add-failure.log" sh "$SCRIPT" refresh; then
@@ -371,21 +397,20 @@ cmp -s "$EMPTY/manifest-before" "$EMPTY/d2k/state/instagram-ip-hosts.tsv" || fai
 [ ! -s "$EMPTY/ndmc-calls" ] || fail "empty NDM read still changed DNS"
 ok "an empty NDM configuration read is a failure and keeps every claim"
 
-# The resolver can return up to eight addresses per name. Instagram keeps valid
-# Meta addresses throughout the answer and needs no local probe binary.
+# The resolver can return up to eight addresses. Only the last one works.
 JUNK="$TMP/junk"
 mkdir -p "$JUNK/d2k/state" "$JUNK/d2k/files" "$JUNK/d2k/log"
 cp "$TMP/d2k/files/meta-ranges.txt" "$JUNK/d2k/files/"
 printf 'system name test-router\n' > "$JUNK/ndmc-state"
 env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$JUNK/d2k" D2K_META_RANGES="$JUNK/d2k/files/meta-ranges.txt" \
-    D2K_RELAY_URL=https://resolve.example/resolve D2K_RELEASE_ROOT="$JUNK/no-d2ktg" \
+    D2K_RELAY_URL=https://resolve.example/resolve DEAD="157.240.9.174 157.240.9.175 157.240.9.176 157.240.9.177 157.240.9.178" \
     RESOLVE_BODY='{"results":{"instagram.com":["8.8.8.8","157.240.9.174","157.240.9.175","157.240.9.176","157.240.9.177","157.240.9.178","9.9.9.9","157.240.9.179"]}}' \
     NDMC_STATE="$JUNK/ndmc-state" NDMC_CALLS="$JUNK/ndmc-calls" CURL_CALLS="$JUNK/curl-calls" \
     D2K_INSTAGRAM_LOG="$JUNK/refresh.log" sh "$SCRIPT" refresh || { cat "$JUNK/refresh.log" >&2; fail "refresh with junk answers failed"; }
-[ "$(grep -c '^ip host instagram.com 157\.240\.9\.' "$JUNK/ndmc-state")" -eq 6 ] || fail "refresh omitted valid Meta addresses"
+[ "$(grep -c '^ip host instagram.com 157\.240\.9\.' "$JUNK/ndmc-state")" -eq 1 ] || fail "unreachable addresses were installed"
 grep -q '^ip host instagram.com 157.240.9.179$' "$JUNK/ndmc-state" || fail "last VPS address was omitted"
 ! grep -Eq '8\.8\.8\.8|9\.9\.9\.9' "$JUNK/ndmc-calls" || fail "non-Meta address reached ndmc"
-ok "Instagram keeps all eligible VPS addresses without a local TLS probe binary"
+ok "Instagram selects the reachable VPS address after dead entries"
 
 # A refresh that changes nothing does not write the router's flash: NDM's
 # configuration is saved only after an add or a removal; the success mark
@@ -489,7 +514,7 @@ static.xx.fbcdn.net 157.240.205.10
 EOF
 sed 's/^/ip host /' "$FAMS/d2k/state/instagram-ip-hosts.tsv" > "$FAMS/ndmc-state"
 printf '1796900000\ni.instagram.com 157.240.9.60\n' > "$FAMS/d2k/state/instagram-dns-verified.tsv"
-env D2K_STUB_PATH="$TMP/bin" D2K_DIR="$FAMS/d2k" D2K_META_RANGES="$FAMS/d2k/files/meta-ranges.txt" \
+env DEAD="157.240.9.60 157.240.205.10" D2K_STUB_PATH="$TMP/bin" D2K_DIR="$FAMS/d2k" D2K_META_RANGES="$FAMS/d2k/files/meta-ranges.txt" \
     D2K_RELAY_URL=https://resolve.example/resolve \
     RESOLVE_BODY='{"results":{"instagram.com":[],"i.instagram.com":["157.240.9.63"],"web.whatsapp.com":["57.144.245.32"],"static.xx.fbcdn.net":["157.240.205.11"],"pps.whatsapp.net":[],"mmg.whatsapp.net":["8.8.4.4"]}}' \
     NDMC_STATE="$FAMS/ndmc-state" NDMC_CALLS="$FAMS/ndmc-calls" CURL_CALLS="$FAMS/curl-calls" \
@@ -503,7 +528,7 @@ grep -q '^ip host scontent.cdninstagram.com 157.240.9.61$' "$FAMS/ndmc-state" ||
 [ ! -e "$FAMS/d2k/state/instagram-dns-verified.tsv" ] || fail "legacy local verification survived the switch to VPS answers"
 
 ! grep -q '^ip host mmg.whatsapp.net ' "$FAMS/ndmc-state" || fail "WhatsApp with an invalid answer got a borrowed address"
-! grep -q -- '--check-instagram-ip' "$FAMS/curl-calls" || fail "refresh probed an old or new Meta address"
+! grep -q -- '--check-instagram-ip' "$FAMS/curl-calls" || fail "legacy TLS probe ran"
 ok "Meta names refresh independently and keep prior pins for missing names"
 
 # Even a retryable resolver outage must leave all owned DNS records intact.

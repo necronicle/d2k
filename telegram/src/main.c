@@ -11,6 +11,7 @@
 #endif
 #define _POSIX_C_SOURCE 200809L
 #include "../../runtime/d2k_runtime.h"
+#include "../../runtime/d2k_meta_names.h"
 #include "tg_config.h"
 #include "tg_identity.h"
 #include "tg_net.h"
@@ -590,6 +591,24 @@ static int redirect_log(const char *path) {
     if(dup2(fd,STDERR_FILENO)<0){close(fd);return -1;}close(fd);return 0;
 }
 
+/* The DNS helper checks TCP on native answers. Only a substitution needs
+ * an additional authenticated handshake for the original service name. */
+static int meta_edge(const char *host,const char *ip,const char *ca) {
+    struct in_addr addr;
+    if(inet_pton(AF_INET,ip,&addr)!=1 || (host && !d2k_meta_observed_name(host)))return 2;
+    int fd=tg_tcp_connect_ipv4(ip,443,2500);
+    if(fd<0)return 1;
+    if(!host){close(fd);return 0;}
+    SSL_CTX *ctx=tg_tls_client_context(ca);
+    SSL *ssl=NULL;
+    if(ctx) (void)tg_tls_handshake(ctx,fd,host,host,TG_TLS_DEFAULT,&ssl);
+    int ok=ssl!=NULL;
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    close(fd);
+    return ok?0:1;
+}
+
 static int offline_self_check(void) {
     uint8_t encoded[8], payload[2]={0x12,0x34}; tg_frame frame;
     size_t n=tg_mux_encode(encoded,sizeof encoded,7,1,payload,sizeof payload);
@@ -598,6 +617,12 @@ static int offline_self_check(void) {
 }
 
 int main(int argc,char **argv) {
+    if(argc==3 && !strcmp(argv[1],"--meta-tcp"))return meta_edge(NULL,argv[2],NULL);
+    if(argc==5 && !strcmp(argv[1],"--meta-cert")){
+        (void)signal(SIGPIPE,SIG_IGN);
+        alarm(6);
+        return meta_edge(argv[2],argv[3],argv[4]);
+    }
     int offline = d2k_runtime_offline(argc, argv, "d2ktg", offline_self_check);
     if (offline >= 0) return offline;
     general_map_path=getenv("D2K_TG_GENERAL_MAP");
