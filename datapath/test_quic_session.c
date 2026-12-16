@@ -2509,6 +2509,39 @@ static void test_quic_post_handshake_stall(void) {
           "молчание до конца рукопожатия выдано за обрыв после него");
     d2k_session_free(s);
 
+    /* Последний пакет сервера ещё в очереди, повторы клиента уже за ней. */
+    s = stall_flow(50408, 8);
+    ct_write(50408, 10, 8, 1);
+    d2k_session_sweep(s, 2 * S);
+    ct_write(50408, 12, 8, 1);
+    d2k_session_sweep(s, 3 * S);
+    CHECK(!d2k_session_suspects(s), "два пакета на границе очереди");
+    ct_write(50408, 14, 8, 1);
+    d2k_session_sweep(s, 4 * S);
+    CHECK(last_suspect_code(s) == D2K_SUSPECT_QUIC_STALL,
+          "QUIC: missed retries beyond queue after last visible server reply");
+    d2k_session_free(s);
+
+    /* Последний ACK после коротких ответов не является повтором Initial. */
+    s = stall_flow(50409, 3);
+    {
+        uint8_t pkt[1300], buf[4096], data[40] = {0x40};
+        d2k_result result;
+        size_t n = build_udp_pkt(pkt, 50409, 443, data, sizeof data);
+        d2k_session_packet(s, pkt, n, S + S / 4, buf, sizeof buf, &result);
+        ct_write(50409, 2, 3, 1);
+        d2k_session_sweep(s, 3 * S);
+        d2k_session_sweep(s, 4 * S);
+        CHECK(!d2k_session_suspects(s), "QUIC: final packet mistaken for Initial silence");
+        for (unsigned j = 1; j <= 3; ++j)
+            d2k_session_packet(s, pkt, n, 4 * S + j, buf, sizeof buf, &result);
+        ct_write(50409, 5, 3, 1);
+        d2k_session_sweep(s, 5 * S);
+        CHECK(last_suspect_code(s) == D2K_SUSPECT_QUIC_STALL,
+              "QUIC: visible retries classified as Initial silence");
+    }
+    d2k_session_free(s);
+
     /* Счётчиков в таблице нет (accounting выключен) — сказать нечего. */
     s = stall_flow(50404, 8);
     ct_write(50404, 0, 0, 0);
@@ -2525,6 +2558,22 @@ static void test_quic_post_handshake_stall(void) {
     ct_write(50405, 15, 14, 1);
     d2k_session_sweep(s, 2 * S + 500000000ull);
     CHECK(d2k_session_suspects(s) == 0, "тишина короче PTO объявлена обрывом");
+    d2k_session_free(s);
+
+    /* Both endpoints stop after a final client burst within one PTO.
+       Time passing alone cannot turn those packets into retransmissions. */
+    s = stall_flow(50407, 8);
+    ct_write(50407, 120, 140, 1);
+    d2k_session_sweep(s, 2 * S);
+    ct_write(50407, 124, 140, 1);
+    d2k_session_sweep(s, 2 * S + S / 4);
+    d2k_session_sweep(s, 3 * S);
+    d2k_session_sweep(s, 6 * S);
+    CHECK(!d2k_session_suspects(s), "QUIC: idle counters were counted as a retry");
+    ct_write(50407, 125, 140, 1);
+    d2k_session_sweep(s, 7 * S);
+    CHECK(last_suspect_code(s) == D2K_SUSPECT_QUIC_STALL,
+          "QUIC: resumed client retries after silence were missed");
     d2k_session_free(s);
 
     /* Один наблюдаемый поток — один запрос на обход, не чтение таблицы. */

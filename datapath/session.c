@@ -1850,6 +1850,11 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
             if (fl->rev_after_hello == 0 && now_ns >= fl->hello_ns) {
                 fl->quic_rtt_ns = now_ns - fl->hello_ns;
             }
+            /* Признак прогресса QUIC, не доказательство успеха приложения. */
+            if ((fl->saw_initial || fl->client_shape == D2K_PLAN_SHAPE_QUIC) &&
+                fl->rev_after_hello && payload_len >= 21 &&
+                (pkt[payload_off] & 0xc0) == 0x40)
+                fl->quic_short_reply = 1;
             fl->rev_after_hello++;
             fl->last_rev_after_hello_ns = now_ns;
             if (!fl->controller_probe && fl->voice_ssrc_valid &&
@@ -4898,6 +4903,12 @@ static void sweep_one(void *ctx, d2k_flow *f) {
     suspect(c->s, c->now_ns, &f->key, f, D2K_SUSPECT_SILENT, NULL);
 }
 
+static int quic_ct_progress(const d2k_flow *f) {
+    return f->ct_known && (f->ct_reply > f->rev_pkts ||
+           (f->ct_reply == f->rev_pkts && f->quic_short_reply &&
+            f->quic_prev_orig >= f->fwd_pkts));
+}
+
 /* Молчание по UDP. Критерий СВОЙ, а не унаследованный от TCP, и разница не
  * в мелочах:
  *
@@ -4975,10 +4986,10 @@ static void sweep_udp_one(void *ctx, d2k_flow *f) {
         }
         return;
     }
-    /* The queue sees only the first packets. If conntrack saw more replies,
-       their timing belongs to ct_flow, not to the Initial-silence check. */
+    /* Once QUIC progressed, ct_flow owns the retry count even if the last
+       reply is still visible. A final short packet can be just an ACK. */
     if ((f->saw_initial || f->client_shape == D2K_PLAN_SHAPE_QUIC) &&
-        f->ct_known && f->ct_reply > f->rev_pkts) {
+        quic_ct_progress(f)) {
         return;
     }
     /* Один ответ не закрывает наблюдение навсегда: цензор может пропустить
@@ -5013,9 +5024,9 @@ static void sweep_udp_one(void *ctx, d2k_flow *f) {
  * первые 8 пакетов каждой стороны, поэтому смотрим счётчики conntrack:
  *   - кандидат: поток с Initial (с именем или без), ответ в очереди был,
  *     подозрения ещё нет, не зонд контроллера;
- *   - обратный счётчик ушёл ЗА то, что видела очередь (rev_pkts): сервер
- *     прошёл дальше рукопожатия, иначе это молчание рукопожатия, у которого
- *     свой детектор (sweep_udp_one);
+ *   - сервер ответил за окном очереди либо после первого ответа виден
+ *     короткий заголовок QUIC и счётчики покрывают видимые пакеты;
+ *     один ответ на Initial остаётся у sweep_udp_one;
  *   - обратный счётчик стоит не меньше PTO (RFC 9002 §6.2: первый PTO = 3R,
  *     пол секунда как у окна повтора FIN — шаг обхода тоже секунда);
  *   - за это время клиент послал не меньше ТРЁХ пакетов. Без ответа законно
@@ -5168,7 +5179,9 @@ static void ct_flow(void *ctx, d2k_flow *f) {
     memset(&ci, 0, sizeof ci);
     if (c->s->ct_query(c->s->ct_query_ctx, &t, &ci) != 0) { return; }
     uint64_t orig = ci.orig_pkts, reply = ci.reply_pkts;
-    if (!f->ct_known || reply != f->ct_reply) {
+    uint64_t previous = f->quic_prev_orig;
+    f->quic_prev_orig = orig;
+    if (!f->ct_known || reply != f->ct_reply || orig < previous) {
         f->ct_known = 1;
         f->ct_reply = reply;
         f->ct_reply_ns = c->now_ns;
@@ -5182,7 +5195,11 @@ static void ct_flow(void *ctx, d2k_flow *f) {
         f->last_ns = c->now_ns;
         return;
     }
-    if (reply <= f->rev_pkts || orig < f->ct_orig_mark || orig - f->ct_orig_mark < 3) {
+    /* A final burst followed by idle counters is not persistent retrying.
+       Only evaluate a stall on new client traffic. Keep the reply baseline
+       so a later retry on this flow is still observed. */
+    if (orig == previous || !quic_ct_progress(f) || orig < f->ct_orig_mark ||
+        orig - f->ct_orig_mark < 3) {
         return;
     }
     uint64_t pto = 3 * f->quic_rtt_ns;

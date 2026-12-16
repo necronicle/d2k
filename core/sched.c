@@ -17774,6 +17774,16 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                direct/unreachable verdicts still forbid candidate execution. */
             int synthesis_trial = r.verdict == D2K_V_INCONCLUSIVE && r.program_len != 0;
             if (!verdict_proves_block(r.verdict) && !synthesis_trial && !volume_proven && !t->ech_trial && !t->doh_trial) {
+                /* A separate HTTP/3 GET cannot clear a stalled application
+                   flow (e.g. MASQUE). Keep existing bindings, without
+                   promoting this mismatch to a block or a new trial. */
+                int client_stall = t->transport == 17 && !t->deny_recheck &&
+                    t->trigger_code == D2K_SUSPECT_QUIC_STALL && r.verdict == D2K_V_CLEAR;
+                if (client_stall) {
+                    r.verdict = D2K_V_INCONCLUSIVE;
+                    snprintf(r.reason, sizeof r.reason,
+                             "прямая проверка QUIC прошла, восстановление потока клиента не подтверждено");
+                }
                 say(s, "по %s прямой замер не подтвердил блокировку (%s: %s) — "
                        "подбор и применение обхода не запускаю",
                     t->name, verdict_name(r.verdict), r.reason);
@@ -17823,7 +17833,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     int cut_by_deadline = !strncmp(r.reason, "срок замера истёк",
                                                    strlen("срок замера истёк"));
                     search_report(s, t, now_ms, "inconclusive", "none",
-                                  (encrypted_dns_task(t) || cut_by_deadline ||
+                                  (client_stall || encrypted_dns_task(t) || cut_by_deadline ||
                                    (t->transport == 17 && t->arm.handshake_stall_seen)) && r.reason[0]
                                       ? r.reason
                                   : t->vol.rx_unmeasured

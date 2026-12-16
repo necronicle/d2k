@@ -5632,6 +5632,8 @@ rx_short_test:
             settle(s);
             quic_calls = 0; quic_last_data_cut = -1;
             quic_answer = D2K_V_CLEAR;
+            saidbuf[0] = 0;
+            d2k_sched_set_say(s, collect_say, NULL);
             d2k_ev h = ev_hello(17, 41090, "quic-stall.test");
             d2k_sched_event(s, &h);
             d2k_ev su = ev_suspect(17, 41090);
@@ -5643,6 +5645,9 @@ rx_short_test:
                   "обрыв QUIC после рукопожатия не дошёл до замера ответа своим запросом");
             CHECK(quic_last_budget == D2K_BUDGET_FIELD_PACKETS,
                   "свой запрос не получил бюджет коробки (по умолчанию поле 04.10, 25)");
+            CHECK(said("outcome=inconclusive") && !said("outcome=probe-direct"),
+                  "QUIC: HTTP/3 probe cannot prove the stalled client recovered");
+            saidbuf[0] = 0;
             /* Поле 04.10 13:37, rua.gr в Safari: обрыв после рукопожатия
                пришёл подозрением 3 (молчание) — сервер уложился в окно
                очереди. Прежде вопросник проверял только Initial и говорил
@@ -5656,6 +5661,8 @@ rx_short_test:
             settle(s);
             CHECK(quic_calls == 2 && quic_last_data_cut == 1,
                   "молчание QUIC при прошедшем Initial не проверено своим запросом");
+            CHECK(said("outcome=probe-direct"),
+                  "QUIC: Initial silence incorrectly treated as a stalled client");
             CHECK(sent_quic_deny("quic-stall.test") == 0,
                   "QUIC снят по невоспроизведённому обрыву");
             d2k_sched_free(s);

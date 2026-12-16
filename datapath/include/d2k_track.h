@@ -427,7 +427,9 @@ struct d2k_flow {
     uint64_t ct_reply;
     uint64_t ct_reply_ns;
     uint64_t ct_orig_mark;
+    uint64_t quic_prev_orig; /* last sampled client counter, including before PTO */
     uint8_t  ct_known;
+    uint8_t  quic_short_reply; /* short header после первого ответа */
     /* TCP ВСТАЛ НА БЮДЖЕТЕ (задача 56): пакеты С ДАННЫМИ, которые видела
        очередь (по сторонам), и все пакеты сервера ЭТОГО соединения в очереди
        — чтобы из обратного счётчика conntrack вычесть увиденное (rev_pkts
