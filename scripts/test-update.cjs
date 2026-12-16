@@ -219,7 +219,10 @@ try {
   fs.rmSync(unrelatedClaim, { recursive: true });
   fs.writeFileSync(path.join(work, 'owner-file'), 'keep');
   assertClean(work, ['owner-file']);
+  const priorCheck = state().check_seq;
+  assert.ok(Number.isInteger(priorCheck));
   assert.equal(withEnv({ HOLD_FETCH: '1' }, 'check').status, 0);
+  assert.equal(state().check_seq, priorCheck + 1);
   assert.equal(read(path.join(tmp, 'concurrent')), 'locked\n');
   assert.notEqual(withEnv({ INTERRUPT_FETCH: '1' }, 'check').status, 0);
   assertClean(work, ['owner-file']);

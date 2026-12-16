@@ -165,6 +165,19 @@ const json = (data, status=200) => ({ok:status<300,status,json:async()=>data});
     checked = now + 1; await app.pollUpdates();
     assert.equal(nodes['update-state'].textContent, 'Доступна версия 06.10.2026');
   }
+  // Часы роутера могут отставать, спешить или дать ту же секунду.
+  for (const offset of [-120, 120, 0]) {
+    let checked = now + offset, seq = 3;
+    const {app,nodes} = fixture((url,opts) => opts.method === 'POST' ? json({ok:true},202) :
+      json(state({checked_utc:checked,check_seq:seq})));
+    await app.pollUpdates();
+    await nodes['update-check'].listeners.click();
+    assert.equal(nodes['update-install'].disabled, true, 'старый ответ не завершает проверку');
+    if (offset) checked++;
+    else seq++;
+    await app.pollUpdates();
+    assert.equal(nodes['update-install'].disabled, false, 'после проверки установка доступна');
+  }
   // Установка: потерянный ответ (панель перезапускается) — не ошибка, ждём итога.
   {
     let last = 0, current = 'r1', down = false;
@@ -179,7 +192,7 @@ const json = (data, status=200) => ({ok:status<300,status,json:async()=>data});
     assert.equal(nodes['update-action'].hidden, true, 'потерянный ответ на установку не показан ошибкой');
     down = true; await app.pollUpdates();
     assert.match(nodes['update-state'].textContent, /^Устанавливаем обновление/);
-    down = false; last = now + 1; current = 'r2'; await app.pollUpdates();
+    down = false; last = now - 120; current = 'r2'; await app.pollUpdates();
     assert.equal(nodes['update-state'].textContent, 'Установлена последняя версия');
     assert.equal(requests.filter(r=>r.method==='POST').length, 1, 'установка не отправляется повторно');
   }

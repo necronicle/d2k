@@ -574,7 +574,7 @@
   App.prototype.updateCommand = function (action) {
     var self = this;
     if (!this.$("updates-body") || this.updatePending) return Promise.resolve();
-    this.updatePending = { action: action, at: Date.now() };
+    this.updatePending = { action: action, at: Date.now(), before: this.updateStatus || {} };
     this.updateMessage("");
     this.renderUpdates(this.updateStatus);
     return this.updateRequest("/api/control/update-" + action, true).then(function (reply) {
@@ -613,12 +613,16 @@
       var s = reply.data, pending = self.updatePending;
       self.updateFailed = false;
       self.updateStatus = s;
-      /* Команда завершена, когда служба снова свободна и состояние новее нажатия
-         (установка — когда записан её итог). Тумблер завершается сразу. */
+      /* Сравниваем результаты самого роутера. Часы браузера могут расходиться
+         с его часами, а при обновлении старой версии ещё нет счётчиков. */
       if (pending && !s.busy) {
-        var since = Math.floor(pending.at / 1000) - 5;
-        var done = pending.action === "install" ? num(s.last_utc) >= since :
-          pending.action === "check" ? num(s.checked_utc) >= since : true;
+        var done = true;
+        if (pending.action === "install" || pending.action === "check") {
+          var stamp = pending.action === "install" ? "last_utc" : "checked_utc";
+          var seq = pending.action + "_seq";
+          done = num(s[stamp]) > 0 && (num(s[stamp]) !== num(pending.before[stamp]) ||
+            (num(s[seq]) || 0) !== (num(pending.before[seq]) || 0));
+        }
         if (pending.action.indexOf("time-") === 0) {
           var target = pending.action === "time-default" ? "" : pending.action.slice(5);
           done = s.auto_time === target;

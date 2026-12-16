@@ -112,15 +112,12 @@ static int insert_ip(d2k_provider_ips *ips,const d2k_provider_ip *ip) {
 int d2k_provider_ips_observe(d2k_provider_ips *ips,const d2k_dns_answer *a,uint64_t now) {
     (void)now;
     if(!ips||!a||a->count>D2K_DNS_ANSWER_MAX_ADDR||(a->type!=1&&a->type!=28))return 0;
-    int cache= cache_cluster(a->question,"gvt1.com") || cache_cluster(a->question,"googlevideo.com");
-    if(!cache && !suffix(a->question,"googlevideo.com"))return 0;
+    if(!suffix(a->question,"googlevideo.com") && !cache_cluster(a->question,"gvt1.com"))return 0;
     int changed=0;
     for(size_t i=0;i<a->count;i++) {
         d2k_provider_ip ip=key(a->addresses[i],a->type==1?4:6);
-        if(!unicast(&ip))continue;
-        /* Only a recognized cache question authorizes an ISP address.
-         * dns_capture follows the question's CNAME chain and ignores other RRs. */
-        if(!cache && !google_address(ip.address,ip.family))continue;
+        /* Cache names can point to shared ISP addresses. */
+        if(!unicast(&ip) || !google_address(ip.address,ip.family))continue;
         int result=insert_ip(ips,&ip);
         if(result<0)return -1;
         changed |= result;
@@ -146,11 +143,12 @@ int d2k_provider_ips_load(d2k_provider_ips *ips,const char *path,uint64_t now) {
     if(!f)return -1;
     d2k_provider_ips fresh={0};
     char line[128];
-    /* v2 also admitted non-cache names outside Google. Relearn those IPs
-     * from DNS instead of treating an old address alone as GGC evidence. */
+    /* Both v2 and v3 can contain operator addresses. Republish once
+     * after removing them, even when no Google addresses remain. */
     int header=fgets(line,sizeof line,f)!=NULL;
     int legacy=header && !strcmp(line,"d2k-provider-ips 2\n");
     int ok=legacy || (header && !strcmp(line,"d2k-provider-ips 3\n"));
+    int rewrite=legacy;
     while(ok && fgets(line,sizeof line,f)) {
         size_t n=strcspn(line,"\n");
         if(line[n]!='\n'){ok=0;break;}
@@ -159,12 +157,12 @@ int d2k_provider_ips_load(d2k_provider_ips *ips,const char *path,uint64_t now) {
         int family=strchr(line,':')?6:4;
         if(inet_pton(family==4?AF_INET:AF_INET6,line,addr)!=1){ok=0;break;}
         d2k_provider_ip ip=key(addr,family);
-        if(legacy && !google_address(ip.address,ip.family))continue;
+        if(!google_address(ip.address,ip.family)){rewrite=1;continue;}
         if(!unicast(&ip)||insert_ip(&fresh,&ip)<0)ok=0;
     }
     if(ferror(f))ok=0;
     fclose(f);
-    if(ok){d2k_provider_ips_free(ips);fresh.dirty=legacy;*ips=fresh;}
+    if(ok){d2k_provider_ips_free(ips);fresh.dirty=rewrite;*ips=fresh;}
     else d2k_provider_ips_free(&fresh);
     return ok?0:-1;
 }

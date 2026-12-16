@@ -40,7 +40,7 @@ typedef struct {
     int control_enabled;
     int listener_fd;
     int proxy_fd;
-    const char *keen_host; /* set only for the dedicated loopback socket */
+    const char *keen_host; /* router-local proxy candidate, checked against ndmc */
     const char *keen_backend;
 } d2k_panel_config;
 

@@ -70,14 +70,20 @@ current_id() { head -n 1 "$DIR/release-id" 2>/dev/null; }
 arch() { head -n 1 "$DIR/release-arch" 2>/dev/null; }
 
 # Состояние для панели. Всё, что не передано, берётся из прежнего файла.
-# $1 busy ("", checking, installing); остальное — через переменные.
+# $1 busy, $2 завершённая команда. Два результата могут прийти за одну секунду.
+result_seq() {
+    seq=$(field "$1_seq")
+    case "$seq" in ''|*[!0-9]*|0?*|??????????*) seq=0 ;; esac
+    if [ "$1" = "$2" ]; then seq=$(((seq + 1) % 1000000000)); fi
+    printf '%s' "$seq"
+}
 write_state() {
     mkdir -p "$DIR/state" || return 1
     latest_json=null
     [ ! -s "$WORK/latest.json" ] || latest_json=$(tr -d '\n' < "$WORK/latest.json")
     tmp="$STATE.new.$$"
-    printf '{"busy":"%s","current":"%s","arch":"%s","auto":%s,"auto_time":"%s","checked_utc":%s,"check_ok":%s,"check_error":"%s","latest":%s,"last_utc":%s,"last_ok":%s,"last_release":"%s","last_message":"%s","bad_release":"%s"}\n' \
-        "$1" "$(jtext "$(current_id)")" "$(jtext "$(arch)")" \
+    printf '{"busy":"%s","check_seq":%s,"install_seq":%s,"current":"%s","arch":"%s","auto":%s,"auto_time":"%s","checked_utc":%s,"check_ok":%s,"check_error":"%s","latest":%s,"last_utc":%s,"last_ok":%s,"last_release":"%s","last_message":"%s","bad_release":"%s"}\n' \
+        "$1" "$(result_seq check "${2:-}")" "$(result_seq install "${2:-}")" "$(jtext "$(current_id)")" "$(jtext "$(arch)")" \
         "$([ "$AUTOUPDATE" = 1 ] && echo true || echo false)" "$AUTOUPDATE_TIME" \
         "${S_CHECKED:-$(field checked_utc)}" "${S_CHECK_OK:-$(field check_ok)}" \
         "$(jtext "${S_CHECK_ERROR-$(field check_error)}")" "$latest_json" \
@@ -129,12 +135,12 @@ do_check() {
     defaults
     write_state checking
     if check && cleanup_staging; then
-        S_CHECKED=$(now) S_CHECK_OK=true S_CHECK_ERROR='' write_state ""
+        S_CHECKED=$(now) S_CHECK_OK=true S_CHECK_ERROR='' write_state "" check
         log "проверка: последний выпуск $(latest_id), установлен ${current:-$(current_id)}"
         return 0
     fi
     check_error=${check_error:-не удалось очистить временные файлы проверки}
-    S_CHECKED=$(now) S_CHECK_OK=false S_CHECK_ERROR=$check_error write_state ""
+    S_CHECKED=$(now) S_CHECK_OK=false S_CHECK_ERROR=$check_error write_state "" check
     log "проверка не удалась: $check_error"
     return 1
 }
@@ -230,7 +236,7 @@ cleanup_failed() {
     defaults
     case "$action" in
         install) finish false "$(current_id)" "$1" ;;
-        check) S_CHECKED=$(now) S_CHECK_OK=false S_CHECK_ERROR=$1 write_state ""; log "$1" ;;
+        check) S_CHECKED=$(now) S_CHECK_OK=false S_CHECK_ERROR=$1 write_state "" check; log "$1" ;;
         *) log "$1" ;;
     esac
 }
@@ -301,7 +307,7 @@ do_install() {
 }
 finish() {
     # $1 ok, $2 выпуск, $3 сообщение, $4 плохой выпуск (или пусто).
-    S_LAST_UTC=$(now) S_LAST_OK=$1 S_LAST_RELEASE=$2 S_LAST_MESSAGE=$3 S_BAD=${4-$(field bad_release)} write_state ""
+    S_LAST_UTC=$(now) S_LAST_OK=$1 S_LAST_RELEASE=$2 S_LAST_MESSAGE=$3 S_BAD=${4-$(field bad_release)} write_state "" install
     log "$3"
 }
 # Once install health or rollback restart is confirmed, atomically separate

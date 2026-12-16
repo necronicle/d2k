@@ -258,13 +258,31 @@ static int keen_domain(const char *h, size_t n) {
     return 0;
 }
 
+/* Only KeenDNS HTTPS ports. Compare non-default ports as part of the
+ * authority whenever the proxy preserves the external Host. */
+static int keen_authority(const d2k_panel_config *cfg,const char *h,size_t *len) {
+    size_t n=*len;
+    const char *colon=memchr(h,':',n);
+    if (colon) {
+        n=(size_t)(colon-h);
+        size_t m=*len-n;
+        if (matches(colon,m,":443")) *len=n;
+        else if (!matches(colon,m,":5083") && !matches(colon,m,":5443") &&
+                 !matches(colon,m,":8443") && !matches(colon,m,":65083")) return 0;
+    }
+    return *cfg->keen_host ? matches(h,n,cfg->keen_host) : keen_domain(h,n);
+}
+
+static int backend_host(const d2k_panel_config *cfg,const char *h,size_t n) {
+    const char *b=cfg->keen_backend, *colon=b?strrchr(b,':'):NULL;
+    return matches(h,n,b) || (colon && n==(size_t)(colon-b) && !memcmp(h,b,n));
+}
+
 static int keen_host_ok(const d2k_panel_config *cfg, const char *req) {
     const char *h;
     size_t n;
     if (!header_value(req,"Host",&h,&n)) return 0;
-    if (matches(h,n,cfg->keen_backend) || matches(h,n,"127.0.0.1")) return 1;
-    if (n>4 && !memcmp(h+n-4,":443",4)) n-=4;
-    return *cfg->keen_host ? matches(h,n,cfg->keen_host) : keen_domain(h,n);
+    return backend_host(cfg,h,n) || keen_authority(cfg,h,&n);
 }
 
 static int d2k_panel_same_origin(const d2k_panel_config *cfg, const char *req) {
@@ -279,11 +297,9 @@ static int d2k_panel_same_origin(const d2k_panel_config *cfg, const char *req) {
     if (!header_value(req,"Origin",&source,&n)) return !source && marker && has_site;
     if (n<=8 || memcmp(source,"https://",8)) return 0;
     source+=8; n-=8;
-    if (*cfg->keen_host) return matches(source,n,cfg->keen_host);
-    if (!keen_domain(source,n) || !header_value(req,"Host",&host,&h)) return 0;
-    if (matches(host,h,cfg->keen_backend) || matches(host,h,"127.0.0.1"))
-        return marker && has_site;
-    if (h>4 && !memcmp(host+h-4,":443",4)) h-=4;
+    if (!keen_authority(cfg,source,&n) || !header_value(req,"Host",&host,&h)) return 0;
+    if (backend_host(cfg,host,h)) return marker && has_site;
+    if (!keen_authority(cfg,host,&h)) return 0;
     return n==h && !strncasecmp(source,host,n);
   }
   const char *host = NULL, *origin = NULL;
@@ -1259,7 +1275,7 @@ static int api_diagnostics(int fd,const d2k_panel_config *cfg,const char *req,
     free(body);return rc;
 }
 
-/* The proxy owns authentication. Require every matching loopback upstream
+/* The proxy owns authentication. Require every matching upstream
  * to have auth, even if several web applications point to the same port.
  * Read live settings only for proxy requests. Never log or persist them. */
 static int protected_upstream(int fd,const d2k_panel_config *cfg) {
@@ -1287,8 +1303,9 @@ static int protected_upstream(int fd,const d2k_panel_config *cfg) {
             if (!strcmp(line,"auth")) auth=1;
             if (!strcmp(line,"no auth")) auth=0;
             char ip[64],port[6],tail;
-            if (sscanf(line,"upstream http %63s %5[0-9] %c",ip,port,&tail)==2 &&
-                !strcmp(ip,"127.0.0.1") && !strcmp(port,strrchr(cfg->keen_backend,':')+1))
+            const char *backend=cfg->keen_backend, *colon=backend?strrchr(backend,':'):NULL;
+            if (colon && sscanf(line,"upstream http %63s %5[0-9] %c",ip,port,&tail)==2 &&
+                matches(backend,(size_t)(colon-backend),ip) && !strcmp(port,colon+1))
                 target=1;
         }
     }

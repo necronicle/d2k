@@ -101,6 +101,17 @@ async function main() {
     const access='/api/access?open';
     assert.equal(await request(lan,name,origin,access),200);
     assert.equal(await request(lan,'127.0.0.1:'+lan,origin,access,proof),200);
+    for (const port of ['8443','5083','5443','65083']) {
+      const external = name + ':' + port;
+      assert.equal(await request(lan,external,null,'/'),200);
+      assert.equal(await request(lan,external,'https://'+external,access,proof),200);
+      assert.equal(await request(lan,'127.0.0.1:'+lan,'https://'+external,access,proof),200);
+    }
+    assert.equal(await request(lan,name+':8443',origin+':5443',access,proof),403);
+    assert.equal(await request(lan,name+':8443',origin,access,proof),403);
+    assert.equal(await request(lan,'127.0.0.1:'+lan,origin+':8443',access),403);
+    for (const suffix of [':0',':444',':8443:443',':8443/path',':8443@other.invalid'])
+      assert.equal(await request(lan,'127.0.0.1:'+lan,origin+suffix,access,proof),403);
     assert.equal(await request(lan,name,'',access,proof),200);
     assert.equal(await request(lan,name,'https://other.home.keenetic.pro',access,proof),403);
     assert.equal(await request(lan,name,'null',access,proof),403);
@@ -110,6 +121,30 @@ async function main() {
     assert.equal(await request(lan,name,null,'/api/status'),403);
   } finally {
     if (child.exitCode===null) {const done=once(child,'exit');child.kill();await done;}
+  }
+  // Main listener, no dedicated proxy socket. Restrict ordinary LAN access.
+  fs.writeFileSync(dir+'/config.keendns-only','');
+  fs.writeFileSync(dir+'/config','PANEL_LISTEN=0.0.0.0:'+lan+'\n');
+  fs.writeFileSync(dir+'/ndmc.rules',rules(lan,true));
+  const auto=spawn('./d2kpanel',['serve','--config',dir+'/config','--service',dir+'/stub',
+    '--state-dir',dir,'--assets','../internal/web/assets'],{stdio:'inherit',env:{...process.env,PATH:dir+':'+process.env.PATH}});
+  try {
+    const backend='127.0.0.1:'+lan;
+    for(let i=0;i<50;i++) {
+      try { assert.equal(await request(lan,backend,null,'/'),200); break; }
+      catch(e) { if(e.code!=='ECONNREFUSED'||i===49) throw e; }
+      await new Promise(r=>setTimeout(r,30));
+    }
+    const status=await (await fetch('http://'+backend+'/api/status')).json();
+    assert.equal(status.snapshot.keendns,true);
+    assert.equal(status.snapshot.keendns_only,true);
+    const proof='X-D2K-Panel: 1\r\nSec-Fetch-Site: same-origin\r\n';
+    assert.equal(await request(lan,backend,origin,'/api/control/update-check',proof),202);
+    fs.writeFileSync(dir+'/ndmc.rules',rules(lan,false));
+    assert.equal(await request(lan,backend,origin,'/api/control/update-check',proof),403);
+    assert.equal(await request(lan,backend,null,'/api/status'),403);
+  } finally {
+    if (auto.exitCode===null) {const done=once(auto,'exit');auto.kill();await done;}
   }
 }
 main().finally(()=>fs.rmSync(dir,{recursive:true,force:true}));

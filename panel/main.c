@@ -310,6 +310,37 @@ invalid:
     return -1;
 }
 
+/* A wildcard listener also serves local tools on systems without Keenetic.
+ * Detect the same CLI used by panel_query once, never from HTTP headers. */
+static int has_ndmc(void) {
+    const char *path=getenv("PATH");
+    while (path && *path) {
+        size_t n=strcspn(path,":");
+        char cmd[1024];
+        if (*path=='/' && n+sizeof "/ndmc"<=sizeof cmd) {
+            memcpy(cmd,path,n);
+            memcpy(cmd+n,"/ndmc",sizeof "/ndmc");
+            if (!access(cmd,X_OK)) return 1;
+        }
+        path=path[n]?path+n+1:NULL;
+    }
+    return 0;
+}
+
+/* A router proxy can connect to the router's own LAN address. Trust
+ * only the local TCP peer here. server.c requires an authenticated rule
+ * for the exact destination before exposing the proxy interface. */
+static int router_backend(const struct sockaddr_in *peer,const struct sockaddr_in *local,
+                          char out[32]) {
+    if (peer->sin_family!=AF_INET || local->sin_family!=AF_INET ||
+        (peer->sin_addr.s_addr!=local->sin_addr.s_addr &&
+         peer->sin_addr.s_addr!=htonl(0x7f000001u))) return 0;
+    char ip[INET_ADDRSTRLEN];
+    if (!inet_ntop(AF_INET,&local->sin_addr,ip,sizeof ip)) return 0;
+    snprintf(out,32,"%s:%u",ip,(unsigned)ntohs(local->sin_port));
+    return 1;
+}
+
 static int is_loopback_addr(const char *addr) {
     char host[256], port[16];
     if (split_listen(addr, host, sizeof host, port, sizeof port) != 0) { return 0; }
@@ -412,10 +443,13 @@ static int serve(const char *listen_addr, const char *live_path, const char *ass
 
     char host[254] = "", backend[32];
     int proxy = -1;
+    int automatic = !*keendns && access("/etc/openwrt_release", F_OK) != 0;
+    int check_router = automatic && !is_loopback_addr(listen_addr);
+    int wildcard_proxy = check_router && has_ndmc();
     if (*keendns) {
         /* Existing installations retain their explicit upstream until migration. */
         proxy = keen_listener(keendns, host, backend);
-    } else if (access("/etc/openwrt_release", F_OK) != 0) {
+    } else if (automatic) {
         char address[256], port[6];
         if (!split_listen(listen_addr,address,sizeof address,port,sizeof port) &&
             strcmp(address,"127.0.0.1") && strcmp(address,"localhost") &&
@@ -454,6 +488,20 @@ static int serve(const char *listen_addr, const char *live_path, const char *ass
         }
         cfg.keen_host = last ? host : NULL;
         cfg.keen_backend = last ? backend : NULL;
+        char lan_backend[32];
+        if (!last && check_router && peer.ss_family==AF_INET) {
+            struct sockaddr_in local;
+            socklen_t size=sizeof local;
+            if (getsockname(client,(struct sockaddr *)&local,&size) != 0 || size!=sizeof local) {
+                close(client);
+                continue;
+            }
+            if ((local.sin_addr.s_addr!=htonl(0x7f000001u) || wildcard_proxy) &&
+                router_backend((const struct sockaddr_in *)&peer,&local,lan_backend)) {
+                cfg.keen_host = "";
+                cfg.keen_backend = lan_backend;
+            }
+        }
         struct timeval timeout = { .tv_sec = 5, .tv_usec = 0 };
         (void)fcntl(client, F_SETFD, FD_CLOEXEC);
         (void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);

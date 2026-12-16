@@ -6,6 +6,9 @@
  * retain the copyright notice and the full MIT license text.
  */
 
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include "server.h"
 
@@ -618,7 +621,45 @@ static void test_diagnostic_history_controls_and_download(void) {
     assert(rmdir(dir)==0);
 }
 
+static void test_keen_router_upstream(void) {
+    char dir[]="/tmp/d2k-keen-XXXXXX",cmd[128],config[128],reply[8192];
+    assert(mkdtemp(dir));
+    snprintf(cmd,sizeof cmd,"%s/ndmc",dir);
+    snprintf(config,sizeof config,"%s/config",dir);
+    char *saved=strdup(getenv("PATH")); assert(saved);
+    assert(!setenv("PATH",dir,1));
+    d2k_panel_config cfg={.control_enabled=1,.config_path=config,.mode="apply",
+        .state_dir=dir,.keen_host="",.keen_backend="192.168.1.1:8090"};
+    const char *post="POST /api/access?open HTTP/1.1\r\nHost: 192.168.1.1:8090\r\n"
+        "Origin: https://d2k.home.keenetic.pro\r\nX-D2K-Panel: 1\r\nSec-Fetch-Site: same-origin\r\n\r\n";
+    const char *rules[]={
+        "ip http proxy d2k\n    upstream http 192.168.1.1 8090\n    auth\n!",
+        "ip http proxy d2k\n    upstream http 192.168.1.1 8090\n    no auth\n!",
+        "ip http proxy d2k\n    upstream http 127.0.0.1 8090\n    auth\n!",
+        "ip http proxy d2k\n    upstream http 192.168.1.1 8091\n    auth\n!",
+        "ip http proxy a\n    upstream http 192.168.1.1 8090\n    auth\n!\nip http proxy b\n    upstream http 192.168.1.1 8090\n!"
+    };
+    for(size_t i=0;i<sizeof rules/sizeof rules[0];i++) {
+        FILE *f=fopen(cmd,"w"); assert(f);
+        fprintf(f,"#!/bin/sh\necho '%s'\n",rules[i]);
+        assert(!fclose(f) && !chmod(cmd,0700));
+        request(&cfg,post,reply,sizeof reply);
+        assert(strstr(reply,i?"403 Forbidden":"200 OK"));
+        if(!i) {
+            request(&cfg,"GET /api/status HTTP/1.1\r\nHost: 192.168.1.1:8090\r\n\r\n",reply,sizeof reply);
+            assert(strstr(reply,"\"keendns\":true"));
+            cfg.keen_host=NULL;
+            request(&cfg,post,reply,sizeof reply);
+            assert(strstr(reply,"403 Forbidden"));
+            cfg.keen_host="";
+        }
+    }
+    assert(!setenv("PATH",saved,1));free(saved);
+    unlink(cmd);rmdir(dir);
+}
+
 int main(void) {
+    test_keen_router_upstream();
     signal(SIGPIPE, SIG_IGN);
     test_diagnostic_history_controls_and_download();
     test_api_exposes_live_knowledge();

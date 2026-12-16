@@ -24,6 +24,15 @@ static int parse(const char *text) {
     unlink(path); return rc;
 }
 int main(void) {
+    struct sockaddr_in local={.sin_family=AF_INET,.sin_port=htons(8090)};
+    assert(inet_pton(AF_INET,"192.168.1.1",&local.sin_addr)==1);
+    struct sockaddr_in peer=local;
+    char backend[32];
+    assert(router_backend(&peer,&local,backend) && !strcmp(backend,"192.168.1.1:8090"));
+    peer.sin_addr.s_addr=htonl(0x7f000001u);
+    assert(router_backend(&peer,&local,backend));
+    assert(inet_pton(AF_INET,"192.168.1.67",&peer.sin_addr)==1);
+    assert(!router_backend(&peer,&local,backend));
     assert(parse("SCHEMA='1'\nMODE='apply'\nSTATE_DIR='/opt/d2k/state'\nQUEUE_NUM=\"2000\"\nPANEL_LISTEN='0.0.0.0:8080'\n") == 0);
     assert(parse("SCHEMA=1\nMODE=apply\nSTATE_DIR=/opt/d2k/state\nQUEUE_NUM=2000\n") == 0);
     assert(parse("QUEUE_NUM=\n") == -1);

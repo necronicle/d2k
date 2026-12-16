@@ -57,6 +57,9 @@ static void test_provider_ip_preflight(void){
     strcpy(a.question,"rr2---sn-node.googlevideo.com");
     a.addresses[0][0]=192;a.addresses[0][1]=0;a.addresses[0][2]=2;a.addresses[0][3]=1;
     uint64_t now=(uint64_t)time(NULL);
+    CHECK(!d2k_provider_ips_observe(&ips,&a,now));
+    const uint8_t google[4]={173,194,6,1};
+    memcpy(a.addresses[0],google,4);
     CHECK(d2k_provider_ips_observe(&ips,&a,now));
     const char *path="/tmp/d2k-preflight-provider-test";
     CHECK(!d2k_provider_ips_save(&ips,path,now));
@@ -66,6 +69,8 @@ static void test_provider_ip_preflight(void){
     uint8_t p[256];size_t n=packet(p,0,2,100,0,0);d2k_pf_out o;
     CHECK(!d2k_session_preflight_packet(s,p,n,10,&o));
     CHECK(!d2k_session_provider_ips_load(s,path,now));
+    CHECK(!d2k_session_preflight_packet(s,p,n,10,&o)); /* operator GGC */
+    memcpy(p+16,google,4);
     p[19]=2;CHECK(!d2k_session_preflight_packet(s,p,n,10,&o));
     p[19]=1;w16(p+22,80);CHECK(!d2k_session_preflight_packet(s,p,n,10,&o));
     w16(p+22,443);
@@ -77,6 +82,7 @@ static void test_provider_ip_preflight(void){
         if(o.packet[0][i]==3 && o.packet[0][i+1]==3 && o.packet[0][i+2]==1)scale=1;
     CHECK(scale);
     n=packet(p,1,0x12,900,101,0);
+    memcpy(p+12,google,4);
     CHECK(d2k_session_preflight_packet(s,p,n,20,&o));
     CHECK(o.count==2);
     CHECK(o.len[1]>40 && o.len[1]-40<=536);
