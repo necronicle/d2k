@@ -132,7 +132,10 @@ echo "/dev/root 100692 18544 $avail 19% /"`));
   // Sourced by uninstall.sh: definitions only, no exit.
   fixture('files/d2k-ppe-deoffload.sh', sh('d2k_ppe_remove() { :; }'));
   for (const name of ['d2k-fw-heal.sh', '001-d2k.sh', 'd2k-tg-firewall.sh', 'd2k-tg-watchdog.sh',
-    'd2k-instagram-dns-scheduler.sh', 'd2k-instagram-dns.sh', 'd2k-log-maintenance.sh', 'd2k-update.sh']) fixture(`files/${name}`, sh('exit 0'));
+    'd2k-log-maintenance.sh', 'd2k-update.sh']) fixture(`files/${name}`, sh('exit 0'));
+  for (const name of ['d2k-dns-cache.sh', 'd2k-dns-lease.sh', 'd2k-dns-migrate.sh']) {
+    fixture(`files/${name}`, fs.readFileSync(path.join(root, 'files', name), 'utf8'));
+  }
   fixture('files/d2k-openwrt-init', fs.readFileSync(path.join(root, 'files/d2k-openwrt-init'), 'utf8')
     .replaceAll('/etc/rc.common', path.join(tmp, 'etc/rc.common')));
   for (const name of ['meta-ranges.txt', 'tg-roots.pem', 'fake/stun.bin', 'fake/quic_initial_dbankcloud_ru.bin']) fixture(`files/${name}`, 'fixture\n');
