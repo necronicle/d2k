@@ -12,7 +12,68 @@
 #include <string.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x); exit(1); } } while(0)
 
+static void service_zones(void) {
+    static const char *const names[]={"whatsapp.com","Web.WhatsApp.Com.","mmg.whatsapp.net",
+        "whatsapp.net","facebook.com","graph.facebook.com","instagram.com","static.xx.fbcdn.net"};
+    uint8_t buf[512],old[4]={157,240,224,60};
+    d2k_dns_refresh j;
+    for(size_t i=0;i<sizeof names/sizeof *names;i++){
+        d2k_dns_pending *p=d2k_dns_pending_new();
+        CHECK(p);
+        d2k_dns_pending_failed(p,names[i],"157.240.224.60",443);
+        CHECK(d2k_dns_pending_take(p,1,&j,buf,sizeof buf) && j.meta);
+        CHECK(!d2k_dns_refresh_start(&j,names[i],old,1,1,buf,sizeof buf));
+        d2k_dns_pending_free(p);
+    }
+    CHECK(!d2k_dns_meta_start(&j,"notwhatsapp.com",old,1,1,buf,sizeof buf));
+    CHECK(!d2k_dns_meta_start(&j,"facebook.com.example",old,1,1,buf,sizeof buf));
+    CHECK(!d2k_dns_meta_start(&j,"x-netseer-ipaddr-assoc.xx.fbcdn.net",old,1,1,buf,sizeof buf));
+    CHECK(!d2k_dns_refresh_start(&j,"x-netseer-ipaddr-assoc.xx.fbcdn.net",old,1,1,buf,sizeof buf));
+}
+
 int main(void) {
+    service_zones();
+    {
+        d2k_dns_pending *p=d2k_dns_pending_new();
+        d2k_dns_refresh j;
+        uint8_t q[512];
+        const char *ip="2a03:2880:f265:c6:face:b00c:0:7260";
+        d2k_dns_pending_failed(p,"notwhatsapp.net",ip,5222);
+        d2k_dns_pending_failed(p,"g.whatsapp.net","fc00::1",5222);
+        CHECK(!d2k_dns_pending_take(p,1,&j,q,sizeof q));
+        d2k_dns_pending_failed(p,"g.whatsapp.net",ip,5222);
+        size_t len=d2k_dns_pending_take(p,1,&j,q,sizeof q);
+        CHECK(len>26 && q[len-25]==28 && j.meta && j.port==5222);
+        uint8_t ans[512],plain[256],reply[512];
+        size_t n=d2k_dns_question("g.whatsapp.net",28,1,plain,sizeof plain);
+        memcpy(ans,q,n);ans[2]=0x81;ans[3]=0x80;ans[7]=1;
+        uint8_t rr[]={0xc0,12,0,28,0,1,0,0,0,60,0,16,
+                      0x2a,3,0x28,0x80,0xf3,0x7e,1,0x21,0xfa,0xce,0xb0,12,0,0,0x72,0x60};
+        memcpy(ans+n,rr,sizeof rr);memcpy(ans+n+sizeof rr,q+n,22);
+        d2k_meta_ranges ranges={.count=1};
+        ans[n+12]=0x26;
+        CHECK(!d2k_dns_meta_answer(&j,j.generation,ans,len+sizeof rr,1,&ranges));
+        ans[n+12]=0x2a;
+        CHECK(d2k_dns_meta_answer(&j,j.generation,ans,len+sizeof rr,1,&ranges));
+        CHECK(d2k_dns_refresh_confirm(&j,j.generation,j.name,rr+12,40,16));
+        CHECK(d2k_dns_pending_finish(p,&j,2));
+        CHECK(d2k_dns_pending_reply(p,plain,n,reply,sizeof reply,4)==n+28);
+        CHECK(!memcmp(reply+n+12,rr+12,16));
+        plain[n-3]=1;
+        CHECK(!d2k_dns_pending_reply(p,plain,n,reply,sizeof reply,4));
+        plain[n-3]=28;
+        CHECK(!d2k_dns_pending_reply(p,plain,n,reply,sizeof reply,16));
+        d2k_dns_pending_free(p);
+    }
+    CHECK(d2k_dns_http_reachable("graph.whatsapp.net","403"));
+    CHECK(d2k_dns_http_reachable("mmg.whatsapp.net","404"));
+    CHECK(d2k_dns_http_reachable("graph.facebook.com","403"));
+    CHECK(d2k_dns_http_reachable("www.example.com","301"));
+    CHECK(!d2k_dns_http_reachable("notwhatsapp.com","403"));
+    CHECK(!d2k_dns_http_reachable("i.ytimg.com","404"));
+    CHECK(!d2k_dns_http_reachable("web.whatsapp.com","000"));
+    CHECK(!d2k_dns_http_reachable("web.whatsapp.com","429"));
+    CHECK(!d2k_dns_http_reachable("web.whatsapp.com","522"));
     uint8_t query[512],plain[512],answer[512],out[512];
     const char *name="media.example";
     const uint8_t old[]={94,242,247,32};

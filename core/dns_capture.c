@@ -238,13 +238,20 @@ static int attach_filter(int fd,unsigned port_offset,unsigned bridge) {
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,53,0,1),BPF_STMT(BPF_RET|BPF_K,2048),
         /* DNS reject path. Extend only the pilot reply socket on its LAN. */
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,SKF_AD_OFF+SKF_AD_IFINDEX),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,bridge,0,12),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,bridge,0,19),
         BPF_STMT(BPF_LD|BPF_B|BPF_ABS,0),
         BPF_STMT(BPF_ALU|BPF_AND|BPF_K,0xf0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,0x40,0,9),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,0x40,5,0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,0x60,0,15),
+        BPF_STMT(BPF_LD|BPF_B|BPF_ABS,6),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,6,0,13),
+        BPF_STMT(BPF_LDX|BPF_IMM,40),
+        BPF_STMT(BPF_JMP|BPF_JA,3),
         BPF_STMT(BPF_LD|BPF_B|BPF_ABS,9),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,6,0,7),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,6,0,9),
         BPF_STMT(BPF_LDX|BPF_B|BPF_MSH,0),
+        BPF_STMT(BPF_LD|BPF_H|BPF_IND,2),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,5222,7,0),
         BPF_STMT(BPF_LD|BPF_B|BPF_IND,13),
         BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K,6,0,4),
         BPF_STMT(BPF_LD|BPF_H|BPF_IND,2),
@@ -301,7 +308,11 @@ void d2k_dns_capture_drain_full(struct d2k_dns_capture *c,int64_t now,d2k_dns_ca
         for(size_t j=0;j<c->count;j++) {
             const struct local_dns_address *local=c->addresses+j;
             if((unsigned)source.sll_ifindex==local->interface&&family==local->family&&
-                !memcmp(dst,local->bytes,family==4?4:16)){observe(context,name,type);break;}
+                !memcmp(dst,local->bytes,family==4?4:16)){
+                if(c->syn && c->bridge==local->interface && source.sll_halen==6)
+                    dns_client_seen(c->syn,family,packet+(family==6?8:12),source.sll_addr,now);
+                observe(context,name,type);break;
+            }
         }
     }
     if(answer_observe)for(unsigned i=0;i<32;i++) {
@@ -311,14 +322,20 @@ void d2k_dns_capture_drain_full(struct d2k_dns_capture *c,int64_t now,d2k_dns_ca
         if(source_len<sizeof source)continue;
         int outgoing=source.sll_pkttype==PACKET_OUTGOING;
         int watch=c->syn && c->bridge==(unsigned)source.sll_ifindex;
+        if(watch && source.sll_pkttype==PACKET_HOST && source.sll_halen==6)
+            dns_retry_packet(c->syn,packet,(size_t)n,source.sll_addr,now,c->failure,c->failure_ctx);
         if(watch && (outgoing||source.sll_pkttype==PACKET_HOST) &&
            n>=40 && packet[9]==6 && packet[0]>>4==4) {
             const char *name=dns_syn_packet(c->syn,packet,(size_t)n,outgoing,now);
             char ip[INET_ADDRSTRLEN];
             if(name && inet_ntop(AF_INET,packet+16,ip,sizeof ip))
             {
-                fprintf(stderr,"d2kc: DNS pilot SYN timeout %s %s\n",name,ip);
-                c->failure(c->failure_ctx,name,ip,443);
+                const char *names[4];
+                unsigned count=dns_syn_names(c->syn,packet,now,names);
+                for(unsigned k=0;k<count;k++){
+                    fprintf(stderr,"d2kc: DNS pilot SYN timeout %s %s\n",names[k],ip);
+                    c->failure(c->failure_ctx,names[k],ip,443);
+                }
             }
         }
         if(!outgoing)continue;
@@ -329,7 +346,18 @@ void d2k_dns_capture_drain_full(struct d2k_dns_capture *c,int64_t now,d2k_dns_ca
             const struct local_dns_address *local=c->addresses+j;
             if((unsigned)source.sll_ifindex==local->interface&&answer.family==local->family&&
                 !memcmp(answer.server,local->bytes,answer.family==4?4:16)){
-                if(watch)dns_syn_answer(c->syn,&answer,now);
+                if(watch){
+                    dns_syn_answer(c->syn,&answer,now);
+                    dns_retry_answer(c->syn,&answer,now);
+                    /* A resolver can cache the CNAME longer than its target.
+                     * Verify each observed name in its own ECS transaction. */
+                    if(!strcasecmp(answer.question,"g.whatsapp.net") &&
+                       !strcasecmp(answer.name,"chat.cdn.whatsapp.net")){
+                        d2k_dns_answer target=answer;
+                        strcpy(target.question,target.name);
+                        dns_retry_answer(c->syn,&target,now);
+                    }
+                }
                 answer_observe(context,&answer);break;
             }
         }

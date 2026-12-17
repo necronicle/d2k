@@ -7,7 +7,6 @@
  */
 #include "d2k_dns_refresh.h"
 #include "d2k_dns_message.h"
-#include "../runtime/d2k_meta_names.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,11 +21,29 @@ static int in_zone(const char *host,const char *zone) {
     return n>=z && (n==z || host[n-z-1]=='.') && !strcmp(host+n-z,zone);
 }
 
-static size_t start(int meta,d2k_dns_refresh *j,const char *host,const uint8_t failed[4],
+/* Local ECS is independent of the legacy VPS resolver's name list.
+ * Classify once so a protected zone cannot fall between the two paths. */
+static int meta_zone(const char *host) {
+    static const char *const zones[]={"instagram.com","cdninstagram.com","fbcdn.net",
+        "facebook.com","whatsapp.com","whatsapp.net"};
+    for(size_t i=0;i<sizeof zones/sizeof *zones;i++)
+        if(in_zone(host,zones[i]))return 1;
+    return 0;
+}
+
+int d2k_dns_http_reachable(const char *name,const char code[3]) {
+    /* Only a valid HTTPS response to HEAD / on a range-checked Meta IP.
+     * This is address evidence, never an application success verdict. */
+    if(code[1]<'0'||code[1]>'9'||code[2]<'0'||code[2]>'9')return 0;
+    if(code[0]=='2'||code[0]=='3')return 1;
+    return code[0]=='4' && code[1]=='0' && (code[2]=='3'||code[2]=='4') && meta_zone(name);
+}
+
+size_t d2k_dns_begin(int meta,d2k_dns_refresh *j,const char *host,const uint8_t *failed,unsigned w,uint16_t port,
                              uint64_t gen,uint16_t id,uint8_t *query,size_t cap) {
     size_t extra=sizeof ecs;
     if(!j || !host || !failed || !gen || !query || cap<extra ||
-       !d2k_dns_cache_public_v4(failed)) return 0;
+       !d2k_dns_public(failed,w)) return 0;
     size_t n=strlen(host);
     if(n && host[n-1]=='.') n--;
     if(!n || n>=sizeof j->name || host[n-1]=='.') return 0;
@@ -37,20 +54,24 @@ static size_t start(int meta,d2k_dns_refresh *j,const char *host,const uint8_t f
         if(ch=='_' || (ch=='-' && (!i || i+1==n || host[i-1]=='.' || host[i+1]=='.'))) return 0;
     }
     name[n]=0;
+    if(port!=443 && !(port==5222 && (!strcmp(name,"g.whatsapp.net") ||
+       !strcmp(name,"chat.cdn.whatsapp.net"))))return 0;
     if(!strchr(name,'.')) return 0;
-    /* Meta additionally requires the project range check. Do not export local names. */
-    static const char *const zones[]={"instagram.com","cdninstagram.com","fbcdn.net",
-        "facebook.com","whatsapp.com","whatsapp.net","localhost","local","lan","home.arpa",
+    static const char *const local[]={"localhost","local","lan","home.arpa",
         "internal","invalid","onion","in-addr.arpa","ip6.arpa"};
-    if(meta) {
-        if(!d2k_meta_observed_name(name)) return 0;
-    } else for(size_t i=0;i<sizeof zones/sizeof zones[0];i++) if(in_zone(name,zones[i])) return 0;
-    size_t q=d2k_dns_question(name,1,id,query,cap-extra);
+    for(size_t i=0;i<sizeof local/sizeof *local;i++) if(in_zone(name,local[i]))return 0;
+    if(meta!=meta_zone(name) || (meta && strstr(name,"-netseer-ipaddr-assoc.")))return 0;
+    if(meta) for(size_t i=0;i<n;i++) {
+        char ch=name[i];
+        if(!((ch>='a'&&ch<='z')||(ch>='0'&&ch<='9')||ch=='.'||ch=='-'))return 0;
+    }
+    size_t q=d2k_dns_question(name,w==16?28:1,id,query,cap-extra);
     if(!q) return 0;
     query[11]=1; memcpy(query+q,ecs,extra);
     memset(j,0,sizeof *j);
     memcpy(j->name,name,n+1);
-    memcpy(j->failed,failed,4);
+    memcpy(j->failed,failed,w);
+    j->width=w;j->port=port;
     j->id=id;
     j->meta=(uint8_t)meta;
     j->generation=gen;
@@ -59,11 +80,11 @@ static size_t start(int meta,d2k_dns_refresh *j,const char *host,const uint8_t f
 
 size_t d2k_dns_refresh_start(d2k_dns_refresh *j,const char *host,const uint8_t failed[4],
                              uint64_t gen,uint16_t id,uint8_t *query,size_t cap) {
-    return start(0,j,host,failed,gen,id,query,cap);
+    return d2k_dns_begin(0,j,host,failed,4,443,gen,id,query,cap);
 }
 size_t d2k_dns_meta_start(d2k_dns_refresh *j,const char *host,const uint8_t failed[4],
                           uint64_t gen,uint16_t id,uint8_t *query,size_t cap) {
-    return start(1,j,host,failed,gen,id,query,cap);
+    return d2k_dns_begin(1,j,host,failed,4,443,gen,id,query,cap);
 }
 
 int d2k_dns_meta_ranges_load(d2k_meta_ranges *ranges,const char *path) {
@@ -114,7 +135,7 @@ static int accept_answer(d2k_dns_refresh *j,uint64_t gen,const uint8_t *b,size_t
     if(!j || !gen || gen!=j->generation || j->count || !b || n>1232) return 0;
     if(j->meta!=(ranges!=NULL)) return 0;
     uint8_t plain[271];
-    size_t len=d2k_dns_question(j->name,1,j->id,plain,sizeof plain);
+    size_t len=d2k_dns_question(j->name,j->width==16?28:1,j->id,plain,sizeof plain);
     struct d2k_dns_address rr[D2K_DNS_CHOICES];
     size_t count=0;
     if(!len || !d2k_dns_ecs_matches(b,n,ecs+sizeof ecs-3) ||
@@ -122,10 +143,12 @@ static int accept_answer(d2k_dns_refresh *j,uint64_t gen,const uint8_t *b,size_t
         return 0;
     for(size_t i=0;i<count;i++) {
         if(!rr[i].ttl || rr[i].ttl>UINT64_MAX-now ||
-           !d2k_dns_cache_public_v4(rr[i].address) || !memcmp(j->failed,rr[i].address,4)) continue;
-        if(ranges && !allowed(ranges,rr[i].address)) continue;
+           !d2k_dns_public(rr[i].address,j->width) || !memcmp(j->failed,rr[i].address,j->width)) continue;
+        /* Keep Meta AAAA inside its global 2a03:2880::/32 allocation. */
+        if(ranges && (j->width==16 ? memcmp(rr[i].address,"\x2a\x03\x28\x80",4)!=0 :
+                       !allowed(ranges,rr[i].address)))continue;
         d2k_dns_choice *candidate=&j->choices[j->count++];
-        memcpy(candidate->ip,rr[i].address,4);
+        memcpy(candidate->ip,rr[i].address,j->width);
         candidate->until=now+rr[i].ttl;
     }
     return j->count!=0;
@@ -141,11 +164,11 @@ int d2k_dns_meta_answer(d2k_dns_refresh *j,uint64_t gen,const uint8_t *b,size_t 
 }
 
 int d2k_dns_refresh_confirm(d2k_dns_refresh *j,uint64_t gen,const char *name,
-                             const uint8_t ip[4],uint32_t ms,uint64_t until) {
+                             const uint8_t *ip,uint32_t ms,uint64_t until) {
     if(!j || !gen || gen!=j->generation || !name || !ip || !until || strcmp(name,j->name)) return 0;
     for(size_t i=0;i<j->count;i++) {
         d2k_dns_choice *a=&j->choices[i];
-        if(memcmp(ip,a->ip,4) || a->verified) continue;
+        if(memcmp(ip,a->ip,j->width) || a->verified) continue;
         if(a->until>until) a->until=until;
         a->elapsed_ms=ms;
         a->verified=1;
@@ -164,16 +187,20 @@ int d2k_dns_refresh_commit(d2k_dns_refresh *j,uint64_t gen,d2k_dns_cache *cache,
         else if(!second || a->elapsed_ms<second->elapsed_ms) second=a;
     }
     if(!first) return 0;
-    uint8_t ips[8];
-    memcpy(ips,first->ip,4);
+    uint8_t ips[32];
+    unsigned w=j->width;
+    if(w!=4 && w!=16)return 0;
+    memcpy(ips,first->ip,w);
     uint64_t until=first->until;
     if(second) {
-        memcpy(ips+4,second->ip,4);
+        memcpy(ips+w,second->ip,w);
         if(until>second->until) until=second->until;
     }
-    if(until-now>INT32_MAX || !d2k_dns_cache_store(cache,j->name,ips,second?2:1,
-                                                   (uint32_t)(until-now),now)) return 0;
-    d2k_dns_cache_watch(cache,j->name,j->failed,now);
+    /* A 5222 connect is only a short trial, never evidence for renewal. */
+    d2k_dns_origin origin={.width=w,.port=j->port==5222?0:j->port};
+    memcpy(origin.ip,j->failed,w);
+    if(until-now>INT32_MAX || !d2k_dns_store(cache,j->name,ips,second?2:1,
+                                                   (uint32_t)(until-now),now,&origin)) return 0;
     j->committed_until=until;
     j->generation=0;
     return 1;
@@ -182,7 +209,11 @@ int d2k_dns_refresh_commit(d2k_dns_refresh *j,uint64_t gen,d2k_dns_cache *cache,
 /* Keep the event loop independent of DNS and TLS latency. On saturation,
  * retain the current cache and let subsequent scheduler observations retry. */
 enum { QUEUE_SIZE=8 };
-typedef struct { char name[254]; uint8_t failed[4],meta; } pending_name;
+typedef struct { char name[254]; uint8_t failed[16],meta,width; uint16_t port; } pending_name;
+static int same(const pending_name *a,const pending_name *b) {
+    return a->width==b->width && a->port==b->port && !strcmp(a->name,b->name) &&
+           !memcmp(a->failed,b->failed,a->width);
+}
 struct d2k_dns_pending {
     d2k_dns_cache *cache;
     uint64_t serial,active;
@@ -210,29 +241,27 @@ void d2k_dns_pending_reset(d2k_dns_pending *p) {
 
 void d2k_dns_pending_failed(void *ctx,const char *name,const char *ip,uint16_t port) {
     d2k_dns_pending *p=ctx;
-    uint8_t addr[4],wire[D2K_DNS_ECS_MAX];
+    uint8_t addr[16]={0},wire[D2K_DNS_ECS_MAX];
     d2k_dns_refresh j;
-    if(!p || !ip || port!=443 || inet_pton(AF_INET,ip,addr)!=1) return;
-    if(!start(0,&j,name,addr,1,0,wire,sizeof wire) &&
-       !start(1,&j,name,addr,1,0,wire,sizeof wire)) return;
-    if(p->active && !strcmp(p->current.name,j.name) && !memcmp(p->current.failed,addr,4)) return;
-    for(unsigned i=0;i<p->count;i++) {
-        pending_name *slot=&p->queue[(p->head+i)%QUEUE_SIZE];
-        if(!strcmp(slot->name,j.name) && !memcmp(slot->failed,addr,4)) return;
-    }
-    if(p->count>=QUEUE_SIZE) return;
-    pending_name *slot=&p->queue[(p->head+p->count)%QUEUE_SIZE];
-    memcpy(slot->name,j.name,strlen(j.name)+1);
-    memcpy(slot->failed,addr,4);
-    slot->meta=j.meta;
-    p->count++;
+    if(!p || !ip)return;
+    unsigned w=inet_pton(AF_INET,ip,addr)==1?4:16;
+    if(w==16 && inet_pton(AF_INET6,ip,addr)!=1)return;
+    if(!d2k_dns_begin(0,&j,name,addr,w,port,1,0,wire,sizeof wire) &&
+       !d2k_dns_begin(1,&j,name,addr,w,port,1,0,wire,sizeof wire))return;
+    pending_name item={.width=w,.port=port,.meta=j.meta};
+    strcpy(item.name,j.name);
+    memcpy(item.failed,addr,w);
+    if(p->active && same(&p->current,&item))return;
+    for(unsigned i=0;i<p->count;i++)
+        if(same(&p->queue[(p->head+i)%QUEUE_SIZE],&item))return;
+    if(p->count<QUEUE_SIZE)p->queue[(p->head+p->count++)%QUEUE_SIZE]=item;
 }
 
 size_t d2k_dns_pending_take(d2k_dns_pending *p,uint16_t id,d2k_dns_refresh *job,
                             uint8_t *query,size_t cap) {
     if(!p || p->active || !p->count || p->serial==UINT64_MAX) return 0;
     pending_name *q=&p->queue[p->head];
-    size_t n=start(q->meta,job,q->name,q->failed,p->serial+1,id,query,cap);
+    size_t n=d2k_dns_begin(q->meta,job,q->name,q->failed,q->width,q->port,p->serial+1,id,query,cap);
     if(!n) return 0;
     p->current=*q;
     p->active=++p->serial;
@@ -243,7 +272,8 @@ size_t d2k_dns_pending_take(d2k_dns_pending *p,uint16_t id,d2k_dns_refresh *job,
 
 int d2k_dns_pending_finish(d2k_dns_pending *p,d2k_dns_refresh *j,uint64_t now) {
     if(!p || !j || !p->active || j->generation!=p->active ||
-       strcmp(j->name,p->current.name) || memcmp(j->failed,p->current.failed,4) ||
+       strcmp(j->name,p->current.name) || j->width!=p->current.width || j->port!=p->current.port ||
+       memcmp(j->failed,p->current.failed,j->width) ||
        j->meta!=p->current.meta) return 0;
     uint64_t generation=p->active;
     p->active=0;
@@ -252,19 +282,19 @@ int d2k_dns_pending_finish(d2k_dns_pending *p,d2k_dns_refresh *j,uint64_t now) {
 
 uint64_t d2k_dns_pending_timer(d2k_dns_pending *p,uint64_t now) {
     if(p->active || p->count)return 0;
-    char name[254],addr[16];uint8_t failed[4]={0};
-    uint64_t next=d2k_dns_cache_timer(p->cache,now,name,failed);
-    if(failed[0] && inet_ntop(AF_INET,failed,addr,sizeof addr))
-        d2k_dns_pending_failed(p,name,addr,443);
+    char name[254],addr[INET6_ADDRSTRLEN];d2k_dns_origin failed={0};
+    uint64_t next=d2k_dns_cache_timer(p->cache,now,name,&failed);
+    if(failed.width && inet_ntop(failed.width==16?AF_INET6:AF_INET,failed.ip,addr,sizeof addr))
+        d2k_dns_pending_failed(p,name,addr,failed.port);
     return next;
 }
 size_t d2k_dns_pending_reply(d2k_dns_pending *p,const uint8_t *q,size_t n,
                              uint8_t *out,size_t cap,uint64_t now) {
     if(!p)return 0;
-    char name[254],addr[16];uint8_t failed[4]={0};
-    size_t hit=d2k_dns_cache_lookup(p->cache,q,n,out,cap,now,name,failed);
-    if(failed[0] &&
-       inet_ntop(AF_INET,failed,addr,sizeof addr))
-        d2k_dns_pending_failed(p,name,addr,443);
+    char name[254],addr[INET6_ADDRSTRLEN];d2k_dns_origin failed={0};
+    size_t hit=d2k_dns_cache_lookup(p->cache,q,n,out,cap,now,name,&failed);
+    if(failed.width &&
+       inet_ntop(failed.width==16?AF_INET6:AF_INET,failed.ip,addr,sizeof addr))
+        d2k_dns_pending_failed(p,name,addr,failed.port);
     return hit;
 }

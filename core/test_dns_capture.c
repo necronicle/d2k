@@ -127,7 +127,60 @@ static void exercise_timeout(void) {
         assert(!dns_syn_packet(&t,q,40,0,mode==7?32000:5000));
     }
 }
+static void exercise_whatsapp_shared(void) {
+    struct dns_syn_table t={0};
+    d2k_dns_answer a={.family=4,.type=1,.ttl=30,.count=1,.client={192,168,1,90},
+        .addresses={{157,240,224,60}},.question="web.whatsapp.com"};
+    uint8_t p[40]={0x45,0,0,40,0,0,0,0,64,6};
+    memcpy(p+12,a.client,4);memcpy(p+16,a.addresses[0],4);
+    put16(p+20,50123);put16(p+22,443);put32(p+24,91);p[32]=0x50;p[33]=2;
+    dns_syn_answer(&t,&a,1000);
+    strcpy(a.question,"graph.whatsapp.net"); dns_syn_answer(&t,&a,1001);
+    strcpy(a.question,"mmg.whatsapp.net"); dns_syn_answer(&t,&a,1002);
+    assert(!dns_syn_packet(&t,p,40,0,1010));
+    assert(!dns_syn_packet(&t,p,40,0,2010));
+    assert(dns_syn_packet(&t,p,40,0,4010));
+    const char *names[4];
+    assert(dns_syn_names(&t,p,4010,names)==3);
+    assert(!strcmp(names[0],"web.whatsapp.com") && !strcmp(names[1],"graph.whatsapp.net")
+           && !strcmp(names[2],"mmg.whatsapp.net"));
+    a.ttl=0; dns_syn_answer(&t,&a,4011);
+    assert(dns_syn_names(&t,p,4011,names)==2);
+    a.ttl=30; strcpy(a.question,"notwhatsapp.net"); dns_syn_answer(&t,&a,4012);
+    assert(!dns_syn_names(&t,p,4012,names));
+    assert(!dns_syn_names(&t,p,40000,names));
+}
+static void stalled(void *ctx,const char *name,const char *addr,uint16_t port) {
+    assert((!strcmp(name,"g.whatsapp.net") || !strcmp(name,"chat.cdn.whatsapp.net")) && !strcmp(addr,"2a03:2880::1") && port==5222);
+    ++*(int *)ctx;
+}
+static void test_chat(void){
+    struct dns_syn_table t={0};
+    int hits=0;
+    uint8_t mac[6]={1},other[6]={2},p[105]={0x60};
+    d2k_dns_answer a={.family=4,.question="g.whatsapp.net",.type=28,.count=1,.ttl=60};
+    assert(inet_pton(AF_INET6,"2a03:2880::1",a.addresses[0])==1);
+    dns_client_seen(&t,4,a.client,mac,0);
+    dns_retry_answer(&t,&a,1);
+    memcpy(p+24,a.addresses[0],16);p[6]=6;p[5]=65;
+    put16(p+42,5222);p[52]=0x50;p[53]=0x18;
+    for(int i=0;i<3;i++)dns_retry_packet(&t,p,sizeof p,other,1000*i+5,stalled,&hits);
+    for(int i=0;i<3;i++){
+        p[47]=i; dns_retry_packet(&t,p,sizeof p,mac,1000*i+3000,stalled,&hits);
+    }
+    dns_retry_packet(&t,p,sizeof p,mac,6000,stalled,&hits);
+    assert(!hits);
+    dns_retry_packet(&t,p,sizeof p,mac,7000,stalled,&hits);
+    assert(hits==1);
+    strcpy(a.question,"chat.cdn.whatsapp.net");
+    dns_client_seen(&t,4,a.client,mac,27000);
+    dns_retry_answer(&t,&a,27001);
+    for(int i=0;i<3;i++)dns_retry_packet(&t,p,sizeof p,mac,28000+1000*i,stalled,&hits);
+    assert(hits==3);
+}
 int main(void) {
+    test_chat();
+    exercise_whatsapp_shared();
     exercise_timeout();
     for(int v6=0;v6<2;v6++)for(int tcp=0;tcp<2;tcp++) {exercise(v6,tcp);exercise_answer(v6,tcp);}
     return 0;

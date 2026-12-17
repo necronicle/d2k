@@ -25,7 +25,12 @@ int d2k_dns_cache_store(d2k_dns_cache *, const char *name,
  * Input and output buffers must be distinct. */
 size_t d2k_dns_cache_reply(d2k_dns_cache *, const uint8_t *query, size_t len,
                            uint8_t *out, size_t cap, uint64_t now);
-uint64_t d2k_dns_cache_timer(d2k_dns_cache *,uint64_t,char [254],uint8_t [4]);
-void d2k_dns_cache_watch(d2k_dns_cache *,const char *,const uint8_t [4],uint64_t);
-size_t d2k_dns_cache_lookup(d2k_dns_cache *,const uint8_t *,size_t,uint8_t *,size_t,uint64_t,char [254],uint8_t [4]);
+typedef struct {
+    uint8_t ip[16], width;
+    uint16_t port;
+} d2k_dns_origin;
+int d2k_dns_public(const uint8_t *,unsigned);
+int d2k_dns_store(d2k_dns_cache *,const char *,const uint8_t *,size_t,uint32_t,uint64_t,const d2k_dns_origin *);
+uint64_t d2k_dns_cache_timer(d2k_dns_cache *,uint64_t,char [254],d2k_dns_origin *);
+size_t d2k_dns_cache_lookup(d2k_dns_cache *,const uint8_t *,size_t,uint8_t *,size_t,uint64_t,char [254],d2k_dns_origin *);
 #endif

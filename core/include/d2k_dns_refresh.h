@@ -12,7 +12,7 @@
 #define D2K_DNS_ECS_MAX 293
 #define D2K_DNS_CHOICES 16
 typedef struct {
-    uint8_t ip[4];
+    uint8_t ip[16];
     uint64_t until;
     uint32_t elapsed_ms;
     int verified;
@@ -25,11 +25,13 @@ typedef struct {
     uint64_t generation,committed_until;
     uint16_t id;
     uint8_t meta;
-    uint8_t failed[4];
+    uint8_t failed[16],width;
+    uint16_t port;
     size_t count;
     d2k_dns_choice choices[D2K_DNS_CHOICES];
 } d2k_dns_refresh;
 
+size_t d2k_dns_begin(int,d2k_dns_refresh *,const char *,const uint8_t *,unsigned,uint16_t,uint64_t,uint16_t,uint8_t *,size_t);
 size_t d2k_dns_refresh_start(d2k_dns_refresh *,const char *,const uint8_t failed[4],
                              uint64_t generation,uint16_t id,uint8_t *,size_t);
 int d2k_dns_refresh_answer(d2k_dns_refresh *,uint64_t generation,
@@ -45,8 +47,10 @@ size_t d2k_dns_meta_start(d2k_dns_refresh *,const char *,const uint8_t failed[4]
 int d2k_dns_meta_answer(d2k_dns_refresh *,uint64_t generation,const uint8_t *,size_t,
                          uint64_t now,const d2k_meta_ranges *);
 int d2k_dns_refresh_confirm(d2k_dns_refresh *,uint64_t generation,const char *,
-                             const uint8_t ip[4],uint32_t elapsed_ms,uint64_t verified_until);
+                             const uint8_t *ip,uint32_t elapsed_ms,uint64_t verified_until);
 int d2k_dns_refresh_commit(d2k_dns_refresh *,uint64_t generation,d2k_dns_cache *,uint64_t now);
+
+int d2k_dns_http_reachable(const char *name,const char code[3]);
 
 /* One single-threaded owner per network policy. One active DNS worker.
  * Reconfigure before serving queries after a WAN/policy change. */

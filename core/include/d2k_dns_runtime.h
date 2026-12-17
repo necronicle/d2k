@@ -31,13 +31,15 @@ void d2k_dns_runtime_dispatch(d2k_dns_runtime *,const struct pollfd *,int64_t no
 typedef struct {
     uint64_t generation;
     uint16_t len;
-    uint8_t meta,failed[4],query[D2K_DNS_ECS_MAX];
+    uint8_t meta,width;
+    uint16_t port;
+    uint8_t failed[16],query[D2K_DNS_ECS_MAX];
 } d2k_dns_lookup;
 typedef struct {
     uint64_t generation;
     uint16_t len,count;
     uint8_t wire[1232];
-    struct { uint8_t ip[4]; uint32_t elapsed_ms,lifetime; } verified[D2K_DNS_CHOICES];
+    struct { uint8_t ip[16]; uint32_t elapsed_ms,lifetime; } verified[D2K_DNS_CHOICES];
 } d2k_dns_result;
 /* Duplicates a connected private socket. The caller retains its descriptor. */
 int d2k_dns_runtime_attach(d2k_dns_runtime *,int fd,const char *ranges);

@@ -53,23 +53,48 @@ static size_t capture(char *const argv[],char *data,size_t cap) {
     return w==child && WIFEXITED(status) && !WEXITSTATUS(status) && total<cap?total:0;
 }
 
-typedef struct {int64_t end;uint8_t tried[D2K_DNS_CHOICES][4];size_t count;} limits;
-static int direct(const char *name,const uint8_t ip[4],uint32_t *ms,void *ctx) {
+typedef struct {int64_t end;unsigned width,port;uint8_t tried[D2K_DNS_CHOICES][16];size_t count;} limits;
+/* 5222 is not HTTPS. A TCP handshake permits a short DNS trial only. */
+static int trial_connect(const uint8_t *ip,unsigned w) {
+    struct sockaddr_in v4={.sin_family=AF_INET,.sin_port=htons(5222)};
+    struct sockaddr_in6 v6={.sin6_family=AF_INET6,.sin6_port=htons(5222)};
+    if(w==16)memcpy(&v6.sin6_addr,ip,16);
+    else memcpy(&v4.sin_addr,ip,4);
+    int fd=socket(w==16?AF_INET6:AF_INET,SOCK_STREAM,0);
+    if(fd<0)return 0;
+    int ok=0;
+    if(fcntl(fd,F_SETFL,O_NONBLOCK)==0){
+        ok=connect(fd,w==16?(struct sockaddr *)&v6:(struct sockaddr *)&v4,
+                   w==16?sizeof v6:sizeof v4)==0;
+        if(!ok && errno==EINPROGRESS){
+            struct pollfd p={.fd=fd,.events=POLLOUT};
+            int err=0;socklen_t len=sizeof err;
+            ok=poll(&p,1,2200)>0 && (p.revents&POLLOUT) &&
+               !getsockopt(fd,SOL_SOCKET,SO_ERROR,&err,&len) && !err;
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+static int direct(const char *name,const uint8_t *ip,uint32_t *ms,void *ctx) {
     limits *l=ctx;
     int64_t t=millis();
     if(t<0 || t+2500>=l->end || l->count>=D2K_DNS_CHOICES)return 0;
-    for(size_t i=0;i<l->count;i++)if(!memcmp(l->tried[i],ip,4))return 0;
-    memcpy(l->tried[l->count++],ip,4);
-    char addr[16],pin[300],url[300],code[8];
-    if(!inet_ntop(AF_INET,ip,addr,sizeof addr))return 0;
-    snprintf(pin,sizeof pin,"%s:443:%s",name,addr);
+    for(size_t i=0;i<l->count;i++)if(!memcmp(l->tried[i],ip,l->width))return 0;
+    memcpy(l->tried[l->count++],ip,l->width);
+    char addr[INET6_ADDRSTRLEN],pin[320],url[300],code[8];
+    if(!inet_ntop(l->width==16?AF_INET6:AF_INET,ip,addr,sizeof addr))return 0;
+    snprintf(pin,sizeof pin,l->width==16?"%s:443:[%s]":"%s:443:%s",name,addr);
     snprintf(url,sizeof url,"https://%s/",name);
     char *args[]={"/opt/bin/curl","-q","-sI","--noproxy","*","--max-time","2.5",
         "--resolve",pin,"-o","/dev/null","-w","%{http_code}",url,NULL};
-    if(!strcmp(name,"i.ytimg.com")){
+    if(l->port==5222){
+        if(!trial_connect(ip,l->width))return 0;
+    } else if(!strcmp(name,"i.ytimg.com")){
         if(t+4000>=l->end || !d2k_thumbnail_jpeg_tls(addr,"1.2",2) ||
            !d2k_thumbnail_jpeg_tls(addr,"1.3",2))return 0;
-    } else if(capture(args,code,sizeof code)!=3 || (code[0]!='2' && code[0]!='3'))return 0;
+    } else if(capture(args,code,sizeof code)!=3 || !d2k_dns_http_reachable(name,code))return 0;
     int64_t finish=millis();
     if(finish<t || finish>=l->end)return 0;
     *ms=(uint32_t)(finish-t);
@@ -85,7 +110,7 @@ static void lookup(const d2k_dns_lookup *req,const d2k_meta_ranges *ranges,d2k_d
     d2k_dns_base64url(req->query,req->len,encoded);
     snprintf(url,sizeof url,"https://dns.google/dns-query?dns=%s",encoded);
     static char *const pins[]={"dns.google:443:8.8.8.8","dns.google:443:8.8.4.4"};
-    limits lim={.end=millis()+14000};
+    limits lim={.end=millis()+14000,.width=req->width,.port=req->port};
     uint8_t answer[sizeof res->wire+1];
     for(size_t i=0;i<sizeof pins/sizeof *pins;i++){
         char *args[]={"/opt/bin/curl","-q","-fs","--noproxy","*","--max-time","3",

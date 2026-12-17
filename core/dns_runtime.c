@@ -379,7 +379,9 @@ static void submit(d2k_dns_runtime *r,int64_t now) {
     request.generation=r->job.generation;
     request.len=(uint16_t)n;
     request.meta=r->job.meta;
-    memcpy(request.failed,r->job.failed,4);
+    request.width=r->job.width;
+    request.port=r->job.port;
+    memcpy(request.failed,r->job.failed,r->job.width);
     if(send(r->worker,&request,sizeof request,MSG_NOSIGNAL)!=sizeof request) {
         finish(r,now);
         return;
@@ -496,8 +498,8 @@ int d2k_dns_worker_answer(const d2k_dns_lookup *req,const uint8_t *wire,size_t l
     d2k_dns_refresh j;
     uint8_t q[D2K_DNS_ECS_MAX];
     uint16_t id=(uint16_t)((req->query[0]<<8)|req->query[1]);
-    size_t n=(req->meta?d2k_dns_meta_start:d2k_dns_refresh_start)
-        (&j,name,req->failed,req->generation,id,q,sizeof q);
+    size_t n=d2k_dns_begin(req->meta,&j,name,req->failed,req->width,req->port,
+        req->generation,id,q,sizeof q);
     if(!n || n!=req->len || memcmp(q,req->query,n)) return 0;
     if(!(req->meta?d2k_dns_meta_answer(&j,j.generation,wire,len,0,ranges)
                   :d2k_dns_refresh_answer(&j,j.generation,wire,len,0))) return 0;
@@ -507,9 +509,9 @@ int d2k_dns_worker_answer(const d2k_dns_lookup *req,const uint8_t *wire,size_t l
         uint32_t ms=0;
         if(verify(j.name,j.choices[i].ip,&ms,ctx)!=1) continue;
         unsigned k=out->count++;
-        memcpy(out->verified[k].ip,j.choices[i].ip,4);
+        memcpy(out->verified[k].ip,j.choices[i].ip,j.width);
         out->verified[k].elapsed_ms=ms;
-        out->verified[k].lifetime=30;
+        out->verified[k].lifetime=j.port==5222?60:30;
     }
     return out->count>0;
 }
@@ -519,7 +521,13 @@ int d2k_dns_runtime_notify(d2k_dns_runtime *r,int fd,int64_t now) {
     if(!r || fd<0)return 0;
     unsigned ttl=d2k_dns_runtime_lease(r,now);
     int64_t expiry=ttl?r->lease_until:0;
-    if(expiry==r->notified)return 1;
+    /* The helper accepts at most 30 s. Keep its crash timeout short even
+     * for a longer DNS TTL and renew before the temporary rule expires. */
+    if(ttl>30){
+        if(r->notified>now && r->notified<=now+15000)return 1;
+        ttl=30;
+        expiry=now+15000;
+    }else if(expiry==r->notified)return 1;
     char msg[32];
     int n=snprintf(msg,sizeof msg,"%u\n",ttl);
     if(n<=0 || write(fd,msg,(size_t)n)!=n)return 0;

@@ -263,6 +263,28 @@ int main(void) {
     result.generation=request.generation;
     T(write(pair[1],&result,sizeof result)==sizeof result);step(r,41000);
     T(!d2k_dns_pending_reply(owner,q,n,b,sizeof b,41));
+    /* A 60 s DNS trial must not exceed the helper's 30 s deadman. */
+    d2k_dns_pending_failed(owner,"chat.cdn.whatsapp.net","2a03:2880::1",5222);
+    step(r,42000);
+    T(read(pair[1],&request,sizeof request)==sizeof request && request.port==5222 && request.width==16);
+    size_t qlen=request.len-22;
+    memset(&result,0,sizeof result);result.generation=request.generation;
+    memcpy(result.wire,request.query,qlen);result.wire[2]=0x81;result.wire[3]=0x80;result.wire[7]=1;
+    uint8_t aaaa[]={192,12,0,28,0,1,0,0,0,60,0,16,42,3,40,128,0,0,0,0,0,0,0,0,0,0,0,2};
+    memcpy(result.wire+qlen,aaaa,sizeof aaaa);
+    memcpy(result.wire+qlen+sizeof aaaa,request.query+qlen,22);
+    result.len=request.len+sizeof aaaa;result.count=1;
+    memcpy(result.verified[0].ip,aaaa+12,16);
+    result.verified[0].lifetime=60;
+    T(write(pair[1],&result,sizeof result)==sizeof result);step(r,43000);
+    T(!pipe(notify));
+    T(d2k_dns_runtime_notify(r,notify[1],43000));
+    T(read(notify[0],b,sizeof b)==3 && !memcmp(b,"30\n",3));
+    T(d2k_dns_runtime_notify(r,notify[1],58000));
+    T(read(notify[0],b,sizeof b)==3 && !memcmp(b,"30\n",3));
+    T(d2k_dns_runtime_notify(r,notify[1],73000));
+    T(read(notify[0],b,sizeof b)==3 && !memcmp(b,"29\n",3));
+    close(notify[0]);close(notify[1]);
     close(pair[1]);
     d2k_dns_runtime_close(r);
     close(u);

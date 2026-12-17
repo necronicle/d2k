@@ -15,7 +15,8 @@
 enum { BUCKETS=64, WAYS=4, MAX_WIRE=255, MAX_Q=12+MAX_WIRE+4 };
 typedef struct {
     uint64_t expires, used, refresh;
-    uint8_t key[MAX_WIRE], ip[8], failed[4], length, count, attempts;
+    uint8_t key[MAX_WIRE], ip[32], width, length, count, attempts;
+    d2k_dns_origin origin;
 } entry;
 struct d2k_dns_cache {
     uint64_t tick, next;
@@ -36,13 +37,21 @@ int d2k_dns_cache_public_v4(const uint8_t ip[4]) {
         !(a==203 && !b && d==113);
 }
 
-static entry *slot(d2k_dns_cache *c,const uint8_t *key,size_t n,uint64_t now,int create) {
-    uint32_t hash=2166136261u;
+int d2k_dns_public(const uint8_t *ip,unsigned width) {
+    if(width==4)return d2k_dns_cache_public_v4(ip);
+    if(width!=16 || (ip[0]&0xe0)!=0x20)return 0;
+    unsigned prefix=(ip[0]<<8)|ip[1], next=(ip[2]<<8)|ip[3];
+    return prefix!=0x2002 && !(prefix==0x2001 && (next<0x200 || next==0xdb8)) &&
+           !(prefix==0x3fff && next<0x1000);
+}
+
+static entry *slot(d2k_dns_cache *c,const uint8_t *key,size_t n,unsigned width,uint64_t now,int create) {
+    uint32_t hash=2166136261u^width;
     for(size_t i=0;i<n;i++) hash=(hash^key[i])*16777619u;
     entry *row=c->slots[hash%BUCKETS], *victim=row;
     for(int i=0;i<WAYS;i++) {
         entry *e=row+i;
-        if(e->length==n && !memcmp(e->key,key,n))
+        if(e->width==width && e->length==n && !memcmp(e->key,key,n))
             return create || e->expires>now ? e : NULL;
         if(e->expires<=now || (victim->expires>now && e->used<victim->used)) victim=e;
     }
@@ -56,21 +65,29 @@ static void lower(uint8_t *key,size_t n) {
 
 int d2k_dns_cache_store(d2k_dns_cache *c,const char *name,const uint8_t *ipv4,
                         size_t count,uint32_t ttl,uint64_t now) {
-    if(!c || !name || !ipv4 || !count || count>2 || !ttl || ttl>INT32_MAX ||
+    const d2k_dns_origin plain={.width=4};
+    return d2k_dns_store(c,name,ipv4,count,ttl,now,&plain);
+}
+
+int d2k_dns_store(d2k_dns_cache *c,const char *name,const uint8_t *ips,
+                  size_t count,uint32_t ttl,uint64_t now,const d2k_dns_origin *origin) {
+    unsigned w=origin->width;
+    if(!c || !name || !ips || !count || count>2 || !ttl || ttl>INT32_MAX ||
        now>UINT64_MAX-ttl) return 0;
-    for(size_t i=0;i<count;i++) if(!d2k_dns_cache_public_v4(ipv4+4*i)) return 0;
-    if(count==2 && !memcmp(ipv4,ipv4+4,4)) count=1;
+    for(size_t i=0;i<count;i++) if(!d2k_dns_public(ips+w*i,w)) return 0;
+    if(count==2 && !memcmp(ips,ips+w,w)) count=1;
     uint8_t q[MAX_Q];
-    size_t len=d2k_dns_question(name,1,0,q,sizeof q);
+    size_t len=d2k_dns_question(name,w==16?28:1,0,q,sizeof q);
     if(!len) return 0;
     size_t n=len-16;
     lower(q+12,n);
-    entry *e=slot(c,q+12,n,now,1);
+    entry *e=slot(c,q+12,n,w,now,1);
     memcpy(e->key,q+12,n);
-    memcpy(e->ip,ipv4,4*count);
+    memcpy(e->ip,ips,w*count);
     e->length=(uint8_t)n;
     e->count=(uint8_t)count;
-    memset(e->failed,0,4);
+    e->width=w;
+    e->origin=*origin;
     e->refresh=0;
     e->attempts=0;
     e->expires=now+ttl;
@@ -78,9 +95,9 @@ int d2k_dns_cache_store(d2k_dns_cache *c,const char *name,const uint8_t *ipv4,
     return 1;
 }
 
-static int due(entry *,uint64_t,char [254],uint8_t [4]);
+static int due(entry *,uint64_t,char [254],d2k_dns_origin *);
 size_t d2k_dns_cache_lookup(d2k_dns_cache *c,const uint8_t *q,size_t len,
-                           uint8_t *out,size_t cap,uint64_t now,char name[254],uint8_t failed[4]) {
+                           uint8_t *out,size_t cap,uint64_t now,char name[254],d2k_dns_origin *failed) {
     static const uint8_t opt[]={0,0,41,2,0,0,0,0,0,0,0};
     if(!c || !q || !out || len<17 || len>MAX_Q+sizeof opt || q[2]!=1 ||
        (q[3]&~0x20) || q[4] || q[5]!=1 || q[6] || q[7] || q[8] || q[9] ||
@@ -90,7 +107,8 @@ size_t d2k_dns_cache_lookup(d2k_dns_cache *c,const uint8_t *q,size_t len,
     size_t end=len-extra;
     /* Pass signed, versioned and option-bearing EDNS queries through. */
     if(extra && (memcmp(q+end,opt,3) || memcmp(q+end+5,opt+5,6))) return 0;
-    if(memcmp(q+end-4,"\0\1\0\1",4)) return 0;
+    unsigned w=q[end-3]==28?16:4;
+    if(q[end-4] || (q[end-3]!=1 && w!=16) || q[end-2] || q[end-1]!=1)return 0;
     size_t n=end-16;
     uint8_t key[MAX_WIRE];
     for(size_t p=0;;) {
@@ -102,28 +120,28 @@ size_t d2k_dns_cache_lookup(d2k_dns_cache *c,const uint8_t *q,size_t len,
     }
     memcpy(key,q+12,n);
     lower(key,n);
-    entry *e=slot(c,key,n,0,0);
+    entry *e=slot(c,key,n,w,now,0);
     if(!e)return 0;
     /* Only a cache hit arms a renewal. Clients may not query again until
      * TTL expiry. Reserve up to one worker deadline for the refresh. */
-    if(name && failed && e->failed[0] && !e->refresh && !e->attempts) {
+    if(name && failed && e->origin.port && !e->refresh && !e->attempts) {
         uint64_t left=e->expires-now;
         e->refresh=left<=5?now:e->expires-(left>30?15:left/2);
         if(!e->refresh)e->refresh=1;
         if(!c->next || e->refresh<c->next)c->next=e->refresh;
     }
     if(name && failed)(void)due(e,now,name,failed);
-    if(e->expires<=now || cap<len+16u*e->count) return 0;
+    if(e->expires<=now || cap<len+(12+w)*e->count) return 0;
     e->used=++c->tick;
     uint32_t ttl=(uint32_t)(e->expires-now);
     memcpy(out,q,end);
     out[2]=0x81; out[3]=0x80; out[7]=e->count;
     for(unsigned i=0;i<e->count;i++) {
-        const uint8_t rr[]={0xc0,12,0,1,0,1,(uint8_t)(ttl>>24),(uint8_t)(ttl>>16),
-                            (uint8_t)(ttl>>8),(uint8_t)ttl,0,4};
+        const uint8_t rr[]={0xc0,12,0,w==16?28:1,0,1,(uint8_t)(ttl>>24),(uint8_t)(ttl>>16),
+                            (uint8_t)(ttl>>8),(uint8_t)ttl,0,w};
         memcpy(out+end,rr,sizeof rr);
-        memcpy(out+end+sizeof rr,e->ip+4*i,4);
-        end+=16;
+        memcpy(out+end+sizeof rr,e->ip+w*i,w);
+        end+=12+w;
     }
     if(extra) memcpy(out+end,opt,extra);
     return end+extra;
@@ -133,16 +151,7 @@ void d2k_dns_cache_clear(d2k_dns_cache *c) {
     if(c) memset(c,0,sizeof *c);
 }
 
-/* Re-arm only after a verified replacement. Idle names cost no timer or I/O. */
-void d2k_dns_cache_watch(d2k_dns_cache *c,const char *name,const uint8_t ip[4],uint64_t now) {
-    uint8_t q[MAX_Q];
-    size_t len=d2k_dns_question(name,1,0,q,sizeof q);
-    if(!c || !len)return;
-    lower(q+12,len-16);
-    entry *e=slot(c,q+12,len-16,now,0);
-    if(e)memcpy(e->failed,ip,4);
-}
-static int due(entry *e,uint64_t now,char name[254],uint8_t failed[4]) {
+static int due(entry *e,uint64_t now,char name[254],d2k_dns_origin *failed) {
     if(!e->refresh || now<e->refresh || now>=e->expires)return 0;
     const uint8_t *key=e->key;
     size_t n=e->length;
@@ -154,19 +163,19 @@ static int due(entry *e,uint64_t now,char name[254],uint8_t failed[4]) {
         memcpy(name+k,key+i,l);k+=l;i+=l;
     }
     name[k]=0;
-    memcpy(failed,e->failed,4);
+    *failed=e->origin;
     e->refresh=(++e->attempts==1 && e->expires-now>3)?now+3:0;
     return 1;
 }
 /* The common path is one comparison. Only inspect slots on a timer tick. */
-uint64_t d2k_dns_cache_timer(d2k_dns_cache *c,uint64_t now,char name[254],uint8_t failed[4]) {
+uint64_t d2k_dns_cache_timer(d2k_dns_cache *c,uint64_t now,char name[254],d2k_dns_origin *failed) {
     if(!c->next || c->next>now)return c->next;
     c->next=0;
     for(unsigned i=0;i<BUCKETS;i++)for(unsigned k=0;k<WAYS;k++){
         entry *e=&c->slots[i][k];
         if(!e->refresh)continue;
         if(e->expires<=now){e->refresh=0;continue;}
-        if(!failed[0])(void)due(e,now,name,failed);
+        if(!failed->width)(void)due(e,now,name,failed);
         if(e->refresh && (!c->next || e->refresh<c->next))c->next=e->refresh;
     }
     return c->next;
