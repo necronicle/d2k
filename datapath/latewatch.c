@@ -122,6 +122,10 @@ static void raw_activate(d2k_lw *lw,d2k_lw_slot *w,uint64_t now) {
     if (!raw_live(lw,w,&prior)) { raw_cancel(lw,w,1);return; }
     w->raw_pending=0;w->raw_active=1;lw->n_obs++;
     d2k_rawmeasure_init(&w->raw,&w->raw_request.tuple,w->raw_request.generation,prior);
+    w->base.len=0;
+    if(w->t.proto==6 && lw->raw_ops.baseline &&
+       (!lw->raw_ops.baseline(lw->raw_ops.ctx,&w->raw_request,&w->base) ||
+        w->base.ns>now || now-w->base.ns>NS_S*w->raw_request.seconds))w->base.len=0;
     w->raw_started_ns=w->raw_heartbeat_ns=now;
     raw_deadline(w);
     raw_ack(lw,1,w->raw_request.token);
@@ -329,6 +333,22 @@ int d2k_lw_packet(d2k_lw *lw, const uint8_t *pkt, size_t n, uint64_t now) {
             else if (now>=w->raw_expires_ns) {
                 raw_finish(lw,w,d2k_rawmeasure_result(&w->raw,1),now);
             } else if (d2k_rawmeasure_feed(&w->raw,w->raw_request.generation,pkt,n,now)) {
+                /* No action on history alone. Only the first live data segment
+                 * can prove it is an exact repeat of the pre-watch copy. */
+                struct d2k_rawmeasure *m=&w->raw;
+                if(w->base.len && m->client_data){
+                    if(!m->closed && !m->oversized && m->sampled &&
+                       m->sample_seq==w->base.seq && m->sample_len==w->base.len &&
+                       now>w->base.ns){
+                        uint8_t hash[32];
+                        d2k_sha256(m->sample,m->sample_len,hash);
+                        if(!memcmp(hash,w->base.digest,sizeof hash)){
+                            m->client_packets++;m->client_data++;m->exact_repeats++;
+                            m->prev_copy_ns=w->base.ns;
+                        }
+                    }
+                    w->base.len=0;
+                }
                 raw_deadline(w);
                 matched=1;
                 uint8_t code=d2k_rawmeasure_result(&w->raw,0);

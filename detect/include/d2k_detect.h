@@ -440,6 +440,11 @@ typedef struct {
     int  joint_budget_ms;
     int  cross_check_tls12;
     int  no_raw;
+    /* Сырой вход без протокола: границу сигнатуры искать шагами 2,4,8…,
+     * а не первым же дорогим разрезом по len-1. Иначе имя приложения,
+     * ждущее ответа, тратит на один отказ шесть секунд, а на дерево — две
+     * минуты. На именованных TLS-входах остаётся прежний порядок зондов. */
+    int  fast_boundary;
     int  control_vouched;
     int  preflight_auto; /* the raw gate measures its own baseline */
     int  preflight_combined; /* permit explicit composed application trials */

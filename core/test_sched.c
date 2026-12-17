@@ -14666,17 +14666,22 @@ addr_block:
             cR.boxes = calloc(1, sizeof *cR.boxes); cR.n_boxes = 1;
             d2k_cat_box *box = &cR.boxes[0];
             snprintf(box->id, sizeof box->id, "raw-box");
-            box->plans = calloc(1, sizeof *box->plans); box->binds = calloc(1, sizeof *box->binds);
-            box->n_plans = box->n_binds = 1;
+            box->plans = calloc(1, sizeof *box->plans); box->binds = calloc(2, sizeof *box->binds);
+            box->n_plans = 1; box->n_binds = 2;
             d2k_cat_plan *p = &box->plans[0];
             snprintf(p->id, sizeof p->id, "raw-own-plan"); snprintf(p->proto, sizeof p->proto, "tls");
             p->enabled = 1; p->successes = 1;
             p->text = strdup("d2k-plan 1 1\nid 00000000000000000000000000000000\nproto tcp tls\norder forward\n");
-            d2k_cat_binding *bd = &box->binds[0];
-            snprintf(bd->kind, sizeof bd->kind, "addr"); snprintf(bd->target, sizeof bd->target, "127.0.0.1");
-            snprintf(bd->plan_id, sizeof bd->plan_id, "%s", p->id);
-            bd->enabled = 1; bd->transport = 6; bd->family = 4; bd->level = 3; bd->shape = D2K_SHAPE_MODERN;
-            bd->verified_by = D2K_VERBY_PROBE; bd->confirmed = 42; bd->successes = 1;
+            for (int k = 0; k < 2; k++) {
+                d2k_cat_binding *bd = &box->binds[k];
+                snprintf(bd->kind, sizeof bd->kind, "addr"); snprintf(bd->target, sizeof bd->target, "127.0.0.1");
+                snprintf(bd->plan_id, sizeof bd->plan_id, "%s", p->id);
+                bd->enabled = 1; bd->transport = 6; bd->family = 4; bd->level = 3;
+                bd->verified_by = D2K_VERBY_PROBE; bd->confirmed = 42; bd->successes = 1;
+                /* [0] — соседнее MODERN-решение того же адреса (ставится проходом каталога),
+                   [1] — своё RAW-решение: для потока формы RAW годится только оно. */
+                bd->shape = k ? D2K_LINK_SHAPE_RAW : D2K_SHAPE_MODERN;
+            }
             saidbuf[0] = '\0'; forget_sent(); tcp_calls = ver_calls = alpn_ver_calls = 0;
             d2k_sched *s = d2k_sched_new(&cR, sv[0], 0x2d);
             CHECK(s != NULL, "raw: планировщик не завёлся");
@@ -15069,8 +15074,8 @@ addr_block:
                 bd->enabled = 1; bd->family = 4; bd->level = 3; bd->successes = 1;
                 bd->verified_by = D2K_VERBY_PROBE; bd->confirmed = 42;
                 /* [0] — TCP-решение того же адреса (чужой транспорт для UDP-опыта),
-                   [1] — UDP-решение (QUIC по адресу): только оно годится. */
-                bd->transport = k ? 17 : 6; bd->shape = k ? D2K_LINK_SHAPE_QUIC : D2K_SHAPE_MODERN;
+                   [1] — UDP-решение того же адреса на форме RAW: только оно годится. */
+                bd->transport = k ? 17 : 6; bd->shape = k ? D2K_LINK_SHAPE_RAW : D2K_SHAPE_MODERN;
             }
             saidbuf[0] = '\0'; forget_sent(); tcp_calls = quic_calls = ver_calls = alpn_ver_calls = 0;
             d2k_sched *s = d2k_sched_new(&cU, sv[0], 0x2d);

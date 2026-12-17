@@ -72,12 +72,14 @@ typedef struct {
 enum { D2K_LW_NO = 0, D2K_LW_YES = 1, D2K_LW_UNKNOWN = 2 };
 
 #define D2K_LW_RAW_MEASURE 1
+#define D2K_LW_RAW_BASE 1
 typedef struct {
     /* 1 only for the exact live incarnation; previous_reply is measured locally. */
     int (*identity)(void *,const struct d2k_rawmeasure_request *,int *previous_reply);
     void (*ack)(void *,int ok,uint8_t reason,const uint8_t token[16]);
     void (*note)(void *,const struct d2k_rawmeasure_report *);
     void *ctx;
+    int (*baseline)(void *,const struct d2k_rawmeasure_request *,struct d2k_raw_base *);
 } d2k_lw_raw_ops;
 
 typedef struct {
@@ -87,6 +89,7 @@ typedef struct {
     uint64_t raw_conn, raw_expires_ns, raw_started_ns, raw_heartbeat_ns;
     struct d2k_rawmeasure_request raw_request;
     struct d2k_rawmeasure raw;
+    struct d2k_raw_base base;
     uint64_t gen;
     uint64_t expires_ns, obs_expires_ns, obs_secs;
     uint64_t retry_ns, retry_step_ns;

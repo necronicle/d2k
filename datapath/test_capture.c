@@ -135,6 +135,36 @@ int main(void) {
     CHECK(feed(1, 1, 1000, b, 0) == 0);
     b[0] = 23;
     CHECK(feed(1, 1, 1000, b, n) == 0);
+    /* СЫРОЙ ЗАГОЛОВОК ПОТОКА БЕЗ ПРОТОКОЛА: копится от начала и читается
+       непрерывным префиксом по подозрению, не «завершаясь» по концу TLS. */
+    memset(&c, 0, sizeof c);
+    key.proto = 6; key.low_port = 1234; key.high_port = 5222;
+    {
+        const uint8_t r1[4] = {0x57, 0x41, 0x06, 0x03};
+        uint8_t r2[39];
+        for (size_t i = 0; i < sizeof r2; i++) { r2[i] = (uint8_t)(0x20 + i); }
+        const uint8_t *rp = NULL;
+        size_t rl = 0;
+        uint32_t rs = 0;
+        CHECK(d2k_capture_feed_raw(&c, &key, 77, 100, 1000, 1000, 1,
+                                   r1, sizeof r1, &rp, &rl, &rs) == 1);
+        CHECK(rp && rl == 4 && rs == 1000 && !memcmp(rp, r1, 4));
+        CHECK(d2k_capture_feed_raw(&c, &key, 77, 102, 1004, 1000, 1,
+                                   r2, sizeof r2, &rp, &rl, &rs) == 1);
+        CHECK(rl == 43 && !memcmp(rp, r1, 4) && !memcmp(rp + 4, r2, 39));
+        /* Повтор первого сегмента не портит и не дублирует снимок. */
+        CHECK(d2k_capture_feed_raw(&c, &key, 77, 103, 1000, 1000, 1,
+                                   r1, sizeof r1, &rp, &rl, &rs) == 1);
+        size_t got = 0;
+        const uint8_t *raw = d2k_capture_raw(&c, &key, 77, &got);
+        CHECK(raw && got == 43 && !memcmp(raw, r1, 4) && !memcmp(raw + 4, r2, 39));
+        CHECK(d2k_capture_raw(&c, &key, 78, &got) == NULL);
+        /* Без измеренного начала сырой кусок не принимается. */
+        CHECK(d2k_capture_feed_raw(&c, &key, 79, 104, 5000, 5000, 0,
+                                   r1, sizeof r1, &rp, &rl, &rs) == 0);
+        d2k_capture_forget(&c, &key);
+        CHECK(d2k_capture_raw(&c, &key, 77, &got) == NULL);
+    }
     frame(b, n); key.proto = 17;
     CHECK(feed(1, 1, 1000, b, n) == 0);
     if (fails) { return 1; }

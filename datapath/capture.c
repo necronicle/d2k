@@ -31,7 +31,9 @@ static int feed(d2k_capture *c, const d2k_key *key, uint64_t generation,
                      uint64_t now_ns, uint32_t seq, uint32_t anchor, int have_anchor,
                      const uint8_t *bytes,
                      size_t len, const uint8_t **hello, size_t *hello_len,
-                     uint32_t *hello_seq, d2k_capture_ready ready,size_t exact) {
+                     uint32_t *hello_seq, d2k_capture_ready ready,size_t exact,
+                     int raw)
+{
     *hello = NULL;
     *hello_len = 0;
     *hello_seq = 0;
@@ -63,6 +65,9 @@ static int feed(d2k_capture *c, const d2k_key *key, uint64_t generation,
             have_anchor = 0;
         }
     }
+    /* Сырой заголовок кладётся только от измеренного начала потока: без него
+       неизвестно, что первый кусок — голова, а не середина. */
+    if (raw && !have_anchor) { return 0; }
     if (!s) {
         /* НАЧАЛО БЕРЁТСЯ ИЗ ПОТОКА, А НЕ ИЗ СОДЕРЖИМОГО.
            Знаем начало — слот заводит любой кусок, и порядок прихода не
@@ -78,6 +83,7 @@ static int feed(d2k_capture *c, const d2k_key *key, uint64_t generation,
         s->seq = have_anchor ? anchor : seq;
         s->state = 1;
         s->anchored = 1;
+        s->raw = raw ? 1u : 0u;
     }
     if (s->state != 1) { return 0; }
 
@@ -104,6 +110,17 @@ static int feed(d2k_capture *c, const d2k_key *key, uint64_t generation,
     }
     size_t n = s->contiguous;
     const uint8_t *b = s->bytes;
+    if (raw) {
+        /* Непрерывный префикс сырого потока читается по подозрению, а не
+           «готовится»: протокол неизвестен, признака конца нет. Слот живёт,
+           пока поток жив или пока байты не перестали приходить. */
+        s->started_ns = now_ns;
+        if (!n) { return 0; }
+        *hello = b;
+        *hello_len = n;
+        *hello_seq = s->seq;
+        return 1;
+    }
     int status=exact?(s->high>exact?-1:n==exact):ready(b,n,s->high);
     if(status<0)return reject(c,s);
     if(!status)return 0;
@@ -117,7 +134,7 @@ static int feed(d2k_capture *c, const d2k_key *key, uint64_t generation,
 int d2k_capture_feed_ready(d2k_capture *c,const d2k_key *key,uint64_t generation,
     uint64_t now,uint32_t seq,uint32_t anchor,int have_anchor,const uint8_t *bytes,
     size_t len,const uint8_t **hello,size_t *hello_len,uint32_t *hello_seq,d2k_capture_ready ready) {
-    return feed(c,key,generation,now,seq,anchor,have_anchor,bytes,len,hello,hello_len,hello_seq,ready,0);
+    return feed(c,key,generation,now,seq,anchor,have_anchor,bytes,len,hello,hello_len,hello_seq,ready,0,0);
 }
 int d2k_capture_feed_exact(d2k_capture *c,const d2k_key *key,uint64_t generation,
     uint64_t now,uint32_t seq,uint32_t anchor,const uint8_t *bytes,size_t len,
@@ -125,7 +142,26 @@ int d2k_capture_feed_exact(d2k_capture *c,const d2k_key *key,uint64_t generation
     if(!exact || exact>D2K_CAPTURE_BYTES) {
         *data=NULL;*data_len=0;*data_seq=0;return -1;
     }
-    return feed(c,key,generation,now,seq,anchor,1,bytes,len,data,data_len,data_seq,NULL,exact);
+    return feed(c,key,generation,now,seq,anchor,1,bytes,len,data,data_len,data_seq,NULL,exact,0);
+}
+int d2k_capture_feed_raw(d2k_capture *c,const d2k_key *key,uint64_t generation,
+    uint64_t now,uint32_t seq,uint32_t anchor,int have_anchor,const uint8_t *bytes,
+    size_t len,const uint8_t **data,size_t *data_len,uint32_t *data_seq) {
+    if(!data||!data_len||!data_seq){return -1;}
+    return feed(c,key,generation,now,seq,anchor,have_anchor,bytes,len,data,data_len,data_seq,NULL,0,1);
+}
+const uint8_t *d2k_capture_raw(const d2k_capture *c,const d2k_key *key,
+    uint64_t generation,size_t *len) {
+    if(len)*len=0;
+    if(!c||!key)return NULL;
+    for(size_t i=0;i<D2K_CAPTURE_SLOTS;i++){
+        const d2k_capture_slot *p=&c->slots[i];
+        if(p->state==1 && p->raw && p->generation==generation && same(&p->key,key)){
+            if(len)*len=p->contiguous;
+            return p->contiguous?p->bytes:NULL;
+        }
+    }
+    return NULL;
 }
 
 static int tls_ready(const uint8_t *b,size_t n,size_t high) {

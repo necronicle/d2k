@@ -14,6 +14,12 @@
 /* Bounded evidence storage, not a search/probe budget. Larger samples are
  * explicitly unmeasured. No application request is synthesized or replayed. */
 #define D2K_RAWMEASURE_SAMPLE 2048
+struct d2k_raw_base {
+    uint64_t ns;
+    uint32_t seq;
+    uint16_t len;
+    uint8_t digest[32];
+};
 struct d2k_rawmeasure {
     d2k_ct_tuple tuple;
     uint64_t generation;

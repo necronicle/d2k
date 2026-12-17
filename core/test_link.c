@@ -259,6 +259,32 @@ int main(void) {
         CHECK(d2k_link_next(sv[1],&ev,100,err,sizeof err)<0,"zero incarnation accepted");rest[34]=7;
         rest[11]=0;send_synthetic(sv[0],D2K_EV_RAW_SUSPECT,rest,sizeof rest);
         CHECK(d2k_link_next(sv[1],&ev,100,err,sizeof err)<0,"zero table epoch accepted");
+#ifdef D2K_EV_RAW_SUSPECT_HELLO
+        uint8_t with_shape[11+2+8+24]={0};
+        memcpy(with_shape,rest,11);with_shape[11]=0;with_shape[12]=8;
+        for(int i=0;i<8;i++)with_shape[13+i]=(uint8_t)(0x57+i);
+        with_shape[11+2+8]=9;with_shape[sizeof with_shape-1]=7;
+        send_synthetic(sv[0],D2K_EV_RAW_SUSPECT_HELLO,with_shape,sizeof with_shape);
+        CHECK(!d2k_link_next(sv[1],&ev,100,err,sizeof err)&&ev.kind==D2K_EV_SUSPECT&&
+              ev.shape_len==8&&ev.shape[0]==0x57&&ev.shape[7]==(uint8_t)(0x57+7)&&
+              ev.code==D2K_SUSPECT_SILENT&&ev.client_side==D2K_CLIENT_SIDE_HIGH&&
+              ev.flow_incarnation==7&&ev.flow_epoch[0]==9,
+              "raw suspicion with captured shape lost bytes or identity");
+        for(size_t n=0;n<sizeof with_shape;n++) {
+            send_synthetic(sv[0],D2K_EV_RAW_SUSPECT_HELLO,with_shape,n);
+            CHECK(d2k_link_next(sv[1],&ev,100,err,sizeof err)<0,
+                  "partial raw suspicion with shape accepted");
+        }
+        with_shape[7]=0;send_synthetic(sv[0],D2K_EV_RAW_SUSPECT_HELLO,with_shape,sizeof with_shape);
+        CHECK(d2k_link_next(sv[1],&ev,100,err,sizeof err)<0,
+              "raw suspicion accepted non-RAW shape tag");
+        with_shape[7]=D2K_LINK_SHAPE_RAW;with_shape[11+2+8]=0;
+        send_synthetic(sv[0],D2K_EV_RAW_SUSPECT_HELLO,with_shape,sizeof with_shape);
+        CHECK(d2k_link_next(sv[1],&ev,100,err,sizeof err)<0,
+              "raw suspicion with shape accepted zero epoch");
+#else
+        CHECK(0,"raw suspicion with captured shape missing");
+#endif
         close(sv[0]);close(sv[1]);
     }
 #endif

@@ -149,7 +149,7 @@ int d2k_syn_emit(const d2k_syn_in *in, const d2k_syn_plan *plan,
         if (err && errcap) { snprintf(err, errcap, "плана нет: нечего переводить"); }
         return -1;
     }
-    if (!in || in->payload_start_off == 0) {
+    if (!in || (!in->payload_start_known && in->payload_start_off == 0)) {
         if (err && errcap) {
             snprintf(err, errcap, "начало нагрузки не измерено — смещение от якоря "
                                   "payload_start не выразить");

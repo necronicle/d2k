@@ -48,6 +48,8 @@ typedef struct {
        пришедшим раньше головы: такой якорь временный и сдвинется, когда
        голова придёт (см. d2k_capture_feed). */
     unsigned anchored;
+    unsigned raw; /* 1 — сырой заголовок потока без протокола: байты копятся до
+                     подозрения, не завершаясь; байты читает d2k_capture_raw */
     uint8_t bytes[D2K_CAPTURE_BYTES];
     uint8_t present[D2K_CAPTURE_BYTES / 8];
 } d2k_capture_slot;
@@ -84,4 +86,15 @@ int d2k_capture_feed_ready(d2k_capture *,const d2k_key *,uint64_t,uint64_t,
     uint32_t,uint32_t,int,const uint8_t *,size_t,const uint8_t **,size_t *,uint32_t *,
     d2k_capture_ready);
 void d2k_capture_forget(d2k_capture *c, const d2k_key *key);
+/* СЫРОЙ ЗАГОЛОВОК ПОТОКА БЕЗ ПРОТОКОЛА (17.12.2026). Копит непрерывные байты
+ * от известного начала (anchor), но НЕ решает, что «готово», и не разбирает
+ * TLS: протокол неизвестен, длина приветствия неизвестна. Слот остаётся в
+ * сборе до подозрения/забытия; d2k_capture_raw отдаёт непрерывный префикс для
+ * классификатора (форма снятых байтов — вход замера, не догадка о протоколе). */
+int d2k_capture_feed_raw(d2k_capture *,const d2k_key *,uint64_t generation,
+    uint64_t now_ns,uint32_t seq,uint32_t anchor,int have_anchor,
+    const uint8_t *bytes,size_t len,const uint8_t **data,size_t *data_len,
+    uint32_t *data_seq);
+const uint8_t *d2k_capture_raw(const d2k_capture *,const d2k_key *,
+    uint64_t generation,size_t *len);
 #endif

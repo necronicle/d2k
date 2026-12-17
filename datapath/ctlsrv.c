@@ -1089,6 +1089,24 @@ void d2k_ctlsrv_pump(d2k_ctl *ctl, const d2k_session *s, uint64_t *seen) {
             type=type==D2K_EV_FLOW?D2K_EV_RAW_FLOW:D2K_EV_RAW_SUSPECT;
             memcpy(body+n,e->flow_epoch,16);n+=16;
             for(unsigned b=0;b<8;b++)body[n++]=(uint8_t)(e->flow_incarnation>>(56-8*b));
+            if (type==D2K_EV_RAW_SUSPECT && !e->execution_id) {
+                size_t raw_len=0;
+                const uint8_t *rb=d2k_session_raw_shape_event(s,&e->key,e->flow_incarnation,&raw_len);
+                if (rb && raw_len>=2 && raw_len<=D2K_RAW_HELLO_MAX) {
+                    /* Длина и байты формы — ПЕРЕД epoch/incarnation: разбор не
+                       гадает, где кончается форма, и старый формат остаётся
+                       отличимым по типу события. Переставляем суффикс личности
+                       после формы. */
+                    uint8_t identity[24];
+                    memcpy(identity,body+n-24,24);
+                    n-=24;
+                    body[n++]=(uint8_t)(raw_len>>8);
+                    body[n++]=(uint8_t)raw_len;
+                    memcpy(body+n,rb,raw_len);n+=raw_len;
+                    memcpy(body+n,identity,24);n+=24;
+                    type=D2K_EV_RAW_SUSPECT_HELLO;
+                }
+            }
         }
         int trial=(type==D2K_EV_APPLIED || type==D2K_EV_REFUSED)?exp_find(e->trial_id):-1;
         d2k_ctl_event_result result = d2k_ctl_event(trial>=0?exp_trials[trial].owner:ctl,type,body,n);

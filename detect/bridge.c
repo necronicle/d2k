@@ -197,6 +197,16 @@ static int bridge_input(const char *ip, uint16_t port,
     memcpy(trp->payload, trigger.bytes, trigger.len);
     trp->len = trigger.len;
     trp->accept = D2K_ACCEPT_SERVERHELLO;
+    /* СЫРОЙ ВХОД БЕЗ ПРОТОКОЛА. Байты сняты с потока, который клиент
+       повторил без ответа; протокол не наш, поэтому принимать можно любой
+       непустой ответ сервера: это тот же критерий, каким сырой триггер
+       пользуется в detect (D2K_ACCEPT_ANY), а не догадка о TLS. Имя потока
+       остаётся длиной снятых байт — выдумывать домен для IP-цели запрещено. */
+    int raw_trigger = trigger.bytes[0] != 0x16;
+    if (raw_trigger) {
+        trp->accept = D2K_ACCEPT_ANY;
+        snprintf(trp->name, sizeof trp->name, "raw:%zuB", trigger.len);
+    }
     /* Набор опций TCP клиента — вместе с его приветствием: зонд здоровается
      * им, а не литералом (замысел 2026-10-23, п. 5.1). */
     if (trigger.tcp_known && trigger.tcp_options_len <= sizeof trp->client_tcp_options) {
@@ -487,9 +497,10 @@ static d2k_vres sched_tcp(const char *ip, uint16_t port,
     opt.response_probe_name = response_probe_name;
     const char *preflight_ipv6 = getenv("D2K_PREFLIGHT_V6");
     opt.preflight_ipv6 = preflight_ipv6 && !strcmp(preflight_ipv6, "1");
+    opt.fast_boundary = tr.accept == D2K_ACCEPT_ANY;
     d2k_opts_defaults(&opt);
     int synthesis_probes=0;
-    if(synthesis_provider) {
+    if(synthesis_provider && tr.accept != D2K_ACCEPT_ANY) {
         d2k_syn_status status=synthesize_tcp(ip,port,&tr,&opt,&out);
         if(status!=D2K_SYN_CLOSED)return out;
         if(stop_asked((void *)stop)) {

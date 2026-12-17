@@ -155,6 +155,11 @@ const char *d2k_suspect_text(uint8_t code);
  * TLS record types or parsed UDP proofs on the existing EXCHANGE wire. */
 #define D2K_RAW_PROOF_ECHO           64
 #define D2K_RAW_PROOF_PROGRESS       65
+/* Endpoint-trial RAW path evidence on TCP: the first server reply whose ACK
+ * covers the client bytes executed under the installed plan. Proves the path
+ * answered this execution only, not the application or protocol. Generic RAW
+ * trials (proved by exact flow guard) still require ECHO/PROGRESS. */
+#define D2K_RAW_PROOF_REPLY          66
 
 const char *d2k_refuse_text(uint8_t code);
 

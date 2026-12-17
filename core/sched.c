@@ -815,6 +815,8 @@ typedef enum {
     T_RAW_MEASURE_ACK, T_RAW_MEASURE_OBSERVE, T_RAW_MEASURED,
     T_RAW_TRIAL,     /* опыт без протокола стоит на порту клиента, ждём его повтора (APPLIED) */
     T_RAW_WATCH,     /* план применён к повтору клиента, ждём ответа сервера (EXCHANGE) */
+    T_RAW_SYNTH_INSTALL, /* пробная привязка синтезированного плана ждёт ACK датапата */
+    T_RAW_SYNTH_WAIT,    /* пробная привязка стоит; судим по следующему потоку клиента */
     T_STUN_MEASURE,  /* numeric endpoint Binding transaction */
     T_STUN_ACK, T_STUN_PROBE, T_STUN_PROOF, T_STUN_CLIENT, T_VOICE_INSTALL,
     T_VOICE_MEASURE, /* C voice/STUN instrument runs in a worker */
@@ -878,6 +880,19 @@ typedef struct {
        порта клиента, форма RAW), доказательство — ответ сервера на то же
        продолжение (уровень пути; протокол и приложение не измеряются). */
     int         raw;
+    /* СЫРОЙ ВХОД В СИНТЕЗ (17.12.2026): задача замера формы, снятой с потока
+       без распознанного протокола. Протокол не назван и не угадывается; дерево
+       классификатора отвечает на вопрос о форме байтов, синтез переводит
+       измеренную границу в разрез первой нагрузки. План ставится адресу на
+       форму RAW — без исключения по имени приложения. */
+    int         raw_synth;
+    /* Пробная привязка синтезированного плана к точке сервера (форма RAW,
+       порт сервера): ставится только до подтверждения ответом сервера на
+       следующем клиентском потоке, затем снимается или закрепляется в
+       каталоге. Никакой постоянной записи до опыта нет. */
+    int         raw_synth_acked, raw_synth_refused;
+    uint8_t     raw_synth_token[D2K_TRIAL_ID_LEN];
+    int64_t     raw_synth_until_ms;
     int64_t     raw_until_ms;
     /* Измеренный опыт (v27): срок датапата — отдельные аренды не длиннее
        D2K_ADDR_PROBE_LEASE_MAX_MS, продлеваемые тем же опытом до конца окна. */
@@ -5299,6 +5314,19 @@ static void *worker_run(void *vp) {
         extra.n_refuted = t->n_arm_refuted;
         r = d2k_sched_tcp_hook(t->ip, t->port, trig, ctl, s->measure_mark, 0, 0, 0, &t->stop, &extra);
     }
+    /* Сырой вход: дерево ответило на вопрос о форме байтов, дальше синтез
+       строит разрез по измеренной границе. Ни объёма, ни TLS-рукопожатия,
+       ни проверки кандидатов зондом здесь нет — это не поиск приёма. */
+    if (t->raw_synth) {
+        pthread_mutex_lock(&s->mu);
+        t->res = r;
+        ask_settle(t, r.probes);
+        t->res_ready = 1;
+        pthread_mutex_unlock(&s->mu);
+        ssize_t ignored = write(s->wake[1], "w", 1);
+        (void)ignored;
+        return NULL;
+    }
 
     if(r.protocol_response) {
         if(worker_protocol_response(s,t,trig,&r))return NULL;
@@ -6023,7 +6051,24 @@ static void stun_retire(d2k_sched *s, task *t) {
     t->stun_socket = NULL;
 }
 
+static void raw_synth_trial_forget(d2k_sched *s, task *t) {
+    unsigned any = 0;
+    if (!s || !t) return;
+    for (size_t i = 0; i < sizeof t->raw_synth_token; i++) any |= t->raw_synth_token[i];
+    if (!any) return;
+    uint8_t addr[16] = {0};
+    if ((t->family == 4 || t->family == 6) && t->port && t->ip[0] &&
+        inet_pton(t->family == 6 ? AF_INET6 : AF_INET, t->ip, addr) == 1) {
+        char err[160];
+        (void)d2k_link_del_endpoint_trial(s->link_fd, addr, t->family, htons(t->port),
+                                          D2K_LINK_SHAPE_RAW, t->raw_synth_token,
+                                          err, sizeof err);
+    }
+    memset(t->raw_synth_token, 0, sizeof t->raw_synth_token);
+}
+
 static void task_reset(d2k_sched *s, task *t) {
+    raw_synth_trial_forget(s, t);
     gate_retire(s,t);
     stun_retire(s, t);
     if ((t->state == T_STUN_CLIENT || t->state == T_VOICE_INSTALL || t->voice_class_lease) && t->addr_probe_identity_valid) {
@@ -8602,6 +8647,8 @@ static const char *task_phase(const task *t) {
     case T_RAW_MEASURE_ACK: return "ждём готовности наблюдения потока";
     case T_RAW_MEASURE_OBSERVE: return "измеряем продолжение потока";
     case T_RAW_MEASURED: return "разбираем измеренные повторы потока";
+    case T_RAW_SYNTH_INSTALL: return "ждём ACK пробной привязки синтезированного плана";
+    case T_RAW_SYNTH_WAIT: return "судим синтезированный план по клиентскому потоку";
     case T_STUN_MEASURE: return "проверяем STUN к адресу и порту";
     case T_STUN_ACK: return "ждём установки точного STUN-опыта";
     case T_STUN_PROBE: return "испытываем свой STUN-кандидат";
@@ -8959,6 +9006,7 @@ size_t d2k_sched_active(const d2k_sched *s) {
             st == T_QUEUED || st == T_SHAPE_WAIT || st == T_ASKING || st == T_PLANNING ||
             st == T_VERIFY || st == T_VERIFY_WAIT || st == T_WATCHING ||
             st == T_CLIENT_WAIT ||
+            st == T_RAW_SYNTH_INSTALL || st == T_RAW_SYNTH_WAIT ||
             st == T_STUN_MEASURE || st == T_STUN_ACK ||
             st == T_STUN_PROBE || st == T_STUN_PROOF || st == T_STUN_CLIENT ||
             st == T_VOICE_INSTALL) { n++; }
@@ -12059,7 +12107,8 @@ static const d2k_cat_plan *raw_own_plan(const d2k_sched *s, const char *ip, uint
             if (!bd->enabled || bd->level < 3 || bd->recheck_since ||
                 (strcmp(bd->kind, "addr") && strcmp(bd->kind, "service")) ||
                 strcmp(bd->target, ip) || (bd->transport ? bd->transport : 6) != transport ||
-                (bd->family ? bd->family : 4) != family) continue;
+                (bd->family ? bd->family : 4) != family ||
+                bd->shape != D2K_LINK_SHAPE_RAW) continue;
             if(!strcmp(bd->kind,"service") && bd->server_port!=port)continue;
             for (size_t i = 0; i < b->n_plans; i++) {
                 const d2k_cat_plan *p = &b->plans[i];
@@ -12124,6 +12173,180 @@ static int raw_measure_start(d2k_sched *s,const d2k_ev *ev,const char *ip,uint16
     t->trigger_flow.family=ev->family;t->trigger_flow.transport=ev->transport;
     say(s,"по %s:%u: измеряю настоящий поток без имени; подтверждения доставки пока нет",ip,(unsigned)port);
     return 1;
+}
+/* СИНТЕЗ ДЛЯ ПОТОКА БЕЗ ПРОТОКОЛА (17.12.2026).
+ *
+ * Поле показало: ручной план WhatsApp — это разрез первой нагрузки через
+ * 1 байт от начала (payload_start +1). Такой план не зашивается по имени
+ * протокола и не выбирается из списка: снятые с потока байты (форма) уходят
+ * в дерево замера, там измеряется граница сигнатуры (первый разрез, который
+ * коробка пропускает, и первый, на котором снова режет), а синтез переводит
+ * измеренную границу в число разреза плана. План ставится адресу на форму RAW;
+ * следующий поток приложения получает его на первом же сегменте.
+ *
+ * Протокол не назван и не угадан: форма — наблюдение с провода, критерий
+ * ответа — любой непустой ответ сервера (тот же D2K_ACCEPT_ANY, что у сырого
+ * триггера detect). */
+static int raw_synth_start(d2k_sched *s,const d2k_ev *ev,const char *ip,uint16_t port) {
+    if(!s||!ev||!ip||!port||ev->transport!=6||
+       ev->client_shape!=D2K_PLAN_SHAPE_RAW||
+       (ev->client_side!=D2K_CLIENT_SIDE_LOW&&ev->client_side!=D2K_CLIENT_SIDE_HIGH)||
+       !ev->flow_incarnation||!d2k_rm_nonzero(ev->flow_epoch,16)||
+       ev->shape_len<2||ev->shape_len>D2K_RAW_HELLO_MAX) return 0;
+    struct d2k_rawmeasure_request r;memset(&r,0,sizeof r);
+    r.tuple.family=ev->family;r.tuple.proto=ev->transport;
+    int low=ev->client_side==D2K_CLIENT_SIDE_LOW;
+    memcpy(r.tuple.src,low?ev->low_ip:ev->high_ip,16);
+    memcpy(r.tuple.dst,low?ev->high_ip:ev->low_ip,16);
+    uint16_t cp=low?ev->low_port:ev->high_port,sp=low?ev->high_port:ev->low_port;
+    r.tuple.sport_be[0]=(uint8_t)(cp>>8);r.tuple.sport_be[1]=(uint8_t)cp;
+    r.tuple.dport_be[0]=(uint8_t)(sp>>8);r.tuple.dport_be[1]=(uint8_t)sp;
+    r.generation=ev->flow_incarnation;memcpy(r.epoch,ev->flow_epoch,16);
+    for(size_t i=0;i<s->task_count;i++){
+        task *old=s->tasks[i];
+        int trial_active = old->state==T_RAW_SYNTH_INSTALL || old->state==T_RAW_SYNTH_WAIT;
+        int classify_active = old->raw_synth && (old->state==T_ASKING||old->state==T_QUEUED);
+        if(!trial_active && !classify_active)continue;
+        const struct d2k_rawmeasure_request *o=&old->raw_measure_request;
+        /* Один замер на ту же снятую форму той же точки сервера, а не на
+           каждое соединение клиента: приложение повторяет с новым портом.
+           Другой протокол на том же адресе:порту имеет другие байты и
+           получает свой замер, а не чужой план. Пока идёт пробная привязка
+           к этой точке, второй замер не ставится поверх неё. */
+        if(o->tuple.family==r.tuple.family && o->tuple.proto==r.tuple.proto &&
+           !memcmp(o->tuple.dst,r.tuple.dst,16) &&
+           !memcmp(o->tuple.dport_be,r.tuple.dport_be,2) &&
+           (trial_active || (old->trig_len==ev->shape_len &&
+            !memcmp(old->trig,ev->shape,ev->shape_len))))return 1;
+    }
+    task *t=task_free_slot(s);
+    if(!t)return 0;
+    task_reset(s,t);
+    t->raw_synth=1;t->by_addr=1;
+    snprintf(t->name,sizeof t->name,"raw/%s:%u",ip,(unsigned)port);
+    snprintf(t->ip,sizeof t->ip,"%s",ip);
+    t->transport=6;t->family=ev->family?ev->family:4;t->port=port;
+    t->trigger_code=ev->code;t->trigger_shape=D2K_LINK_SHAPE_RAW;
+    memcpy(t->trig,ev->shape,ev->shape_len);t->trig_len=ev->shape_len;
+    t->trig_snapped=1;t->shape_armed=1;
+    memcpy(t->trigger_flow.a_ip,ev->low_ip,16);memcpy(t->trigger_flow.b_ip,ev->high_ip,16);
+    t->trigger_flow.a_port=ev->low_port;t->trigger_flow.b_port=ev->high_port;
+    t->trigger_flow.transport=ev->transport;t->trigger_flow.family=t->family;
+    t->raw_measure_request=r;
+    t->fp.method=D2K_FP_METHOD;
+    d2k_cat_signal sig=signal_of(ev);
+    fp_add(&t->fp,&sig);
+    t->raw_until_ms=s->now_ms?s->now_ms+60000:0;
+    t->researched=1;t->state=T_ASKING;t->asked_shape=D2K_LINK_SHAPE_RAW;
+    t->started_ms=s->clock_seen?s->now_ms:0;
+    say(s,"по %s:%u: форма потока без протокола снята (%zu байт) — меряю её деревом и синтезирую разрез, а не угадываю протокол",
+        ip,(unsigned)port,t->trig_len);
+    if(start_worker(s,t,JOB_CLASSIFY)!=0){task_reset(s,t);return 0;}
+    return 1;
+}
+static void raw_synth_fallback(d2k_sched *s,task *t) {
+    d2k_ev ev={0};ev.kind=D2K_EV_SUSPECT;ev.code=D2K_SUSPECT_SILENT;
+    ev.transport=6;ev.family=t->family;ev.client_shape=D2K_PLAN_SHAPE_RAW;
+    const struct d2k_rawmeasure_request *q=&t->raw_measure_request;
+    ev.client_side=D2K_CLIENT_SIDE_LOW;
+    memcpy(ev.low_ip,q->tuple.src,16);memcpy(ev.high_ip,q->tuple.dst,16);
+    ev.low_port=(uint16_t)((uint16_t)q->tuple.sport_be[0]<<8|q->tuple.sport_be[1]);
+    ev.high_port=(uint16_t)((uint16_t)q->tuple.dport_be[0]<<8|q->tuple.dport_be[1]);
+    memcpy(ev.flow_epoch,q->epoch,16);ev.flow_incarnation=q->generation;
+    (void)raw_measure_start(s,&ev,t->ip,t->port);
+}
+static void raw_synth_result(d2k_sched *s,task *t,const d2k_vres *r,int64_t now_ms) {
+    (void)now_ms;
+    char err[240]={0},wire[sizeof t->plans[0]],hex[2*D2K_PLAN_TLV_MAX+1];
+    const char *why=r->reason[0]?r->reason:"вердикт замера не назван";
+    int have=0;
+    /* Измеритель переносит сюда не только разрез, но и любое найденное
+       воздействие (d2k_vres.arm — все приёмы detect: fake, ttl/autottl,
+       badsum, md5, disorder, seqovl, oob, split по якорям и т.д.). Сырой
+       путь обязан ставить именно измеренное плечо, а не подменять его
+       одним разрезом и молча терять находку. */
+    if(r->program_len && r->program_len<sizeof r->program &&
+       r->program[r->program_len]=='\0'){
+        snprintf(wire,sizeof wire,"%s",r->program);
+        have=1;
+        say(s,"по %s:%u измеритель дал программу: %s",t->ip,(unsigned)t->port,
+            r->arm_name[0]?r->arm_name:why);
+    }
+    if(!have && r->have_arm){
+        char armed[sizeof t->plans[0]];
+        int rc=d2k_arm_plan_measured_cap(&r->arm,&r->arm_input,s->send_cap,
+                                         armed,sizeof armed);
+        if(rc==0){
+            snprintf(wire,sizeof wire,"%s",armed);
+            have=1;
+            say(s,"по %s:%u измеренный приём «%s»%s%s%s переведён в план",
+                t->ip,(unsigned)t->port,r->arm_name[0]?r->arm_name:"?",
+                r->arm_path[0]?" (путь: ":"",r->arm_path,r->arm_path[0]?")":"");
+        }else{
+            say(s,"по %s:%u измеренный приём «%s» сработал, но сегодняшним языком плана не задаётся — ищу дальше среди измеренных чисел",
+                t->ip,(unsigned)t->port,r->arm_name[0]?r->arm_name:"?");
+        }
+    }
+    if(!have && (r->verdict==D2K_V_PREFIX||r->verdict==D2K_V_WHOLE)){
+        if(r->verdict==D2K_V_PREFIX&&r->box_props.reasm_boundary>0){
+            d2k_syn_in in;memset(&in,0,sizeof in);
+            in.box=&r->box_props;in.bytes_len=t->trig_len;
+            in.payload_start_off=0;in.payload_start_known=1;in.transport=6;
+            d2k_syn_plan plan;
+            if(d2k_syn_compose(&in,&plan)==0&&
+               d2k_syn_emit(&in,&plan,wire,sizeof wire,err,sizeof err)==0){
+                have=1;
+                say(s,"по %s:%u синтез собрал план по замеру: %s",t->ip,(unsigned)t->port,plan.why);
+            }else if(!err[0]){
+                snprintf(err,sizeof err,"%s",plan.why[0]?plan.why:"синтез не выдал чисел");
+            }
+        }
+        if(!have&&r->split_pos>0){
+            /* Синтез не взял вектор (например, коробка показала буфер пересборки),
+               но замер измерил первый проходящий разрез: число разреза — из замера. */
+            snprintf(wire,sizeof wire,
+                "d2k-plan 1 1\nid 00000000000000000000000000000000\nproto tcp tls\n"
+                "split payload_start +%u\norder forward\n",(unsigned)r->split_pos);
+            have=1;
+            say(s,"по %s:%u синтез: вектор не дал раскладки (%s); разрез +%u взят из измеренного дерева",
+                t->ip,(unsigned)t->port,err[0]?err:"нет чисел",(unsigned)r->split_pos);
+        }
+    }
+    if(!have){
+        say(s,"по %s:%u измеритель не дал выразимого плана: вердикт %d (%s)",
+            t->ip,(unsigned)t->port,(int)r->verdict,why);
+        raw_synth_fallback(s,t);task_done(s,t);return;
+    }
+    /* НАЙДЕННЫЙ ПЛАН — КАНДИДАТ, А НЕ ПОСТОЯННАЯ ПРИВЯЗКА.
+       Ставится пробной endpoint-привязкой к точке сервера (адрес+порт, форма
+       RAW): следующий клиентский поток к этой точке идёт под планом, и только
+       его ответ сервера подтверждает путь. Нет опыта — привязка снимается;
+       есть подтверждение — закрепляется и пишется в каталог (service, RAW,
+       порт), чтобы пережить перезапуск и не задеть другие порты/формы. */
+    uint8_t plan_wire[D2K_PLAN_ID_LEN]={0}, addr[16]={0}, token[D2K_TRIAL_ID_LEN]={0};
+    char pid[sizeof t->raw_plan_id]={0};
+    plan_ident(wire,pid,sizeof pid,plan_wire);
+    if(fresh_trial_id(token)||stamp_plan_id(wire,plan_wire)||
+       d2k_plan_text_to_hex(wire,hex,sizeof hex,err,sizeof err)||
+       inet_pton(t->family==6?AF_INET6:AF_INET,t->ip,addr)!=1||
+       d2k_link_set_endpoint_bound(s->link_fd,addr,t->family,htons(t->port),
+                                   D2K_LINK_SHAPE_RAW,hex,token,err,sizeof err)!=0){
+        say(s,"по %s:%u сырой план не поставлен пробной привязкой: %s",
+            t->ip,(unsigned)t->port,err[0]?err:"отказ разбора плана или адреса");
+        raw_synth_fallback(s,t);task_done(s,t);return;
+    }
+    memcpy(t->raw_synth_token,token,sizeof token);
+    memcpy(t->ver_plan_id,plan_wire,sizeof plan_wire);
+    memcpy(t->plans[0],wire,strlen(wire)+1);
+    snprintf(t->plan_boxes[0],sizeof t->plan_boxes[0],"raw-synthesis");
+    snprintf(t->raw_plan_id,sizeof t->raw_plan_id,"%s",pid);
+    snprintf(t->raw_proto,sizeof t->raw_proto,"tls");
+    t->n_plans=1;t->next_plan=1;
+    t->raw_synth=0;t->raw_synth_acked=0;t->raw_synth_refused=0;
+    t->raw_synth_until_ms=now_ms?now_ms+10000:0;
+    t->state=T_RAW_SYNTH_INSTALL;
+    say(s,"по %s:%u план %s поставлен пробной привязкой к точке сервера (RAW, порт %u): проверяю следующим клиентским потоком; установка не доказывает исполнение или успех приложения",
+        t->ip,(unsigned)t->port,t->raw_plan_id,(unsigned)t->port);
 }
 static int raw_late_observe(d2k_sched *s,flow_watch *w) {
     d2k_ev ev={0};ev.kind=D2K_EV_SUSPECT;ev.code=D2K_SUSPECT_LATE_SILENCE;
@@ -12394,6 +12617,7 @@ static void raw_suspect(d2k_sched *s, const d2k_ev *ev) {
                   ip, trname, (long long)((left + 59999) / 60000));
         return;
     }
+    if(raw_synth_start(s,ev,ip,sport))return;
     if(raw_measure_start(s,ev,ip,sport))return;
     {
         char qk[300]; snprintf(qk, sizeof qk, "raw-unidentified %s:%u/%u", ip, (unsigned)sport, (unsigned)tr);
@@ -12475,11 +12699,13 @@ static void raw_suspect(d2k_sched *s, const d2k_ev *ev) {
 static void raw_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     raw_measure_watch_done(s,t,1);
     trial_retire(s, t);
-    (void)bind_confirmed(s->cat, t->plan_boxes[0], t->raw_plan_id, t->plans[0],
-                         t->raw_proto[0] ? t->raw_proto : (t->transport == 17 ? "quic" : "tls"),
-                         t->ip, "service", t->transport, t->family,
-                         D2K_LINK_SHAPE_RAW, t->port, D2K_VERBY_CLIENT, D2K_INPUT_CLIENT,
-                         wall_s(s, now_ms), NULL, NULL, NULL);
+    int brc=(int)bind_confirmed(s->cat, t->plan_boxes[0], t->raw_plan_id, t->plans[0],
+                                t->raw_proto[0] ? t->raw_proto : (t->transport == 17 ? "quic" : "tls"),
+                                t->ip, "service", t->transport, t->family,
+                                D2K_LINK_SHAPE_RAW, t->port, D2K_VERBY_CLIENT, D2K_INPUT_CLIENT,
+                                wall_s(s, now_ms), NULL, NULL, NULL);
+    if(brc) say(s, "по %s:%u путь подтверждён, но привязка не сохранена в каталог (код %d)",
+                t->ip, (unsigned)t->port, brc);
     {   /* обе строки лежат в одной задаче: gcc считает это перекрытием
            restrict-аргументов snprintf — копия через локальный буфер */
         char box[sizeof t->box_id];
@@ -12487,14 +12713,69 @@ static void raw_confirm(d2k_sched *s, task *t, int64_t now_ms) {
         memcpy(t->box_id, box, sizeof box);
     }
     t->state = T_WATCHING;
-    s->confirms++;
-    s->sync_pending = 1;
+    if(!brc){
+        s->confirms++;
+        s->sync_pending = 1;
+    }
     unknown_resolve(s, t->ip, t->transport, t->family, t->port);
     say(s, "по %s:%u (поток без протокола) ПОДТВЕРЖДЕНО продолжением клиента: сервер ответил на повтор "
            "под планом %s — доказан путь; протокол и приложение не измерены (форма RAW, по адресу и порту, %s)",
         t->ip, (unsigned)t->port, t->raw_plan_id, t->transport == 17 ? "UDP" : "TCP");
     search_report(s, t, now_ms, "raw-path-confirmed", NULL,
                   "сервер ответил на повтор клиента под планом; приложение не измерено");
+}
+
+static int raw_synth_ev_target(const task *t, const d2k_ev *ev) {
+    if (!t || !ev) return 0;
+    if ((ev->family ? ev->family : 4) != t->family) return 0;
+    char ip[INET6_ADDRSTRLEN];
+    int af = t->family == 6 ? AF_INET6 : AF_INET;
+    if (inet_ntop(af, ev->low_ip, ip, sizeof ip) && !strcmp(ip, t->ip) &&
+        ev->low_port == t->port) return 1;
+    if (inet_ntop(af, ev->high_ip, ip, sizeof ip) && !strcmp(ip, t->ip) &&
+        ev->high_port == t->port) return 1;
+    return 0;
+}
+
+/* Пробная привязка синтезированного плана подтверждена ответом сервера на
+   клиентском потоке. Закрепляем её на проводе и сохраняем в каталог как
+   service RAW с портом сервера: после перезапуска привязка поднимется сама и
+   не затронет другие порты/формы того же адреса. Приложение этим не измерено. */
+static void raw_synth_confirm(d2k_sched *s, task *t, int64_t now_ms) {
+    char err[160] = {0};
+    uint8_t addr[16] = {0};
+    if (inet_pton(t->family == 6 ? AF_INET6 : AF_INET, t->ip, addr) != 1 ||
+        d2k_link_commit_endpoint_trial(s->link_fd, addr, t->family, htons(t->port),
+                                       D2K_LINK_SHAPE_RAW, t->raw_synth_token,
+                                       err, sizeof err) != 0) {
+        say(s, "по %s:%u путь под планом %s подтверждён, но пробную привязку не удалось закрепить: %s",
+            t->ip, (unsigned)t->port, t->raw_plan_id, err[0] ? err : "отказ датапата");
+        raw_synth_trial_forget(s, t);
+        task_done(s, t);
+        return;
+    }
+    memset(t->raw_synth_token, 0, sizeof t->raw_synth_token);
+    int rc = bind_confirmed(s->cat, t->plan_boxes[0], t->raw_plan_id, t->plans[0],
+                            t->raw_proto[0] ? t->raw_proto : "tls",
+                            t->ip, "service", t->transport, t->family,
+                            D2K_LINK_SHAPE_RAW, t->port, D2K_VERBY_CLIENT, D2K_INPUT_CLIENT,
+                            wall_s(s, now_ms), &t->fp, NULL, NULL);
+    if (rc) {
+        say(s, "по %s:%u путь под планом %s подтверждён, но привязка не сохранена в каталог",
+            t->ip, (unsigned)t->port, t->raw_plan_id);
+    }
+    snprintf(t->box_id, sizeof t->box_id, "%s", t->plan_boxes[0]);
+    t->trial_installed = 0;
+    t->state = T_WATCHING;
+    if (!rc) {
+        s->confirms++;
+        s->sync_pending = 1;
+    }
+    unknown_resolve(s, t->ip, t->transport, t->family, t->port);
+    say(s, "по %s:%u (поток без протокола) ПОДТВЕРЖДЕНО ответом сервера на клиентском потоке под планом %s — путь доказан; протокол и приложение не измерены (форма RAW, порт %u)",
+        t->ip, (unsigned)t->port, t->raw_plan_id, (unsigned)t->port);
+    search_report(s, t, now_ms, "raw-synth-confirmed", NULL,
+                  "сервер ответил на клиентском потоке под измеренным планом; приложение не измерено");
 }
 
 /* found/noname — имя потока и «TLS без имени»: у событий датапата из кольца
@@ -15438,6 +15719,7 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
     flowwatch_direct_exchange(s, ev);
     int raw_path_proven = ev->code == D2K_RAW_PROOF_ECHO ||
                           ev->code == D2K_RAW_PROOF_PROGRESS;
+    int raw_synth_proven = raw_path_proven || ev->code == D2K_RAW_PROOF_REPLY;
     if (ev->planned == D2K_LINK_PLANNED_YES) plan_obs_note(s, ev, recall(s, ev), 1);
     /* СЛЕПОЙ ЗОНД: СУДИМ КЛИЕНТСКИЙ ПОТОК (решение владельца 08.12.2026).
        План стоит на проводе этой цели на это семейство, и ответ сервера на
@@ -15483,6 +15765,13 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
        только тот поток, только план применён (planned), только уровень пути. */
     for (size_t i = 0; i < s->task_count; i++) {
         task *t = s->tasks[i];
+        if(raw_synth_proven && t->state==T_RAW_SYNTH_WAIT &&
+           ev->transport==t->transport && ev->planned==D2K_LINK_PLANNED_YES &&
+           raw_synth_ev_target(t,ev) && plan_id_is_ours(t,ev) &&
+           !memcmp(ev->trial_id,t->raw_synth_token,D2K_TRIAL_ID_LEN)) {
+            raw_synth_confirm(s, t, s->now_ms);
+            return;
+        }
         if(raw_path_proven && t->state==T_RAW_TRIAL && ev->transport==t->transport && ev->execution_id &&
            ev->planned==D2K_LINK_PLANNED_YES && ev_matches_flow(ev,&t->trigger_flow) &&
            plan_id_is_ours(t,ev) && applied_trial_is_ours(t,ev)) {
@@ -15987,6 +16276,23 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
                 task_done(s,t);
             }
             return 0;
+        }
+        if(t->state==T_RAW_SYNTH_INSTALL && ev->kind==D2K_EV_ACK &&
+           ev->code==D2K_CMD_SET_ENDPOINT_BOUND &&
+           !memcmp(ev->trial_id,t->raw_synth_token,D2K_TRIAL_ID_LEN)) {
+            const d2k_binding_context *b=&ev->execution_binding;
+            if(((ev->num>>8)&0xffu)==1u && d2k_binding_known(b) &&
+               b->kind==D2K_BIND_ADDR && b->family==t->family &&
+               b->shape==D2K_LINK_SHAPE_RAW) {
+                t->raw_synth_acked=1;
+                t->state=T_RAW_SYNTH_WAIT;
+                t->raw_synth_until_ms=0;
+                say(s,"по %s:%u пробная привязка плана %s принята датапатом — жду ответа сервера на клиентском потоке",
+                    t->ip,(unsigned)t->port,t->raw_plan_id);
+            } else {
+                t->raw_synth_refused=1;
+            }
+            wake_loop(s);return 0;
         }
         if(t->state==T_VOICE_INSTALL && ev->kind==D2K_EV_ACK &&
            ev->code==D2K_CMD_SET_ENDPOINT_BOUND &&
@@ -17270,6 +17576,32 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
             continue;
         }
 
+        if(t->state==T_RAW_SYNTH_INSTALL || t->state==T_RAW_SYNTH_WAIT) {
+            if(t->state==T_RAW_SYNTH_INSTALL && t->raw_synth_refused) {
+                say(s,"по %s:%u датапат отверг пробную привязку плана %s — сырой план не ставится",
+                    t->ip,(unsigned)t->port,t->raw_plan_id);
+                raw_synth_trial_forget(s,t);
+                unknown_note(s,"addr",t->ip,t->transport,t->family,t->port,
+                             "candidate-refused","датапат отверг пробную привязку синтезированного плана");
+                task_done(s,t);moved++;continue;
+            }
+            if(!t->raw_synth_until_ms)
+                t->raw_synth_until_ms=now_ms+(t->state==T_RAW_SYNTH_INSTALL?10000:SCHED_RAW_TRIAL_MS);
+            if(now_ms>=t->raw_synth_until_ms) {
+                say(s,"по %s:%u (поток без протокола) %s — пробная привязка плана %s снята, исход неизвестен",
+                    t->ip,(unsigned)t->port,
+                    t->state==T_RAW_SYNTH_INSTALL?"ACK датапата не пришёл":"клиентский поток под планом не дал доказанного ответа сервера",
+                    t->raw_plan_id);
+                raw_synth_trial_forget(s,t);
+                unknown_note(s,"addr",t->ip,t->transport,t->family,t->port,
+                             t->state==T_RAW_SYNTH_INSTALL?"candidate-unconfirmed":"no-client-proof",
+                             t->state==T_RAW_SYNTH_INSTALL?"установка не подтверждена датапатом":
+                             "клиентский поток не дал доказанного ответа сервера под планом");
+                task_done(s,t);moved++;continue;
+            }
+            continue;
+        }
+
         if (t->state == T_RAW_TRIAL || t->state == T_RAW_WATCH) {
             /* Сроки — от часов тика, не от момента события: у свежей задачи
                модельных часов ещё нет (clock_seen), и срок от нуля истёк бы
@@ -17402,6 +17734,11 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
             pthread_mutex_unlock(&s->mu);
             if (!ready) { continue; }
             join_worker(t);
+            if (t->raw_synth) {
+                raw_synth_result(s, t, &r, now_ms);
+                moved++;
+                continue;
+            }
             if (t->doh_trial && r.verdict == D2K_V_CLEAR)
                 r.verdict = D2K_V_INCONCLUSIVE;
             /* A progressing measurement may legitimately exceed the task

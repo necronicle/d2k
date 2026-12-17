@@ -169,6 +169,32 @@ static void test_emit_refused_without_anchor(void) {
           "пустая раскладка выдана как готовая");
 }
 
+/* (6а) СЫРОЙ ПРОТОКОЛ БЕЗ ЗАГОЛОВКА ЗАПИСИ: начало нагрузки измерено и равно
+ * нулю — это число, а не «не измерено». Из порога пересборки 2 (первый байт
+ * разрез проходит, со второго блок возвращается) синтез обязан вывести разрез
+ * через 1 байт от начала нагрузки, не зная имени протокола и не имея списка. */
+static void test_raw_payload_start_zero(void) {
+    d2k_box_props box;
+    memset(&box, 0, sizeof box);
+    box.reassembles = D2K_PROP_NO;
+    box.reasm_boundary = 2;
+    d2k_syn_in in = {.box = &box, .bytes_len = 4, .transport = 6};
+    in.payload_start_off = 0;
+    in.payload_start_known = 1;
+    d2k_syn_plan plan;
+    CHECK(d2k_syn_compose(&in, &plan) == 0, "раскладка сырого входа не собрана");
+    CHECK(plan.n == 2 && plan.cut_abs == 1, "разрез сырого входа не на байт левее порога");
+    char text[512], err[240];
+    CHECK(d2k_syn_emit(&in, &plan, text, sizeof text, err, sizeof err) == 0,
+          "сырой план не переведён в текст исполнителя");
+    CHECK(strstr(text, "split payload_start +1") != NULL,
+          "сырой разрез не переведён в якорь payload_start +1");
+    static uint8_t tlv[D2K_PLAN_TLV_MAX];
+    size_t tlv_len = 0;
+    CHECK(d2k_plan_text_to_tlv(text, tlv, sizeof tlv, &tlv_len, err, sizeof err) == 0,
+          "исполнитель не принял сырой план синтеза");
+}
+
 /* (7) Исполнитель принимает план по якорям — форма текста существует. */
 static void test_executor_accepts_anchor_plan(void) {
     const char *text =
@@ -287,6 +313,7 @@ int main(void) {
     test_layout_from_bytes_shape();
     test_emit_from_layout();
     test_emit_refused_without_anchor();
+    test_raw_payload_start_zero();
     test_executor_accepts_anchor_plan();
     test_decoy_at_measured_offset();
     if (fails) { fprintf(stderr, "ПРОВАЛОВ: %d\n", fails); return 1; }

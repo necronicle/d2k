@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "d2k_latewatch.h"
+#include "d2k_crypto.h"
 
 static int fails;
 #define CHECK(c, m) do { if (!(c)) { printf("ПРОВАЛ: %s\n", (m)); fails++; } } while (0)
@@ -99,10 +100,49 @@ static void raw_note(void *ctx,const struct d2k_rawmeasure_report *r) {
 }
 static void raw_reset(d2k_lw *lw) {
     reset(lw,D2K_LW_BACKEND_MARK);raw_live=1;raw_prior=raw_ok=raw_fail=raw_notes=0;
-    d2k_lw_raw_ops ops={raw_identity,raw_ack,raw_note,NULL};d2k_lw_raw_hooks(lw,&ops);
+    d2k_lw_raw_ops ops={raw_identity,raw_ack,raw_note,NULL,NULL};d2k_lw_raw_hooks(lw,&ops);
 }
 #endif
+#ifdef D2K_LW_RAW_BASE
+static int baseline(void *ctx,const struct d2k_rawmeasure_request *r,struct d2k_raw_base *b) {
+    (void)ctx;
+    if(r->generation!=7)return 0;
+    b->seq=99;b->len=45;b->ns=2*S;
+    uint8_t data[45]={1};
+    d2k_sha256(data,sizeof data,b->digest);
+    return 1;
+}
+#endif
+static void test_short_tcp(void) {
+    static d2k_lw lw;
+    for(int v6=0;v6<2;v6++)for(int changed=0;changed<2;changed++){
+        struct d2k_rawmeasure_request r={0};
+        r.tuple=tup(3);r.epoch[0]=1;r.generation=7;r.token[0]=9;r.seconds=60;
+        uint8_t p[105]={0};
+        data_pkt(p,&r.tuple,99);
+        unsigned h=v6?40:20;
+        if(v6){
+            r.tuple.family=6;
+            memmove(p+40,p+20,20);memset(p,0,40);p[0]=0x60;p[5]=65;p[6]=6;
+            memcpy(p+8,r.tuple.src,16);memcpy(p+24,r.tuple.dst,16);
+        }else p[3]=85;
+        p[h+20]=changed?2:1;
+        raw_reset(&lw);
+#ifdef D2K_LW_RAW_BASE
+        lw.raw_ops.baseline=baseline;
+#endif
+        d2k_lw_measure(&lw,&r,3*S);
+        deliver(&lw,last_of(D2K_LWOP_INSTALL),0,4*S);
+        CHECK(!raw_notes,"old sample alone cannot start a trial");
+        d2k_lw_packet(&lw,p,h+65,5945*S/1000);
+        if(changed)CHECK(!raw_notes,"changed body counted as retry");
+        else CHECK(raw_notes==1 && raw_result.code==D2K_RM_REPEAT_SILENT &&
+                  raw_result.repeat_gap_ms==3945 && raw_result.client_data==2,
+                  "short TCP missed verified first live retry");
+    }
+}
 static void test_raw_measure(void) {
+    test_short_tcp();
 #ifndef D2K_LW_RAW_MEASURE
     CHECK(0,"raw observation not connected to delivery ownership");
 #else

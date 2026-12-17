@@ -973,6 +973,10 @@ static int lw_raw_identity(void *ctx,const struct d2k_rawmeasure_request *r,int 
     return !d2k_session_raw_identity(lw_sess,&r->tuple,epoch,&generation,previous) &&
            generation==r->generation && !memcmp(epoch,r->epoch,16);
 }
+static int lw_raw_base(void *ctx,const struct d2k_rawmeasure_request *r,struct d2k_raw_base *b) {
+    (void)ctx;
+    return d2k_session_raw_base(lw_sess,r,b);
+}
 static void lw_raw_ack(void *ctx,int ok,uint8_t reason,const uint8_t token[16]) {
     (void)ctx;if(lw_cx)d2k_ctlsrv_ack_raw_measure(lw_cx,ok,reason,token);
 }
@@ -2452,7 +2456,7 @@ int main(int argc, char **argv) {
             d2k_lw_ops lw_ops = { lw_op_submit, lw_op_ack, lw_op_flag, lw_op_delivered, lw_op_note, lw_op_say, NULL,
                                   late_bit };
             d2k_lw_init(&lwt, &lw_ops);
-            d2k_lw_raw_ops raw_ops={lw_raw_identity,lw_raw_ack,lw_raw_note,NULL};
+            d2k_lw_raw_ops raw_ops={lw_raw_identity,lw_raw_ack,lw_raw_note,NULL,lw_raw_base};
             d2k_lw_raw_hooks(&lwt,&raw_ops);
             cx.raw_measure_hook=raw_measure_hook;
             cx.addr_probe_hook = late_addr_hook;

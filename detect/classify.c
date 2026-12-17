@@ -1744,30 +1744,71 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
     res->reassembles = reass ? D2K_TRI_TRUE : D2K_TRI_FALSE;
     res->props.reassembles = res->reassembles;
 
-    /* 4. ГРАНИЦА СИГНАТУРЫ — двоичным поиском. Инвариант: pos=1 проходит,
-     * а какая-то позиция правее уже нет. Ищем ПЕРВУЮ непроходящую. */
+    /* 4. ГРАНИЦА СИГНАТУРЫ. Инвариант: pos=1 проходит, а какая-то позиция
+     * правее уже нет. Ищем ПЕРВУЮ непроходящую. Для сырого входа шагаем
+     * 2,4,8… — сигнатура обычно у начала, и один отказ вместо пяти
+     * (поле 17.12.2026: 45-байтовое приветствие мерялось больше минуты).
+     * Для именованных входов порядок зондов прежний: стенд считает вызовы. */
     lo = 1;
-    hi = (int)tr->len;
-    {
-        int c[1];
-        c[0] = (int)tr->len - 1;
-        last = measure(host, port, tr, opt, "split", c, 1, opt->write_gap_ms, res, 0);
+    if (opt->fast_boundary) {
+        int probe = 2;
+        hi = 0;
+        for (;;) {
+            int c[1];
+            d2k_tally m;
+            if (probe >= (int)tr->len) probe = (int)tr->len - 1;
+            c[0] = probe;
+            m = measure(host, port, tr, opt, "split", c, 1, opt->write_gap_ms, res, 0);
+            if (m.has_err) {
+                res->verdict = D2K_DV_FLAKY;
+                snprintf(res->reason, sizeof(res->reason), "ошибка замера разреза: %s", m.err);
+                goto done;
+            }
+            if (m.pass == opt->repeats) {
+                lo = probe;
+                if (probe >= (int)tr->len - 1) {
+                    res->verdict = D2K_DV_WHOLE_PACKET;
+                    snprintf(res->reason, sizeof(res->reason),
+                             "проходит любой разрез — матчер требует пакет целиком");
+                    res->split_pos = 1;
+                    d2k_strategy_for(1, res->strategy, sizeof(res->strategy));
+                    cross_check_tls12(res, opt, "");
+                    goto done;
+                }
+                probe *= 2;
+            } else if (m.pass == 0) {
+                hi = probe;
+                break;
+            } else {
+                res->verdict = D2K_DV_FLAKY;
+                snprintf(res->reason, sizeof(res->reason),
+                         "разрез pos=%d не воспроизводится: %d из %d", probe, m.pass, opt->repeats);
+                goto done;
+            }
+        }
+    } else {
+        hi = (int)tr->len;
+        {
+            int c[1];
+            c[0] = (int)tr->len - 1;
+            last = measure(host, port, tr, opt, "split", c, 1, opt->write_gap_ms, res, 0);
+        }
+        if (last.has_err) {
+            res->verdict = D2K_DV_FLAKY;
+            snprintf(res->reason, sizeof(res->reason), "ошибка замера разреза: %s", last.err);
+            goto done;
+        }
+        if (last.pass == opt->repeats) {
+            res->verdict = D2K_DV_WHOLE_PACKET;
+            snprintf(res->reason, sizeof(res->reason),
+                     "проходит любой разрез — матчер требует пакет целиком");
+            res->split_pos = 1;
+            d2k_strategy_for(1, res->strategy, sizeof(res->strategy));
+            cross_check_tls12(res, opt, "");
+            goto done;
+        }
+        hi = (int)tr->len - 1;
     }
-    if (last.has_err) {
-        res->verdict = D2K_DV_FLAKY;
-        snprintf(res->reason, sizeof(res->reason), "ошибка замера разреза: %s", last.err);
-        goto done;
-    }
-    if (last.pass == opt->repeats) {
-        res->verdict = D2K_DV_WHOLE_PACKET;
-        snprintf(res->reason, sizeof(res->reason),
-                 "проходит любой разрез — матчер требует пакет целиком");
-        res->split_pos = 1;
-        d2k_strategy_for(1, res->strategy, sizeof(res->strategy));
-        cross_check_tls12(res, opt, "");
-        goto done;
-    }
-    hi = (int)tr->len - 1;
     while (hi - lo > 1) {
         int mid = (lo + hi) / 2;
         int c[1];

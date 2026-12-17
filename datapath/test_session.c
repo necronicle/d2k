@@ -3384,6 +3384,18 @@ int main(void) {
             CHECK(d2k_session_sweep(g, 1500) == 0, "raw: подозрение раньше срока");
             size_t told = d2k_session_sweep(g, 1000 + 3000000000ull);
             if (variant == 0) {
+                struct d2k_rawmeasure_request req={0};
+                req.tuple.family=4;req.tuple.proto=6;
+                memcpy(req.tuple.src,pkt+12,4);memcpy(req.tuple.dst,pkt+16,4);
+                memcpy(req.tuple.sport_be,pkt+20,2);memcpy(req.tuple.dport_be,pkt+22,2);
+                int previous=0;struct d2k_raw_base base;
+                CHECK(!d2k_session_raw_identity(g,&req.tuple,req.epoch,&req.generation,&previous),"raw identity missing");
+                req.generation++;
+                CHECK(!d2k_session_raw_base(g,&req,&base),"raw evidence crossed generations");
+                req.generation--;
+                CHECK(d2k_session_raw_base(g,&req,&base) && base.ns==1400 &&
+                      base.len==sizeof game-1,"raw retry baseline lost");
+                CHECK(!d2k_session_raw_base(g,&req,&base),"raw evidence reused");
                 CHECK(told == 1, "raw: молчание при повторе и видимом SYN-ACK не заподозрено");
                 const d2k_journal *j = d2k_session_journal(g);
                 int found = 0;

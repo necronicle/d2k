@@ -196,6 +196,13 @@ static inline int d2k_ctl_binding_read(d2k_binding_context *b,const uint8_t *p,s
 #define D2K_EV_PREFLIGHT_START 0x0014
 #define D2K_EV_PREFLIGHT_HANDOVER 0x0015
 #define D2K_EV_PREFLIGHT_GAVE_UP 0x0016
+#define D2K_EV_RAW_SUSPECT_HELLO 0x0017
+/* RAW_SUSPECT с формой снятого сырого заголовка: тело ключ потока, подозрение
+ * (11 байт, плюс план и опыт 32 байта если план исполнялся), u16 BE длина формы
+ * (2..D2K_RAW_HELLO_MAX), байты формы, затем epoch[16] и incarnation u64 BE.
+ * Форма — наблюдённые байты клиента, не синтез запроса; она нужна синтезатору
+ * как вход замера для протокола без имени. Отсутствие формы — старое событие
+ * D2K_EV_RAW_SUSPECT остаётся законным входом. */
 #define D2K_CTL_PREFLIGHT_LEN (13u+D2K_PLAN_ID_LEN+D2K_TRIAL_ID_LEN+D2K_CTL_BINDING_LEN)
 /* Вставка провайдера в открытый HTTP (задача 51): ключ потока (клиент и
  * сервер, порт 80), затем признак u8 (1 — клиенту ушёл 307 на https, 0 —

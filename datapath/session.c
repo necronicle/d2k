@@ -76,7 +76,15 @@ typedef struct {
     d2k_binding_context binding;
 } preflight_context;
 
+/* Bounded handoff from the silence detector to the first observation.
+ * A collision loses an optimization, never the normal observation. */
+struct raw_hint {
+    uint64_t generation;
+    uint8_t epoch[16];
+    struct d2k_raw_base base;
+};
 struct d2k_session {
+    struct raw_hint hints[32];
     int record_shift_enabled;
     d2k_record_gate_fn record_gate;
     void *record_gate_ctx;
@@ -865,7 +873,10 @@ static void plan_handed_off(d2k_session *s, d2k_result *out, d2k_flow *fl, const
 
 /* Unknown applications have no generic success parser. These observations
  * prove only full echo or ordered bidirectional progress on this execution.
- * A lone response, an empty datagram and repeated bytes are insufficient. */
+ * A lone response, an empty datagram and repeated bytes are insufficient for
+ * application success. For an endpoint-bound RAW trial on TCP, the first
+ * server reply whose ACK covers the plan-executed client range is reported as
+ * D2K_RAW_PROOF_REPLY: it proves only that this execution's path answered. */
 static void raw_proof_begin(d2k_flow *fl, const uint8_t *data, size_t len,
                             uint32_t seq, uint32_t ack) {
     fl->raw_execution_seq = seq;
@@ -947,6 +958,12 @@ static uint8_t raw_proof_packet(d2k_flow *fl, int client, const uint8_t *data,
         fl->raw_reply_len = (uint16_t)len;
         fl->raw_reply_seq = seq;
         memcpy(fl->raw_reply_digest, digest, 32);
+        unsigned trial_any = 0;
+        for (unsigned i = 0; i < 16; i++) trial_any |= fl->execution_trial_id[i];
+        if (tcp && trial_any && fl->execution_binding.kind == D2K_BIND_ADDR &&
+            fl->execution_binding.shape == D2K_PLAN_SHAPE_RAW &&
+            !fl->execution_binding.temporary)
+            return D2K_RAW_PROOF_REPLY;
     } else if (fl->raw_proof_stage == 2 &&
                (fl->raw_reply_seen & seen) != seen &&
                (len != fl->raw_reply_len || memcmp(digest, fl->raw_reply_digest, 32)) &&
@@ -2790,7 +2807,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         return 0;
     }
 
-    if (syn && !ack) { fl->hello_capture_done = 0; }
+    if (syn && !ack) { fl->hello_capture_done = 0; fl->raw_plain = 0; }
 
     /* Направление. Сперва по флагам, и только потом по порядку прибытия.
        SYN без ACK шлёт тот, кто открывает соединение; SYN с ACK — тот, кто
@@ -3385,12 +3402,22 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
                    «нагрузка без протокола»: у него свои причины и свой путь. */
                 if (!fl->raw_seen) {
                     fl->raw_seen = 1;
+                    fl->raw_plain = pkt[payload_off] != 0x16 ? 1 : 0;
                     fl->raw_seq = in_seq;
                     fl->raw_ns = now_ns;
                     if (!fl->client_shape) { fl->client_shape = D2K_PLAN_SHAPE_RAW; }
                     flow_fact(s, fl, &key, now_ns);
                 } else if (in_seq == fl->raw_seq) {
                     fl->raw_repeats++;
+                    if(!fl->silence_told && !fl->suspected && !fl->rev_data_pkts &&
+                       fl->incarnation && payload_len<=D2K_RAWMEASURE_SAMPLE){
+                        struct raw_hint *hint=&s->hints[fl->incarnation%32];
+                        hint->generation=fl->incarnation;
+                        memcpy(hint->epoch,fl->flow_epoch,16);
+                        hint->base.seq=in_seq;hint->base.ns=now_ns;
+                        hint->base.len=(uint16_t)payload_len;
+                        d2k_sha256(pkt+payload_off,payload_len,hint->base.digest);
+                    }
                 }
             }
         }
@@ -3432,10 +3459,26 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         /* Поздняя доставка (этап 17): повтор клиента ЗА окном поиска дошёл до
            очереди (правило метки записи) — считаем как свидетельство пути. */
     }
+    /* Сырой заголовок потока без протокола: копится от первого сегмента до
+       подозрения, чтобы форма снятых байтов дошла до замера. Это наблюдение
+       для классификатора, а не догадка о протоколе и не изменение потока. */
+    if (fwd && !fl->controller_probe && !fl->saw_hello && fl->raw_seen &&
+        fl->raw_plain && fl->client_shape == D2K_PLAN_SHAPE_RAW && payload_len > 0 &&
+        !http_hello && !http_skip && !fl->http_conn &&
+        (ip.fragment & 0x3fff) == 0) {
+        const uint8_t *rb = NULL;
+        size_t rl = 0;
+        uint32_t rs = 0;
+        uint32_t anchor = fl->saw_syn ? fl->syn_seq + 1 : fl->raw_seq;
+        (void)d2k_capture_feed_raw(&s->capture, &key, fl->incarnation, now_ns,
+                                   in_seq, anchor, 1, pkt + payload_off,
+                                   payload_len, &rb, &rl, &rs);
+    }
     /* Снимок — только целый ClientHello. Это наблюдение, НЕ замена payload
        текущего пакета: tls ниже по-прежнему описывает именно этот пакет.
        Исполнение на составном входе требует отдельного удержания/выпуска. */
     if (fwd && !fl->hello_capture_done && fl->conn_fwd_pkts <= D2K_CAPTURE_WINDOW &&
+        !(fl->raw_plain && fl->client_shape == D2K_PLAN_SHAPE_RAW) &&
         (ip.fragment & 0x3fff) == 0) {
         const uint8_t *hello;
         size_t hello_len;
@@ -4779,6 +4822,17 @@ const uint8_t *d2k_session_shape_event(const d2k_session *s,const d2k_key *key,u
     return d2k_session_shape_family(s,key->proto,key->family==6?6:4,len);
 }
 
+const uint8_t *d2k_session_raw_shape_event(const d2k_session *s,const d2k_key *key,
+                                           uint64_t incarnation,size_t *len)
+{
+    if(len)*len=0;
+    if(!s || !key || key->proto!=6 || !incarnation)return NULL;
+    const uint8_t *b=d2k_capture_raw(&s->capture,key,incarnation,len);
+    if(!b || !len || !*len)return NULL;
+    if(*len>D2K_RAW_HELLO_MAX)*len=D2K_RAW_HELLO_MAX;
+    return b;
+}
+
 const uint8_t *d2k_session_shape_tcp_options_family(const d2k_session *s, uint8_t family,
                                                     size_t *len) {
     if (len) { *len = 0; }
@@ -5141,6 +5195,24 @@ int d2k_session_raw_identity(d2k_session *s,const d2k_ct_tuple *t,
     *previous_reply=((t->proto==6 ? fl->rev_data_pkts : fl->rev_pkts)!=0 ||
                      (fl->ct_known && fl->ct_reply!=0));
     return 0;
+}
+
+int d2k_session_raw_base(d2k_session *s,const struct d2k_rawmeasure_request *r,
+                         struct d2k_raw_base *base) {
+    uint8_t epoch[16];uint64_t gen;int prior;
+    if(!r || !base || r->tuple.proto!=6 ||
+       d2k_session_raw_identity(s,&r->tuple,epoch,&gen,&prior) ||
+       gen!=r->generation || memcmp(epoch,r->epoch,16))return 0;
+    struct raw_hint *hint=&s->hints[gen%32];
+    if(hint->generation!=gen || memcmp(hint->epoch,epoch,16))return 0;
+    d2k_key k;
+    if(tuple_key(&r->tuple,&k,NULL))return 0;
+    d2k_flow *fl=d2k_track_find(s->flows,&k);
+    if(!fl || !fl->silence_told || fl->rev_data_pkts || fl->plan_done ||
+       fl->raw_seq!=hint->base.seq || fl->raw_ns>hint->base.ns)return 0;
+    *base=hint->base;
+    hint->generation=0;
+    return 1;
 }
 
 int d2k_session_late_watch(d2k_session *s, const d2k_ct_tuple *t, int on) {

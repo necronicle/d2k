@@ -333,6 +333,21 @@ int d2k_link_decode(uint16_t type,const uint8_t *body,size_t body_len,d2k_ev *ou
         if(!out->flow_incarnation || !d2k_rm_nonzero(out->flow_epoch,16))return -1;
         rlen-=24;type=D2K_EV_EXCHANGE;out->kind=type;
     }
+    if (type==D2K_EV_RAW_SUSPECT_HELLO) {
+        /* [suspect 11][len u16][shape][epoch 16][incarnation 8]; без плана и
+           опыта: форма едет только у потока, к которому план не применялся. */
+        if (rlen < 11 + 2 + 24) return -1;
+        const uint8_t *identity=rest+rlen-24;
+        memcpy(out->flow_epoch,identity,16);
+        for(unsigned i=0;i<8;i++)out->flow_incarnation=(out->flow_incarnation<<8)|identity[16+i];
+        if (!out->flow_incarnation || !d2k_rm_nonzero(out->flow_epoch,16)) return -1;
+        size_t slen=(size_t)rest[11]<<8|rest[12];
+        if (slen < 2 || slen > D2K_RAW_HELLO_MAX || rlen != 11 + 2 + slen + 24) return -1;
+        if (rest[7] != D2K_LINK_SHAPE_RAW || !rest[10] || rest[10] > D2K_CLIENT_SIDE_HIGH) return -1;
+        memcpy(out->shape,rest+13,slen);
+        out->shape_len=slen;
+        rlen=11; type=D2K_EV_SUSPECT; out->kind=type;
+    }
     if (type==D2K_EV_RAW_SUSPECT || type==D2K_EV_RAW_FLOW) {
         int birth=type==D2K_EV_RAW_FLOW;
         if (!birth && rlen!=11+24 && rlen!=11+D2K_PLAN_ID_LEN+D2K_TRIAL_ID_LEN+D2K_CTL_EXECUTION_LEN+24) return -1;

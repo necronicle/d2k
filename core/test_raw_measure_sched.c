@@ -164,6 +164,139 @@ static void raw_candidate_cycle_test(void) {
         d2k_sched_free(s);d2k_catalog_free(&cat);close(sv[0]);close(sv[1]);
     }
 }
+/* Сырой вход синтеза: измеренная граница 2 даёт разрез +1, и план ставится
+ * адресу на форму RAW без всякого имени протокола и без ручного исключения. */
+static void raw_synth_endpoint_test(void) {
+    int sv[2];
+    CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,sv),"synth socket");
+    if(sv[0]<0)return;
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,sv[0],0x2e);
+    CHECK(s!=NULL,"synth scheduler");
+    if(!s){close(sv[0]);close(sv[1]);return;}
+    task *t=task_free_slot(s);task_reset(s,t);
+    t->raw_synth=1;t->by_addr=1;t->transport=6;t->family=4;t->port=5222;
+    strcpy(t->ip,"192.0.2.10");strcpy(t->name,"raw/192.0.2.10:5222");
+    static const uint8_t raw_bytes[4]={0x57,0x41,0x06,0x03};
+    memcpy(t->trig,raw_bytes,sizeof raw_bytes);t->trig_len=sizeof raw_bytes;
+    t->trig_snapped=1;t->trigger_shape=D2K_LINK_SHAPE_RAW;
+    d2k_vres r={0};
+    r.verdict=D2K_V_PREFIX;r.split_pos=1;
+    r.box_props.reassembles=D2K_PROP_NO;r.box_props.reasm_boundary=2;
+    raw_synth_result(s,t,&r,s->now_ms);
+    uint8_t frame[4096];
+    ssize_t n=next_frame(sv[1],frame,sizeof frame);
+    CHECK(n>6+20+4+16 && frame[4]==(D2K_CMD_SET_ENDPOINT_BOUND>>8)&&
+          frame[5]==(D2K_CMD_SET_ENDPOINT_BOUND&255),
+          "raw synth did not place measured plan as endpoint-bound trial");
+    if(n>6+20+4+16){
+        CHECK(frame[6]==4&&frame[7]==192&&frame[8]==0&&frame[9]==2&&frame[10]==10,
+              "raw synth address differs from measured server");
+        CHECK(frame[23]==D2K_LINK_SHAPE_RAW,"raw synth plan was not bound to RAW shape");
+        CHECK(frame[24]==0x14&&frame[25]==0x66,"raw synth plan not bound to server port");
+        CHECK(t->state==T_RAW_SYNTH_INSTALL&&t->raw_plan_id[0],
+              "raw synth trial state not armed");
+    }
+    d2k_sched_free(s);d2k_catalog_free(&cat);close(sv[0]);close(sv[1]);
+}
+/* Найденное измерителем плечо (не только разрез из порога пересборки) тоже
+ * становится сырым планом адреса — сырой путь не теряет все приёмы detect. */
+static void raw_synth_arm_test(void) {
+    int sv[2];
+    CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,sv),"arm socket");
+    if(sv[0]<0)return;
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,sv[0],0x2e);
+    CHECK(s!=NULL,"arm scheduler");
+    if(!s){close(sv[0]);close(sv[1]);return;}
+    task *t=task_free_slot(s);task_reset(s,t);
+    t->raw_synth=1;t->by_addr=1;t->transport=6;t->family=4;t->port=5222;
+    strcpy(t->ip,"192.0.2.11");strcpy(t->name,"raw/192.0.2.11:5222");
+    static const uint8_t raw_bytes[4]={0x57,0x41,0x06,0x03};
+    memcpy(t->trig,raw_bytes,sizeof raw_bytes);t->trig_len=sizeof raw_bytes;
+    t->trig_snapped=1;t->trigger_shape=D2K_LINK_SHAPE_RAW;
+    d2k_vres r={0};
+    r.verdict=D2K_V_OPAQUE;r.have_arm=1;r.owns_search=1;
+    r.arm.split_pos=1;r.arm.repeats=0;
+    snprintf(r.arm_name,sizeof r.arm_name,"split");
+    r.arm_input.trigger_len=sizeof raw_bytes;
+    raw_synth_result(s,t,&r,s->now_ms);
+    uint8_t frame[4096];
+    ssize_t n=next_frame(sv[1],frame,sizeof frame);
+    CHECK(n>6+20+4+16 && frame[4]==(D2K_CMD_SET_ENDPOINT_BOUND>>8)&&
+          frame[5]==(D2K_CMD_SET_ENDPOINT_BOUND&255),
+          "measured arm did not become endpoint-bound raw plan trial");
+    if(n>6+20+4+16){
+        CHECK(frame[6]==4&&frame[10]==11,"measured arm address differs");
+        CHECK(frame[23]==D2K_LINK_SHAPE_RAW,"measured arm not bound to RAW shape");
+        CHECK(t->state==T_RAW_SYNTH_INSTALL&&t->raw_plan_id[0],
+              "measured arm trial state not armed");
+    }
+    d2k_sched_free(s);d2k_catalog_free(&cat);close(sv[0]);close(sv[1]);
+}
+/* Ответ сервера на клиентском потоке под пробной endpoint-привязкой:
+ * путь подтверждается, привязка закрепляется и сохраняется в каталог как
+ * service RAW с портом сервера, а не постоянным правилом на весь адрес. */
+static void raw_synth_confirm_test(void) {
+    int sv[2];
+    CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,sv),"confirm socket");
+    if(sv[0]<0)return;
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,sv[0],0x2e);
+    CHECK(s!=NULL,"confirm scheduler");
+    if(!s){close(sv[0]);close(sv[1]);return;}
+    s->now_ms=1000;
+    task *t=task_free_slot(s);task_reset(s,t);
+    t->raw_synth=1;t->by_addr=1;t->transport=6;t->family=4;t->port=5222;
+    strcpy(t->ip,"192.0.2.12");strcpy(t->name,"raw/192.0.2.12:5222");
+    static const uint8_t raw_bytes[4]={0x57,0x41,0x06,0x03};
+    memcpy(t->trig,raw_bytes,sizeof raw_bytes);t->trig_len=sizeof raw_bytes;
+    t->trig_snapped=1;t->trigger_shape=D2K_LINK_SHAPE_RAW;
+    d2k_vres r={0};
+    r.verdict=D2K_V_PREFIX;r.split_pos=1;
+    r.box_props.reassembles=D2K_PROP_NO;r.box_props.reasm_boundary=2;
+    raw_synth_result(s,t,&r,s->now_ms);
+    uint8_t frame[4096];
+    ssize_t n=next_frame(sv[1],frame,sizeof frame);
+    CHECK(n>6+20+4+16 && frame[5]==(D2K_CMD_SET_ENDPOINT_BOUND&255),
+          "confirm trial not installed");
+    if(n<=6+20+4+16){d2k_sched_free(s);d2k_catalog_free(&cat);close(sv[0]);close(sv[1]);return;}
+    uint8_t token[16];
+    memcpy(token,frame+n-16,16);
+    d2k_ev ack={0};
+    ack.kind=D2K_EV_ACK;ack.code=D2K_CMD_SET_ENDPOINT_BOUND;ack.num=0x100;
+    memcpy(ack.trial_id,token,16);
+    ack.execution_binding.generation=1;ack.execution_binding.epoch[0]=7;
+    ack.execution_binding.kind=D2K_BIND_ADDR;ack.execution_binding.family=4;
+    ack.execution_binding.shape=D2K_LINK_SHAPE_RAW;
+    d2k_sched_event(s,&ack);
+    CHECK(t->state==T_RAW_SYNTH_WAIT&&t->raw_synth_acked==1,
+          "trial ACK did not move to client wait");
+    d2k_ev ex={0};
+    ex.kind=D2K_EV_EXCHANGE;ex.code=D2K_RAW_PROOF_REPLY;
+    ex.transport=6;ex.family=4;ex.planned=D2K_LINK_PLANNED_YES;
+    ex.low_ip[0]=192;ex.low_ip[1]=0;ex.low_ip[2]=2;ex.low_ip[3]=12;
+    ex.low_port=5222;ex.high_ip[0]=192;ex.high_ip[1]=0;ex.high_ip[2]=2;ex.high_ip[3]=1;
+    ex.high_port=40000;
+    memcpy(ex.trial_id,token,16);
+    memcpy(ex.plan_id,t->ver_plan_id,D2K_PLAN_ID_LEN);
+    d2k_sched_event(s,&ex);
+    n=next_frame(sv[1],frame,sizeof frame);
+    CHECK(n==6+20+16 && frame[4]==(D2K_CMD_COMMIT_ENDPOINT_TRIAL>>8)&&
+          frame[5]==(D2K_CMD_COMMIT_ENDPOINT_TRIAL&255),
+          "confirmed raw synth did not commit endpoint trial");
+    CHECK(t->state==T_WATCHING&&s->confirms==1,"raw synth confirmation state");
+    CHECK(cat.n_boxes==1&&cat.boxes[0].n_binds==1,
+          "confirmed raw synth not stored in catalog");
+    if(cat.n_boxes==1&&cat.boxes[0].n_binds==1){
+        const d2k_cat_binding *bd=&cat.boxes[0].binds[0];
+        CHECK(!strcmp(bd->kind,"service")&&bd->server_port==5222&&
+              bd->shape==D2K_LINK_SHAPE_RAW&&bd->transport==6&&
+              bd->level>=3&&!strcmp(bd->target,"192.0.2.12"),
+              "catalog binding is not port-scoped RAW service");
+    }
+    d2k_sched_free(s);d2k_catalog_free(&cat);close(sv[0]);close(sv[1]);
+}
 static void raw_late_dispatch_test(void) {
     for(int tr=6;tr<=17;tr+=11) {
         int sv[2];if(socketpair(AF_UNIX,SOCK_STREAM,0,sv)){CHECK(0,"late socket");return;}
@@ -515,6 +648,9 @@ int main(void) {
     raw_proof_identity_test();
     raw_proof_kind_test();
     raw_candidate_cycle_test();
+    raw_synth_endpoint_test();
+    raw_synth_arm_test();
+    raw_synth_confirm_test();
     raw_late_dispatch_test();
     int sv[2];if(socketpair(AF_UNIX,SOCK_STREAM,0,sv))return 2;
     d2k_catalog cat={0};d2k_sched *s=d2k_sched_new(&cat,sv[0],0x2e);if(!s)return 2;

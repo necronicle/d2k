@@ -567,6 +567,7 @@ const uint8_t *d2k_session_shape_family(const d2k_session *s, uint8_t transport,
                                         uint8_t family, size_t *len);
 /* Event delivery refuses an overwritten shared slot, including tuple reuse. */
 const uint8_t *d2k_session_shape_event(const d2k_session *,const d2k_key *,uint64_t,size_t *);
+const uint8_t *d2k_session_raw_shape_event(const d2k_session *,const d2k_key *,uint64_t,size_t *);
 
 /* Приветствие, готовое к выдаче. NULL — не готово. */
 const uint8_t *d2k_session_shape(const d2k_session *s, uint8_t transport, size_t *len);
@@ -601,6 +602,8 @@ int d2k_session_tcp_tuple_by_port(d2k_session *s, const uint8_t *ip_text, size_t
 /* Флаг позднего наблюдения на потоке (TCP или UDP) по кортежу conntrack:
  * пока стоит, d2k_session_retry_watch отвечает «держать» (1). 0 — поток
  * найден; -1 — нет (флаг ставить не на что; это не ошибка опыта). */
+#include "d2k_rawmeasure_wire.h"
+int d2k_session_raw_base(d2k_session *,const struct d2k_rawmeasure_request *,struct d2k_raw_base *);
 #define D2K_SESSION_RAW_IDENTITY 1
 #define D2K_SESSION_MEASURED_PROBE 1
 /* Read-only identity of the current unrecognized direct client flow.
