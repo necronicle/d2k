@@ -151,8 +151,8 @@ cp internal/web/assets/fonts/onest.woff2 internal/web/assets/fonts/OFL-onest.txt
 cp files/S99d2k files/config files/d2k-fw-heal.sh files/001-d2k.sh "$REL/files/"
 cp files/d2k-ppe-deoffload.sh files/d2k-log-maintenance.sh files/d2k-update.sh "$REL/files/"
 cp files/d2k-openwrt-init "$REL/files/"
-cp files/d2k-tg-firewall.sh files/d2k-tg-watchdog.sh files/d2k-instagram-dns.sh \
-    files/d2k-instagram-dns-scheduler.sh files/meta-ranges.txt files/tg-roots.pem "$REL/files/"
+cp files/d2k-tg-firewall.sh files/d2k-tg-watchdog.sh files/d2k-dns-cache.sh \
+    files/d2k-dns-migrate.sh files/d2k-dns-lease.sh files/meta-ranges.txt files/tg-roots.pem "$REL/files/"
 cp files/fake/stun.bin files/fake/quic_initial_dbankcloud_ru.bin "$REL/files/fake/"
 # The real package enables enrollment, but the isolated lab must never contact
 # the production VPS or Telegram. Point its copied template to closed local ports.
@@ -266,19 +266,14 @@ nfq6_direct
 [ -x /opt/sbin/d2ktg ] || fail "C-туннель Telegram не установлен"
 [ -x "$DIR/d2k-tg-firewall.sh" ] || fail "не установлен firewall Telegram"
 [ -x "$DIR/d2k-tg-watchdog.sh" ] || fail "не установлен сторож Telegram"
-[ -x "$DIR/d2k-instagram-dns.sh" ] || fail "не установлен Instagram DNS manager"
-[ -s "$DIR/files/meta-ranges.txt" ] || fail "не установлены диапазоны Meta для проверки VPS-ответа"
-# The first DNS refresh runs in the background (service scheduler), not in the installer.
-dns_wait=0
-while [ "$dns_wait" -lt 30 ] && [ ! -s "$DIR/state/instagram-dns-last-success" ]; do
-    sleep 1; dns_wait=$((dns_wait + 1))
+for helper in cache migrate lease; do
+    [ -x "$DIR/d2k-dns-$helper.sh" ] || fail "не установлен d2k-dns-$helper"
 done
-[ "$(grep -c '^ip host instagram.com 157.240.9.174$' /tmp/d2k-ndmc-state)" = 1 ] || fail "фоновое обновление не применило VPS Instagram-резолв"
-[ "$(grep -Fxc 'ip host instagram.com 203.0.113.10' /tmp/d2k-ndmc-state || true)" = 0 ] || fail "после замены остался старый адрес Instagram"
-check_manual_dns "после обновления DNS"
-[ "$(grep -c '^ip host web.whatsapp.com 157.240.9.52$' /tmp/d2k-ndmc-state || true)" = 0 ] || fail "фоновое обновление прописало WhatsApp Web"
-[ "$(grep -c '^instagram.com 157.240.9.174$' "$DIR/state/instagram-ip-hosts.tsv")" = 1 ] || fail "установщик не сохранил владение Instagram-записью"
-[ "$(grep -c '^www.instagram.com 157.240.9.175$' "$DIR/state/instagram-ip-hosts.tsv" || true)" = 0 ] || fail "установщик присвоил себе заранее существующую запись"
+[ ! -e "$DIR/d2k-instagram-dns-scheduler.sh" ] || fail "оставлен старый планировщик"
+[ -s "$DIR/files/meta-ranges.txt" ] || fail "не установлены диапазоны Meta"
+[ "$(grep -Fxc 'ip host instagram.com 203.0.113.10' /tmp/d2k-ndmc-state)" = 1 ] || fail "удалена ручная запись Instagram"
+check_manual_dns "после установки"
+[ ! -s "$DIR/state/instagram-ip-hosts.tsv" ] || fail "созданы новые статические записи"
 [ -s "$DIR/files/tg-roots.pem" ] || fail "не установлен CA bundle Telegram"
 /opt/sbin/d2ktg --version | grep -q 'features=per-install-enrollment' || fail "нет автоматической регистрации C-туннеля"
 [ "$(grep -c '^TG_ENABLED=1$' "$DIR/config")" = 1 ] || fail "Telegram должен быть включён по умолчанию"
@@ -501,7 +496,7 @@ sh scripts/uninstall.sh
 [ "$(grep -c '^ip host instagram.com 157.240.9.174$' /tmp/d2k-ndmc-state || true)" = 0 ] || fail "деинсталлятор оставил D2K Instagram запись"
 [ "$(grep -c '^ip host web.whatsapp.com 157.240.9.52$' /tmp/d2k-ndmc-state || true)" = 0 ] || fail "деинсталлятор оставил D2K WhatsApp запись"
 [ "$(grep -c '^ip host www.instagram.com 157.240.9.175$' /tmp/d2k-ndmc-state)" = 1 ] || fail "деинсталлятор удалил существовавшую до D2K запись"
-[ "$(grep -Fxc 'ip host instagram.com 203.0.113.10' /tmp/d2k-ndmc-state || true)" = 0 ] || fail "деинсталлятор вернул старый адрес Instagram"
+[ "$(grep -Fxc 'ip host instagram.com 203.0.113.10' /tmp/d2k-ndmc-state || true)" = 1 ] || fail "деинсталлятор удалил ручной адрес Instagram"
 check_manual_dns "после удаления"
 [ -e "$DIR/files/tg-roots.pem" ] && fail "после удаления остался CA bundle Telegram"
 ipset list d2k_tg_dc >/dev/null 2>&1 && fail "после удаления остался IPv4 Telegram ipset"

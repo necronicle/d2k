@@ -50,6 +50,12 @@
 #include "d2k_contract.h"
 #include "d2k_cpuquota.h"
 #include "d2k_sched.h"
+#ifdef D2K_DNS_PILOT
+#include "d2k_dns_runtime.h"
+#define DNS_EXTRA_FDS D2K_DNS_FDS
+#else
+#define DNS_EXTRA_FDS 0
+#endif
 #include "d2k_contract_file.h"
 #include "dns_journal.inc"
 #include "ct_proc.h"
@@ -1059,6 +1065,12 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--version") == 0) { printf("d2kc release=%s wire=%u\n", D2K_RELEASE_ID, D2K_RUNTIME_WIRE); return 0; }
     int offline = d2k_runtime_offline(argc, argv, "d2kc", offline_self_check);
     if (offline >= 0) return offline;
+#ifdef D2K_DNS_PILOT
+    const char *pilot_hosts=getenv("D2K_DNS_PILOT_HOSTS");
+    const char *pilot_ranges="/opt/d2k/files/meta-ranges.txt";
+    pid_t pilot_pid=0;
+    int pilot_fd=pilot_hosts?d2k_dns_worker_open(pilot_ranges,&pilot_pid):-1;
+#endif
     /* СВОЯ ДОЛЯ ЯДРА. 500 — половина одного ядра; 0 выключает квоту.
        Значение читается окружением и флагом, чтобы на слабом роутере долю
        можно было снизить без пересборки. */
@@ -1465,6 +1477,40 @@ int main(int argc, char **argv) {
 #ifdef D2K_TRUSTED_DOH
     struct d2k_dns_capture *dns_capture=dns_configuration ? d2k_dns_capture_open() : NULL;
 #endif
+#ifdef D2K_DNS_PILOT
+    d2k_dns_runtime *dns_pilot=NULL;
+    int64_t lease_retry=0;
+    const char *lease_script=getenv("D2K_DNS_PILOT_LEASE");
+    if(pilot_fd>=0) {
+        const char *lan=getenv("D2K_DNS_PILOT_LAN"),*prefix=getenv("D2K_DNS_PILOT_PREFIX");
+        const char *bridge=getenv("D2K_DNS_PILOT_BRIDGE");
+        struct in_addr local;
+        if(!lan && !prefix && !bridge) {
+            dns_pilot=d2k_dns_runtime_open(0,53);
+            lan="127.0.0.1";
+        } else if(lan && prefix && bridge && inet_pton(AF_INET,lan,&local)==1 &&
+                  *prefix && strlen(prefix)<=2 && !prefix[strspn(prefix,"0123456789")]) {
+            dns_pilot=d2k_dns_runtime_lan(0,ntohl(local.s_addr),(unsigned)atoi(prefix),bridge);
+        }
+        const char *local6=getenv("D2K_DNS_PILOT_LAN6");
+        if((local6 && !d2k_dns_runtime_ipv6(dns_pilot,bridge,local6)) ||
+           !d2k_dns_runtime_scope(dns_pilot,pilot_hosts) ||
+           !d2k_dns_runtime_attach(dns_pilot,pilot_fd,pilot_ranges)) {
+            d2k_dns_runtime_close(dns_pilot);dns_pilot=NULL;
+            d2k_dns_worker_close(pilot_pid);pilot_pid=0;
+        } else {
+            if(bridge && !d2k_dns_capture_syn(dns_capture,bridge,d2k_dns_pending_failed,
+                                              d2k_dns_runtime_queue(dns_pilot)))
+                fprintf(stderr,"d2kc: DNS SYN observation unavailable\n");
+            const char *migration=getenv("D2K_DNS_MIGRATE");
+            if(bridge && migration && !d2k_dns_runtime_migrate(dns_pilot,migration))
+                fprintf(stderr,"d2kc: DNS migration unavailable, retry on start\n");
+            d2k_sched_on_address_failure(s,d2k_dns_pending_failed,d2k_dns_runtime_queue(dns_pilot));
+            fprintf(stderr,"d2kc: DNS cache %s:%u\n",lan,(unsigned)d2k_dns_runtime_port(dns_pilot));
+        }
+        close(pilot_fd);
+    }
+#endif
     ct_worker_start();
     while (!stop_asked) {
         int64_t dns_now=now_ms();
@@ -1494,7 +1540,7 @@ int main(int argc, char **argv) {
             }
         }
         (void)d2k_runtime_heartbeat(health_path, greeting.release_id, 1, 1, 1);
-        struct pollfd pfd[5];
+        struct pollfd pfd[5+DNS_EXTRA_FDS];
         pfd[0].fd = fd;                       pfd[0].events = POLLIN; pfd[0].revents = 0;
         pfd[1].fd = d2k_sched_wake_fd(s);     pfd[1].events = POLLIN; pfd[1].revents = 0;
         pfd[2].fd = d2k_httpsprobe_wake_fd(hp); pfd[2].events = POLLIN; pfd[2].revents = 0;
@@ -1526,7 +1572,25 @@ int main(int argc, char **argv) {
            общую квоту, ту же, что спрашивают рабочие потоки. */
         d2k_cpuquota_gate();
 
-        int pr = poll(pfd, 5, wait);
+        nfds_t count=5;
+#ifdef D2K_DNS_PILOT
+        if(dns_pilot) {
+            d2k_dns_runtime_prepare(dns_pilot,pfd+5,now_ms(),&wait);
+            count+=D2K_DNS_FDS;
+        }
+#endif
+        int pr = poll(pfd, count, wait);
+#ifdef D2K_DNS_PILOT
+        if(pr>=0 && dns_pilot) {
+            d2k_dns_runtime_dispatch(dns_pilot,pfd+5,now_ms());
+            if(lease_script && now_ms()>=lease_retry && !d2k_dns_runtime_gate(dns_pilot,lease_script,
+               getenv("D2K_DNS_PILOT_BRIDGE"),getenv("D2K_DNS_PILOT_LAN"),
+               getenv("D2K_DNS_PILOT_POLICY"),now_ms())){
+                fprintf(stderr,"d2kc: DNS cache lease unavailable, leaving native DNS active\n");
+                lease_retry=now_ms()+5000;
+            }
+        }
+#endif
         if (pr < 0 && errno != EINTR) {
             poll_error=errno;
             fprintf(stderr, "d2kc: poll: %s\n", strerror(errno));
@@ -1719,6 +1783,11 @@ int main(int argc, char **argv) {
         }
     }
 
+#ifdef D2K_DNS_PILOT
+    d2k_sched_on_address_failure(s,NULL,NULL);
+    d2k_dns_runtime_close(dns_pilot);
+    d2k_dns_worker_close(pilot_pid);
+#endif
     controller_stop_event(poll_error,proto_bad);
     ct_worker_stop();
     fprintf(stderr, "d2kc: engine-exit time=%ld pid=%ld signal=%d sender_pid=%d link_lost=%d protocol_mismatch=%d\n",

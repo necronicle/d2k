@@ -632,8 +632,9 @@ fetch "files/d2k-update.sh" "$TMP/d2k-update.sh"
 fetch "files/001-d2k.sh"        "$TMP/001-d2k.sh"
 fetch "files/d2k-tg-firewall.sh" "$TMP/d2k-tg-firewall.sh"
 fetch "files/d2k-tg-watchdog.sh" "$TMP/d2k-tg-watchdog.sh"
-fetch "files/d2k-instagram-dns.sh" "$TMP/d2k-instagram-dns.sh"
-fetch "files/d2k-instagram-dns-scheduler.sh" "$TMP/d2k-instagram-dns-scheduler.sh"
+fetch "files/d2k-dns-cache.sh" "$TMP/d2k-dns-cache.sh"
+fetch "files/d2k-dns-lease.sh" "$TMP/d2k-dns-lease.sh"
+fetch "files/d2k-dns-migrate.sh" "$TMP/d2k-dns-migrate.sh"
 fetch "files/meta-ranges.txt" "$TMP/meta-ranges.txt"
 fetch "files/tg-roots.pem" "$TMP/tg-roots.pem"
 fetch "files/fake/stun.bin" "$TMP/stun.bin"
@@ -653,7 +654,7 @@ done
 chmod +x "$TMP/d2kfetch" "$TMP/d2kpanel" "$TMP/d2kc" "$TMP/d2kshadow" "$TMP/d2kd" "$TMP/d2ktg" \
          "$TMP/S99d2k" "$TMP/d2k-fw-heal.sh" "$TMP/d2k-ppe-deoffload.sh" "$TMP/d2k-log-maintenance.sh" "$TMP/d2k-update.sh" "$TMP/001-d2k.sh" \
          "$TMP/d2k-tg-firewall.sh" "$TMP/d2k-tg-watchdog.sh" \
-         "$TMP/d2k-instagram-dns.sh" "$TMP/d2k-instagram-dns-scheduler.sh"
+         "$TMP/d2k-dns-cache.sh" "$TMP/d2k-dns-lease.sh" "$TMP/d2k-dns-migrate.sh"
 
 FETCH_VERSION=$("$TMP/d2kfetch" --version 2>/dev/null) || die "скачанный d2kfetch не запускается"
 if [ -n "${D2K_RELEASE_ID:-}" ]; then
@@ -760,12 +761,23 @@ if [ ! -f "$DIR/config" ]; then
     fi
 fi
 
-# --- остановка прежней версии --------------------------------------------
-previous_release=$(sed -n 1p "$DIR/release-id" 2>/dev/null || true)
-if [ -z "$previous_release" ] && [ -x "$SBIN/d2kc" ]; then
-    previous_controller=$(engine_version "$SBIN/d2kc") || previous_controller=
-    previous_release=${previous_controller% wire=*}
+# Both fresh installs and the verified updater reach this point. Keep the
+# current service running while Entware fetches the DNS cache dependency.
+install_conntrack() {
+    # A broken unrelated feed need not prevent installation from Entware.
+    opkg update || say "Не все индексы Entware обновились, проверяю доступность conntrack"
+    opkg install conntrack && conntrack -V >/dev/null 2>&1
+}
+if [ ! -f "$OPENWRT_RELEASE" ] && command -v ndmc >/dev/null 2>&1 &&
+   ! conntrack -V >/dev/null 2>&1; then
+    command -v opkg >/dev/null 2>&1 || die "для установки conntrack нужен opkg из Entware"
+    say "Устанавливаю conntrack для локального DNS-кэша"
+    if [ -z "$GATE" ] || ! (export http_proxy="$GATE"; install_conntrack); then
+        install_conntrack || die "Не удалось установить и запустить conntrack. Проверьте Entware и повторите установку D2K"
+    fi
 fi
+
+# --- остановка прежней версии --------------------------------------------
 if [ -x "$INIT" ]; then
     say "останавливаю прежнюю версию"
     "$INIT" stop || die "прежняя версия не остановилась — файлы выпуска не заменены"
@@ -828,8 +840,14 @@ printf '%s\n' "$ARCH" > "$TMP/release-arch"
 install_data_atomic "$TMP/release-arch" "$DIR/release-arch"
 install_atomic "$TMP/d2k-tg-firewall.sh" "$DIR/d2k-tg-firewall.sh"
 install_atomic "$TMP/d2k-tg-watchdog.sh" "$DIR/d2k-tg-watchdog.sh"
-install_atomic "$TMP/d2k-instagram-dns.sh" "$DIR/d2k-instagram-dns.sh"
-install_atomic "$TMP/d2k-instagram-dns-scheduler.sh" "$DIR/d2k-instagram-dns-scheduler.sh"
+install_atomic "$TMP/d2k-dns-cache.sh" "$DIR/d2k-dns-cache.sh"
+install_atomic "$TMP/d2k-dns-lease.sh" "$DIR/d2k-dns-lease.sh"
+install_atomic "$TMP/d2k-dns-migrate.sh" "$DIR/d2k-dns-migrate.sh"
+if [ -f "$DIR/d2k-instagram-dns.sh" ] || [ -f "$DIR/d2k-instagram-dns-scheduler.sh" ]; then
+    mkdir -p "$DIR/state"
+    : > "$DIR/state/dns-legacy-wa.pending"
+fi
+rm -f "$DIR/d2k-instagram-dns.sh" "$DIR/d2k-instagram-dns-scheduler.sh"
 install_data_atomic "$TMP/meta-ranges.txt" "$DIR/files/meta-ranges.txt"
 install_data_atomic "$TMP/tg-roots.pem" "$DIR/files/tg-roots.pem"
 install_atomic "$TMP/stun.bin" "$DIR/files/fake/stun.bin"
@@ -892,28 +910,10 @@ if [ "$TG_INSTALL_URL" = wss://85.192.60.175.nip.io/ws ] &&
    ! grep -q '^TG_RELAY_IP=' "$DIR/config"; then
     printf 'TG_RELAY_IP=109.120.146.246\n' >> "$DIR/config"
 fi
-# Instagram/fbcdn DNS pins come from d2k's own C resolver on the VPS.
-# Checking the names can wait on silent edges, so the installer does not run it.
-# A new release refreshes in the background even after a recent success.
-# Reinstalling the same release keeps a success younger than a day.
-DNS_MARK="$DIR/state/instagram-dns-last-success"
-dns_mark_at=$(sed -n 2p "$DNS_MARK" 2>/dev/null || true)
-dns_now=$(date +%s)
-case "$dns_mark_at:$dns_now" in
-    *[!0-9:]*|:*|*:) dns_mark_at= ;;
-esac
-if [ -n "$previous_release" ] && [ "$previous_release" != "${controller% wire=*}" ]; then
-    dns_mark_at=
+rm -f "$DIR/state/instagram-dns-last-success" /tmp/d2k-instagram-dns-last-attempt
+if command -v ndmc >/dev/null; then
+    say "Локальный DNS-кэш при переходе снимет записи D2K и старые IPv4 WhatsApp из сетей Meta"
 fi
-if [ -n "$dns_mark_at" ] && [ "$dns_mark_at" -le "$dns_now" ] && [ $((dns_now - dns_mark_at)) -lt 86400 ]; then
-    say "DNS Instagram/fbcdn обновлялся меньше суток назад — следующее обновление по расписанию"
-else
-    rm -f "$DNS_MARK" /tmp/d2k-instagram-dns-last-attempt
-    say "DNS Instagram/fbcdn обновляется в фоне после запуска: результат в $DIR/log/instagram-dns.log; при недоступности VPS прежние записи сохраняются"
-fi
-say "далее — ежедневно в 01:00–04:59 (своя минута у каждой установки), при неудаче повтор с нарастающей паузой"
-# Записываем новый выпуск после сброса расписания. Если установка прервётся
-# раньше, повторная установка по-прежнему увидит прежний выпуск.
 printf '%s\n' "${D2K_RELEASE_ID:-}" > "$TMP/release-id"
 install_data_atomic "$TMP/release-id" "$DIR/release-id"
 rm -rf "$TMP"

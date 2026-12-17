@@ -50,7 +50,7 @@ if [ -f "$DNS_SCHED_PID" ]; then
         n=$((n + 1))
     done
 fi
-if [ -f "$DIR/state/thumbnail-dns.owner" ]; then
+if [ ! -x "$DIR/d2k-dns-migrate.sh" ] && [ -f "$DIR/state/thumbnail-dns.owner" ]; then
     "$SBIN/d2kfetch" --thumbnail-dns remove "$DIR/state" || {
         say "не удалось снять свою DNS-запись превью YouTube; повторите удаление позже"
         exit 1
@@ -72,6 +72,10 @@ if [ -x "$INIT" ]; then
     else
         "$INIT" stop
     fi || { say "не удалось остановить службу; файлы установки сохранены"; exit 1; }
+fi
+
+if [ -x "$DIR/d2k-dns-migrate.sh" ]; then
+    "$DIR/d2k-dns-migrate.sh" remove || { say "Не удалось снять записи D2K, повторите удаление"; exit 1; }
 fi
 
 # Defense in depth when init has already been removed: stop only the owned
@@ -218,6 +222,7 @@ rm -f "$PREFIX/etc/init.d/S99d2k" "$PREFIX/etc/init.d/S98d2k-update" "$SBIN/d2k"
 # Remove only d2kc snapshots explicitly named as D2K pre-install/work backups.
 # These were created during router development and are not user configuration.
 rm -f "$SBIN"/d2kc.before-d2k-* "$SBIN"/d2kc.pre-goal-* "$SBIN"/d2kc.pre-sched-*
+rm -f "$DIR/d2k-dns-cache.sh" "$DIR/d2k-dns-lease.sh" "$DIR/d2k-dns-migrate.sh"
 rm -f "$DIR/d2k-ppe-deoffload.sh" "$DIR/d2k-fw-heal.sh"
 rm -f "$DIR/d2k-tg-firewall.sh" "$DIR/d2k-tg-watchdog.sh" "$DIR/d2k-instagram-dns.sh" \
     "$DIR/d2k-instagram-dns-scheduler.sh" "$DIR/d2k-log-maintenance.sh" "$DIR/d2k-update.sh" \

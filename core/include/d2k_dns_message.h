@@ -12,6 +12,8 @@
 #include <stdint.h>
 /* One IN question; all name/type/id values come from the caller. */
 size_t d2k_dns_question(const char *,uint16_t,uint16_t,uint8_t *,size_t);
+/* Check the echoed IPv4 /24 in the additional section of a DNS reply. */
+int d2k_dns_ecs_matches(const uint8_t *,size_t,const uint8_t prefix[3]);
 int d2k_dns_question_valid(const uint8_t *,size_t);
 int d2k_dns_answer_matches(const uint8_t *,size_t,const uint8_t *,size_t,const char **);
 enum d2k_dns_address_status {

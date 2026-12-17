@@ -93,7 +93,42 @@ static void exercise_answer(int v6,int tcp) {
     assert(!d2k_dns_capture_answer(packet,total,&answer));
 }
 
+#include "include/d2k_dns_syn.h"
+static void exercise_timeout(void) {
+    struct dns_syn_table t={0};
+    d2k_dns_answer a={.family=4,.type=1,.ttl=30,.count=1,.client={192,168,1,90},
+        .addresses={{66,254,114,41}},.question="www.example.com"};
+    uint8_t p[40]={0x45,0,0,40,0,0,0,0,64,6};
+    memcpy(p+12,a.client,4);memcpy(p+16,a.addresses[0],4);
+    put16(p+20,50123);put16(p+22,443);put32(p+24,91);p[32]=0x50;p[33]=2;
+    for(int mode=0;mode<12;mode++) {
+        memset(&t,0,sizeof t);
+        dns_syn_answer(&t,&a,1000);
+        uint8_t q[40];memcpy(q,p,40);
+        if(mode==1)q[15]++;
+        if(mode==2){d2k_dns_answer other=a;strcpy(other.question,"another.example.com");dns_syn_answer(&t,&other,1001);}
+        if(mode==3)q[33]=0x12;
+        if(mode==4)q[23]++;
+        assert(!dns_syn_packet(&t,q,40,0,1010));
+        assert(!dns_syn_packet(&t,q,40,0,2010));
+        if(mode==5){
+            uint8_t r[40];memcpy(r,p,40);memcpy(r+12,p+16,4);memcpy(r+16,p+12,4);
+            put16(r+20,443);put16(r+22,50123);r[33]=0x12;put32(r+28,92);
+            assert(!dns_syn_packet(&t,r,40,1,2100));
+        }
+        if(mode==6)q[27]++;
+        if(mode==8)q[21]++;
+        if(mode==9){d2k_dns_answer newer=a;newer.addresses[0][3]++;dns_syn_answer(&t,&newer,2100);}
+        if(mode==10){d2k_dns_answer expired=a;expired.ttl=0;dns_syn_answer(&t,&expired,2100);}
+        if(mode==11)q[6]=32;
+        const char *hit=dns_syn_packet(&t,q,40,0,mode==7?31000:4010);
+        if(mode)assert(!hit);
+        else assert(hit && !strcmp(hit,a.question));
+        assert(!dns_syn_packet(&t,q,40,0,mode==7?32000:5000));
+    }
+}
 int main(void) {
+    exercise_timeout();
     for(int v6=0;v6<2;v6++)for(int tcp=0;tcp<2;tcp++) {exercise(v6,tcp);exercise_answer(v6,tcp);}
     return 0;
 }

@@ -24,6 +24,8 @@ typedef struct {
 } d2k_dns_answer;
 typedef void (*d2k_dns_capture_answer_fn)(void *,const d2k_dns_answer *);
 struct d2k_dns_capture;
+typedef void (*d2k_dns_failure_fn)(void *,const char *,const char *,uint16_t);
+int d2k_dns_capture_syn(struct d2k_dns_capture *,const char *,d2k_dns_failure_fn,void *);
 /* Observe complete DNS questions addressed to a local resolver on a LAN bridge. */
 struct d2k_dns_capture *d2k_dns_capture_open(void);
 void d2k_dns_capture_drain(struct d2k_dns_capture *,int64_t,d2k_dns_capture_fn,void *);

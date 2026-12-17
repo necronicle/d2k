@@ -870,6 +870,9 @@ san-loop: hello_profiles.inc tcp1620_whitelist.inc ../datapath/ctlprobe ../datap
 		if [ "$$t" = test_application_provider ]; then srcs="$$(printf '%s\n' $(SYNTH_SRC) $(RECORD_APP_SRC) diagnostics.c $(SCHED_TEST_SRC) $(DETECT_OBJ:.o=.c) $(UDP_ENGINE_SRC) $(D2KC_CT_SRC) provider_ips.c | sort -u | tr '\n' ' ')"; fi; \
 		if [ "$$t" = test_provider_ips ]; then srcs="provider_ips.c"; fi; \
 		if [ "$$t" = test_dns_capture ]; then srcs="dns_capture.c"; fi; \
+		if [ "$$t" = test_dns_cache ]; then srcs="dns_cache.c dns_message.c"; fi; \
+		if [ "$$t" = test_dns_refresh ]; then srcs="dns_refresh.c dns_cache.c dns_message.c"; fi; \
+		if [ "$$t" = test_dns_runtime ]; then srcs="dns_runtime.c dns_transport.c dns_refresh.c dns_cache.c dns_message.c"; fi; \
 		if [ "$$t" = test_shadow_daemon ]; then srcs="shadow_queue.c"; fi; \
 		$(CC) $(SANFLAGS) -I../model/include -I../detect/include -o /tmp/d2k-core-san-$$t $$t.c $$srcs -lpthread ; \
 		/tmp/d2k-core-san-$$t; \
@@ -1106,6 +1109,9 @@ d2kvoice-linux-arm64:
 TARGET ?= aarch64-linux-musl
 TARGET_FLAGS ?=
 ARCH ?= arm64
+DNS_PILOT_SRC = dns_runtime.c dns_transport.c dns_refresh.c dns_cache.c
+thumbnail_dns.o: include/d2k_thumbnail_jpeg.h
+DNS_PILOT_HDR = include/d2k_thumbnail_jpeg.h include/d2k_dns_runtime.h include/d2k_dns_refresh.h include/d2k_dns_cache.h include/d2k_dns_message.h ../runtime/d2k_meta_names.h
 D2KC_MAIN ?= d2kc.c
 OPENSSL_CFLAGS ?= $(shell pkg-config --cflags openssl 2>/dev/null)
 OPENSSL_LIBS ?= $(shell pkg-config --libs openssl 2>/dev/null || printf '%s' '-lssl -lcrypto')
@@ -1144,7 +1150,7 @@ release: fetch-release shadow-release hello_profiles.inc tcp1620_whitelist.inc r
 		if ! test -f "$$ssl_dir/libssl.a"; then ssl_dir="$(ROUTER_OPENSSL)/lib64"; fi; \
 		test -f "$$ssl_dir/libssl.a" && test -f "$$ssl_dir/libcrypto.a" || exit 1; \
 	$(ZIG) cc -target $(TARGET) $(TARGET_FLAGS) $(CFLAGS) -I../detect/include -I"$(ROUTER_OPENSSL)/include" -DD2K_TRUSTED_DOH -static -Wl,-S,--gc-sections \
-		-o $(BUILDDIR)/$(D2KC_OUTPUT)-linux-$(ARCH) $(D2KC_MAIN) $(DOH_TLS_SRC) ../datapath/dns_family.c dns_upstreams.c cpuquota.c boxprops.c $(SYNTH_SRC) $(RECORD_APP_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c udpreplay.c synth.c wireplan.c shadow_queue.c $(NEWCHAIN_SRC) ../synthesis/verification.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c \
+		-o $(BUILDDIR)/$(D2KC_OUTPUT)-linux-$(ARCH) $(D2KC_MAIN) $(if $(filter d2kc.c,$(D2KC_MAIN)),-DD2K_DNS_PILOT $(DNS_PILOT_SRC)) $(DOH_TLS_SRC) ../datapath/dns_family.c dns_upstreams.c cpuquota.c boxprops.c $(SYNTH_SRC) $(RECORD_APP_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c udpreplay.c synth.c wireplan.c shadow_queue.c $(NEWCHAIN_SRC) ../synthesis/verification.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c \
 		crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c props.c voice.c voice_discovery.c stun.c hello.c catalog.c groups.c domain.c match.c compose.c measured.c link.c \
 		volume.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c tls13core.c x25519.c verify.c verify_quic_replay.c quicconn.c h3.c $(DETECT_SRC) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) ../datapath/wire_udp.c udpplan.c udpruntime.c -L"$$ssl_dir" -lssl -lcrypto -ldl -lpthread
 	@ls -l $(BUILDDIR)/$(D2KC_OUTPUT)-linux-$(ARCH)
@@ -1425,16 +1431,16 @@ DETECT_OBJ = ../detect/bridge.o ../detect/classify.o ../detect/poison.o \
 $(DETECT_OBJ): FORCE
 	$(MAKE) -C $(dir $@) $(notdir $@)
 
-d2kc: d2kc.c $(DOH_TLS_SRC) $(DOH_TLS_HDR) dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o udpplan.o udpruntime.o \
+d2kc d2kc-dns-pilot: d2kc.c $(DOH_TLS_SRC) $(DOH_TLS_HDR) dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o udpplan.o udpruntime.o \
       hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o verify.o tls12.o p256.o quicconn.o h3.o \
       $(DETECT_OBJ) $(HDR) $(D2KC_CT_SRC) ../datapath/wire_udp.c
-	$(CC) $(CFLAGS) $(OPENSSL_CFLAGS) -DD2K_TRUSTED_DOH -o $@ $< $(DOH_TLS_SRC) dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o \
+	$(CC) $(CFLAGS) $(OPENSSL_CFLAGS) -DD2K_TRUSTED_DOH -o $@ $< -DD2K_DNS_PILOT $(DNS_PILOT_SRC) $(DOH_TLS_SRC) dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o \
 		voice.o voice_discovery.o stun.o udpplan.o udpruntime.o hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o verify.o tls12.o p256.o quicconn.o h3.o \
 		$(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c ../datapath/wire_udp.c \
 		$(D2KC_CT_SRC) $(OPENSSL_LIBS) $(TEST_LDFLAGS)
 
 clean:
-	rm -f *.o $(TESTS) test_tls12 test_d2kc_proto d2kask d2kc d2kfetch hello_profiles.inc tcp1620_whitelist.inc libd2k_udp.a
+	rm -f *.o $(TESTS) test_tls12 test_d2kc_proto d2kask d2kc d2kc-dns-pilot d2kfetch hello_profiles.inc tcp1620_whitelist.inc libd2k_udp.a
 	rm -rf .udp-engine
 
 test_quic_original_arms: test_quic_original_arms.c quicarms.o $(HDR)
@@ -1809,7 +1815,8 @@ test-dns-journal: test_dns_journal
 	./test_dns_journal
 test_dns_journal: test_dns_journal.c dns_journal.inc ../runtime/d2k_json_reader.h domain.c include/d2k_domain.h profiles/psl_index.h
 	$(CC) $(CFLAGS) -o $@ test_dns_journal.c domain.c
-d2kc: dns_journal.inc ../runtime/d2k_json_reader.h
+d2kc d2kc-dns-pilot release: $(DNS_PILOT_SRC) $(DNS_PILOT_HDR)
+d2kc d2kc-dns-pilot: dns_journal.inc ../runtime/d2k_json_reader.h
 release: dns_journal.inc ../runtime/d2k_json_reader.h
 .PHONY: test-verify-doh test-doh-h2
 check: test-verify-doh test-doh-h2
@@ -2007,6 +2014,30 @@ test_doh_authority: test_doh_authority.c verify.c doh_h2.inc $(filter-out verify
 
 TESTS += test_dns_service
 TESTS += test_dns_capture
+TESTS += test_dns_cache
+.PHONY: test-dns-cache
+test-dns-cache: test_dns_cache
+	./test_dns_cache
+test_dns_cache: test_dns_cache.c dns_cache.c dns_message.c dns_question_wire.inc include/d2k_dns_cache.h include/d2k_dns_message.h
+	$(CC) $(CFLAGS) -o $@ test_dns_cache.c dns_cache.c dns_message.c
+check: test-dns-cache
+
+TESTS += test_dns_refresh
+.PHONY: test-dns-refresh
+test-dns-refresh: test_dns_refresh
+	./test_dns_refresh
+test_dns_refresh: ../runtime/d2k_meta_names.h ../files/meta-ranges.txt test_dns_refresh.c dns_refresh.c dns_cache.c dns_message.c dns_question_wire.inc include/d2k_dns_refresh.h include/d2k_dns_cache.h include/d2k_dns_message.h
+	$(CC) $(CFLAGS) -o $@ test_dns_refresh.c dns_refresh.c dns_cache.c dns_message.c
+check: test-dns-refresh
+
+TESTS += test_dns_runtime
+.PHONY: test-dns-runtime
+test-dns-runtime: test_dns_runtime
+	./test_dns_runtime
+test_dns_runtime: test_dns_runtime.c $(DNS_PILOT_SRC) dns_message.c $(DNS_PILOT_HDR) dns_question_wire.inc
+	$(CC) $(CFLAGS) -o $@ test_dns_runtime.c $(DNS_PILOT_SRC) dns_message.c
+check: test-dns-runtime
+
 TESTS += test_provider_ips
 .PHONY: test-provider-ips
 test-provider-ips: test_provider_ips
@@ -2017,6 +2048,7 @@ check: test-provider-ips
 .PHONY: test-dns-capture
 test-dns-capture: test_dns_capture
 	./test_dns_capture
+d2kc d2kc-dns-pilot test_dns_capture: include/d2k_dns_syn.h
 test_dns_capture: test_dns_capture.c dns_capture.c include/d2k_dns_capture.h
 	$(CC) $(CFLAGS) -o $@ test_dns_capture.c dns_capture.c
 check: test-dns-capture

@@ -38,6 +38,7 @@ for arch in $ARCHES; do
     cp "$ROOT/scripts/install.sh" "$ROOT/scripts/architecture.sh" "$ROOT/scripts/check-cpu.sh" \
        "$ROOT/scripts/select-panel-ip.sh" "$tree/scripts/"
     cp -R "$ROOT/files" "$tree/files"
+    rm -f "$tree/files/d2k-instagram-dns.sh" "$tree/files/d2k-instagram-dns-scheduler.sh"
     mkdir -p "$tree/core/profiles"
     cp "$ROOT/core/profiles/modern.hex" "$ROOT/core/profiles/legacy.hex" "$tree/core/profiles/"
     mkdir -p "$tree/internal/web"

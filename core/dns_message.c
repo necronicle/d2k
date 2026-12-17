@@ -192,3 +192,40 @@ enum d2k_dns_address_status d2k_dns_answer_addresses(const uint8_t *q,size_t qn,
 done:
     free(pending);free(rr);return status;
 }
+
+/* RFC 7871: match family, source length and prefix, never the scope alone.
+ * The caller separately validates the question, transaction and answer set. */
+int d2k_dns_ecs_matches(const uint8_t *b,size_t n,const uint8_t prefix[3]) {
+    if(!b || !prefix || n<12 || n>UINT16_MAX || dns16(b+4)!=1) return 0;
+    size_t p=12,length;
+    uint8_t name[255];
+    if(dns_name(b,n,&p,name,&length) || n-p<4) return 0;
+    p+=4;
+    int opt=0,found=0;
+    for(int section=0;section<3;section++) {
+        unsigned records=dns16(b+6+section*2);
+        for(unsigned i=0;i<records;i++) {
+            if(dns_name(b,n,&p,name,&length) || n-p<10) return 0;
+            unsigned type=dns16(b+p),rdlen=dns16(b+p+8);
+            if(rdlen>n-p-10) return 0;
+            if(type!=41) { p+=10+rdlen; continue; }
+            if(section!=2 || opt || length!=1 || b[p+4] || b[p+5]) return 0;
+            opt=1;
+            p+=10;
+            size_t end=p+rdlen;
+            while(p<end) {
+                if(end-p<4) return 0;
+                unsigned code=dns16(b+p),len=dns16(b+p+2);
+                p+=4;
+                if(len>end-p) return 0;
+                if(code==8) {
+                    if(found || len!=7 || dns16(b+p)!=1 || b[p+2]!=24 ||
+                       b[p+3]>32 || memcmp(b+p+4,prefix,3)) return 0;
+                    found=1;
+                }
+                p+=len;
+            }
+        }
+    }
+    return p==n && found;
+}

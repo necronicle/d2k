@@ -8,6 +8,7 @@
 
 #define _GNU_SOURCE
 #include "d2k_dns_capture.h"
+#include "d2k_dns_syn.h"
 #include <string.h>
 #include <strings.h>
 
@@ -186,6 +187,10 @@ int d2k_dns_capture_answer(const uint8_t *packet,size_t len,d2k_dns_answer *out)
 struct local_dns_address {int family; unsigned interface; uint8_t bytes[16];};
 struct d2k_dns_capture {
     int fd,answer_fd;
+    struct dns_syn_table *syn;
+    unsigned bridge;
+    d2k_dns_failure_fn failure;
+    void *failure_ctx;
     int64_t refresh_at;
     size_t count;
     struct local_dns_address addresses[64];
@@ -219,7 +224,7 @@ static void refresh(struct d2k_dns_capture *c,int64_t now) {
     freeifaddrs(list);
 }
 
-static int filtered_socket(unsigned port_offset) {
+static int attach_filter(int fd,unsigned port_offset,unsigned bridge) {
     /* SOCK_DGRAM supplies IP bytes without an Ethernet header. Filter in the
        kernel so userspace does not consume non-DNS traffic on busy routers. */
     struct sock_filter code[]={
@@ -230,12 +235,47 @@ static int filtered_socket(unsigned port_offset) {
         BPF_STMT(BPF_LD|BPF_H|BPF_IND,port_offset-40),BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,53,5,6),
         BPF_STMT(BPF_LD|BPF_B|BPF_ABS,6),BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,17,1,0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,6,0,3),BPF_STMT(BPF_LD|BPF_H|BPF_ABS,port_offset),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,53,0,1),BPF_STMT(BPF_RET|BPF_K,2048),BPF_STMT(BPF_RET|BPF_K,0)
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,53,0,1),BPF_STMT(BPF_RET|BPF_K,2048),
+        /* DNS reject path. Extend only the pilot reply socket on its LAN. */
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,SKF_AD_OFF+SKF_AD_IFINDEX),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,bridge,0,12),
+        BPF_STMT(BPF_LD|BPF_B|BPF_ABS,0),
+        BPF_STMT(BPF_ALU|BPF_AND|BPF_K,0xf0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,0x40,0,9),
+        BPF_STMT(BPF_LD|BPF_B|BPF_ABS,9),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,6,0,7),
+        BPF_STMT(BPF_LDX|BPF_B|BPF_MSH,0),
+        BPF_STMT(BPF_LD|BPF_B|BPF_IND,13),
+        BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K,6,0,4),
+        BPF_STMT(BPF_LD|BPF_H|BPF_IND,2),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,443,3,0),
+        BPF_STMT(BPF_LD|BPF_H|BPF_IND,0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,443,1,0),
+        BPF_STMT(BPF_RET|BPF_K,0),BPF_STMT(BPF_RET|BPF_K,120)
     };
-    struct sock_fprog filter={(unsigned short)(sizeof code/sizeof *code),code};
+    unsigned short len=sizeof code/sizeof *code;
+    if(!bridge) {
+        /* Preserve the original DNS-only path and its return at PC 16. */
+        code[16]=(struct sock_filter)BPF_STMT(BPF_RET|BPF_K,0);
+        len=17;
+    }
+    struct sock_fprog filter={len,code};
+    return setsockopt(fd,SOL_SOCKET,SO_ATTACH_FILTER,&filter,sizeof filter);
+}
+int d2k_dns_capture_syn(struct d2k_dns_capture *c,const char *bridge,d2k_dns_failure_fn fn,void *ctx) {
+    if(!c||!bridge||!fn||c->syn)return 0;
+    unsigned index=if_nametoindex(bridge);
+    if(!index)return 0;
+    struct dns_syn_table *t=calloc(1,sizeof *t);
+    if(!t)return 0;
+    if(attach_filter(c->answer_fd,40,index)){free(t);return 0;}
+    c->syn=t;c->bridge=index;c->failure=fn;c->failure_ctx=ctx;
+    return 1;
+}
+static int filtered_socket(unsigned port_offset) {
     int fd=socket(AF_PACKET,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,htons(ETH_P_ALL));
     if(fd<0)return -1;
-    if(setsockopt(fd,SOL_SOCKET,SO_ATTACH_FILTER,&filter,sizeof filter)){close(fd);return -1;}
+    if(attach_filter(fd,port_offset,0)){close(fd);return -1;}
     return fd;
 }
 
@@ -268,14 +308,30 @@ void d2k_dns_capture_drain_full(struct d2k_dns_capture *c,int64_t now,d2k_dns_ca
         uint8_t packet[2048];struct sockaddr_ll source;socklen_t source_len=sizeof source;
         ssize_t n=recvfrom(c->answer_fd,packet,sizeof packet,0,(struct sockaddr *)&source,&source_len);
         if(n<0){if(errno==EINTR)continue;break;}
-        if(source_len<sizeof source || source.sll_pkttype!=PACKET_OUTGOING)continue;
+        if(source_len<sizeof source)continue;
+        int outgoing=source.sll_pkttype==PACKET_OUTGOING;
+        int watch=c->syn && c->bridge==(unsigned)source.sll_ifindex;
+        if(watch && (outgoing||source.sll_pkttype==PACKET_HOST) &&
+           n>=40 && packet[9]==6 && packet[0]>>4==4) {
+            const char *name=dns_syn_packet(c->syn,packet,(size_t)n,outgoing,now);
+            char ip[INET_ADDRSTRLEN];
+            if(name && inet_ntop(AF_INET,packet+16,ip,sizeof ip))
+            {
+                fprintf(stderr,"d2kc: DNS pilot SYN timeout %s %s\n",name,ip);
+                c->failure(c->failure_ctx,name,ip,443);
+            }
+        }
+        if(!outgoing)continue;
         d2k_dns_answer answer;
         if(!d2k_dns_capture_answer(packet,(size_t)n,&answer))continue;
         answer.ingress=(uint32_t)source.sll_ifindex;
         for(size_t j=0;j<c->count;j++) {
             const struct local_dns_address *local=c->addresses+j;
             if((unsigned)source.sll_ifindex==local->interface&&answer.family==local->family&&
-                !memcmp(answer.server,local->bytes,answer.family==4?4:16)){answer_observe(context,&answer);break;}
+                !memcmp(answer.server,local->bytes,answer.family==4?4:16)){
+                if(watch)dns_syn_answer(c->syn,&answer,now);
+                answer_observe(context,&answer);break;
+            }
         }
     }
 }
@@ -285,9 +341,12 @@ void d2k_dns_capture_drain(struct d2k_dns_capture *c,int64_t now,d2k_dns_capture
 }
 
 void d2k_dns_capture_free(struct d2k_dns_capture *c) {
-    if(c){close(c->fd);close(c->answer_fd);free(c);}
+    if(c){close(c->fd);close(c->answer_fd);free(c->syn);free(c);}
 }
 #else
+int d2k_dns_capture_syn(struct d2k_dns_capture *c,const char *b,d2k_dns_failure_fn fn,void *ctx) {
+    (void)c;(void)b;(void)fn;(void)ctx;return 0;
+}
 struct d2k_dns_capture *d2k_dns_capture_open(void) {return NULL;}
 void d2k_dns_capture_drain(struct d2k_dns_capture *c,int64_t now,d2k_dns_capture_fn f,void *ctx) {
     (void)c;(void)now;(void)f;(void)ctx;

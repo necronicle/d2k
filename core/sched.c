@@ -1763,6 +1763,7 @@ typedef struct {
     uint8_t    streak;
     int64_t    until_ms;
     int        used;
+    int64_t    dns_retry_ms;
 } dead_address;
 
 /* Первый поздний RST цели, ждущий второго по независимому flow key. */
@@ -2184,6 +2185,8 @@ struct d2k_sched {
 
     d2k_sched_say_fn say_fn;
     void            *say_ctx;
+    d2k_sched_address_fn address_failed;
+    void *address_ctx;
 
     int          wake[2];     /* самопайп: рабочий поток будит цикл */
     pthread_mutex_t mu;       /* охраняет res/res_ready/th_live задач */
@@ -2497,6 +2500,12 @@ uint64_t d2k_sched_shadow_dropped(const d2k_sched *s) {
 void d2k_sched_set_send_cap(d2k_sched *s, uint32_t cap) {
     if (!s) { return; }
     s->send_cap = cap;
+}
+
+void d2k_sched_on_address_failure(d2k_sched *s,d2k_sched_address_fn fn,void *ctx) {
+    if (!s) return;
+    s->address_failed=fn;
+    s->address_ctx=ctx;
 }
 
 void d2k_sched_set_say(d2k_sched *s, d2k_sched_say_fn fn, void *ctx) {
@@ -3266,6 +3275,11 @@ static int64_t dead_step(d2k_sched *s, const task *t) {
     if (d->streak < UINT8_MAX) { d->streak++; }
     int64_t delay = clear_backoff_ms(d->streak);
     d->until_ms = s->now_ms + delay;
+    if (s->address_failed && d->family == 4 && t->transport == 6 &&
+        !t->by_addr && t->name[0] && t->ip[0]) {
+        d->dns_retry_ms=t->port==443?s->now_ms+30000:0;
+        s->address_failed(s->address_ctx,t->name,t->ip,t->port);
+    }
     return delay;
 }
 
@@ -10332,8 +10346,13 @@ static int start_search(d2k_sched *s, task *t) {
     t->researched = 1;
     t->state = T_ASKING;
     t->addr_ack = 0;
+    /* Repeated ClientHello with no application data: check transport before
+     * replaying known plans. Only the measured zero-ACK verdict triggers DNS. */
+    int check_first=s->address_failed && !t->by_addr && t->family==4 && t->port==443 &&
+                    !t->ech_offer && !t->family_reuse && t->name[0] &&
+                    t->trigger_code==D2K_SUSPECT_REPEAT;
     t->addr_recheck = !encrypted_dns_task(t) && t->transport == 6 &&
-                      dead_find(s, t->name, t->transport, t->family, t->ip) != NULL;
+                      (check_first || dead_find(s,t->name,t->transport,t->family,t->ip)!=NULL);
     t->asked_shape = t->ech_offer ? D2K_LINK_SHAPE_ECH_TCP :
         (uint8_t)(t->transport == 17 ? D2K_SHAPE_UNKNOWN : d2k_hello_shape(t->trig, t->trig_len));
     if (start_worker(s, t, JOB_CLASSIFY) != 0) {
@@ -12678,6 +12697,31 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
                   name);
         return 0;
     }
+    int64_t cooldown_left_ms = 0;
+    if (ev->transport == 6) {
+        /* Мёртвый адрес мёртв для любого симптома; другие адреса имени — своё
+           наблюдение (задача 54). */
+        char srv[INET6_ADDRSTRLEN];
+        uint16_t srv_port = 0;
+        server_of(ev, srv, sizeof srv, &srv_port);
+        dead_address *d = dead_find(s, name, ev->transport, ev->family, srv);
+        if (d && !doh_find(s,name) && s->now_ms < d->until_ms) {
+            /* The DNS lease can expire before the address recheck. On a
+             * fresh failure of that exact endpoint, reuse the existing proof
+             * without re-running classification or extending its lifetime. */
+            if(s->address_failed && srv_port==443 && d->dns_retry_ms &&
+               s->now_ms>=d->dns_retry_ms) {
+                d->dns_retry_ms=s->now_ms+30000;
+                s->address_failed(s->address_ctx,d->name,d->addr,srv_port);
+            }
+            controller_rst_log(s, ev, 0, "address-cooldown", -1);
+            char quiet_key[300];
+            snprintf(quiet_key, sizeof quiet_key, "dead %s %s", name, srv);
+            say_quiet(s, quiet_key, "по %s (TCP) замер отложен после блока адреса %s ещё примерно %lld мин",
+                name, srv, (long long)((d->until_ms - s->now_ms + 59999) / 60000));
+            return 0;
+        }
+    }
     /* ИМЯ ЗАВЕРШИЛО РУКОПОЖАТИЕ БЕЗ ПЛАНА — НЕ БЛОК НА РУКОПОЖАТИИ (поле
        15.10.2026, медиа VK: сервер сам сбрасывает лишние соединения, а
        рядом те же имена завершают обмен без нашего плана). Гасим только
@@ -12695,23 +12739,6 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
             "по %s замер не запускаю: имя только что завершило рукопожатие без обхода "
             "— сброс на другом соединении не блок", name);
         return 0;
-    }
-    int64_t cooldown_left_ms = 0;
-    if (ev->transport == 6) {
-        /* Мёртвый адрес мёртв для любого симптома; другие адреса имени — своё
-           наблюдение (задача 54). */
-        char srv[INET6_ADDRSTRLEN];
-        uint16_t srv_port = 0;
-        server_of(ev, srv, sizeof srv, &srv_port);
-        dead_address *d = dead_find(s, name, ev->transport, ev->family, srv);
-        if (d && !doh_find(s,name) && s->now_ms < d->until_ms) {
-            controller_rst_log(s, ev, 0, "address-cooldown", -1);
-            char quiet_key[300];
-            snprintf(quiet_key, sizeof quiet_key, "dead %s %s", name, srv);
-            say_quiet(s, quiet_key, "по %s (TCP) замер отложен после блока адреса %s ещё примерно %lld мин",
-                name, srv, (long long)((d->until_ms - s->now_ms + 59999) / 60000));
-            return 0;
-        }
     }
     if (cooldown_blocks(s, name, ev->transport, ev->family, ev->code, ev, &cooldown_left_ms)) {
         controller_rst_log(s, ev, 0, "cooldown", -1);
@@ -15440,6 +15467,14 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
         ev->planned == D2K_LINK_PLANNED_NO) {
         const char *nm = recall(s, ev);
         if (nm) {
+            /* A clean connection to the replacement is not evidence for
+             * the old address. Retire DNS retry only for the same peer. */
+            if(s->address_failed && ev->family==4){
+                char peer[INET6_ADDRSTRLEN];uint16_t port=0;
+                server_of(ev,peer,sizeof peer,&port);
+                dead_address *d=dead_find(s,nm,6,4,peer);
+                if(d && port==443)d->dns_retry_ms=0;
+            }
             note_direct_control(s,ev,nm);
             note_clean_handshake(s, nm, 6, ev->family ? ev->family : 4);
         }

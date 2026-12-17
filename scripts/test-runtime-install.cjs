@@ -57,8 +57,8 @@ exit 1
   fixture('builds/d2kc-linux-amd64', engineFixture('d2kc'));
   fixture('files/S99d2k', '#!/bin/sh\nprintf "service-%s\\n" "$1" >> "$CALLS"\n[ "$1" != status ] || echo "датапат: работает"\nexit 0\n');
   fixture('files/config', 'PANEL_LISTEN=192.168.1.1:8090\nTG_ENABLED=0\nTG_RELAY_URL=wss://example.test/ws\n');
-  for (const name of ['d2k-fw-heal.sh', 'd2k-ppe-deoffload.sh', '001-d2k.sh', 'd2k-tg-firewall.sh', 'd2k-tg-watchdog.sh', 'd2k-instagram-dns-scheduler.sh']) fixture(`files/${name}`, '#!/bin/sh\nexit 0\n');
-  fixture('files/d2k-instagram-dns.sh', '#!/bin/sh\nprintf "dns-%s\\n" "$1" >> "$CALLS"\n');
+  for (const name of ['d2k-fw-heal.sh', 'd2k-ppe-deoffload.sh', '001-d2k.sh', 'd2k-tg-firewall.sh', 'd2k-tg-watchdog.sh', 'd2k-dns-lease.sh', 'd2k-dns-cache.sh']) fixture(`files/${name}`, '#!/bin/sh\nexit 0\n');
+  fixture('files/d2k-dns-migrate.sh', '#!/bin/sh\nprintf "dns-%s\\n" "$1" >> "$CALLS"\n');
   fixture('files/d2k-log-maintenance.sh', fs.readFileSync(path.join(root, 'files/d2k-log-maintenance.sh')));
   fixture('files/d2k-update.sh', fs.readFileSync(path.join(root, 'files/d2k-update.sh')));
   for (const name of ['meta-ranges.txt', 'tg-roots.pem', 'fake/stun.bin', 'fake/quic_initial_dbankcloud_ru.bin']) fixture(`files/${name}`, 'fixture\n');
@@ -136,7 +136,42 @@ exec /bin/cp "$@"
   fs.mkdirSync(path.join(tmp, unmarked));
   fs.symlinkSync(path.join(tmp, 'source'), path.join(tmp, link));
   fs.writeFileSync(path.join(sbin, liveFile), 'active');
-  const installOut = run('install');
+  // Simulate Keenetic without installing anything on the build host.
+  const ctBin = path.join(tmp, 'ct-bin');
+  fs.mkdirSync(ctBin);
+  const ctEnv = { PATH: ctBin + ':' + env.PATH, CT_BIN: ctBin, D2K_GATE: '' };
+  const ctCalls = () => fs.readFileSync(path.join(ctBin, 'calls'), 'utf8');
+  fs.writeFileSync(path.join(ctBin,'calls'), '');
+  fs.writeFileSync(path.join(ctBin,'ndmc'), '#!/bin/sh\nexit 0\n', {mode:0o755});
+  fs.writeFileSync(path.join(ctBin,'conntrack'), '#!/bin/sh\n[ "$1" = -V ] && [ -f "$CT_BIN/installed" ]\n', {mode:0o755});
+  fs.writeFileSync(path.join(ctBin,'opkg'), `#!/bin/sh
+[ "$*" = print-architecture ] && exit 0
+echo "$*" >> "$CT_BIN/calls"
+case "$*" in
+  update) exit 0 ;;
+  "install conntrack") [ -f "$CT_BIN/reject" ] || touch "$CT_BIN/installed" ;;
+  *) exit 2 ;;
+esac
+`, {mode:0o755});
+  const installOut = run('install', ctEnv);
+  assert.match(ctCalls(), /^install conntrack$/m, 'fresh Keenetic install must acquire conntrack');
+  assert(fs.existsSync(path.join(ctBin,'installed')));
+  const initialCalls = ctCalls();
+  run('install', {...ctEnv, D2K_UPDATING:'1'});
+  assert.equal(ctCalls(), initialCalls, 'working conntrack must skip package changes');
+  fs.unlinkSync(path.join(ctBin,'installed'));
+  fs.writeFileSync(path.join(ctBin,'reject'), '');
+  const beforeMissing = calls();
+  const noCt = spawnSync('/bin/sh', [path.join(tmp,'install.sh')], {
+    env:{...env,...ctEnv,D2K_UPDATING:'1'},encoding:'utf8',timeout:10000});
+  assert.notEqual(noCt.status, 0, 'opkg success without executable must stop upgrade');
+  assert.match(noCt.stdout+noCt.stderr,/conntrack/);
+  assert.equal(calls(),beforeMissing,'dependency failure must precede service stop');
+  fs.unlinkSync(path.join(ctBin,'reject'));
+  run('install', {...ctEnv, D2K_UPDATING:'1'});
+  assert(fs.existsSync(path.join(ctBin,'installed')), 'upgrade must acquire conntrack');
+  assert(ctCalls().trim().split('\n').every(c => ['update','install conntrack'].includes(c)));
+
   assert.deepEqual(workdirs().sort(), [live, unmarked, link].sort(), 'retry must reclaim only its abandoned workspace');
   assert.equal(fs.readFileSync(path.join(sbin, liveFile), 'utf8'), 'active', 'parallel installer stage stays intact');
   fs.unlinkSync(path.join(sbin, liveFile));
@@ -179,41 +214,26 @@ exec /bin/cp "$@"
   fs.writeFileSync(migrationConfig, customConfig);
   run('install');
   assert.equal(fs.readFileSync(migrationConfig, 'utf8'), customConfig, 'custom endpoints and credentials must survive');
-  // The first DNS refresh (15 names, possibly silent edges) must not hold the
-  // installer: the service's scheduler runs it in the background with a log.
+  // Legacy pins are retired only after the cache has started.
   assert(!calls().includes('dns-refresh'), 'installer must not run the DNS refresh synchronously');
-  assert.match(installOut, /в фоне/, 'installer must say the DNS refresh runs in the background');
-  // Without a release change, keep a fresh success and clear stale marks.
-  const dnsSuccess = path.join(tmp, 'opt/d2k/state/instagram-dns-last-success');
+  const legacy = path.join(tmp, 'opt/d2k/d2k-instagram-dns-scheduler.sh');
+  const sweep = path.join(tmp, 'opt/d2k/state/dns-legacy-wa.pending');
+  assert(!fs.existsSync(sweep), 'clean install armed cleanup');
   const oldPool = path.join(tmp, 'opt/d2k/state/provider-ips');
   fs.writeFileSync(oldPool, 'd2k-provider-ips 1\n9999999999 4 0 192.0.2.1\n');
-  const nowSec = Math.floor(Date.now() / 1000);
-  fs.writeFileSync(dnsSuccess, `2026-10-02\n${nowSec - 3600}\n`);
-  run('install');
-  assert(!fs.existsSync(oldPool), "upgrade discarded the old unfiltered IP pool");
-  assert(fs.existsSync(dnsSuccess), 'reinstall must keep a DNS success mark younger than 24 h');
-  fs.writeFileSync(dnsSuccess, `2026-10-01\n${nowSec - 90000}\n`);
-  run('install');
-  assert(!fs.existsSync(dnsSuccess), 'reinstall must clear a DNS success mark older than 24 h');
-  fs.writeFileSync(dnsSuccess, `2026-10-02\n${nowSec + 7200}\n`);
-  run('install');
-  assert(!fs.existsSync(dnsSuccess), 'a success mark from the future is not trusted');
-  fs.writeFileSync(dnsSuccess, '2026-10-02\n');
-  run('install');
-  assert(!fs.existsSync(dnsSuccess), 'reinstall must clear an old-format DNS success mark so the scheduler refreshes right away');
-  const releaseId = path.join(tmp, 'opt/d2k/release-id');
-  const dnsAttempt = `${runtime}-instagram-dns-last-attempt`;
-  const freshDns = `2026-10-02\n${nowSec - 3600}\n`;
-  fs.writeFileSync(releaseId, 'd2k-old\n');
-  fs.writeFileSync(dnsSuccess, freshDns);
-  fs.writeFileSync(dnsAttempt, `${nowSec} 2026-10-02 2\n`);
-  run('install', { D2K_RELEASE_ID: 'd2k-new' });
-  assert(!fs.existsSync(dnsSuccess), 'new release must start a background refresh even after recent success');
-  assert(!fs.existsSync(dnsAttempt), 'old release backoff must not delay new release refresh');
-  fs.writeFileSync(dnsSuccess, freshDns);
-  run('install', { D2K_RELEASE_ID: 'd2k-new' });
-  assert.equal(fs.readFileSync(dnsSuccess, 'utf8'), freshDns, 'same release must keep the fresh DNS success');
-  assert(!calls().includes('dns-refresh'), 'upgrade must not run the DNS refresh synchronously');
+  fs.writeFileSync(legacy, 'legacy');
+  const owners = path.join(tmp,'opt/d2k/state/instagram-ip-hosts.tsv');
+  fs.writeFileSync(owners, 'instagram.com 157.240.9.174\n');
+  run('install', {D2K_RELEASE_ID:'d2k-new'});
+  assert(!fs.existsSync(oldPool), 'obsolete IP pool');
+  assert(!fs.existsSync(legacy), 'legacy scheduler still installed');
+  assert(fs.existsSync(sweep), 'upgrade missing legacy WhatsApp cleanup');
+  fs.unlinkSync(sweep);
+  run('install', {D2K_RELEASE_ID:'d2k-next'});
+  assert(!fs.existsSync(sweep), 'later release rearmed cleanup');
+  assert(fs.existsSync(owners), 'installer discarded ownership before controller startup');
+  for (const f of ['migrate','lease','cache']) fs.accessSync(path.join(tmp,'opt/d2k/d2k-dns-'+f+'.sh'),fs.constants.X_OK);
+  assert(!calls().includes('dns-refresh'), 'upgrade started the legacy resolver');
   // Reject clients that cannot register an installation.
   const tgFixture = path.join(tmp, 'source/builds/d2ktg-linux-amd64');
   const tgCurrent = fs.readFileSync(tgFixture);

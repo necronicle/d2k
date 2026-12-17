@@ -1,0 +1,177 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * Source: https://github.com/necronicle/d2k
+ * When copying or porting substantial portions of this code,
+ * retain the copyright notice and the full MIT license text.
+ */
+#include "d2k_dns_cache.h"
+#include "d2k_dns_message.h"
+#include <stdlib.h>
+#include <string.h>
+
+/* Each lookup inspects at most four entries. Keep wire labels to avoid
+ * confusing a dot inside a DNS label with a label boundary. */
+enum { BUCKETS=64, WAYS=4, MAX_WIRE=255, MAX_Q=12+MAX_WIRE+4 };
+typedef struct {
+    uint64_t expires, used, refresh;
+    uint8_t key[MAX_WIRE], ip[8], failed[4], length, count, attempts;
+} entry;
+struct d2k_dns_cache {
+    uint64_t tick, next;
+    entry slots[BUCKETS][WAYS];
+};
+
+d2k_dns_cache *d2k_dns_cache_new(void) { return calloc(1,sizeof(d2k_dns_cache)); }
+void d2k_dns_cache_free(d2k_dns_cache *c) { free(c); }
+size_t d2k_dns_cache_bytes(void) { return sizeof(d2k_dns_cache); }
+
+int d2k_dns_cache_public_v4(const uint8_t ip[4]) {
+    unsigned a=ip[0], b=ip[1], d=ip[2];
+    return a && a!=10 && a!=127 && a<224 &&
+        !(a==100 && b>=64 && b<=127) && !(a==169 && b==254) &&
+        !(a==172 && b>=16 && b<=31) &&
+        !(a==192 && (b==168 || (!b && (d==0 || d==2)) || (b==88 && d==99))) &&
+        !(a==198 && (b==18 || b==19 || (b==51 && d==100))) &&
+        !(a==203 && !b && d==113);
+}
+
+static entry *slot(d2k_dns_cache *c,const uint8_t *key,size_t n,uint64_t now,int create) {
+    uint32_t hash=2166136261u;
+    for(size_t i=0;i<n;i++) hash=(hash^key[i])*16777619u;
+    entry *row=c->slots[hash%BUCKETS], *victim=row;
+    for(int i=0;i<WAYS;i++) {
+        entry *e=row+i;
+        if(e->length==n && !memcmp(e->key,key,n))
+            return create || e->expires>now ? e : NULL;
+        if(e->expires<=now || (victim->expires>now && e->used<victim->used)) victim=e;
+    }
+    return create ? victim : NULL;
+}
+
+static void lower(uint8_t *key,size_t n) {
+    /* Wire label lengths are <=63, below ASCII 'A'. */
+    for(size_t i=0;i<n;i++) if(key[i]>='A' && key[i]<='Z') key[i]+='a'-'A';
+}
+
+int d2k_dns_cache_store(d2k_dns_cache *c,const char *name,const uint8_t *ipv4,
+                        size_t count,uint32_t ttl,uint64_t now) {
+    if(!c || !name || !ipv4 || !count || count>2 || !ttl || ttl>INT32_MAX ||
+       now>UINT64_MAX-ttl) return 0;
+    for(size_t i=0;i<count;i++) if(!d2k_dns_cache_public_v4(ipv4+4*i)) return 0;
+    if(count==2 && !memcmp(ipv4,ipv4+4,4)) count=1;
+    uint8_t q[MAX_Q];
+    size_t len=d2k_dns_question(name,1,0,q,sizeof q);
+    if(!len) return 0;
+    size_t n=len-16;
+    lower(q+12,n);
+    entry *e=slot(c,q+12,n,now,1);
+    memcpy(e->key,q+12,n);
+    memcpy(e->ip,ipv4,4*count);
+    e->length=(uint8_t)n;
+    e->count=(uint8_t)count;
+    memset(e->failed,0,4);
+    e->refresh=0;
+    e->attempts=0;
+    e->expires=now+ttl;
+    e->used=++c->tick;
+    return 1;
+}
+
+static int due(entry *,uint64_t,char [254],uint8_t [4]);
+size_t d2k_dns_cache_lookup(d2k_dns_cache *c,const uint8_t *q,size_t len,
+                           uint8_t *out,size_t cap,uint64_t now,char name[254],uint8_t failed[4]) {
+    static const uint8_t opt[]={0,0,41,2,0,0,0,0,0,0,0};
+    if(!c || !q || !out || len<17 || len>MAX_Q+sizeof opt || q[2]!=1 ||
+       (q[3]&~0x20) || q[4] || q[5]!=1 || q[6] || q[7] || q[8] || q[9] ||
+       q[10] || q[11]>1) return 0;
+    size_t extra=q[11]?sizeof opt:0;
+    if(len<17+extra || len-extra>MAX_Q) return 0;
+    size_t end=len-extra;
+    /* Pass signed, versioned and option-bearing EDNS queries through. */
+    if(extra && (memcmp(q+end,opt,3) || memcmp(q+end+5,opt+5,6))) return 0;
+    if(memcmp(q+end-4,"\0\1\0\1",4)) return 0;
+    size_t n=end-16;
+    uint8_t key[MAX_WIRE];
+    for(size_t p=0;;) {
+        if(p>=n) return 0;
+        unsigned l=q[12+p++];
+        if(!l) { if(p!=n) return 0; break; }
+        if(l>63 || l>n-p) return 0;
+        p+=l;
+    }
+    memcpy(key,q+12,n);
+    lower(key,n);
+    entry *e=slot(c,key,n,0,0);
+    if(!e)return 0;
+    /* Only a cache hit arms a renewal. Clients may not query again until
+     * TTL expiry. Reserve up to one worker deadline for the refresh. */
+    if(name && failed && e->failed[0] && !e->refresh && !e->attempts) {
+        uint64_t left=e->expires-now;
+        e->refresh=left<=5?now:e->expires-(left>30?15:left/2);
+        if(!e->refresh)e->refresh=1;
+        if(!c->next || e->refresh<c->next)c->next=e->refresh;
+    }
+    if(name && failed)(void)due(e,now,name,failed);
+    if(e->expires<=now || cap<len+16u*e->count) return 0;
+    e->used=++c->tick;
+    uint32_t ttl=(uint32_t)(e->expires-now);
+    memcpy(out,q,end);
+    out[2]=0x81; out[3]=0x80; out[7]=e->count;
+    for(unsigned i=0;i<e->count;i++) {
+        const uint8_t rr[]={0xc0,12,0,1,0,1,(uint8_t)(ttl>>24),(uint8_t)(ttl>>16),
+                            (uint8_t)(ttl>>8),(uint8_t)ttl,0,4};
+        memcpy(out+end,rr,sizeof rr);
+        memcpy(out+end+sizeof rr,e->ip+4*i,4);
+        end+=16;
+    }
+    if(extra) memcpy(out+end,opt,extra);
+    return end+extra;
+}
+
+void d2k_dns_cache_clear(d2k_dns_cache *c) {
+    if(c) memset(c,0,sizeof *c);
+}
+
+/* Re-arm only after a verified replacement. Idle names cost no timer or I/O. */
+void d2k_dns_cache_watch(d2k_dns_cache *c,const char *name,const uint8_t ip[4],uint64_t now) {
+    uint8_t q[MAX_Q];
+    size_t len=d2k_dns_question(name,1,0,q,sizeof q);
+    if(!c || !len)return;
+    lower(q+12,len-16);
+    entry *e=slot(c,q+12,len-16,now,0);
+    if(e)memcpy(e->failed,ip,4);
+}
+static int due(entry *e,uint64_t now,char name[254],uint8_t failed[4]) {
+    if(!e->refresh || now<e->refresh || now>=e->expires)return 0;
+    const uint8_t *key=e->key;
+    size_t n=e->length;
+    size_t k=0;
+    for(size_t i=0;i<n && key[i];){
+        size_t l=key[i++];
+        if(l>63 || l>n-i || k+l+(k!=0)>253)return 0;
+        if(k)name[k++]='.';
+        memcpy(name+k,key+i,l);k+=l;i+=l;
+    }
+    name[k]=0;
+    memcpy(failed,e->failed,4);
+    e->refresh=(++e->attempts==1 && e->expires-now>3)?now+3:0;
+    return 1;
+}
+/* The common path is one comparison. Only inspect slots on a timer tick. */
+uint64_t d2k_dns_cache_timer(d2k_dns_cache *c,uint64_t now,char name[254],uint8_t failed[4]) {
+    if(!c->next || c->next>now)return c->next;
+    c->next=0;
+    for(unsigned i=0;i<BUCKETS;i++)for(unsigned k=0;k<WAYS;k++){
+        entry *e=&c->slots[i][k];
+        if(!e->refresh)continue;
+        if(e->expires<=now){e->refresh=0;continue;}
+        if(!failed[0])(void)due(e,now,name,failed);
+        if(e->refresh && (!c->next || e->refresh<c->next))c->next=e->refresh;
+    }
+    return c->next;
+}
+size_t d2k_dns_cache_reply(d2k_dns_cache *c,const uint8_t *q,size_t len,
+                           uint8_t *out,size_t cap,uint64_t now) {
+    return d2k_dns_cache_lookup(c,q,len,out,cap,now,NULL,NULL);
+}

@@ -328,7 +328,6 @@ TG_STATUS=${TG_STATUS:-$STATE_DIR/telegram.status}
 TG_FIREWALL=$RELEASE/d2k-tg-firewall.sh
 TG_WATCHDOG=$RELEASE/d2k-tg-watchdog.sh
 TG_WD_PID=$RUN/d2k-tg-watchdog.pid
-DNS_SCHEDULER=$RELEASE/d2k-instagram-dns-scheduler.sh
 DNS_SCHED_PID=$RUN/d2k-instagram-dns-scheduler.pid
 TG_STATUS=${TG_STATUS:-$STATE_DIR/telegram.status}
 unset TG_RELAY_SECRET TG_RELAY_URL TG_IDENTITY TG_CA_BUNDLE
@@ -2568,6 +2567,11 @@ prepare_runtime() {
 
 spawn_daemon() (
     exec 3>&- 4>&- 5>&-
+    if [ "${D2K_CACHE_START:-}" = 1 ] && [ "${MODE:-}" = apply ] &&
+       [ -x "$RELEASE/d2k-dns-cache.sh" ] && command -v ndmc >/dev/null &&
+       { [ -z "${KEENETIC_POLICY:-}" ] || [ "${KEENETIC_POLICY_EXCLUDE:-0}" = 1 ]; }; then
+        exec "$RELEASE/d2k-dns-cache.sh" start-stop-daemon "$@"
+    fi
     exec start-stop-daemon "$@"
 )
 
@@ -2803,7 +2807,7 @@ spawn_controller() {
     if [ "${NEWCHAIN:-0}" = 1 ]; then
         set -- "$@" --newchain-store "$DIR/state/shadow.d2km"
     fi
-    spawn_daemon -S -b -m -p "$CT_PID" -x "$BIN" -- \
+    D2K_CACHE_START=1 spawn_daemon -S -b -m -p "$CT_PID" -x "$BIN" -- \
         --control "$SOCK" --catalog "$DIR/state/catalog.json" --live "$LIVE" --mark "$PROBE_MARK" \
         --measure-mark "$MEASURE_MARK" \
         --dns-upstreams "$RUN/dns-upstreams" --dns-addresses "$RUN/dns-excl" --dns-routes "$RUN/dns-routes" \
@@ -2995,10 +2999,6 @@ start() {
     start_engine || return $?
     telegram_start || say "Telegram tunnel не поднят; D2K продолжает работу независимо"
     start_panel
-    if [ -x "$DNS_SCHEDULER" ] && ! running "$DNS_SCHED_PID"; then
-        D2K_RUNTIME_DIR="$RUNTIME_DIR" D2K_THUMBNAIL_MODE="$MODE" spawn_daemon -S -b -m -p "$DNS_SCHED_PID" -x "$DNS_SCHEDULER" -- run \
-            || say "планировщик Instagram DNS не запустился — повторы вручную"
-    fi
     if [ -x "$UPDATER" ] && ! running "$UPD_PID"; then
         spawn_daemon -S -b -m -p "$UPD_PID" -x "$UPDATER" -- run \
             || say "ночная проверка обновлений не запустилась — обновление кнопкой в панели"
@@ -3226,9 +3226,7 @@ status() {
                       || echo "  панель: не работает"
     running "$TG_PID" && echo "  Telegram tunnel: работает (pid $(cat "$TG_PID"))" \
                        || echo "  Telegram tunnel: не работает (enabled=${TG_ENABLED:-0})"
-    running "$DNS_SCHED_PID" && echo "  Instagram DNS: суточное обновление запланировано (pid $(cat "$DNS_SCHED_PID"))" \
-                              || echo "  Instagram DNS: планировщик не работает"
-    running "$UPD_PID" && echo "  автообновление: проверка по расписанию (pid $(cat "$UPD_PID"))" \
+    running "$UPD_PID" && echo "  автообновление: ночная проверка запланирована (pid $(cat "$UPD_PID"))" \
                        || echo "  автообновление: не запланировано"
     running "$HL_PID" && echo "  сторож правил: работает (pid $(cat "$HL_PID"))" \
                       || echo "  сторож правил: не работает"
@@ -3591,9 +3589,6 @@ case "$1" in
     recover) engine_lock 0 || exit 0; recover ;;
     heal) locked; if running "$DP_PID"; then fw_installed || reapply; ppe_ensure; dns_family_sync; fi
           telegram_reapply ;;
-    dns-tick) D2K_RUNTIME_DIR="$RUNTIME_DIR" "$DNS_SCHEDULER" tick ;;
-    dns-refresh) D2K_RUNTIME_DIR="$RUNTIME_DIR" "$RELEASE/d2k-instagram-dns.sh" refresh ;;
-    dns-remove) "$RELEASE/d2k-instagram-dns.sh" remove ;;
     log-tick) "$LOG_MAINTENANCE" tick ;;
     # Для панели. Установка — отдельной сессией: установщик останавливает и
     # эту службу, и того, кто его позвал.

@@ -3383,6 +3383,12 @@ static void test_synth_first(int *sv) {
     d2k_catalog_free(&cS);
 }
 
+static void record_address_failure(void *ctx,const char *name,const char *ip,uint16_t port) {
+    CHECK(!strcmp(name,"dead.address.example") && !strcmp(ip,"127.0.0.1") && port==g_server_port,
+          "DNS refresh: wrong failed endpoint");
+    (*(unsigned *)ctx)++;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--rst-diagnostics-only")) return test_rst_diagnostics();
     if (test_rst_diagnostics()) return 1;
@@ -4906,6 +4912,8 @@ exact_program_test:
         CHECK(s != NULL, "task54: планировщик не завёлся");
         if (s) {
             const char *name = "dead.address.example";
+            unsigned failed_addresses=0;
+            d2k_sched_on_address_failure(s,record_address_failure,&failed_addresses);
             d2k_sched_tcp_ack_hook = stub_ack;
             tcp_calls = quic_calls = 0;
             ack_calls = 0; ack_answer = 0;
@@ -4921,6 +4929,7 @@ exact_program_test:
                 t54_rc = d2k_sched_event(s, &r_); settle(s); } while (0)
             int t54_rc;
             T54_EV(41301, 1, 0);
+            CHECK(failed_addresses==1, "DNS refresh: wrong event count after 41301");
             CHECK(t54_rc == 1 && tcp_calls == 1 && strcmp(tcp_last_ip, "127.0.0.1") == 0,
                   "task54: замер адреса не прошёл");
             CHECK(ack_calls == 0, "task54: первый замер спросил нейтральный байт вне дерева");
@@ -4937,6 +4946,7 @@ exact_program_test:
             tcp_answer = D2K_V_INCONCLUSIVE;
             skip_ahead(s, 3 * 60 * 1000); /* задача имени отдыхает 2 мин после исхода */
             T54_EV(41302, 2, 0);
+            CHECK(failed_addresses==1, "DNS refresh: wrong event count after 41302");
             CHECK(t54_rc == 1 && tcp_calls == 2 && strcmp(tcp_last_ip, "127.0.0.2") == 0,
                   "task54: отсрочка мёртвого адреса заглушила другой адрес имени");
 
@@ -4945,6 +4955,8 @@ exact_program_test:
             skip_ahead(s, 11 * 60 * 1000);
             saidbuf[0] = '\0';
             T54_EV(41303, 1, D2K_SUSPECT_RST);
+            CHECK(failed_addresses==2, "DNS refresh: wrong event count after 41303");
+            d2k_sched_on_address_failure(s,NULL,NULL);
             CHECK(t54_rc == 1 && ack_calls == 1 && strcmp(ack_last_ip, "127.0.0.1") == 0,
                   "task54: перепроверка мёртвого адреса не начала с нейтрального байта");
             CHECK(tcp_calls == 2, "task54: перепроверка мёртвого адреса слала триггер");
@@ -5060,6 +5072,36 @@ exact_program_test:
             d2k_sched_free(s);
         }
         d2k_catalog_free(&cb);
+        d2k_catalog early={0};
+        s=d2k_sched_new(&early,sv[0],0x2d);
+        CHECK(s!=NULL,"early DNS scheduler");
+        if(s){
+            unsigned calls=0;
+            d2k_sched_on_address_failure(s,record_address_failure,&calls);
+            uint16_t saved_port=g_server_port;
+            g_server_port=443;
+            tcp_calls=ack_calls=ack_answer=0;
+            tcp_answer=D2K_V_INCONCLUSIVE;
+            d2k_ev hello=ev_hello(6,41441,"dead.address.example");
+            d2k_sched_event(s,&hello);
+            d2k_ev repeat=ev_suspect(6,41441);repeat.code=D2K_SUSPECT_REPEAT;
+            d2k_sched_event(s,&repeat);settle(s);
+            CHECK(ack_calls==1 && !tcp_calls && calls==1,"repeat must check address before plans");
+            skip_ahead(s,45000);
+            hello=ev_hello(6,41445,"dead.address.example");hello.low_ip[3]=2;
+            d2k_sched_event(s,&hello);
+            d2k_ev ok=ev_exchange(6,41445,1);ok.low_ip[3]=2;ok.planned=D2K_LINK_PLANNED_NO;
+            d2k_sched_event(s,&ok);
+            for(int i=0;i<2;i++) {
+                hello=ev_hello(6,41442+i,"dead.address.example");d2k_sched_event(s,&hello);
+                repeat=ev_suspect(6,41442+i);repeat.code=D2K_SUSPECT_REPEAT;repeat.planned=D2K_LINK_PLANNED_NO;
+                d2k_sched_event(s,&repeat);settle(s);
+            }
+            CHECK(ack_calls==1 && !tcp_calls && calls==2,"idle cache must rearm once within address cooldown");
+            g_server_port=saved_port;
+            d2k_sched_free(s);
+        }
+        d2k_catalog_free(&early);
         d2k_sched_tcp_ack_hook = NULL;
         tcp_answer = D2K_V_OPAQUE;
     }
