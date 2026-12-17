@@ -12298,7 +12298,18 @@ static void raw_synth_result(d2k_sched *s,task *t,const d2k_vres *r,int64_t now_
                 have=1;
                 say(s,"по %s:%u синтез собрал план по замеру: %s",t->ip,(unsigned)t->port,plan.why);
             }else if(!err[0]){
+#if defined(__GNUC__) && !defined(__clang__)
+                /* GCC видит верхнюю границу plan.why (511) и предупреждает о
+                   возможной обрезке диагностического сообщения в err[240];
+                   обрезка здесь намеренная и на логику не влияет. Clang
+                   (рабочая сборка) этот прагма-блок не видит вовсе. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-truncation"
+#endif
                 snprintf(err,sizeof err,"%s",plan.why[0]?plan.why:"синтез не выдал чисел");
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
             }
         }
         if(!have&&r->split_pos>0){
