@@ -17,19 +17,8 @@ name: D2K release
 # Routers take releases/latest/download/latest.json, check the signature with
 # the pinned key and install the archive for their CPU (files/d2k-update.sh).
 #
-# For a manual release dispatch CI on main with publish enabled. The CI gate
-# also applies when there is no fix or feature in the release plan.
 on:
   workflow_call:
-    inputs:
-      force:
-        description: Release after CI even without a fix or feature.
-        type: boolean
-        default: false
-      notes:
-        description: Release notes; empty means the fix/feat list.
-        type: string
-        required: false
 
 # Least privilege: only publish gets write access, and only it sees the key.
 permissions:
@@ -42,7 +31,10 @@ defaults:
 jobs:
   plan:
     name: Plan — is there anything to release
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'necronicle/d2k/.github/workflows/ci.yml@refs/heads/main' &&
+      vars.D2K_RELEASE_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -59,9 +51,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - id: plan
-        env:
-          FORCE: ${{ inputs.force && '1' || '0' }}
-          NOTES: ${{ inputs.notes }}
         run: sh scripts/release-plan.sh
 
   build:
@@ -114,6 +103,10 @@ jobs:
   publish:
     name: Publish — sign and release
     needs: [plan, build]
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.plan.outputs.sha == github.sha && needs.plan.outputs.release == 'true' &&
+      vars.D2K_RELEASE_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: d2k-signing
@@ -130,7 +123,6 @@ jobs:
       RELEASE_ID: ${{ needs.plan.outputs.id }}
       VERSION: ${{ needs.plan.outputs.version }}
       NOTES: ${{ needs.plan.outputs.notes }}
-      MANUAL: ${{ inputs.force }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

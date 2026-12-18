@@ -30,27 +30,12 @@ on:
     paths-ignore: ['**/*.md', 'docs/**', 'LICENSE']
   pull_request:
     paths-ignore: ['**/*.md', 'docs/**', 'LICENSE']
-  workflow_dispatch:
-    inputs:
-      publish:
-        description: Опубликовать выпуск после успешного CI на main
-        type: boolean
-        default: false
-      notes:
-        description: Описание выпуска. Пустое поле оставляет автоматическое описание.
-        type: string
-        required: false
 
 # Least privilege: read the code, nothing else.
 permissions:
   contents: read
 
-# A newer push to the same ref makes the older run useless: only the head
-# commit is released or merged. Cancel the stale run instead of queueing the
-# new one behind it.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+# Independent checks per push. Only the final publication is serialized.
 
 defaults:
   run:
@@ -344,16 +329,10 @@ jobs:
 
   release:
     name: Release
-    # A green main run can ship automatically or by explicit request. A newer push
-    # cancels this run with the rest of CI (concurrency above): its own run
-    # releases the newer head, and publish itself refuses a commit main has left.
     needs: ci-ok
-    # Выпуск закрыт, пока владелец не откроет его переменной репозитория
-    # (решение 11.11.2026: первая сборка нового движка выходит готовым
-    # продуктом вместе с лицензией, в открытый necronicle/d2k).
     if: >-
-      github.ref == 'refs/heads/main' && vars.D2K_RELEASE_ENABLED == 'true' &&
-      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.ci-ok.result == 'success' && vars.D2K_RELEASE_ENABLED == 'true'
     permissions:
       contents: write
     # The signing key is a secret of the d2k-signing environment, and only
@@ -363,7 +342,4 @@ jobs:
     # holds no secrets, so inherit hands over nothing beyond what the
     # environment already guards.
     uses: ./.github/workflows/release.yml
-    with:
-      force: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
-      notes: ${{ inputs.notes || '' }}
     secrets: inherit # zizmor: ignore[secrets-inherit]

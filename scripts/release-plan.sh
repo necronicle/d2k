@@ -14,18 +14,14 @@
 # ci:, test:, docs:, build:, refactor: alone change nothing a router sees, so
 # they make no release by themselves; they go out with the next one.
 #
-# A manual run (FORCE=1) releases without such a commit. A commit that already
-# has a release is never released again, also not by hand: a defect is fixed
-# by the next release (RELEASING.md).
+# Already released commits are never published twice.
 #
 # Output: key=value lines (release, sha, id, version, notes) into
 # $GITHUB_OUTPUT, or to stdout when it is not set.
 #
-#   [FORCE=1] [NOTES=...] [NOW=YYYYmmdd-HHMM] sh scripts/release-plan.sh
+#   [NOW=YYYYmmdd-HHMM] sh scripts/release-plan.sh
 set -eu
 
-FORCE=${FORCE:-0}
-NOTES=${NOTES:-}
 NOW=${NOW:-$(date -u +%Y%m%d-%H%M)}
 OUTPUT=${GITHUB_OUTPUT:-/dev/stdout}
 
@@ -62,17 +58,13 @@ worthy=$(git log --topo-order --format='%x1e%H%n%s%n%b' "$range" | awk -v RS="$(
 
 if [ -n "$last" ] && [ "$(git rev-parse "$last^{commit}")" = "$sha" ]; then
     release=false; why="$short already is release $last"
-elif [ "$FORCE" = 1 ]; then
-    release=true; why="manual run"
 elif [ -n "$worthy" ]; then
     release=true; why="$(printf '%s\n' "$worthy" | wc -l | tr -d ' ') fix/feature commits since ${last:-the start}"
 else
     release=false; why="no fix or feature since ${last:-the start}"
 fi
 
-if [ -n "$NOTES" ]; then
-    notes=$NOTES
-elif [ -n "$worthy" ]; then
+if [ -n "$worthy" ]; then
     # The panel shows the notes; thirty lines is the most a person reads there.
     notes=$(printf 'Что изменилось:\n'; printf '%s\n' "$worthy" | head -n 30 | sed 's/^/- /')
 else

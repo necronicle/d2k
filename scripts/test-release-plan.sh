@@ -95,12 +95,7 @@ expect "a released commit is never released again, even by hand" "$(key release)
 
 commit "ci: only ci"
 run FORCE=1
-expect "a manual run releases without a fix" "$(key release)" true
-has "a manual run without notes says what it is" "Выпуск D2K 13.10.2026 ($(g rev-parse --short=7 HEAD))"
-
-run FORCE=1 NOTES="Две строки
-для людей"
-has "notes given by hand replace the list" "для людей"
+expect "force cannot publish a CI-only change" "$(key release)" false
 
 printf '%s\n' example > "$T/repo/example"
 g add example

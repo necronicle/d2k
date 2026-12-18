@@ -51,15 +51,21 @@ reject_call() {
     fi
 }
 
-export MANUAL=false
+export GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main GITHUB_SHA="$SHA"
+for event in workflow_dispatch pull_request workflow_call; do
+    (GITHUB_EVENT_NAME="$event" run 1 "$SHA" "$SHA")
+    [ ! -s "$GH_CALLS" ]
+done
+(GITHUB_REF=refs/heads/other run 1 "$SHA" "$SHA")
+[ ! -s "$GH_CALLS" ]
+(GITHUB_SHA="$OTHER_SHA" run 1 "$SHA" "$SHA")
+[ ! -s "$GH_CALLS" ]
 run 1 error
 grep -q '^::error::could not verify' "$TMP/output"
     [ "$(wc -l < "$GH_CALLS")" -eq 1 ]
 run 1 ''
 [ "$(wc -l < "$GH_CALLS")" -eq 1 ]
 run 0 "$OTHER_SHA"
-[ "$(wc -l < "$GH_CALLS")" -eq 1 ]
-(MANUAL=true run 1 "$OTHER_SHA")
 [ "$(wc -l < "$GH_CALLS")" -eq 1 ]
 
 run 0 "$SHA" "$OTHER_SHA"

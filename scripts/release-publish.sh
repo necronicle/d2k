@@ -5,6 +5,13 @@
 
 set -eu
 
+# Fail before touching drafts if invoked outside the checked push.
+if [ "${GITHUB_EVENT_NAME:-}" != push ] || [ "${GITHUB_REF:-}" != refs/heads/main ] ||
+   [ -z "${SHA:-}" ] || [ "${GITHUB_SHA:-}" != "$SHA" ]; then
+    echo "::error::release requires the checked main push SHA" >&2
+    exit 1
+fi
+
 require_current_main() {
     if ! head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha) ||
        [ "${#head}" -ne 40 ] || ! printf '%s\n' "$head" | grep -Eq '^[0-9a-f]{40}$'; then
@@ -12,10 +19,6 @@ require_current_main() {
         exit 1
     fi
     [ "$head" != "$SHA" ] || return 0
-    if [ "$MANUAL" = true ]; then
-        echo "::error::main moved to $head; this manual release targets $SHA"
-        exit 1
-    fi
     echo "::notice::main moved to $head; its CI will release the new head"
     exit 0
 }
