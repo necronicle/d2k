@@ -57,6 +57,7 @@ typedef struct {
     int timeout_ms;
     size_t hello_wire;
     d2k_raw_transport transport;
+    int dial_deadline; /* OPEN timed out before any transport evidence. */
 } d2k_application_end;
 typedef struct {
     const d2k_synthesis_feedback *identity;

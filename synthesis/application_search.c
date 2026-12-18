@@ -543,6 +543,13 @@ d2k_syn_status d2k_application_search_next(d2k_application_search *s,d2k_vres *o
     }
     if(d2k_detect_stopped(s->network.cancel) || !baseline || !baseline->network_evidence ||
        result.local_refusal || result.local_limit || result.unsupported) {
+        /* Same OPEN outcome as in path_work, before the path exists. */
+        if(baseline && baseline->dial_deadline && !baseline->network_evidence &&
+           !result.local_refusal && !result.local_limit && !result.unsupported &&
+           !d2k_detect_stopped(s->network.cancel)) {
+            s->result.dial_deadline=1;
+            s->result.verdict=D2K_V_FLAKY;
+        }
         snprintf(s->result.reason,sizeof s->result.reason,
             "owned baseline unavailable: evidence=%d refusal=%d limit=%d unsupported=%d; %.240s",
             baseline?baseline->network_evidence:0,result.local_refusal,result.local_limit,

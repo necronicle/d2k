@@ -22,7 +22,7 @@ struct d2k_application_owner {
     uint64_t experience,ordinal,read_ordinal;
     int64_t finished;
     uint32_t sent;
-    int opened,closed,invalid,read,applied,io_failed;
+    int opened,closed,invalid,read,applied,io_failed,dial_deadline;
     int scoped;
     uint32_t scope_offset;
     uint32_t after_offset,after_length;
@@ -138,7 +138,11 @@ static int accept_event(void *ctx,const d2k_raw_tls_event *e) {
        e->started_ms<o->finished || e->finished_ms<e->started_ms)goto invalid;
     if(!o->ordinal) {
         if(e->action!=D2K_RAW_TLS_OPEN)goto invalid;
-        if(e->result) {o->closed=1;goto accepted;}
+        if(e->result) {
+            o->dial_deadline=!e->observation.connected &&
+                e->observation.kind==D2K_RAW_OBS_CONNECT_TIMEOUT;
+            o->closed=1;goto accepted;
+        }
         if(!e->observation.connected || e->tuple.family!=o->feedback.family ||
            e->tuple.remote_port!=o->feedback.port || !e->tuple.local_port ||
            memcmp(e->tuple.remote,o->remote,o->feedback.family==6?16:4))goto invalid;
@@ -274,7 +278,7 @@ int d2k_application_owner_end(const d2k_application_owner *o,const d2k_ver_resul
         !o->feedback.execution_refusal && !r->local_refusal && !r->local_limit && !r->unsupported &&
         !(o->io_failed && r->budget==D2K_BUDGET_PASSED);
     *end=(d2k_application_end){d2k_verification_identity(o->verification),o->experience,o->ordinal,
-        o->tuple,o->input,o->input_length,o->first_tls_symbol,valid,*r,0,0,o->transport};
+        o->tuple,o->input,o->input_length,o->first_tls_symbol,valid,*r,0,0,o->transport,o->dial_deadline && !o->invalid};
     return 0;
 }
 int d2k_application_owner_observe(d2k_application_owner *o,uint64_t generation,

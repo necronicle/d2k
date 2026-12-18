@@ -1277,6 +1277,9 @@ typedef struct {
     char       blind_box_id[40];
     uint8_t    blind_shape;
     uint8_t    blind_bind_tries;
+    uint8_t    challenge_wait;
+    uint8_t    challenge_token[D2K_TRIAL_ID_LEN];
+    d2k_binding_context challenge_binding;
     int64_t    blind_until_ms;
     int        group_block_proven;
     int        family_fast; /* 1 own-family verifier queue, 2 exhausted */
@@ -3230,12 +3233,16 @@ static void remember(d2k_sched *s, const d2k_ev *ev) {
     flowwatch_add(s, ev, ev->name, 0);
 }
 
-static const char *recall(const d2k_sched *s, const d2k_ev *ev) {
+static const seen_name *recall_named_flow(const d2k_sched *s, const d2k_ev *ev) {
     for (size_t i = 0; i < SCHED_SEEN; i++) {
-        /* Имя или ничего: запись без имени для именных путей не существует. */
-        if (same_flow(&s->seen[i], ev)) { return s->seen[i].name[0] ? s->seen[i].name : NULL; }
+        if (same_flow(&s->seen[i], ev)) return s->seen[i].name[0] ? &s->seen[i] : NULL;
     }
     return NULL;
+}
+
+static const char *recall(const d2k_sched *s, const d2k_ev *ev) {
+    const seen_name *seen = recall_named_flow(s,ev);
+    return seen ? seen->name : NULL;
 }
 
 /* Было ли у потока приветствие TLS без имени (адресная TCP-цель). */
@@ -6088,7 +6095,15 @@ static void raw_synth_trial_forget(d2k_sched *s, task *t) {
     memset(t->raw_synth_token, 0, sizeof t->raw_synth_token);
 }
 
+static void challenge_release(d2k_sched *s, task *t) {
+    if (!t->challenge_wait || !d2k_binding_known(&t->challenge_binding)) return;
+    char err[160]={0};
+    if (d2k_link_del_name_bound(s->link_fd,t->name,6,&t->challenge_binding,err,sizeof err))
+        say(s,"по %s не удалось снять временный план: %s",t->name,err);
+}
+
 static void task_reset(d2k_sched *s, task *t) {
+    challenge_release(s,t);
     raw_synth_trial_forget(s, t);
     gate_retire(s,t);
     stun_retire(s, t);
@@ -8660,7 +8675,7 @@ static const char *task_phase(const task *t) {
     case T_VERIFY_WAIT:   return t->next_plan <= t->n_known
                                      ? "проверяем готовое узнанной коробки"
                                      : "проверяем выведенный план";
-    case T_CLIENT_WAIT:   return "план слепого зонда, судим клиентский поток";
+    case T_CLIENT_WAIT:   return "ждём ответа на клиентском потоке";
     case T_DOH_HEALTH:    return "проверка работоспособности DoH";
     case T_DNS_PLAIN_TRIAL:return "изолированная проба обычного DNS";
     case T_WATCHING:      return "подтверждено, смотрим живой трафик";
@@ -8987,6 +9002,7 @@ void d2k_sched_free(d2k_sched *s) {
             (void)addr_probe_remove(s, s->tasks[i], err, sizeof err);
         }
         join_worker(s->tasks[i]);
+        challenge_release(s,s->tasks[i]);
         gate_retire(s,s->tasks[i]);
         if(s->tasks[i]->synthesis_release)s->tasks[i]->synthesis_release(s->tasks[i]->synthesis_context);
         d2k_verification_free(s->tasks[i]->synthesis_owner);
@@ -9549,8 +9565,8 @@ static int name_binding_installable(d2k_sched *s, const d2k_cat_binding *bd) {
 /* Ставит одну привязку имени той же дорогой, что проход каталога.
    0 — команда ушла; 1 — не поставлено, причина названа (counts — увеличить
    счётчики прохода: у подтверждения их нет). */
-static int name_binding_install(d2k_sched *s, d2k_cat_box *b, d2k_cat_binding *bd,
-                                int counts) {
+static int name_binding_send(d2k_sched *s, d2k_cat_box *b, d2k_cat_binding *bd,
+                             int counts, const uint8_t *token) {
     static char hex[2 * D2K_PLAN_TLV_MAX + 1];
     static char guarded[sizeof ((d2k_sched *)0)->tasks[0]->plans[0]];
     static char stamped[sizeof ((d2k_sched *)0)->tasks[0]->plans[0]];
@@ -9625,13 +9641,20 @@ static int name_binding_install(d2k_sched *s, d2k_cat_box *b, d2k_cat_binding *b
             return 1;
         }
     }
-    if (d2k_link_set_name_family(s->link_fd, bd->target, tr, hex, wire_shape, 0,
-                                 family, err, sizeof err) != 0) {
+    int sent = token ?
+        d2k_link_set_name_bound(s->link_fd,bd->target,tr,hex,wire_shape,family,token,err,sizeof err) :
+        d2k_link_set_name_family(s->link_fd,bd->target,tr,hex,wire_shape,0,family,err,sizeof err);
+    if (sent != 0) {
         say(s, "план для %s не отправился: %s", bd->target, err);
         if (counts) { s->sync_skipped++; }
         return 1;
     }
     return 0;
+}
+
+static int name_binding_install(d2k_sched *s, d2k_cat_box *b, d2k_cat_binding *bd,
+                                int counts) {
+    return name_binding_send(s,b,bd,counts,NULL);
 }
 
 int d2k_sched_sync_step(d2k_sched *s) {
@@ -10755,15 +10778,65 @@ static void blind_bind_drop(d2k_sched *s, task *t) {
     }
 }
 
-/* Ответ сервера пришёл НА КЛИЕНТСКОМ ПОТОКЕ под планом слепого зонда: путь
+/* #36. An interactive response belongs to the browser. Keep the verified
+   transport available for one client window, without persisting the trial
+   or sending any further requests to the challenged endpoint. */
+static int challenge_wait(d2k_sched *s, task *t, int64_t now_ms) {
+    if (!s->cat || t->transport != 6 || !t->port || t->by_addr ||
+        !t->name[0] || t->ech_offer || encrypted_dns_task(t) || t->vol.rx_cut ||
+        !t->trial_installed || !t->trial_shape || t->unsent_code ||
+        !t->next_plan || t->next_plan > t->n_plans || !t->ver.local_port ||
+        t->ver.level != D2K_VER_CHALLENGE || t->ver.unsupported ||
+        t->ver.http_outcome == D2K_HTTP_BLOCKED || t->ver.http_outcome == D2K_HTTP_LEGAL_DENIAL ||
+        !t->ver.cloudflare_challenge || t->ver.status != 403 ||
+        !t->ver.negotiated_tls || t->ver.name_ok != 1 || t->ver.peer_auth_failed ||
+        !t->ver.body_complete || binding_for(s,t->name,6,t->family)) return 0;
+    d2k_ev flow = {.family=t->family, .transport=6,
+                   .low_port=t->ver_flow.a_port, .high_port=t->ver_flow.b_port};
+    memcpy(flow.low_ip,t->ver_flow.a_ip,sizeof flow.low_ip);
+    memcpy(flow.high_ip,t->ver_flow.b_ip,sizeof flow.high_ip);
+    size_t i=0;
+    while (i<t->ver_seen && !ev_matches_flow(&flow,&t->ver_early[i])) i++;
+    if (i==t->ver_seen) return 0;
+
+    d2k_cat_plan p = {.text=t->plans[t->next_plan-1], .enabled=1};
+    d2k_cat_box b = {.plans=&p, .n_plans=1};
+    d2k_cat_binding bd = {.transport=6, .family=t->family, .shape=t->trial_shape,
+                          .enabled=1, .level=3};
+    uint8_t wid[D2K_PLAN_ID_LEN];
+    plan_ident(p.text,p.id,sizeof p.id,wid);
+    box_id_for(s,t,p.text,b.id,sizeof b.id);
+    strcpy(bd.kind,"name");
+    snprintf(bd.target,sizeof bd.target,"%s",t->name);
+    snprintf(bd.plan_id,sizeof bd.plan_id,"%s",p.id);
+    if (!name_binding_installable(s,&bd) || fresh_trial_id(t->challenge_token) ||
+        name_binding_send(s,&b,&bd,0,t->challenge_token)) return 0;
+    strcpy(t->blind_box_id,b.id);
+    strcpy(t->blind_plan_id,p.id);
+    t->blind_shape=bd.shape;
+    trial_retire(s,t);
+    t->challenge_wait=1;
+    t->state=T_CLIENT_WAIT;
+    t->blind_until_ms=now_ms+SCHED_BLIND_CLIENT_WAIT_MS;
+    say(s,"по %s проверку Cloudflare пройдёт браузер, жду ответ на клиентском потоке",t->name);
+    return 1;
+}
+
+/* Ответ сервера пришёл НА КЛИЕНТСКОМ ПОТОКЕ под временным планом: путь
    по этому семейству доказан клиентом. Приложение не измерено — доказано
    ровно то, что поток клиента под нашим планом получил ответ сервера; так и
    говорится вслух, и так записывается источник (D2K_VERBY_CLIENT). */
 static void blind_client_confirm(d2k_sched *s, task *t, int64_t now_ms) {
-    int rc = bind_confirmed(s->cat, t->blind_box_id, t->blind_plan_id, NULL, "tls",
+    int rc = bind_confirmed(s->cat, t->blind_box_id, t->blind_plan_id,
+                            t->challenge_wait ? t->plans[t->next_plan-1] : NULL, "tls",
                             t->name, "name", 6, t->family, t->blind_shape, 0,
                             D2K_VERBY_CLIENT, D2K_INPUT_CLIENT,
                             wall_s(s, now_ms), NULL, NULL, NULL);
+    if (rc && t->challenge_wait) {
+        search_report(s,t,now_ms,"inconclusive",NULL,"не удалось сохранить привязку клиентского потока");
+        task_done(s,t);
+        return;
+    }
     if (rc) {
         say(s, "по %s ответ клиентского потока пришёл, но привязку плана не удалось сохранить",
             t->name);
@@ -10778,6 +10851,12 @@ static void blind_client_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     s->confirms++;
     s->sync_pending = 1;
     unknown_resolve(s, t->name, 6, t->family, t->port);
+    if (t->challenge_wait) {
+        search_report(s,t,now_ms,"client-confirmed",NULL,
+                      "клиент получил ответ TLS, прохождение проверки сайта неизвестно");
+        t->challenge_wait=0;
+        return;
+    }
     say(s, "по %s слепой зонд не получил ни байта, а клиентский поток под планом %s "
            "получил ответ сервера — путь по IPv%u подтверждён клиентом "
            "(приложение этим не измерено)",
@@ -12850,6 +12929,12 @@ static int name_hard_excluded(const char *name) {
     size_t len = n;
     /* 1. Все .ru — по требованию владельца. */
     if (len >= 3 && !strcmp(low + len - 3, ".ru")) { return 1; }
+    /* Okko (#42): только сама зона и её поддомены. */
+    const size_t end = n - (low[n - 1] == '.');
+    const size_t zone = sizeof("okko.tv") - 1;
+    if (!name[n] && end >= zone &&
+        (end == zone || low[end - zone - 1] == '.') &&
+        !memcmp(low + end - zone, "okko.tv", zone)) return 1;
     /* 2. vk.com и всё связанное. */
     static const char *vk[] = {
         "vk.com", "vk.ru", "vk.me", "vkontakte", "vkvideo", "userapi.",
@@ -13075,7 +13160,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
        а не в начале разбора: диагностика (rst-trace, отдых, CLEAR) остаётся
        видимой, а замер не начинается. */
     if (name_hard_excluded(name)) {
-        say(s, "по %s имя в жёстком исключении (.ru / vk / Яндекс) — замер не завожу", name);
+        say(s, "по %s имя в жёстком исключении (.ru / vk / Яндекс / okko.tv) — замер не завожу", name);
         return 0;
     }
     task *t = task_of(s, name, ev->transport, ev->family);
@@ -15761,14 +15846,24 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
        приложения ответ не доказывает — так он и записывается (VERBY_CLIENT). */
     if (ev->transport == 6 && ev->planned == D2K_LINK_PLANNED_YES &&
         d2k_ev_outer_appdata(ev)) {
-        const char *nm = recall(s, ev);
+        const seen_name *seen = recall_named_flow(s,ev);
+        const char *nm = seen ? seen->name : NULL;
         for (size_t i = 0; i < s->task_count; i++) {
             task *t = s->tasks[i];
             if (t->state != T_CLIENT_WAIT) continue;
             if ((ev->family ? ev->family : 4) != t->family) continue;
             if (!blind_plan_is_ours(t, ev)) continue;
             if (ev_matches_flow(ev, &t->ver_flow)) continue; /* это наш зонд */
-            if (!blind_flow_is_target(t, ev, nm)) continue;
+            if (t->challenge_wait) {
+                /* A shared CDN IP alone cannot identify this browser request. */
+                if (!d2k_binding_equal(&ev->execution_binding,&t->challenge_binding) ||
+                    !seen || strcmp(seen->name,t->name) ||
+                    seen->named_ms < t->blind_until_ms-SCHED_BLIND_CLIENT_WAIT_MS ||
+                    s->now_ms >= t->blind_until_ms ||
+                    (server_is_low(ev) ? ev->low_port : ev->high_port) != t->port ||
+                    (ev->client_shape && ev->client_shape != t->blind_shape) ||
+                    (seen->client_shape && seen->client_shape != t->blind_shape)) continue;
+            } else if (!blind_flow_is_target(t, ev, nm)) continue;
             blind_client_confirm(s, t, s->now_ms);
             return;
         }
@@ -16291,6 +16386,18 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
     (void)d2k_stun_trial_reap(ev);
     for (size_t i = 0; i < s->task_count; i++) {
         task *t=s->tasks[i];
+        if (t->challenge_wait && ev->kind==D2K_EV_ACK && ev->code==D2K_CMD_SET_NAME_BOUND &&
+            !memcmp(ev->trial_id,t->challenge_token,D2K_TRIAL_ID_LEN)) {
+            const d2k_binding_context *b=&ev->execution_binding;
+            if (((ev->num>>8)&255u)==1 && d2k_binding_known(b) && !b->temporary &&
+                b->kind==D2K_BIND_NAME && b->family==t->family && b->shape==t->blind_shape)
+                t->challenge_binding=*b;
+            else {
+                search_report(s,t,s->now_ms,"inconclusive",NULL,"движок не принял временный план");
+                task_done(s,t);
+            }
+            return 0;
+        }
         if(plain_trial_event(t,ev)){wake_loop(s);return 0;}
         if(gate_event(s,t,ev)){wake_loop(s);return 0;}
         if (t->voice_class_ack_pending && ev->kind == D2K_EV_ACK &&
@@ -18270,10 +18377,17 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                        поиск заново — своими планами первыми, они триггера не
                        показывают. */
                     search_report(s, t, now_ms, "unknown", "none",
-                                  "адрес не принимал соединений во время замера: замера не было");
-                    say(s, "по %s замер не состоялся: адрес не принимал соединений во время "
-                           "замера — это не отказ и не неубедительный замер; повторю при "
-                           "следующем подозрении, своими планами первыми", t->name);
+                                  "истёк срок TCP-подключения зонда");
+                    say(s, "по %s замер не состоялся: зонд не установил TCP с %s, порт %u "
+                           "за отведённое время — повторю при следующем подозрении",
+                        t->name, t->ip, (unsigned)t->port);
+                    /* Retire the trial and restore catalog bindings as usual.
+                       T_RESTING also blocks new events for other IPs of this
+                       name even when there is no cooldown entry. */
+                    task_fail(s, t, now_ms);
+                    task_reset(s, t);
+                    moved++;
+                    continue;
                 } else {
                     /* Причина замера доходит до журнала, когда она называет
                      * событие, а не догадку: истёкший срок — именно событие,
@@ -18617,20 +18731,18 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                 moved++;
                 continue;
             }
-            if (t->ver.level == D2K_VER_CHALLENGE) {
-                /* Anti-bot challenge means the HTTP edge answered, but the
-                   requested content was not established. It is neither a
-                   successful bypass nor evidence against this candidate:
-                   stop this search instead of burning every arm against the
-                   same challenge, and remove only the temporary trial. */
-                say(s, "по %s зонд получил %s — это не подтверждение обхода и не диагноз блокировки; "
-                       "перебор остановлен",
-                    t->name, t->ver.reason);
-                cooldown_record(s, t, 1);
-                say(s, "по %s антибот-ответ: активный замер этой цели поставлен на паузу на %lld мин",
-                    t->name, (long long)(SCHED_CHALLENGE_BACKOFF_MS / 60000));
+            if (t->ver.level == D2K_VER_CHALLENGE ||
+                (t->ver.cloudflare_challenge && t->ver.level != D2K_VER_DENIED && !t->ver.unsupported)) {
+                say(s,"по %s %s (%s), перебор остановлен, активные проверки приостановлены на %lld мин",
+                    t->name,t->ver.cloudflare_challenge ? "Cloudflare challenge" : "антибот-ответ",
+                    t->ver.reason,(long long)(SCHED_CHALLENGE_BACKOFF_MS/60000));
+                cooldown_record(s,t,1);
                 ver_close(t);
-                task_fail(s, t, now_ms);
+                if (!challenge_wait(s,t,now_ms)) {
+                    search_report(s,t,now_ms,"inconclusive",NULL,
+                                  "антибот-ответ, доступность страницы не проверена");
+                    task_fail(s,t,now_ms);
+                }
                 moved++;
                 continue;
             }
@@ -18673,25 +18785,6 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                        "ответ будет тот же, а знание в каталог не попадёт",
                     t->name, t->transport == 17 ? "QUIC" : "TCP", t->ver.reason);
                 ver_close(t);
-                task_fail(s, t, now_ms);
-                moved++;
-                continue;
-            }
-            if (t->ver.cloudflare_challenge) {
-                /* Cloudflare challenge is an HTTP response, but not the
-                   requested application content. Treating it as success
-                   would persist a useless plan; cycling through more plans
-                   would repeat bot-like probes while the challenge remains.
-                   The exact header is parsed by verify.c, not guessed from a
-                   generic 403 which some APIs legitimately return. */
-                say(s, "по %s получен Cloudflare challenge (cf-mitigated: challenge) — "
-                       "это не обход; останавливаю поиск и даю цели отдохнуть",
-                    t->name);
-                /* Как у соседней ветки D2K_VER_CHALLENGE: антибот-пауза цели,
-                   а не только 2-минутный отдых задачи (финальное ревью, п.5). */
-                cooldown_record(s, t, 1);
-                say(s, "по %s антибот-ответ: активный замер этой цели поставлен на паузу на %lld мин",
-                    t->name, (long long)(SCHED_CHALLENGE_BACKOFF_MS / 60000));
                 task_fail(s, t, now_ms);
                 moved++;
                 continue;
@@ -19033,6 +19126,13 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                (полный замер донора). Это «не подтвердилось клиентом», а не
                «зонд опроверг»: собственного ответа у зонда не было вовсе. */
             if (now_ms >= t->blind_until_ms) {
+                if (t->challenge_wait) {
+                    search_report(s,t,now_ms,"inconclusive",NULL,
+                                  "после проверки Cloudflare ответа на клиентском потоке нет");
+                    task_done(s,t);
+                    moved++;
+                    continue;
+                }
                 say(s, "по %s клиентский поток за %lld с под планом %s ответа не дал — "
                        "снимаю план слепого зонда, продолжаю исходный поиск",
                     t->name, (long long)(SCHED_BLIND_CLIENT_WAIT_MS / 1000),

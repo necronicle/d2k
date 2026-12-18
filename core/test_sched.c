@@ -12529,7 +12529,7 @@ rx_volume_tests:
         CHECK(tcp_calls == 1, "FLAKY + dial_deadline: TCP-замер не вызвался");
         CHECK(vol_calls == 0, "FLAKY + dial_deadline запустил замер объёма при позднем обрыве");
         CHECK(total_bindings(&c) == 1, "FLAKY + dial_deadline удалил подтверждённую привязку");
-        CHECK(said("замер не состоялся: адрес не принимал соединений"), "не сработала ветка dial_deadline для FLAKY");
+        CHECK(said("замер не состоялся: зонд не установил TCP"), "не сработала ветка dial_deadline для FLAKY");
         CHECK(said("outcome=unknown path=none"), "не выдан итог unknown для dial_deadline");
         tcp_dial_deadline = 0; vol_rx_cut = 0; vol_answer = D2K_VOL_PASSED;
         d2k_sched_free(s); d2k_catalog_free(&c);

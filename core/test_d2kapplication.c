@@ -620,7 +620,7 @@ static void content_prefix_respects_route(void) {
 static void https_search_uses_application_context(void) {
     http_fixture=1;
     for(mode=0;mode<=5;mode++) {
-        if(mode==4)continue;
+        /* Mode 4 is a transport timeout before the first TLS byte. */
         queries=searches=0;
         d2k_application_request r={.search_id=7,.port=443,.family=4,.transport=6,.shape=D2K_SHAPE_MODERN};
         strcpy(r.target,"dns.example");strcpy(r.ip,"192.0.2.7");strcpy(r.resource,"/page");
@@ -629,7 +629,9 @@ static void https_search_uses_application_context(void) {
         d2k_application_search *s=d2k_application_search_new(&r,&net,9,5000,1200,NULL);assert(s);
         d2k_vres out;d2k_syn_status got=d2k_application_search_next(s,&out);
         assert(got==((mode==0 || mode==2)?D2K_SYN_DIRECT_RESPONSE:
-            mode==1?D2K_SYN_CANDIDATE:mode==3?D2K_SYN_ERROR:D2K_SYN_CLOSED));
+            mode==1?D2K_SYN_CANDIDATE:(mode==3 || mode==4)?D2K_SYN_ERROR:D2K_SYN_CLOSED));
+        assert(out.dial_deadline==(mode==4));
+        if(mode==4)assert(out.verdict==D2K_V_FLAKY && !out.protocol_response);
         assert(searches==((mode==1 || mode==5)?1:0));
         assert(queries==((mode==1 || mode==5)?2:1));
         int before=queries;assert(d2k_application_search_next(s,&out)==got && queries==before);
@@ -666,7 +668,7 @@ d2k_verification_status d2k_application_https_learn(const d2k_synthesis_feedback
     *history=d2k_application_model_new_https(id,experience);
     static uint8_t input[1200];memset(input,0x42,sizeof input);
     (*history)->end=(d2k_application_end){.identity=id,.experience=experience,
-        .input=input,.input_length=1200,.network_evidence=mode!=3,
+        .input=input,.input_length=1200,.network_evidence=mode!=3 && mode!=4,.dial_deadline=mode==4,
         .timeout_ms=timeout,.hello_wire=wire,.result=*out};
     return D2K_VF_UNKNOWN;
 }

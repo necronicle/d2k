@@ -264,6 +264,18 @@ int main(void) {
     id.generation=7;id.search_id=3;id.target="dns.example";id.ip="192.0.2.7";
     id.port=443;id.family=4;id.transport=6;id.doh=1;id.resource="/dns-query";
     id.program="exact first plan";id.plan_id[0]=1;id.trial_id[0]=2;
+    for(int mode=0;mode<3;mode++) {
+        d2k_application_owner *o=d2k_application_owner_new(&id,19,1);assert(o);
+        d2k_raw_tls_sink sink=d2k_application_owner_sink(o);
+        d2k_raw_tls_event e={.experience=19,.action=D2K_RAW_TLS_OPEN,.result=-1};
+        e.observation.kind=mode==0?D2K_RAW_OBS_CONNECT_TIMEOUT:
+            mode==1?D2K_RAW_OBS_LOCAL:D2K_RAW_OBS_CANCELLED;
+        assert(!sink.record(sink.context,&e));
+        d2k_application_end end;d2k_ver_result r={0};
+        assert(!d2k_application_owner_end(o,&r,&end));
+        assert(!end.network_evidence && end.dial_deadline==(mode==0));
+        d2k_application_owner_free(o);
+    }
     for(int mode=0;mode<7;mode++) {
         d2k_application_owner *o=d2k_application_owner_new(&id,19,1);assert(o);
         d2k_raw_tls_sink sink=d2k_application_owner_sink(o);

@@ -1467,14 +1467,31 @@ static void direct_cooldown_is_endpoint_local(void) {
 }
 
 static void measurement_timeout_does_not_cooldown(void) {
-    for(int typed=0;typed<2;typed++) {
+    for(int mode=0;mode<3;mode++) {
+        int typed=mode!=0;
         d2k_catalog cat={0};d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
         task *t=fixture(s);t->state=T_ASKING;t->res_ready=1;
+        strcpy(t->ip,mode==1?"192.0.2.22":"192.0.2.21");
         t->res.verdict=typed?D2K_V_FLAKY:D2K_V_INCONCLUSIVE;
         t->res.dial_deadline=typed;
         d2k_sched_tick(s,1000);
         CHECK((cooldown_find(s,"summary.example",6,4)!=NULL)==!typed);
         CHECK(!cat.n_boxes && !t->n_plans);
+        CHECK(t->state==(typed?T_FREE:T_RESTING));
+        /* New RST on the same or another A record during the old rest. */
+        d2k_ev e={.kind=D2K_EV_SUSPECT,.transport=6,.family=4,
+            .code=D2K_SUSPECT_RST,.low_port=443,.high_port=46232,
+            .client_side=D2K_CLIENT_SIDE_HIGH,.planned=D2K_LINK_PLANNED_NO};
+        inet_pton(AF_INET,"192.0.2.22",e.low_ip);
+        inet_pton(AF_INET,"192.168.1.3",e.high_ip);
+        s->now_ms=1500;
+        s->measure_start_seen=1;s->last_measure_start_ms=1500;
+        uint64_t before=s->report_sequence;
+        on_suspect_as(s,&e,"summary.example",0);
+        task *next=task_of(s,"summary.example",6,4);
+        CHECK(s->report_sequence==before+(uint64_t)typed);
+        if(typed) CHECK(next && next->state==T_QUEUED && !strcmp(next->ip,"192.0.2.22") &&
+                        next->trigger_flow.b_port==46232);
         d2k_sched_free(s);d2k_catalog_free(&cat);
     }
 }
@@ -1507,7 +1524,77 @@ static void client_cut_after_clear_handshake(int volume_only, int short_bytes) {
     d2k_catalog_free(&cat);
 }
 
+/* #36: a verified TLS path can deliver an interactive challenge to the
+   browser. The probe alone must never create a successful binding. */
+static void challenge_client_trial(void) {
+    for(int mode=0;mode<6;mode++) {
+        int fd[2];
+        if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)) { CHECK(0); return; }
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+        d2k_sched_set_say(s,collect,NULL);
+        task *t=fixture(s);
+        t->trial_shape=t->trigger_shape=D2K_SHAPE_MODERN;
+        t->state=T_VERIFY;t->res_ready=t->trial_installed=1;
+        t->n_plans=t->next_plan=1;
+        strcpy(t->plans[0],"d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\nsplit payload_start +1\norder forward\n");
+        t->ver.level=D2K_VER_CHALLENGE;t->ver.cloudflare_challenge=1;
+        t->ver.status=mode==3?429:403;t->ver.body_complete=mode!=4;
+        t->ver.name_ok=mode!=5;t->ver.negotiated_tls=1;
+        t->ver.local_port=55001;t->ver_seen=1;
+        t->ver_early[0]=(d2k_flowkey){.family=4,.transport=6,.a_port=mode==2?55002:55001,.b_port=443};
+        inet_pton(AF_INET,t->ip,t->ver_early[0].b_ip);
+        (void)d2k_sched_tick(s,900);
+        CHECK(!cat.n_boxes && !s->confirms);
+        CHECK(!strstr(rows,"outcome=failed"));
+        CHECK((t->state==T_CLIENT_WAIT)==(mode<2));
+        if(t->state==T_CLIENT_WAIT) {
+            d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_NAME_BOUND,.num=256};
+            ack.execution_binding=(d2k_binding_context){.kind=D2K_BIND_NAME,.family=4,
+                .shape=D2K_SHAPE_MODERN,.generation=8};
+            ack.execution_binding.epoch[0]=1;
+            memcpy(ack.trial_id,t->challenge_token,D2K_TRIAL_ID_LEN);
+            d2k_sched_event(s,&ack);
+            CHECK(t->challenge_binding.generation==8);
+        }
+        if(t->state==T_CLIENT_WAIT && mode==0) {
+            d2k_ev ev={.family=4,.transport=6,.low_port=55111,.high_port=443,
+                       .planned=D2K_LINK_PLANNED_YES,.seen_types=8};
+            inet_pton(AF_INET,t->ip,ev.high_ip);
+            memcpy(ev.plan_id,t->blind_plan_id,strlen(t->blind_plan_id));
+            strcpy(ev.name,"other.example");remember(s,&ev);on_exchange(s,&ev);
+            CHECK(!s->confirms);
+            strcpy(ev.name,t->name);
+            s->now_ms=899;remember(s,&ev);s->now_ms=901;on_exchange(s,&ev);
+            CHECK(!s->confirms);
+            /* HELLO and EXCHANGE do not carry the optional REFUSED shape. */
+            remember(s,&ev);ev.plan_id[0]^=1;on_exchange(s,&ev);
+            CHECK(!s->confirms);
+            ev.plan_id[0]^=1;
+            ev.execution_binding=(d2k_binding_context){.kind=D2K_BIND_NAME,.family=4,
+                .shape=D2K_SHAPE_MODERN,.generation=7};
+            ev.execution_binding.epoch[0]=1;
+            on_exchange(s,&ev);
+            CHECK(!s->confirms); /* old generation, same text */
+            ev.execution_binding.generation=8;
+            on_exchange(s,&ev);
+            CHECK(s->confirms==1 && binding_for(s,"summary.example",6,4));
+        } else if(t->state==T_CLIENT_WAIT) {
+            (void)d2k_sched_tick(s,t->blind_until_ms+1);
+            CHECK(!cat.n_boxes && !s->confirms && strstr(rows,"outcome=inconclusive"));
+        }
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+    }
+}
+
 int main(void) {
+    CHECK(name_hard_excluded("okko.tv"));
+    CHECK(name_hard_excluded("Video.CDN.OKKO.TV."));
+    CHECK(name_hard_excluded("www.okko.tv"));
+    CHECK(!name_hard_excluded("notokko.tv"));
+    CHECK(!name_hard_excluded("okko.tv.example"));
+    CHECK(!name_hard_excluded("okko.tvx"));
+    challenge_client_trial();
     client_cut_after_clear_handshake(0, 1861);
     client_cut_after_clear_handshake(0, 13);
     client_cut_after_clear_handshake(1, 450);
@@ -1727,7 +1814,7 @@ int main(void) {
     rows[0] = '\0';
     (void)d2k_sched_tick(s, 900);
     CHECK(strstr(rows, "outcome=unknown path=none") != NULL);
-    CHECK(strstr(rows, "замер не состоялся: адрес не принимал соединений") != NULL);
+    CHECK(strstr(rows, "замер не состоялся: зонд не установил TCP") != NULL);
     task_reset(s, t);
 
     /* Тот же текст без машинного флага не имитирует этот исход: машинный признак, а не строка. */
@@ -1740,7 +1827,7 @@ int main(void) {
     (void)d2k_sched_tick(s, 900);
     CHECK(strstr(rows, "outcome=inconclusive path=none") != NULL);
     CHECK(strstr(rows, "outcome=unknown") == NULL);
-    CHECK(strstr(rows, "замер не состоялся: адрес не принимал соединений") == NULL);
+    CHECK(strstr(rows, "замер не состоялся: зонд не установил TCP") == NULL);
     task_reset(s, t);
 
     /* ЗАДАЧА 26, П.3: ДОКАЗАННЫЙ ПУТЬ ПЕРЕЖИВАЕТ ЭПИЗОД. Поле 12.10.2026,
