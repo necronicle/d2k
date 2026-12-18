@@ -130,7 +130,14 @@ if (fs.existsSync(stage) || !fs.existsSync(path.join(path.dirname(stage),'previo
 }
 const mode=process.env.HEALTH_FAULT || '';
 const release=fs.readFileSync(path.join(dir,'release-id'),'utf8').trim();
-for (const [name,pidfile] of [['d2kd','d2kd.pid'],['d2kc','d2k.pid']]) {
+const services=[['d2kd','d2kd.pid'],['d2kc','d2k.pid']];
+if(mode==='panel-ok') services.push(['d2kpanel','d2k-panel.pid']);
+if(mode==='tg-ok'||mode==='tg-stalled') services.push(['d2ktg','d2ktg.pid']);
+for (const [name,pidfile] of services) {
+ if(name==='d2kpanel'||name==='d2ktg'){
+   fs.writeFileSync(path.join(dir,'run',pidfile),String(${process.pid}));
+   fs.writeFileSync(path.join(sbin,name),name);
+ }
  const pid=fs.readFileSync(path.join(dir,'run',pidfile),'utf8').trim();
  fs.mkdirSync(path.join(proc,pid),{recursive:true});
  fs.writeFileSync(path.join(proc,pid,'stat'),pid+' ('+name+') S '+Array(18).fill('0').join(' ')+' 99\\n');
@@ -138,7 +145,7 @@ for (const [name,pidfile] of [['d2kd','d2kd.pid'],['d2kc','d2k.pid']]) {
  fs.symlinkSync(path.join(sbin,name),exe);
  const file=path.join(runtime,name+'.health');
  let stamp=99000;try {stamp=Math.max(99000,Number(fs.readFileSync(file,'utf8').split(' ')[3])+1);} catch {}
- if(mode==='stalled')stamp=99000;
+ if(mode==='stalled'||(mode==='tg-stalled'&&name==='d2ktg'))stamp=99000;
  if(mode==='stale')stamp=1;
  if(mode==='exe') { fs.unlinkSync(exe); fs.symlinkSync(path.join(dir,'config'),exe); }
  const start=mode==='incarnation'?98:99;
@@ -301,15 +308,38 @@ try {
     ['default-panel', 'MODE=apply\n'],
     ['panel', 'MODE=apply\nPANEL_LISTEN=192.168.1.1:8090\n'],
     ['spaced-panel', "MODE=apply\n  PANEL_LISTEN='192.168.1.1:8090' # enabled\n"],
-    ['tg', 'MODE=apply\nPANEL_LISTEN=\nTG_ENABLED=1\n'],
-    ['spaced-tg', 'MODE=apply\nPANEL_LISTEN=\n  TG_ENABLED=1 # enabled\n']
+    ['panel-with-tg', 'MODE=apply\nTG_ENABLED=1\n']
   ]) {
     fs.writeFileSync(path.join(dir, 'config'), config);
     release('missing-optional-' + label);
-    assert.notEqual(run('install').status, 0, 'enabled component without health must prevent promotion: ' + label);
+    assert.notEqual(run('install').status, 0, 'missing enabled panel must roll back: ' + label);
     assert.equal(state().current, 'r2');
     fs.writeFileSync(path.join(dir, 'config'), 'MODE=apply\nPANEL_LISTEN=\n');
   }
+
+  // Telegram has its own watchdog. Its absence must not block a repair release.
+  for (const [label, setting] of [
+    ['panel-ok', 'TG_ENABLED=1'],
+    ['missing-tg', 'PANEL_LISTEN=\n  TG_ENABLED=1 # enabled'],
+    ['tg-stalled', 'PANEL_LISTEN=\nTG_ENABLED=1'],
+    ['tg-ok', 'PANEL_LISTEN=\nTG_ENABLED=1']
+  ]) {
+    const config = 'MODE=apply\n' + setting + '\n';
+    fs.writeFileSync(path.join(dir,'config'), config);
+    const id = 'optional-' + label;
+    release(id);
+    const log = path.join(dir,'log/update.log'), offset = read(log).length;
+    assert.equal(withEnv({HEALTH_FAULT:label},'install').status, 0, 'tunnel rolled back ' + id);
+    assert.equal(state().current, id);
+    assert.equal(state().last_ok, true);
+    assert.equal(state().bad_release, '');
+    assert.equal(read(path.join(dir,'config')), config);
+    assert.equal(/предупреждение.*d2ktg/.test(read(log).slice(offset)), label !== 'tg-ok', label);
+    assertClean();
+  }
+  fs.writeFileSync(path.join(dir,'config'), 'MODE=apply\nPANEL_LISTEN=\n');
+  release('r2');
+  assert.equal(run('install').status, 0);
 
   release('bad-stop');
   assert.notEqual(spawnSync('/bin/sh', [updater, 'install'], {
@@ -377,7 +407,16 @@ try {
     fs.writeFileSync(path.join(clock, 'date'),
       `#!/bin/sh\n[ "$1" = +%Y%m%d%H%M ] && exec cat "${hour}"\nexec /bin/date "$@"\n`, { mode: 0o755 });
     fs.writeFileSync(path.join(clock, 'start-stop-daemon'),
-      `#!/bin/sh\necho "$*" >> "${ssd}"\n`, { mode: 0o755 });
+      `#!/bin/sh
+echo "$*" >> "${ssd}"
+case $(wc -l < "${ssd}" | tr -d ' ') in
+  1) echo 202612150810 > "${hour}"; exit 1 ;;
+  2) exit 0 ;; # daemon detached, but exec failed
+esac
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift
+exec /bin/sh "${updater}" "$@"
+`, { mode: 0o755 });
     const nightEnv = { ...env, D2K_STUB_PATH: `${clock}:${stub}`, D2K_UPDATE_TICK: '1' };
     const wait = ms => spawnSync('/bin/sleep', [String(ms / 1000)]);
     const stale = path.join(work, 'health.after');
@@ -390,7 +429,8 @@ try {
     fs.writeFileSync(nightPath, 'yesterday');
     fs.mkdirSync(legacyLock);
     fs.writeFileSync(path.join(legacyLock, 'pid'), live);
-    const loop = require('node:child_process').spawn('/bin/sh', [updater, 'run'], { env: nightEnv, stdio: 'ignore' });
+    const startLoop = () => require('node:child_process').spawn('/bin/sh', [updater, 'run'], { env: nightEnv, stdio: 'ignore' });
+    let loop = startLoop();
     try {
       wait(1200);
       assert.equal(read(stale), 'legacy health', 'legacy installer is still active');
@@ -417,11 +457,37 @@ try {
       assert.equal(state().auto_time,'08:09');
       fs.writeFileSync(hour,'202612150308\n');wait(1400);
       assert(!fs.existsSync(ssd));
+      const before = state().install_seq;
       fs.writeFileSync(hour,'202612150809\n');
       for(let i=0;i<30 && !fs.existsSync(ssd);i++)wait(100);
+      assert.equal(read(nightPath).trim(),'20261214','отказ запуска не должен занимать день');
+      for(let i=0;i<70 && state().install_seq===before;i++)wait(100);
       wait(1200);
-      assert.equal(read(ssd).trim().split('\n').length,1);
+      assert.equal(read(ssd).trim().split('\n').length,3);
+      assert.equal(read(nightPath).trim(),'20261215');
+      assert.equal(state().install_seq,before+1);
+      assert.match(read(path.join(dir,'log/update.log')), /не удалось запустить автообновление/);
+      // A delayed duplicate must not repeat the installation after the lock is free.
+      const args = read(ssd).trim().split('\n').at(-1).split(' -- ')[1].split(' ');
+      assert.equal(spawnSync('/bin/sh',[updater,...args],{env:nightEnv}).status,0);
+      assert.equal(state().install_seq,before+1);
       assert.equal(run('time','default').status,0);
+      // A busy updater must not consume the default window, even after a restart.
+      fs.mkdirSync(legacyLock);
+      fs.writeFileSync(path.join(legacyLock,'pid'),live);
+      fs.writeFileSync(hour,'202612160315\n');
+      for(let i=0;i<40 && read(ssd).trim().split('\n').length<4;i++)wait(100);
+      assert(read(ssd).trim().split('\n').length>=4);
+      wait(300);
+      assert.equal(read(nightPath).trim(),'20261215');
+      loop.kill('SIGTERM');
+      wait(1200);
+      fs.rmSync(legacyLock,{recursive:true});
+      loop = startLoop();
+      for(let i=0;i<70 && state().install_seq===before+1;i++)wait(100);
+      assert.equal(read(nightPath).trim(),'20261216');
+      assert.equal(state().install_seq,before+2);
+      for(let i=0;i<30 && fs.lstatSync(legacyLock,{throwIfNoEntry:false});i++)wait(100);
     } finally {
       loop.kill('SIGTERM');
     }

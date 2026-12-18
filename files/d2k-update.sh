@@ -165,11 +165,20 @@ health_sample() {
         PANEL_LISTEN=127.0.0.1:8090
         TG_ENABLED=0
         [ ! -r "$CONF" ] || . "$CONF" >/dev/null 2>&1 || exit 1
-        [ -z "$PANEL_LISTEN" ] || printf '%s\n' d2kpanel:d2k-panel.pid
-        [ "$TG_ENABLED" != 1 ] || printf '%s\n' d2ktg:d2ktg.pid
+        [ -z "$PANEL_LISTEN" ] || printf '%s\n' panel
+        [ "$TG_ENABLED" != 1 ] || printf '%s\n' telegram
     ) || return 1
-    # shellcheck disable=SC2086 # words above are fixed names, never config text
-    set -- d2kd:d2kd.pid d2kc:d2k.pid $health_optional
+    set -- d2kd:d2kd.pid d2kc:d2k.pid
+    case "$health_optional" in *panel*) set -- "$@" d2kpanel:d2k-panel.pid ;; esac
+    health_components "$@" || return 1
+    # S99d2k starts Telegram independently. Its watchdog owns recovery.
+    health_tg=
+    case "$health_optional" in
+        *telegram*) health_tg=$(health_components d2ktg:d2ktg.pid) || health_tg=missing ;;
+    esac
+}
+
+health_components() {
     for health_item in "$@"; do
         health_name=${health_item%:*}
         health_pid=$(cat "$DIR/run/${health_item#*:}" 2>/dev/null) || return 1
@@ -198,8 +207,15 @@ health_sample() {
 healthy() {
     sleep "$HEALTH_WAIT"
     health_sample > "$WORK/health.before" || return 1
+    tg_before=$health_tg
     sleep 2
     health_sample > "$WORK/health.after" || return 1
+    if [ -n "$health_tg" ] && ! printf '%s\n%s\n' "$tg_before" "$health_tg" |
+        awk 'NR==1 {pid=$2; start=$3; stamp=$4; wire=$5}
+             NR==2 {ok=NF==5 && $2==pid && $3==start && $4>stamp && $5==wire}
+             END {exit !ok}'; then
+        log "предупреждение: работа d2ktg не подтверждена, проверьте журнал Telegram" || :
+    fi
     # Advancing heartbeats establish current main-loop progress without mixing
     # CLOCK_MONOTONIC with /proc/uptime (which includes time spent suspended).
     # Require the same process incarnation and one wire version.
@@ -405,10 +421,25 @@ install_release() {
     return 1
 }
 
+# Only the worker holding the update lock can consume a scheduled run.
+# A successful start-stop-daemon -b does not guarantee that exec succeeded.
+scheduled() {
+    stamp=$(date +%Y%m%d%H%M) || return 1
+    [ -n "$1" ] && [ "$1" = "${stamp%????}" ] || return 1
+    [ ! -L "$WORK/night" ] && { [ ! -e "$WORK/night" ] || [ -f "$WORK/night" ]; } || return 1
+    [ "$(cat "$WORK/night" 2>/dev/null)" != "$1" ] || return 0
+    echo "$1" > "$WORK/night" || { log "не удалось сохранить дату автообновления"; return 1; }
+    if [ "$action" = install ] && [ "$AUTOUPDATE" = 1 ]; then
+        do_install
+    else
+        do_check
+    fi
+}
+
 # Один запуск за календарные сутки по часам роутера.
 run() {
     trap 'exit 0' INT TERM HUP
-    previous="" previous_time=""
+    previous="" previous_time="" retry_slot="" retry_until=0
     pending_cleanup=1
     while :; do
         # The released updater can still be doing its health check when the
@@ -432,12 +463,24 @@ run() {
         else
             case "$clock" in 03??|04??) due=1 ;; esac
         fi
+        # Keep a missed launch eligible for five minutes after a custom tick.
+        # Never backfill a missed time on boot or after a schedule change.
+        if [ -n "$retry_slot" ] && [ "$retry_slot" != "$day/$at" ]; then
+            retry_slot=""
+        elif [ -n "$retry_slot" ] && [ -n "$at" ] && [ "$(now)" -le "$retry_until" ]; then
+            due=1
+        fi
         previous=$stamp previous_time=$at
         if [ "$due" = 1 ]; then
             prepare_work && [ ! -L "$WORK/night" ] || return 1
             [ ! -e "$WORK/night" ] || [ -f "$WORK/night" ] || return 1
             if [ "$(cat "$WORK/night" 2>/dev/null)" != "$day" ]; then
-                echo "$day" > "$WORK/night" || return 1
+                if [ -z "$retry_slot" ]; then
+                    retry_slot=$day/$at
+                    retry_until=$(( $(now) + 300 ))
+                else
+                    log "запуск автообновления не подтверждён, повторяю"
+                fi
                 # Тумблер меняет config, а цикл живёт с запуска службы:
                 # значение при старте могло устареть (поле 10.10.2026).
                 # shellcheck disable=SC1090
@@ -446,10 +489,13 @@ run() {
                 if [ "$AUTOUPDATE" = 1 ]; then
                     # Отдельной сессией: установщик останавливает службу,
                     # а с ней и этот цикл.
-                    start-stop-daemon -S -b -x "$0" -- install
+                    start-stop-daemon -S -b -x "$0" -- install night "$day" ||
+                        log "не удалось запустить автообновление (код $?)"
                 else
-                    "$0" check || true
+                    "$0" check night "$day" || true
                 fi
+            else
+                retry_slot=""
             fi
         fi
         sleep "$RUN_EVERY" & wait $!
@@ -485,8 +531,11 @@ set_auto() {
 action=${1:-}
 case "$action" in
     cleanup) with_lock : ;;
-    check) with_lock do_check ;;
-    install) with_lock do_install "${2:-}" ;;
+    check|install)
+        if [ "${2:-}" = night ]; then with_lock scheduled "${3:-}"
+        elif [ "$action" = check ]; then with_lock do_check
+        else with_lock do_install "${2:-}"
+        fi ;;
     run) run ;;
     time) [ "${2:-}" = default ] || valid_time "${2:-}" || exit 2
           with_lock set_time "$2" ;;

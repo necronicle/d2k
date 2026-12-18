@@ -1479,7 +1479,38 @@ static void measurement_timeout_does_not_cooldown(void) {
     }
 }
 
+/* A short refusal on the probe cannot decide the client's transfer.
+   Carry the measured cut through the worker boundary and into planning. */
+static void client_cut_after_clear_handshake(int volume_only, int short_bytes) {
+    d2k_catalog cat = {0};
+    d2k_sched *s = d2k_sched_new(&cat, -1, 0x2d);
+    task *t = fixture(s);
+    t->trigger_code = volume_only ? D2K_SUSPECT_RST_AFTER_APP : D2K_SUSPECT_TCP_STALL;
+    CHECK(d2k_hello_from_profile(D2K_SHAPE_MODERN, t->name, t->trig,
+                                 sizeof t->trig, &t->trig_len) == 0);
+    t->vol.verdict = D2K_VOL_SHORT;
+    t->vol.rx_short = 1;
+    t->vol.rx_short_bytes = short_bytes;
+    CHECK(!worker_volume_cut(s, t) && !t->vol.rx_cut && !t->res_ready);
+    t->flow_cut_kb = d2k_flow_cut_kb(16384, 3100, 2, 1, 1);
+    t->vol.rx_direct_complete = 1;
+    CHECK(!worker_volume_cut(s, t) && !t->vol.rx_cut && !t->res_ready);
+    t->vol.rx_direct_complete = 0;
+    t->rx_volume_only = volume_only;
+    d2k_vres handshake = {.verdict = D2K_V_CLEAR};
+    int done = worker_volume_cut(s, t);
+    CHECK(done && t->res_ready && t->res.verdict == D2K_V_INCONCLUSIVE);
+    CHECK(!t->rx_volume_only && t->vol.rx_cut && t->vol.rx_at_kb == 16);
+    verdict_to_plans(s, t, done ? &t->res : &handshake);
+    CHECK(t->n_plans > 0 && !cat.n_boxes);
+    d2k_sched_free(s);
+    d2k_catalog_free(&cat);
+}
+
 int main(void) {
+    client_cut_after_clear_handshake(0, 1861);
+    client_cut_after_clear_handshake(0, 13);
+    client_cut_after_clear_handshake(1, 450);
     synthesis_worker_measures_identity();
     synthesis_candidate_opens_rx_ladder();
     failed_synthesis_waits_for_new_own_plan();

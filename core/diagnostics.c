@@ -56,8 +56,14 @@ typedef char bounded_ring[(sizeof(struct d2k_diag)<=128*1024)?1:-1];
 static void copy(char *to,size_t cap,const char *s) {
     if(!s)s="";
     size_t n=strlen(s);if(n>=cap)n=cap-1;
-    /* Do not split a UTF-8 character at the bound. */
-    while(n && ((unsigned char)s[n]&0xc0)==0x80)n--;
+    /* Either this bound or an upstream snprintf can split the last character. */
+    if(n && (unsigned char)s[n-1]>=0x80) {
+        size_t start=n-1;
+        while(start && ((unsigned char)s[start]&0xc0)==0x80)start--;
+        unsigned char lead=(unsigned char)s[start];
+        size_t width=lead>=0xf0?4:lead>=0xe0?3:2;
+        if(n-start<width)n=start;
+    }
     memcpy(to,s,n);to[n]=0;
 }
 static void js(FILE *f,const char *s) {

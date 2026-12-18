@@ -103,6 +103,9 @@ int main(void) {
     c.memory.worker_args_live=0;c.memory.worker_args_live_bytes=0;
     put(dir,"123/status","VmRSS: 4096 kB\nVmHWM: 4096 kB\nVmSize: 8192 kB\nVmData: 4096 kB\nVmStk: 128 kB\nVmSwap: 0 kB\nRssAnon: 3072 kB\nThreads: 1\n");
     d2k_diag_sample(d,60000,&c,dir,dir);
+    /* A classifier can truncate UTF-8 before the event reaches the ring. */
+    d2k_diag_record(d,&(d2k_diag_event){.reason="не довёл свя\xd0",
+        .outcome_reason="код €",.target="ok\xe2\x82",.box_id="id\xf0\x9f\x98"});
     FILE *f=tmpfile();assert(f);assert(!d2k_diag_write(d,f));rewind(f);
     char json[16384];size_t n=fread(json,1,sizeof json-1,f);json[n]=0;
     assert(strstr(json,"\"discord_voice_hellos\":3,\"discord_discovery_replies\":2"));

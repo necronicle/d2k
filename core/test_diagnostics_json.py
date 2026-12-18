@@ -17,6 +17,9 @@ with tempfile.TemporaryDirectory() as directory:
     report = json.loads(dest.read_text())
     assert report['schema'] == 1 and report['enabled'] is True
     assert report['ring_bytes'] <= 128 * 1024
+    event = report['events'][0]
+    assert event['reason'] == 'не довёл свя' and event['outcome_reason'] == 'код €'
+    assert event['target'] == 'ok' and event['box_id'] == 'id'
     sample = report['samples'][0]
     assert sample['mem_total_kib'] == 65536
     assert sample['processes'][0]['rss_kib'] == 1024
