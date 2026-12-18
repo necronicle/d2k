@@ -12906,35 +12906,33 @@ static int configured_dns_suspect(d2k_sched *s,const d2k_ev *ev,const char *name
 }
 
 
-/* ХАРДКОДНЫЕ ИСКЛЮЧЕНИЯ (требование владельца 06.12.2026).
- *
- * Вместо измерения «по смыслу» владелец потребовал жёсткий список: не искать
- * ничего по .ru, по доменам vk.com и связанным с ним, по доменам Яндекса, а
- * также по локальным адресам. Список расширяется со временем.
- *
- * Это ХАРДКОД, и он назван хардкодом: он не доказывает отсутствие блокировки,
- * он просто запрещает замер. Так решено владельцем после того, как разбор по
- * смыслу был признан негодным к эксплуатации. */
+/* Включает сам домен и поддомены, в том числе для зон верхнего уровня. */
+static int skip_suffix_matches(const char *low, size_t n, const char *suffix) {
+    size_t len = strlen(suffix);
+    return n >= len && (n == len || low[n - len - 1] == '.') &&
+           !memcmp(low + n - len, suffix, len);
+}
 
 static int name_hard_excluded(const char *name) {
     if (!name || !name[0]) { return 0; }
     char low[256];
     size_t n = strlen(name);
-    if (n >= sizeof low) { n = sizeof low - 1; }
+    if (n >= sizeof low) return 0;
+    if (name[n - 1] == '.') n--;
     for (size_t i = 0; i < n; i++) {
         char c = name[i];
         low[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
     }
     low[n] = '\0';
-    size_t len = n;
-    /* 1. Все .ru — по требованию владельца. */
-    if (len >= 3 && !strcmp(low + len - 3, ".ru")) { return 1; }
-    /* Okko (#42): только сама зона и её поддомены. */
-    const size_t end = n - (low[n - 1] == '.');
-    const size_t zone = sizeof("okko.tv") - 1;
-    if (!name[n] && end >= zone &&
-        (end == zone || low[end - zone - 1] == '.') &&
-        !memcmp(low + end - zone, "okko.tv", zone)) return 1;
+    /* #46: разрешение замера сохраняет обычные условия его запуска. */
+    if (skip_suffix_matches(low, n, "ru"))
+        return !(skip_suffix_matches(low, n, "seasonvar.ru") ||
+                 skip_suffix_matches(low, n, "fastpic.ru") ||
+                 skip_suffix_matches(low, n, "google.ru"));
+    if (skip_suffix_matches(low, n, "moscow") ||
+        skip_suffix_matches(low, n, "xn--80adxhks") || /* .москва */
+        skip_suffix_matches(low, n, "ozonusercontent.com") ||
+        skip_suffix_matches(low, n, "okko.tv")) return 1;
     /* 2. vk.com и всё связанное. */
     static const char *vk[] = {
         "vk.com", "vk.ru", "vk.me", "vkontakte", "vkvideo", "userapi.",
@@ -13160,7 +13158,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
        а не в начале разбора: диагностика (rst-trace, отдых, CLEAR) остаётся
        видимой, а замер не начинается. */
     if (name_hard_excluded(name)) {
-        say(s, "по %s имя в жёстком исключении (.ru / vk / Яндекс / okko.tv) — замер не завожу", name);
+        say(s, "по %s имя в жёстком исключении — замер не завожу", name);
         return 0;
     }
     task *t = task_of(s, name, ev->transport, ev->family);

@@ -1588,6 +1588,24 @@ static void challenge_client_trial(void) {
 }
 
 int main(void) {
+    CHECK(!name_hard_excluded("seasonvar.ru"));
+    CHECK(!name_hard_excluded("www.seasonvar.ru"));
+    CHECK(!name_hard_excluded("fastpic.ru"));
+    CHECK(!name_hard_excluded("I.FASTPIC.RU."));
+    CHECK(!name_hard_excluded("google.ru"));
+    CHECK(!name_hard_excluded("www.google.ru"));
+    CHECK(name_hard_excluded("notgoogle.ru"));
+    CHECK(name_hard_excluded("google.ru.example.ru"));
+    CHECK(name_hard_excluded("app.avito.ru."));
+    CHECK(name_hard_excluded("site.moscow"));
+    CHECK(name_hard_excluded("site.xn--80adxhks"));
+    CHECK(name_hard_excluded("ozonusercontent.com"));
+    CHECK(name_hard_excluded("CDN.OZONUSERCONTENT.COM."));
+    CHECK(!name_hard_excluded("notozonusercontent.com"));
+    CHECK(!name_hard_excluded("ozonusercontent.com.example"));
+    CHECK(!name_hard_excluded("site.notmoscow"));
+    CHECK(!name_hard_excluded("site.xn--d1acj3b"));
+    CHECK(!name_hard_excluded("20.img.avito.st"));
     CHECK(name_hard_excluded("okko.tv"));
     CHECK(name_hard_excluded("Video.CDN.OKKO.TV."));
     CHECK(name_hard_excluded("www.okko.tv"));
