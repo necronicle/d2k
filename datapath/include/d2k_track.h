@@ -381,6 +381,8 @@ struct d2k_flow {
      * count retransmissions too and cannot be used as sequence bounds. */
     uint32_t tcp_client_end, tcp_server_end, tcp_server_acked;
     uint8_t tcp_bounds_known, tcp_reset_pending;
+    /* Unscaled SYN-ACK credit for the first client record. */
+    uint16_t tcp_initial_server_window;
     /* Receive window advertised by the CLIENT for the server's bytes, in
      * bytes after applying the SYN window-scale option. Zero or unknown
      * means "no bound we can prove": a segment beyond the observed server
@@ -388,6 +390,7 @@ struct d2k_flow {
      * connection, because a new SYN agrees a new number space. */
     uint32_t tcp_client_window;
     uint8_t  tcp_client_wscale, tcp_client_window_known;
+    uint8_t tcp_initial_server_window_known; /* Zero is a valid window. */
 
     /* TTL and ToS of the first reply, for diagnostics. */
     int      rev_profiled;

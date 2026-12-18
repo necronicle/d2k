@@ -4671,6 +4671,51 @@ int main(void) {
             if (g && gp) {
                 d2k_session_set_plan(g, gp);
                 gp = NULL;
+                /* img.reg.ru: the sender waited for an ACK after 1388 bytes.
+                 * The SYN-ACK window is unscaled, even with WS=9. */
+                {
+                    uint8_t hello[1600];
+                    size_t len = build_hello_pad(hello, 1541);
+                    const int windows[] = {1448, -1, 1541, 1540, 65535, 0};
+                    d2k_hold *window_hold = d2k_hold_new();
+                    CHECK(window_hold != NULL, "window test hold allocation");
+                    for (size_t i = 0; i < sizeof windows / sizeof windows[0]; i++) {
+                        uint32_t base = 1001 + (uint32_t)i * 4096;
+                        size_t nwin = build_pkt(part, 48050, 0x02, NULL, 0);
+                        wr32(part + 24, base - 1);
+                        d2k_session_packet(g, part, nwin, 1, buf, sizeof buf, &r);
+                        if (windows[i] >= 0) {
+                            nwin = build_rev_pkt(part, 48050, 0x12, NULL, 0);
+                            wr32(part + 28, base);
+                            wr16(part + 34, (uint16_t)windows[i]);
+                            part[32] = 0x60;
+                            memcpy(part + nwin, "\003\003\011\000", 4);
+                            nwin += 4;
+                            wr16(part + 2, (uint16_t)nwin);
+                            d2k_session_packet(g, part, nwin, 2, buf, sizeof buf, &r);
+                        }
+                        nwin = build_pkt(part, 48050, 0x18, hello, 1388);
+                        wr32(part + 24, base);
+                        wr32(part + 28, 5001);
+                        int mode = d2k_session_hold_candidate(g, part, nwin);
+                        int fits = windows[i] < 0 || (size_t)windows[i] >= len;
+                        d2k_hold_batch pieces;
+                        uint64_t revision = d2k_session_plan_revision(g);
+                        CHECK(d2k_hold_feed(window_hold, 30, part, nwin, 4, revision,
+                              mode, base, 1, hold_release, g, &pieces) == fits,
+                              "TLS hold must respect the unscaled server window");
+                        if (!fits)
+                            CHECK(!d2k_hold_next(window_hold), "unexpected TLS hold timer");
+                        nwin = build_pkt(part, 48050, 0x18, hello + 1388, len - 1388);
+                        wr32(part + 24, base + 1388);
+                        wr32(part + 28, 5001);
+                        mode = d2k_session_hold_candidate(g, part, nwin);
+                        CHECK(d2k_hold_feed(window_hold, 31, part, nwin, 5, revision,
+                              mode, base, 1, hold_release, g, &pieces) == (fits ? 2 : 0),
+                              "TLS tail must complete a held head or pass with a released head");
+                    }
+                    d2k_hold_free(window_hold);
+                }
                 size_t pn = build_pkt(part, 47500, 0x18, whole, 1448);
                 d2k_session_packet(g, part, pn, 1, buf, sizeof buf, &r);
                 /* Имя в сегменте есть — план применяется к нему, а остаток

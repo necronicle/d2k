@@ -1220,19 +1220,6 @@ static d2k_stun_request_slot *stun_observe_request(d2k_flow *fl, const uint8_t *
  * одного QUIC-пакета, которые ничей сборщик не соединит. Это ловится
  * отдельно, ниже, до обращения к сборщику на провод. */
 
-/* ПОДСТАНОВКА ВНЕШНЕГО АДРЕСА. Всё обоснование — в d2k_nat.h; здесь только
-   место, где оно применяется.
-
-   Спрашиваем ОДИН раз на поток и запоминаем: таблица соединений читается
-   целиком, и делать это на каждый пакет было бы дорого без всякой пользы —
-   трансляция за время жизни потока не меняется.
-
-   Отсутствие записи — НЕ повод собрать посылку с локальным адресом: она
-   уйдёт в никуда, а план будет объявлен применённым. Возвращаем отказ, и
-   вызывающий честно откажется целиком (§2.5: не подменять запрошенное
-   похожим). Так бывает при включённом nf_conntrack_fastnat: ускоритель
-   ведёт поток мимо conntrack, записи нет вовсе — поэтому files/S99d2k
-   выключает его на время своей работы. */
 /* ПОТОК ОБЯЗАН ВЕСТИСЬ CONNTRACK, иначе посылки уйдут мимо NAT.
  *
  * Датапат вклинивает свои пакеты сырым сокетом с адресами ИЗ ОЧЕРЕДИ. Для
@@ -1243,9 +1230,9 @@ static d2k_stun_request_slot *stun_observe_request(d2k_flow *fl, const uint8_t *
  * клиентского — тот же адрес, тот же порт.
  *
  * Если записи нет, NAT считать нечего: пакет уходит с локальным адресом и
- * умирает у провайдера. Так бывает при включённом nf_conntrack_fastnat —
- * ускоритель ведёт поток мимо conntrack (поэтому files/S99d2k выключает его
- * на время работы). Замерено на роутере Марка 13.09.2026: обход работал
+ * умирает у провайдера. Само значение nf_conntrack_fastnat не говорит,
+ * есть ли запись. На Keenetic kernel-49 FastNAT использует conntrack.
+ * Замерено на роутере Марка 13.09.2026: обход работал
  * только для трафика самого роутера, а любое устройство за ним получало
  * ноль — при том, что собственный зонд на той же цели отвечал 200.
  *
@@ -1332,8 +1319,7 @@ static int flow_tracked(d2k_flow *fl, const d2k_conn *c, uint8_t proto,
          *
          * ТРИ ПОПЫТКИ, А НЕ ОДНА И НЕ ДЕСЯТЬ. Одна — это и есть прежнее
          * поведение. Десять стоили бы десяти чтений таблицы в сотни строк на
-         * пакетном пути, причём КАЖДЫЙ раз, когда записи действительно нет
-         * (ускоритель ведёт поток мимо conntrack — обычное дело на роутере).
+         * пакетном пути, причём КАЖДЫЙ раз, когда записи действительно нет.
          * Замеренный случай лечился первым же повтором; две про запас — на
          * случай, когда таблица меняется активнее, чем в стенде.
          *
@@ -2998,6 +2984,13 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
                                tcp_payload + (uint32_t)syn + (uint32_t)fin);
     }
     if (syn && ack) {
+        /* Window scaling never applies to the SYN-ACK itself. Only trust
+         * a reply acknowledging this incarnation's client SYN. */
+        if (!fwd && !rst && !fin && fl->saw_syn && !fl->saw_synack &&
+            ack_seq == fl->syn_seq + 1u) {
+            fl->tcp_initial_server_window = rd16(t + 14);
+            fl->tcp_initial_server_window_known = 1;
+        }
         /* RTT берём с самого потока: от SYN до SYN-ACK. Ориентир из измерения,
            а не из константы — на медленной линии константа объявила бы
            молчанием обычную задержку. */
@@ -4714,7 +4707,16 @@ int d2k_session_hold_candidate(d2k_session *s, const uint8_t *p, size_t n) {
            данные, и удерживать их незачем. */
         if (p[v.header] != 22) { return 0; }
         /* Запись целиком в этом куске — собирать нечего. */
-        if (v.payload >= 5 && 5u + rd16(p + v.header + 3) <= v.payload) { return 0; }
+        if (v.payload >= 5) {
+            size_t record = 5u + rd16(p + v.header + 3);
+            if (record <= v.payload) return 0;
+            /* Holding the head would prevent the ACK needed to send the
+             * tail. Let the ordinary packet path handle this connection. */
+            if (fl->tcp_initial_server_window_known && record > fl->tcp_initial_server_window) {
+                fl->stream_attempted = 1;
+                return 0;
+            }
+        }
     }
 
     d2k_tls_info tls;
