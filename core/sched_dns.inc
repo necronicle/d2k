@@ -23,6 +23,70 @@ static int dns_read_configuration(const char *path,char **out,size_t *length) {
     if(fclose(f))bad=1;
     if(bad){free(bytes);return -1;}bytes[n]=0;*out=bytes;*length=n;return 1;
 }
+/* Only after a local proxy timeout. Match a retransmitting established TCP
+ * socket to the exact process owning the configured loopback DNS listener.
+ * An unavailable procfs, an unrelated connection or plain backlog proves nothing. */
+#include <dirent.h>
+static unsigned long long dns_stuck_row(const char *line,const char *ip,unsigned port) {
+    unsigned state,tx,timer,retries,remote;
+    unsigned long long inode;
+    char peer[33];
+    if(sscanf(line," %*u: %*s %32[0-9a-fA-F]:%x %x %x:%*x %x:%*x %x %*u %*u %llu",
+        peer,&remote,&state,&tx,&timer,&retries,&inode)!=7 || remote!=port ||
+        state!=1 || !tx || timer!=1 || retries<2)return 0;
+    uint32_t addr[4];int v6=strchr(ip,':')!=NULL;
+    size_t words=v6?4:1;
+    if(strlen(peer)!=words*8 || inet_pton(v6?AF_INET6:AF_INET,ip,addr)!=1)return 0;
+    for(size_t i=0;i<words;i++){
+        unsigned word;
+        if(sscanf(peer+8*i,"%8x",&word)!=1 || word!=addr[i])return 0;
+    }
+    return inode;
+}
+static int dns_proxy_owns(unsigned port,unsigned long long tcp) {
+    FILE *f=fopen("/proc/net/udp","r");if(!f)return 0;
+    char line[512];unsigned long long udp=0;
+    while(fgets(line,sizeof line,f)){
+        unsigned addr,p,state;unsigned long long id;
+        if(sscanf(line," %*u: %x:%x %*s %x %*s %*s %*s %*u %*u %llu",&addr,&p,&state,&id)==4 &&
+           addr==htonl(0x7f000001u) && p==port && state==7){udp=id;break;}
+    }
+    fclose(f);if(!udp)return 0;
+    DIR *proc=opendir("/proc");if(!proc)return 0;
+    int match=0;struct dirent *e;
+    while(!match && (e=readdir(proc))){
+        if(e->d_name[0]<'0' || e->d_name[0]>'9' || strlen(e->d_name)>10)continue;
+        char path[96];snprintf(path,sizeof path,"/proc/%.10s/comm",e->d_name);
+        f=fopen(path,"r");if(!f)continue;
+        int proxy=fgets(line,sizeof line,f) && !strcmp(line,"https_dns_proxy\n");
+        fclose(f);if(!proxy)continue;
+        snprintf(path,sizeof path,"/proc/%.10s/fd",e->d_name);
+        DIR *fds=opendir(path);if(!fds)continue;
+        struct dirent *fd;int listener=0,stuck=0;
+        while((fd=readdir(fds))){
+            if(fd->d_name[0]=='.')continue;
+            ssize_t n=readlinkat(dirfd(fds),fd->d_name,line,sizeof line-1);
+            if(n<=0)continue;
+            line[n]=0;unsigned long long id;
+            if(sscanf(line,"socket:[%llu]",&id)!=1)continue;
+            if(id==udp)listener=1;
+            if(id==tcp)stuck=1;
+        }
+        closedir(fds);match=listener && stuck;
+    }
+    closedir(proc);return match;
+}
+static int dns_proxy_stalled(const task *t) {
+    FILE *f=fopen(strchr(t->ip,':')?"/proc/net/tcp6":"/proc/net/tcp","r");
+    if(!f)return 0;
+    char line[512];int found=0;
+    while(!found && fgets(line,sizeof line,f)){
+        unsigned long long id=dns_stuck_row(line,t->ip,t->port);
+        if(id && dns_proxy_owns(t->proxy_port,id))found=1;
+    }
+    fclose(f);return found;
+}
+
 static int dns_same_service(const doh_target *a,const doh_target *b) {
     return a->plain==b->plain && a->dot==b->dot && a->port==b->port &&
         !strcasecmp(a->host,b->host) && !strcmp(a->path,b->path);
@@ -393,7 +457,7 @@ int d2k_sched_doh_discover(d2k_sched *s,const char *configuration,const char *ad
         const d2k_dns_endpoint *e=parsed+i;
         if(e->transport==D2K_DNS_QUIC)continue;
         uint8_t plain=e->transport==D2K_DNS_PLAIN ? 17 : e->transport==D2K_DNS_TCP ? 6 : 0;
-        doh_target d={.port=e->port,.dot=e->transport==D2K_DNS_TLS,.plain=plain};
+        doh_target d={.proxy_port=e->proxy_port,.port=e->port,.dot=e->transport==D2K_DNS_TLS,.plain=plain};
         if(strlen(e->host)>=sizeof d.host || strlen(e->path)>=sizeof d.path){errno=ENOBUFS;return -1;}
         snprintf(d.host,sizeof d.host,"%s",e->host);snprintf(d.path,sizeof d.path,"%s",e->path);
         snprintf(d.ip,sizeof d.ip,"%s",e->address);
@@ -415,11 +479,12 @@ int d2k_sched_doh_discover(d2k_sched *s,const char *configuration,const char *ad
             for(j=0;j<s->n_doh;j++)if(dns_same_service(s->doh+j,&d) && !strcmp(d.ip,s->doh[j].ip)) {
                 d.next_ms=s->doh[j].next_ms;d.health_ok=s->doh[j].health_ok;d.recovery=s->doh[j].recovery;
                 d.journal_pending=s->doh[j].journal_pending;
+                d.checked_ms=s->doh[j].checked_ms;
                 d.http_version=s->doh[j].http_version;
                 d.plain_outcome=s->doh[j].plain_outcome;
                 break;
             }
-            for(j=0;j<s->n_doh;j++)if(dns_same_service(s->doh+j,&d) && s->doh[j].journal_pending) {
+            for(j=0;j<s->n_doh;j++)if(dns_same_service(s->doh+j,&d) && !s->doh[j].ip[0] && s->doh[j].journal_pending) {
                 d.journal_pending=1;d.next_ms=0;break;
             }
             if(used==sizeof pending/sizeof *pending){errno=ENOBUFS;return -1;}

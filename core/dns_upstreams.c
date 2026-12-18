@@ -182,6 +182,12 @@ static int proxy_line(char *line, d2k_dns_endpoint *out) {
     if (*value != '=' && *value != ':') return -1;
     value = trim(value + 1);
     enum d2k_dns_transport hint = D2K_DNS_HTTPS;
+    unsigned proxy=0;
+    if(server && !strncmp(value,"127.0.0.1:",10)) {
+        char *end=NULL;
+        unsigned long v=strtoul(value+10,&end,10);
+        if(v>=1024 && v<=65535 && (*end==' ' || *end=='\t'))proxy=(unsigned)v;
+    }
     if (server) {
         char *comment = strchr(value, '#');
         if (comment && *trim(comment + 1)) {
@@ -197,6 +203,7 @@ static int proxy_line(char *line, d2k_dns_endpoint *out) {
         }
     }
     if (d2k_dns_endpoint_parse(trim(value), hint, out) != D2K_DNS_PARSE_OK) return -1;
+    if(out->transport==D2K_DNS_HTTPS)out->proxy_port=(uint16_t)proxy;
     return local(out) ? 0 : 1;
 }
 static int bootstrap_line(char *line, d2k_dns_endpoint *out) {

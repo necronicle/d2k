@@ -58,6 +58,7 @@ static void discover_arbitrary_configured_names(void) {
     size_t count = 99;
     assert(d2k_dns_upstreams_parse(proxy, sizeof proxy - 1, out, 8, &count) == D2K_DNS_PARSE_OK);
     assert(count == 5);
+    assert(out[0].proxy_port==40508 && !out[1].proxy_port);
     assert(!strcmp(out[0].host, "brandnew.resolver.test"));
     assert(out[1].transport == D2K_DNS_TLS && !strcmp(out[1].address, "192.0.2.9"));
     assert(out[2].transport == D2K_DNS_PLAIN && out[2].port == 5353);

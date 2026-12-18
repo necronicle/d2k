@@ -6,6 +6,7 @@
  * retain the copyright notice and the full MIT license text.
  */
 
+static __thread int dh2_proxy_post;
 /* Minimal sequential HTTP/2 DNS probe; SETTINGS disables dynamic HPACK. */
 typedef struct {
     read_fn read; write_fn write; void *session;
@@ -131,7 +132,8 @@ static int dh2_query(doh_h2_io *io,uint32_t stream,const char *host,const char *
     r->body_expected=0;r->body_framing_valid=0;
     io->timed_out=io->eof=io->transport_failed=0;
     uint8_t block[2048];size_t n=0;char encoded[400],target[1024];
-    if(question) {
+    int post=question && dh2_proxy_post;
+    if(question && !post) {
         doh_base64url(question,question_len,encoded);
         int tn=snprintf(target,sizeof target,"%s%sdns=%s",path,strchr(path,'?')?"&":"?",encoded);
         if(tn<0||(size_t)tn>=sizeof target)return -1;
@@ -142,11 +144,18 @@ static int dh2_query(doh_h2_io *io,uint32_t stream,const char *host,const char *
     /* Authority may include :65535 after a full DNS name (RFC 9113).
        The shared authority formatter bounds it to its 262-byte buffer. */
     if(strlen(host)>261)return -1;
-    block[n++]=0x82;block[n++]=0x87;block[n++]=1;n+=dh2_encode_string(block+n,host);
+    block[n++]=post?0x83:0x82;block[n++]=0x87;block[n++]=1;n+=dh2_encode_string(block+n,host);
     block[n++]=4;n+=dh2_encode_string(block+n,target);
     if(question) {block[n++]=15;block[n++]=4;n+=dh2_encode_string(block+n,"application/dns-message");}
     io->end_ms=verify_now_ms()+io->wait_ms;io->timed_out=io->eof=0;
-    if(dh2_frame(io,1,5,stream,block,n,err,cap))return -1;
+    if(post){
+        /* HPACK literal fields, indexed names 31 (type) and 28 (length). */
+        char length[32];snprintf(length,sizeof length,"%zu",question_len);
+        block[n++]=15;block[n++]=16;n+=dh2_encode_string(block+n,"application/dns-message");
+        block[n++]=15;block[n++]=13;n+=dh2_encode_string(block+n,length);
+    }
+    if(dh2_frame(io,1,post?4:5,stream,block,n,err,cap))return -1;
+    if(post && dh2_frame(io,0,1,stream,question,question_len,err,cap))return -1;
     uint8_t frame[16384],headers[16384],body[65535];size_t hn=0,bn=0;
     int status=0,open_headers=0,headers_seen=0,ended=0,header_end_stream=0;
     while(!ended) {

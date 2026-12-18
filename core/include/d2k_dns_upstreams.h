@@ -21,6 +21,7 @@ typedef struct {
     char host[254];             /* TLS/HTTP identity; never replaced by bootstrap. */
     uint16_t port;
     char path[1024];            /* Opaque owner path/query; may be sensitive. */
+    uint16_t proxy_port; /* first local Keenetic DoH listener; not upstream identity */
     char address[64];           /* Explicit numeric bootstrap, or empty. */
 } d2k_dns_endpoint;
 

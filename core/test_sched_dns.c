@@ -401,6 +401,14 @@ static void configured_dns_health(const char *configuration,const char *addresse
         .body_complete=1,.peer_authenticated=1,.doh_replies=20};
     assert(doh_health_complete(s,t));
     assert(t->state==T_WATCHING && !s->doh[0].recovery && s->doh[0].health_ok==1);
+    t->proxy_port=s->doh[0].proxy_port=40509;
+    t->proxy_reply=-1;t->state=T_DOH_HEALTH;t->res_ready=1;
+    t->ver=(d2k_ver_result){.fd=-1,.level=D2K_VER_APPLICATION,.budget=D2K_BUDGET_PASSED,
+        .body_complete=1,.peer_authenticated=1,.doh_replies=20};
+    assert(doh_health_complete(s,t) && !s->doh[0].health_ok);
+    t->proxy_reply=1;t->state=T_DOH_HEALTH;t->res_ready=1;
+    assert(doh_health_complete(s,t) && s->doh[0].health_ok);
+    t->proxy_port=s->doh[0].proxy_port=0;
     assert(!queued_pick(s));
     s->now_ms=s->doh[0].next_ms;
     doh_health_tick(s);
@@ -422,6 +430,11 @@ static void configured_dns_health(const char *configuration,const char *addresse
         assert(doh_health_complete(s,t));
         assert(healthy_reports==2 && !s->doh[0].recovery);
     }
+    t->proxy_port=s->doh[0].proxy_port=40509;
+    t->proxy_reply=-2;t->state=T_DOH_HEALTH;t->res_ready=1;
+    t->ver=(d2k_ver_result){.fd=-1,.level=D2K_VER_APPLICATION,.budget=D2K_BUDGET_PASSED,
+        .body_complete=1,.peer_authenticated=1,.doh_replies=20};
+    assert(doh_health_complete(s,t) && s->doh[0].recovery && !s->doh[0].health_ok);
     d2k_sched_free(s);d2k_catalog_free(&catalog);
 }
 static int no_counters(const d2k_ct_tuple *t,d2k_ct_info *out) {
@@ -603,6 +616,13 @@ static void named_flow_address_history(void) {
 }
 
 static void journal_driven_dns(void) {
+    const char *row="  2: 00000000000000000000000000000001:D131 00470626000054000000000007249FA2:01BB 01 000020AE:00000000 01:00000A5C 00000008 65534 0 64058029 2";
+    if(htonl(1)!=1){
+        assert(dns_stuck_row(row,"2606:4700:54::a29f:2407",443)==64058029);
+        assert(!dns_stuck_row(row,"2606:4700:5c::a29f:2e07",443));
+        assert(!dns_stuck_row(row,"2606:4700:54::a29f:2407",853));
+        assert(!dns_stuck_row("2: 0100007F:D131 05249FA2:01BB 01 00000001:0 01:0 0 65534 0 55","162.159.36.5",443));
+    }
     char config[]="/tmp/d2k-journal-dns-XXXXXX", addresses[]="/tmp/d2k-journal-addresses-XXXXXX";
     int fd=mkstemp(config);assert(fd>=0);close(fd);
     fd=mkstemp(addresses);assert(fd>=0);close(fd);
@@ -641,16 +661,21 @@ static void journal_driven_dns(void) {
     b->budget=D2K_CAT_BUDGET_PASSED;
     strcpy(box->plans[0].id,"confirmed-dns-plan");box->plans[0].enabled=1;
     box->plans[0].text=strdup("proto tls\n");assert(box->plans[0].text);
-    assert(d2k_sched_dns_journal_error(s,"another.example.com")==0);
+    assert(d2k_sched_dns_journal_error(s,"another.example.com")==1);
     d2k_sched_tick(s,8000);assert(started==before+1);
     write_file(config,"upstream https://gw.example.com/dns-query\n"
         "static_a = gw.example.com 192.0.2.55 0\n"
         "static_a = gw.example.com 192.0.2.56 0\n");
     assert(d2k_sched_doh_discover(s,config,addresses)==2);
-    assert(d2k_sched_dns_journal_error(s,"gw.example.com")==1);
-    for(size_t i=0;i<s->n_doh;i++)
-        assert(s->doh[i].journal_pending==(!strcmp(s->doh[i].ip,"192.0.2.56")));
-    d2k_sched_tick(s,8100);assert(started==before+2);
+    write_file(addresses,"gw.example.com 2001:db8::51 443\ngw.example.com 2001:db8::52 443\n");
+    assert(d2k_sched_doh_discover(s,config,addresses)==4);
+    assert(d2k_sched_dns_journal_error(s,"gw.example.com")==4);
+    for(size_t i=0;i<4;i++)assert(s->doh[i].journal_pending);
+    s->doh[0].journal_pending=0;
+    assert(d2k_sched_doh_discover(s,config,addresses)==4);
+    assert(!s->doh[0].journal_pending && s->doh[3].journal_pending);
+    d2k_sched_tick(s,8100);
+    assert(started>before+1);
     d2k_sched_free(s);d2k_catalog_free(&cat);
     unlink(config);unlink(addresses);
 }
@@ -803,15 +828,15 @@ int main(void) {
     s->doh[1].recovery=1;
     assert(doh_health_complete(s,t) && t->state==T_WATCHING && !s->doh[1].recovery);
     assert(s->doh[1].health_ok==0);
-    write_file(automatic,"upstream https://durable.example.test/private-query\n");
-    write_file(addresses,"durable.example.test 192.0.2.51 443\n");
+    write_file(automatic,"upstream https://durable.example.com/private-query\n");
+    write_file(addresses,"durable.example.com 192.0.2.51 443\n");
     assert(d2k_sched_doh_discover(s,automatic,addresses)==1);
     catalog.boxes=calloc(1,sizeof *catalog.boxes);assert(catalog.boxes);catalog.n_boxes=catalog.cap_boxes=1;
     d2k_cat_box *box=catalog.boxes;strcpy(box->id,"dns-proof");
     box->binds=calloc(1,sizeof *box->binds);assert(box->binds);box->n_binds=box->cap_binds=1;
     box->plans=calloc(1,sizeof *box->plans);assert(box->plans);box->n_plans=box->cap_plans=1;
     d2k_cat_binding *bd=box->binds;
-    strcpy(bd->kind,"service");strcpy(bd->target,"192.0.2.51");bd->server_port=443;strcpy(bd->dns_name,"durable.example.test");strcpy(bd->plan_id,"dns-plan");
+    strcpy(bd->kind,"service");strcpy(bd->target,"192.0.2.51");bd->server_port=443;strcpy(bd->dns_name,"durable.example.com");strcpy(bd->plan_id,"dns-plan");
     strcpy(bd->probe_path,"/private-query");bd->transport=6;bd->family=4;bd->level=3;bd->enabled=1;
     bd->budget=D2K_CAT_BUDGET_PASSED;bd->shape=1;bd->confirmed=1;
     strcpy(box->plans[0].id,"dns-plan");strcpy(box->plans[0].proto,"tls");
@@ -832,10 +857,10 @@ int main(void) {
     write_file(addresses,"");
     d2k_sched *again=d2k_sched_new(&restored,-1,0x2d);assert(again);
     assert(d2k_sched_doh_discover(again,automatic,addresses)==1);
-    assert(d2k_sched_dns_journal_error(again,"durable.example.test")==0);
+    assert(d2k_sched_dns_journal_error(again,"durable.example.com")==1);
     assert(d2k_sched_dns_routes(again,routes)==1);
     assert(!strcmp(again->doh[0].ip,"192.0.2.51"));
-    write_file(addresses,"durable.example.test 192.0.2.51 443\ndurable.example.test 2001:db8::51 443\n");
+    write_file(addresses,"durable.example.com 192.0.2.51 443\ndurable.example.com 2001:db8::51 443\n");
     assert(d2k_sched_doh_discover(again,automatic,addresses)==2);
     assert(again->n_doh==2 && strcmp(again->doh[0].ip,again->doh[1].ip));
     before=started;again->clock_seen=1;again->now_ms=1000;doh_health_tick(again);

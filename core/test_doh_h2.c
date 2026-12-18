@@ -70,7 +70,22 @@ static int observe(void *ctx,const d2k_doh_observation *o) {
     CHECK(o->query_schema==D2K_DOH_QUERY_SCHEMA_V1 && o->timeout_ms==5);
     return w->refuse?-1:w->calls<w->stop;
 }
+static unsigned methods, bodies;
+static int inspect_post(void *v,const uint8_t *b,size_t n,char *e,size_t cap){
+    (void)v;(void)e;(void)cap;
+    if(n>9 && b[3]==1 && b[4]==4 && b[9]==0x83)methods++;
+    if(n==12 && b[3]==0 && b[4]==1 && b[8]==1 && !memcmp(b+9,"dns",3))bodies++;
+    return b[3]==0 ? -1 : 0;
+}
 int main(void) {
+    {
+        fake f={0};char err[128]={0};d2k_ver_result v={0};
+        doh_h2_io io={.read=fake_read,.write=inspect_post,.session=&f,.wait_ms=5};
+        d2k_verify_proxy_post(1);
+        dh2_query(&io,1,"dns.example","/dns-query",(const uint8_t *)"dns",3,&v,err,sizeof err);
+        d2k_verify_proxy_post(0);
+        CHECK(methods==1 && bodies==1);
+    }
     {
         fake f={.no_end=1};watcher w={.stop=1};budget_io bio={packets,peer,&f};
         d2k_ver_result r={0};char err[160]={0};

@@ -1549,6 +1549,7 @@ static int verify_contact(int use_fd, const char *ip, uint16_t port,
 }
 
 #include "doh_h2.inc"
+void d2k_verify_proxy_post(int active) { dh2_proxy_post=active; }
 
 static d2k_ver_result verify_probe13_internal(int use_fd, const char *ip, uint16_t port,
                                         const char *sni, int deadline_ms,

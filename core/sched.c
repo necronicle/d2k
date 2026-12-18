@@ -1322,6 +1322,8 @@ typedef struct {
     char       doh_path[512];
     int        dns_dot;
     uint8_t    dns_plain;
+    uint16_t proxy_port;
+    int proxy_reply;
     char       dns_question[256];
     uint16_t   dns_qtype;
     uint16_t   plain_first_timeout_bytes;
@@ -1839,6 +1841,8 @@ typedef struct {
     unsigned health_ok;
     unsigned recovery; /* Failed configured DNS context; not a DPI fact. */
     unsigned journal_pending;
+    int64_t checked_ms;
+    uint16_t proxy_port;
     int dot;
     uint8_t plain;
     uint8_t plain_outcome;
@@ -4550,6 +4554,7 @@ static void *worker_run(void *vp) {
     worker_arg *a = (worker_arg *)vp;
     d2k_sched *s = a->s;
     task *t = a->t;
+    d2k_verify_proxy_post(t->proxy_port && !t->dns_dot && t->doh_path[0]);
     int a_use_fd = a->use_fd;
     int a_split_unfit = a->split_unfit;
     unsigned a_budget = a->budget;
@@ -4649,6 +4654,16 @@ static void *worker_run(void *vp) {
             d2k_verify_budget_set(D2K_TCP_STALL_FIELD_BUDGET);
             dns=verify_encrypted_dns(t,-1,trig.len,0,0,1);
             d2k_verify_budget_set(0);
+        }
+        /* A loopback reply proves service availability, never a particular IP. */
+        if(t->proxy_port && !t->stop && dns_application_proved(&dns)){
+            d2k_ver_result local=d2k_verify_plain_dns_on("127.0.0.1",t->proxy_port,17,
+                t->name,1,3100,0);
+            t->proxy_reply=local.body_complete && local.doh_replies==1 &&
+                local.level==D2K_VER_APPLICATION && local.budget==D2K_BUDGET_PASSED ? 1 : -1;
+            if(local.fd>=0)close(local.fd);
+            if(t->proxy_reply<0 && local.budget==D2K_BUDGET_CUT &&
+               local.dns_query_bytes && dns_proxy_stalled(t))t->proxy_reply=-2;
         }
         pthread_mutex_lock(&s->mu);t->ver=dns;t->res_ready=1;pthread_mutex_unlock(&s->mu);
         ssize_t ignored=write(s->wake[1],"w",1);(void)ignored;
@@ -5085,6 +5100,10 @@ static void *worker_run(void *vp) {
         t->doh_trial=transport_failed || (!ok && !local &&
             (dns.budget==D2K_BUDGET_CUT || dns.status==0 || (dns.status==200 && !dns.body_complete)));
 
+        if(ok && t->proxy_port && dns_proxy_stalled(t)){
+            ok=0;
+            snprintf(dns.reason,sizeof dns.reason,"проба DoH прошла, но сокет DNS-прокси %u продолжает повторные передачи",t->proxy_port);
+        }
         if (!t->doh_trial) {
             pthread_mutex_lock(&s->mu);
             memset(&t->res,0,sizeof t->res);
@@ -17075,13 +17094,23 @@ static int doh_health_complete(d2k_sched *s,task *t) {
         t->dns_expected_http=d->http_version=t->ver.doh_http_version;
     int path_failure=!local && (t->ver.budget==D2K_BUDGET_CUT || t->ver.status==0 ||
         (t->ver.status==200 && !t->ver.body_complete));
+    if(ok && d && t->proxy_port && d->proxy_port==t->proxy_port && t->proxy_reply==-2) {
+        snprintf(why,sizeof why,"таймаут DNS-прокси %u, повтор передачи без ACK на %s",t->proxy_port,t->ip);
+        ok=0;path_failure=1;
+    }
     if(ok||local||!path_failure){
         if(t->ver.peer_auth_failed)
             say(s,"по %s периодическая проверка %s: %s",t->name,protocol,why);
+        if(ok && d && t->proxy_port && (d->proxy_port!=t->proxy_port || t->proxy_reply!=1)){
+            d->health_ok=0;
+            say(s,"DoH %s %s: проба адреса прошла, ответ прокси на порту %u не подтверждён",t->name,t->ip,t->proxy_port);
+            t->state=T_WATCHING;return 1;
+        }
         if(d && (ok || t->ver.peer_auth_failed || (!local && !path_failure)))d->recovery=0;
         if(ok && d && !d->health_ok) {
             d->health_ok=1;
-            say(s,"по %s периодическая проверка %s по фактическому пути роутера прошла; интервал 5 с: %s",t->name,protocol,why);
+            if(t->proxy_port)say(s,"DoH %s %s: проба адреса прошла, прокси %u ответил",t->name,t->ip,t->proxy_port);
+            else say(s,"по %s периодическая проверка %s по фактическому пути роутера прошла; интервал 5 с: %s",t->name,protocol,why);
         }
         t->state=T_WATCHING;return 1;
     }
@@ -17103,6 +17132,7 @@ static int doh_health_complete(d2k_sched *s,task *t) {
     say(s,"по %s проверка %s по фактическому пути роутера не прошла (%s) — сразу повторяю замер",name,protocol,why);
     task_reset(s,t);snprintf(t->name,sizeof t->name,"%s",name);snprintf(t->ip,sizeof t->ip,"%s",ip);
     t->transport=6;t->port=port;t->family=family;t->dns_dot=dot;
+    t->proxy_port=d ? d->proxy_port : 0;
     t->trigger_shape=shape;t->dns_expected_http=http;t->fp.method=D2K_FP_METHOD;
     t->dns_qtype=qtype;snprintf(t->dns_question,sizeof t->dns_question,"%s",question);
     snprintf(t->doh_path,sizeof t->doh_path,"%s",doh_resource);
@@ -17114,13 +17144,14 @@ static int doh_health_target(d2k_sched *s,doh_target *d) {
         if(s->sync_active || s->sync_pending || !d->ip[0])return 0;
         uint8_t family=strchr(d->ip,':') ? 6 : 4;
         uint8_t transport=d->plain ? d->plain : 6;
-        if(d2k_newchain_protects(&s->newchain,d->host,transport,family,0))return 1;
+        if(d2k_newchain_protects(&s->newchain,d->host,transport,family,0))return 0;
         if (s->now_ms<d->next_ms) return 0;
         task *t=dns_task_of(s,d);
         if(t && t->state==T_WATCHING) {
             if(!t->th_live) {
                 t->state=T_DOH_HEALTH;
                 d->next_ms=s->now_ms+5000;
+                t->proxy_port=d->proxy_port;t->proxy_reply=0;
                 if(start_worker(s,t,JOB_DOH_HEALTH)){t->state=T_WATCHING;return 0;}
             }
             return 1;
@@ -17137,28 +17168,13 @@ static int doh_health_target(d2k_sched *s,doh_target *d) {
         t->fp.method=D2K_FP_METHOD;
         d->next_ms=s->now_ms+5000;
         dns_configure_task(t,d);
-        t->state=T_WATCHING;
         t->state=T_DOH_HEALTH;
+        t->proxy_port=d->proxy_port;t->proxy_reply=0;
         if(start_worker(s,t,JOB_DOH_HEALTH)){t->state=T_WATCHING;return 0;}
         return 1;
 }
 static void __attribute__((unused)) doh_health_tick(d2k_sched *s) {
     for (size_t i=0; i<s->n_doh; i++) (void)doh_health_target(s,&s->doh[i]);
-}
-static int dns_journal_target_solved(d2k_sched *s,const doh_target *d) {
-    if(!s->cat || !d->ip[0])return 0;
-    for(size_t i=0;i<s->cat->n_boxes;i++)
-        for(size_t j=0;j<s->cat->boxes[i].n_binds;j++) {
-            const d2k_cat_binding *b=&s->cat->boxes[i].binds[j];
-            if(strcmp(b->kind,"service") || b->level<3 || !b->confirmed ||
-               b->budget!=D2K_CAT_BUDGET_PASSED ||
-               (!b->dns_authenticated && b->shape!=D2K_CAT_SHAPE_DNS) ||
-               strcasecmp(b->dns_name,d->host) || strcmp(b->dns_address,d->ip) ||
-               b->dns_port!=d->port || b->dns_dot!=d->dot ||
-               strcmp(b->probe_path,d->path))continue;
-            return 1; /* Exact endpoint proof remains solved even if disabled later. */
-        }
-    return 0;
 }
 int d2k_sched_dns_journal_error(d2k_sched *s,const char *domain) {
     char base[256];
@@ -17167,19 +17183,38 @@ int d2k_sched_dns_journal_error(d2k_sched *s,const char *domain) {
     for(size_t i=0;i<s->n_doh;i++) {
         doh_target *d=&s->doh[i];char own[256];
         if(d2k_domain_base(d->host,own) || strcmp(own,base))continue;
-        if(dns_journal_target_solved(s,d))continue;
-        d->journal_pending=1;d->next_ms=0;matched++;
+        d->journal_pending=1;matched++;
     }
     return matched;
 }
 static void dns_journal_pending_tick(d2k_sched *s) {
+    /* One encrypted health worker per family. Repeated events coalesce, but
+       cannot displace an untested endpoint or erase a busy endpoint's retry. */
+    unsigned busy=0;
+    size_t i0=0;
+    while(i0<s->n_doh && !s->doh[i0].journal_pending)i0++;
+    if(i0==s->n_doh)return;
     for(size_t i=0;i<s->n_doh;i++) {
         doh_target *d=&s->doh[i];
-        if(!d->journal_pending)continue;
-        if(dns_journal_target_solved(s,d)) {
-            d->journal_pending=0;continue;
+        task *t=dns_task_of(s,d);
+        if(t && t->state==T_DOH_HEALTH)busy|=t->family==6?2u:1u;
+    }
+    for(unsigned bit=1;bit<=2;bit*=2) {
+        if(busy&bit)continue;
+        doh_target *pick=NULL;
+        for(size_t i=0;i<s->n_doh;i++){
+            doh_target *d=&s->doh[i];
+            if(!d->journal_pending || !d->ip[0] || s->now_ms<d->next_ms ||
+               (strchr(d->ip,':')?2u:1u)!=bit)continue;
+            task *t=dns_task_of(s,d);
+            if(t && (t->th_live || t->deferred ||
+               (t->state!=T_WATCHING && t->state!=T_RESTING)))continue;
+            if(!pick || d->checked_ms<pick->checked_ms)pick=d;
         }
-        if(doh_health_target(s,d))d->journal_pending=0;
+        if(pick && doh_health_target(s,pick)){
+            pick->journal_pending=0;pick->checked_ms=s->now_ms;
+            say(s,"DNS journal: %s %s port=%u proxy=%u",pick->host,pick->ip,pick->port,pick->proxy_port);
+        }
     }
 }
 
