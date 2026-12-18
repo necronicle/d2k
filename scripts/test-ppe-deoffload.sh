@@ -356,6 +356,50 @@ xt_wait() {
     case "$xt_tool" in iptables) _ipt v4 -w "$@" ;; *) _ipt v6 -w "$@" ;; esac
 }
 SHIM
+# Обе ветки работают только с подменённым sysctl, включая повторный запуск.
+(
+    # shellcheck disable=SC1090,SC1091
+    . "$TMP/init"
+    D2K_PPE_TCP_PORTS=0:65535
+    D2K_PPE_UDP_PORTS=0:65535
+    FASTNAT=$TMP/fastnat
+    FASTNAT_SAVED=$TMP/fastnat.saved
+    FW_BACKEND=iptables
+    # shellcheck disable=SC2329,SC2317
+    uname() { echo "$kernel"; }
+    kernel=4.9-ndm-5
+    # shellcheck disable=SC2329,SC2317
+    d2k_ppe_ensure() { return "$result"; }
+    result=0
+    echo 1 > "$FASTNAT"
+    ppe_up
+    [ "$(cat "$FASTNAT")" = 1 ] && [ ! -e "$FASTNAT_SAVED" ] || exit 31
+    result=1
+    ppe_up
+    [ "$(cat "$FASTNAT")" = 0 ] && [ "$(cat "$FASTNAT_SAVED")" = 1 ] || exit 32
+    result=2
+    ppe_up
+    [ "$(cat "$FASTNAT_SAVED")" = 1 ] || exit 33
+    result=0
+    ppe_up
+    [ "$(cat "$FASTNAT")" = 1 ] && [ ! -e "$FASTNAT_SAVED" ] || exit 34
+    kernel=3.4-ndm
+    ppe_up
+    [ "$(cat "$FASTNAT")" = 0 ] || exit 35
+    fastnat_restore
+    [ "$(cat "$FASTNAT")" = 1 ] || exit 36
+    kernel=4.9-ndm-5
+    echo 0 > "$FASTNAT"
+    ppe_up
+    fastnat_restore
+    [ "$(cat "$FASTNAT")" = 0 ] && [ ! -e "$FASTNAT_SAVED" ] || exit 37
+    echo 1 > "$FASTNAT"
+    D2K_PPE_UDP_PORTS=443
+    ppe_up
+    [ "$(cat "$FASTNAT")" = 0 ] || exit 38
+)
+rc=$?
+check "FastNAT: полное покрытие, отказ, восстановление и повторный старт (rc=$rc)" [ "$rc" = 0 ]
 reset_rules
 targets 1 1
 FOREIGN="-p tcp -m multiport --dports 80,443 -m connskip --connskip 30 -j PPE"

@@ -1224,10 +1224,20 @@ fw_family_up() (
 # по цепочке не доходит, и разгрузка под очередью не сработала бы для
 # ответов в окне. Её отказ не отменяет правил очереди: без неё d2k видит
 # хуже, но работает, как до неё.
+ppe_sync() {
+    local ppe_rc=2
+    if command -v d2k_ppe_ensure >/dev/null 2>&1; then
+        ppe_rc=0
+        d2k_ppe_ensure || ppe_rc=$?
+    fi
+    fastnat_sync "$ppe_rc"
+    return "$ppe_rc"
+}
+
 ppe_up() {
-    command -v d2k_ppe_ensure >/dev/null 2>&1 || return 0
-    d2k_ppe_ensure
-    case $? in
+    local ppe_rc=0
+    ppe_sync || ppe_rc=$?
+    case "$ppe_rc" in
         0) ;;
         2) say "разгрузка PPE не ставится: в прошивке нет цели PPE" ;;
         3) say "разгрузка PPE выключена владельцем (D2K_PPE_DEOFFLOAD=0)" ;;
@@ -1812,12 +1822,11 @@ rst_rules_down() {
 # замком, что fw_up, — иначе вставка может лечь между снятием и постановкой.
 ppe_ensure() {
     [ "$FW_BACKEND" = iptables ] || return 0
-    command -v d2k_ppe_ensure >/dev/null 2>&1 || return 0
     running "$DP_PID" || return 0
     record_shift_validate || return 1
     fw_lock_acquire || return 1
-    d2k_ppe_ensure
-    rc=$?
+    local rc=0
+    ppe_sync || rc=$?
     fw_lock_release || return 1
     case $rc in 0|2|3) return 0 ;; *) return 1 ;; esac
 }
@@ -2347,36 +2356,53 @@ fw_installed() {
 
 # --- запуск --------------------------------------------------------------
 
-# УСКОРИТЕЛЬ NAT ВЫКЛЮЧАЕТСЯ НА ВРЕМЯ РАБОТЫ, и это не «оптимизация наоборот».
-#
-# При nf_conntrack_fastnat=1 транзитные потоки ведёт ускоритель, МИМО
-# conntrack: записи о потоке в таблице нет вовсе. А датапату она нужна не для
-# счёта, а чтобы узнать, каким адресом поток виден серверу: очередь висит на
-# mangle POSTROUTING, где у транзитного пакета ещё локальный адрес клиента, и
-# посылки плана, собранные с ним, уходят в никуда (см. d2k_nat.h).
-#
-# Замерено на живом роутере 13.09.2026: с включённым ускорителем обход
-# работал ТОЛЬКО для трафика самого роутера, а любое устройство за ним
-# получало ноль — при том, что собственный зонд на той же цели отвечал 200.
-#
-# Прежнее значение запоминается и возвращается при остановке: чужую настройку
-# менять навсегда мы не вправе.
+# Keenetic kernel-49: xt_PPE устанавливает ct->fast_ext, а fast_nat_do_bind
+# допускается только при !ct->fast_ext. Правило покрывает новые соединения
+# даже с глобальным FastNAT. Для других ядер и неполных правил сохраняем
+# прежнее поведение. Не перезаписывать исходное значение при повторном heal.
 FASTNAT=/proc/sys/net/netfilter/nf_conntrack_fastnat
 FASTNAT_SAVED=$RUN/fastnat.saved
 
-fastnat_off() {
+fastnat_sync() {
     [ -w "$FASTNAT" ] || return 0
-    cat "$FASTNAT" > "$FASTNAT_SAVED" 2>/dev/null
+    if [ "$1" = 0 ] && [ "$FW_BACKEND" = iptables ] &&
+       [ "${D2K_PPE_TARGET:-}" = PPE ] &&
+       [ "${D2K_PPE_TCP_PORTS:-}" = 0:65535 ] &&
+       [ "${D2K_PPE_UDP_PORTS:-}" = 0:65535 ] &&
+       [ "${D2K_PPE_CONNSKIP:-0}" -gt 1 ] 2>/dev/null; then
+        case "$(uname -r)" in
+            4.9-ndm-*) fastnat_restore; return 0 ;;
+        esac
+    fi
+    fastnat_off
+}
+
+fastnat_off() {
+    local old
+    [ -w "$FASTNAT" ] || return 0
+    old=$(cat "$FASTNAT" 2>/dev/null) || return 0
+    [ "$old" = 1 ] || return 0
+    if [ ! -f "$FASTNAT_SAVED" ]; then
+        if ! echo "$old" > "$FASTNAT_SAVED.tmp" ||
+           ! mv -f "$FASTNAT_SAVED.tmp" "$FASTNAT_SAVED"; then
+            say "не удалось сохранить FastNAT, оставляю без изменений"
+            return 0
+        fi
+    fi
     echo 0 > "$FASTNAT" 2>/dev/null
-    [ "$(cat "$FASTNAT" 2>/dev/null)" = "0" ] || \
-        say "не удалось выключить ускоритель NAT — обхода за роутером не будет"
+    [ "$(cat "$FASTNAT" 2>/dev/null)" = 0 ] || say "не удалось выключить FastNAT"
 }
 
 fastnat_restore() {
-    [ -w "$FASTNAT" ] || return 0
-    [ -f "$FASTNAT_SAVED" ] || return 0
-    cat "$FASTNAT_SAVED" > "$FASTNAT" 2>/dev/null
-    rm -f "$FASTNAT_SAVED"
+    local saved
+    [ -w "$FASTNAT" ] && [ -f "$FASTNAT_SAVED" ] || return 0
+    saved=$(cat "$FASTNAT_SAVED" 2>/dev/null) || return 0
+    case "$saved" in 0|1) ;; *) say "неверная копия FastNAT"; return 0 ;; esac
+    if echo "$saved" > "$FASTNAT" && [ "$(cat "$FASTNAT")" = "$saved" ]; then
+        rm -f "$FASTNAT_SAVED"
+    else
+        say "не удалось вернуть FastNAT, копия сохранена"
+    fi
 }
 
 # ТОЛЬКО ДЛЯ ПОЛИТИКИ KEENETIC (задача 59). KEENETIC_POLICY в конфигурации —
@@ -2691,9 +2717,8 @@ start_engine() {
     rmdir "$RUNTIME_DIR/d2kd.health.fw6" 2>/dev/null || :
     sha256sum < "$CONF" > "$RUN/fw-config.sha256" || rm -f "$RUN/fw-config.sha256"
 
-    # После правил, но до контроллера: к моменту первого приветствия таблица
-    # соединений уже обязана вестись.
-    fastnat_off
+    # На iptables FastNAT уже согласован с фактическим результатом ppe_up.
+    [ "$FW_BACKEND" != nft ] || fastnat_off
     flowoffload_off
 
     spawn_controller
