@@ -71,6 +71,13 @@ int main(void) {
     CHECK(d2k_dns_http_reachable("www.example.com","301"));
     CHECK(!d2k_dns_http_reachable("notwhatsapp.com","403"));
     CHECK(!d2k_dns_http_reachable("i.ytimg.com","404"));
+    CHECK(d2k_dns_http_reachable("static.wikia.nocookie.net","404"));
+    CHECK(!d2k_dns_http_reachable("static.wikia.nocookie.net","403"));
+    CHECK(!d2k_dns_http_reachable("static.wikia.nocookie.net","451"));
+    CHECK(!d2k_dns_http_reachable("static.wikia.nocookie.net","522"));
+    CHECK(!d2k_dns_http_reachable("wikia.nocookie.net","404"));
+    CHECK(!d2k_dns_http_reachable("static.wikia.nocookie.net.example.org","404"));
+    CHECK(!d2k_dns_http_reachable("www.example.com","404"));
     CHECK(!d2k_dns_http_reachable("web.whatsapp.com","000"));
     CHECK(!d2k_dns_http_reachable("web.whatsapp.com","429"));
     CHECK(!d2k_dns_http_reachable("web.whatsapp.com","522"));

@@ -32,10 +32,12 @@ static int meta_zone(const char *host) {
 }
 
 int d2k_dns_http_reachable(const char *name,const char code[3]) {
-    /* Only a valid HTTPS response to HEAD / on a range-checked Meta IP.
-     * This is address evidence, never an application success verdict. */
+    /* Authenticated HEAD / is address evidence, not application success. */
     if(code[1]<'0'||code[1]>'9'||code[2]<'0'||code[2]>'9')return 0;
     if(code[0]=='2'||code[0]=='3')return 1;
+    /* Fandom serves images but has no root resource (#75). Keep the
+     * exception on the requested TLS name, never its CNAME target. */
+    if(!memcmp(code,"404",3) && !strcmp(name,"static.wikia.nocookie.net"))return 1;
     return code[0]=='4' && code[1]=='0' && (code[2]=='3'||code[2]=='4') && meta_zone(name);
 }
 
