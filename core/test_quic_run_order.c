@@ -143,6 +143,8 @@ static d2k_quic_arm_data data_pass(const d2k_quic_arm_question *q,const char *sn
 /* Задача 50, раунд 2: прямой этап данных — без воздействия. Обрыв после
    рукопожатия: сам по себе ответ встаёт, плечо с воздействием проходит. */
 static int direct_data_calls, direct_cut, direct_seq[4], arm_need_complete = -1;
+static const uint8_t *expected_snap;
+static size_t expected_snap_len;
 static unsigned direct_budget, arm_budget_seen;
 /* Задача 27: контроль «заведомо короткий ответ». Отличается от прямых
    повторов тем, что воспроизведения по бюджету не просит (budget_pk == 0), и
@@ -164,6 +166,9 @@ static d2k_quic_arm_data data_cut(const d2k_quic_arm_question *q,const char *sni
         return d;
     }
     if(plain) {
+        if (expected_snap) {
+            CHECK(q->snap == expected_snap && q->snap_len == expected_snap_len);
+        }
         /* direct_seq: 1 — обрыв, 2 — ответ целиком, 3 — нет рукопожатия. */
         int v = direct_data_calls < 4 && direct_seq[direct_data_calls] ?
                 direct_seq[direct_data_calls] : (direct_cut ? 1 : 2);
@@ -347,6 +352,14 @@ static void initial_ack_without_handshake(void) {
     CHECK(result.verdict==D2K_V_INCONCLUSIVE && arm.handshake_stall_seen);
     CHECK(direct_data_calls==2 && data_calls==0);
 
+    /* No replayable flight: a synthetic request cannot corroborate ECH. */
+    calls=data_calls=direct_data_calls=0;
+    arm=(d2k_quic_arm){.data_cut=1,.handshake_replay_only=1};
+    result=d2k_quic_run("::1",443,"target.example",
+        (d2k_hello){target,target_len,NULL,0,0,0},
+        (d2k_hello){control,control_len,NULL,0,0,0},0,&arm);
+    CHECK(direct_data_calls==1 && !arm.handshake_stall_seen && data_calls==0);
+
     d2k_base_seed seed={.valid=1,.repeats=3,.ctl_pass=3,.ctl_marked=1,
         .pass=3,.direct_asked=1,.direct_marked=1,.quic_handshake_stall=1};
     const uint8_t *datagrams[]={target,target};
@@ -354,6 +367,22 @@ static void initial_ack_without_handshake(void) {
     uint8_t packed[3200];
     size_t packed_len=d2k_qsnap_pack(datagrams,lengths,2,packed,sizeof packed);
     CHECK(packed_len>0);
+    /* #77: Initial ACKs, but no ServerHello on the exact ECH flight. */
+    expected_snap=packed;
+    expected_snap_len=packed_len;
+    for (int stalled=0; stalled<=1; ++stalled) {
+        calls=data_calls=direct_data_calls=0;
+        direct_seq[1]=stalled ? 3 : 2;
+        arm=(d2k_quic_arm){.data_cut=1,.handshake_replay_only=1};
+        result=d2k_quic_run("::1",443,"target.example",
+            (d2k_hello){packed,packed_len,NULL,0,0,0},
+            (d2k_hello){control,control_len,NULL,0,0,0},0,&arm);
+        CHECK(direct_data_calls==2);
+        CHECK(arm.handshake_stall_seen==stalled);
+        if (!stalled) CHECK(result.verdict==D2K_V_FLAKY && data_calls==0);
+        else CHECK(result.verdict==D2K_V_OPAQUE && data_calls==1);
+    }
+    expected_snap=NULL;
     calls=data_calls=direct_data_calls=0;
     arm=(d2k_quic_arm){.data_cut=1};
     result=d2k_quic_run_seeded("::1",443,"target.example",

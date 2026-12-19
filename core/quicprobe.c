@@ -2998,8 +2998,11 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                         r.probes += 1;
                         qp_progress("прямой запрос HTTP/3", 1);
                     }
+                    /* For ECH, a second attempt is comparable only when the
+                     * data hook can replay the same captured flight. */
                     if (!cached_handshake_stall && (dd.verdict == D2K_QAD_CUT ||
-                        (dd.verdict == D2K_QAD_NO_HANDSHAKE && !handshake_replay_only))) {
+                        (dd.verdict == D2K_QAD_NO_HANDSHAKE &&
+                         (!handshake_replay_only || dq.snap)))) {
                         dd2 = d2k_quic_arm_data_hook(&dq, sni,
                             arm_path[0] ? arm_path : NULL, port, dyn_wait, mark);
                         r.probes += 1;

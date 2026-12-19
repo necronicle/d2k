@@ -226,9 +226,10 @@ static void test_gate_bridge(void) {
     puts("test_gate_bridge: checked verdict, all six properties, negative and incomplete");
 }
 
-static size_t build_hello(uint8_t *o, const char *sni)
+static size_t build_padded_hello(uint8_t *o, const char *sni, size_t padding)
 {
-    size_t n = strlen(sni), p = 0, ext = 9 + n, body = 2 + 32 + 1 + 4 + 2 + 2 + ext;
+    size_t n = strlen(sni), p = 0, ext = 9 + n + (padding ? 4 + padding : 0);
+    size_t body = 2 + 32 + 1 + 4 + 2 + 2 + ext;
     const uint8_t a[] = {0x16, 0x03, 0x01};
     memcpy(o, a, 3); p = 3;
     o[p++] = (body + 4) >> 8; o[p++] = (body + 4) & 255;
@@ -243,7 +244,17 @@ static size_t build_hello(uint8_t *o, const char *sni)
     o[p++] = (n + 3) >> 8; o[p++] = (n + 3) & 255;
     o[p++] = 0; o[p++] = n >> 8; o[p++] = n & 255;
     memcpy(o + p, sni, n); p += n;
+    if (padding) {
+        o[p++] = 0; o[p++] = 21;
+        o[p++] = padding >> 8; o[p++] = padding & 255;
+        memset(o + p, 0, padding); p += padding;
+    }
     return p;
+}
+
+static size_t build_hello(uint8_t *o, const char *sni)
+{
+    return build_padded_hello(o, sni, 0);
 }
 
 /* ПРИМАНКА — КЛОН ПРИВЕТСТВИЯ КЛИЕНТА (документация zapret2, docs/manual.md,
@@ -254,7 +265,7 @@ static size_t build_hello(uint8_t *o, const char *sni)
  * приманки, а заготовка холодного старта оставляет fallback. */
 static void decoy_is_a_clone_of_the_client(void)
 {
-    uint8_t hello[400], ctl[400];
+    uint8_t hello[D2K_ARM_DECOY_MAX + 2], ctl[400];
     size_t hlen = build_hello(hello, "target.example");
     size_t clen = build_hello(ctl, "decoy.example");
 
@@ -286,6 +297,19 @@ static void decoy_is_a_clone_of_the_client(void)
     memset(&seen, 0, sizeof seen);
     (void)d2k_detect_sched_tcp("192.0.2.1", 443, cold, control, 0x2d, 2, 0, 0, NULL, NULL);
     CHECK(seen.decoy.len == 0);
+
+    /* #77: renaming shortens this ClientHello by one byte. Pad the
+     * extension list so the resulting record fits exactly, then exceeds
+     * the storage limit by one. Neither case may truncate the record. */
+    for (size_t extra = 0; extra <= 1; ++extra) {
+        size_t pad = D2K_ARM_DECOY_MAX + extra - clen - 4;
+        tr.len = build_padded_hello(hello, "target.example", pad);
+        (void)d2k_detect_sched_tcp("192.0.2.1", 443, tr, control, 0x2d, 2, 0, 0, NULL, NULL);
+        const d2k_trigger *chosen = d2k_opts_decoy(&seen);
+        if (!extra) CHECK(chosen == &seen.decoy && chosen->len == D2K_ARM_DECOY_MAX);
+        else CHECK(chosen == &seen.control && chosen->len == clen &&
+                   !memcmp(chosen->payload, ctl, clen));
+    }
 }
 
 static d2k_syn_status synthesis_mode;

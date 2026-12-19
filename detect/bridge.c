@@ -275,11 +275,12 @@ static int bridge_input(const char *ip, uint16_t port,
             size_t out_len = 0;
             memcpy(benign, optp->control.payload + coff, clen);
             benign[clen] = '\0';
-            /* d2k_hello_rename работает с рукопожатием, обёртка записи своя. */
+            /* The measured arm must retain the whole record, including its
+             * five-byte header. Select the existing control fallback before
+             * measurement if the renamed clone cannot be stored. */
             if (d2k_hello_rename(trigger.bytes + 5, trigger.len - 5, benign,
                                  optp->decoy.payload + 5,
-                                 sizeof optp->decoy.payload - 5, &out_len) == 0 &&
-                out_len <= 0xffff) {
+                                 D2K_ARM_DECOY_MAX - 5, &out_len) == 0) {
                 memcpy(optp->decoy.payload, trigger.bytes, 3);
                 optp->decoy.payload[3] = (uint8_t)(out_len >> 8);
                 optp->decoy.payload[4] = (uint8_t)out_len;
