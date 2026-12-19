@@ -11582,7 +11582,7 @@ sync_report_block:
         d2k_catalog_free(&cu);
     }
 
-    {
+    for (int context = 0; context <= 1; ++context) {
         /* СВОЙ временный отказ — повтор ТОГО ЖЕ кандидата. Отдельный
            планировщик: проверка выше уже израсходовала своё окно ожидания,
            и слать сюда второй отказ было бы некому. */
@@ -11604,7 +11604,7 @@ sync_report_block:
         CHECK(ver_calls == 1, "кандидат не испытан");
 
         int before = ver_calls;
-        d2k_ev tmp = ev_refused(6, 40079, D2K_REFUSE_QUEUE, 1);
+        d2k_ev tmp = ev_refused(6, 40079, context ? D2K_REFUSE_CONTEXT : D2K_REFUSE_QUEUE, 1);
         d2k_sched_event(s, &tmp);
         skip_ahead(s, 6000);
         settle(s);

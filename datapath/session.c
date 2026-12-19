@@ -3972,7 +3972,9 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             fl->record_passed = 1;
             d2k_track_unbind_reply(fl);
             out->skipped = "TLS record reply rule is not ready";
-            refuse_coded(s, now_ns, &key, out->skipped, D2K_REFUSE_NOT_APPLIED, use);
+            /* The asynchronous install can still be pending. This attempt
+             * went out unchanged, so it cannot disqualify the plan. */
+            refuse_coded(s, now_ns, &key, out->skipped, D2K_REFUSE_CONTEXT, use);
             return 0;
         }
         out->record_generation=fl->incarnation;
