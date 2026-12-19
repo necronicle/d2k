@@ -2650,6 +2650,42 @@ load_modules() {
     done
 }
 
+# Until the first successful start there is no watchdog. Retry only full
+# service starts, never an explicit engine operation or a configuration error.
+startup_failed() {
+    local delay socket
+    socket=0
+    [ ! -S "$SOCK" ] || socket=1
+    svc_log "startup-failed stage=$1 action=$ENGINE_ACTION queue=$QUEUE_NUM peer=${bound:-none} socket=$socket" >&2
+    [ "$1" = cleanup ] || engine_stop || svc_log "не удалось полностью остановить движок после ошибки запуска" >&2
+    case "$ENGINE_ACTION" in
+        start|restart) delay=5 ;;
+        start-retry) delay=$((START_DELAY * 2)) ;;
+        *) return 0 ;;
+    esac
+    [ "$delay" -le "$RECOVER_MAX_S" ] || delay=$RECOVER_MAX_S
+    # Sleep outside the service lock. exec preserves the child's PID, so a
+    # cancelled or superseded timer cannot resurrect the service.
+    (
+        exec 3>&- 4>&- 5>&-
+        trap '' HUP
+        sleep "$delay" && exec /bin/sh "$0" start-retry
+    ) </dev/null >/dev/null 2>&1 &
+    printf '%s %s\n' "$!" "$delay" > "$RUNTIME_DIR/start.retry" ||
+        die "не удалось запланировать повтор запуска"
+    svc_log "повтор запуска службы через $delay с" >&2
+}
+
+retry_start() {
+    local owner START_DELAY
+    [ -r "$RUNTIME_DIR/start.retry" ] || return 0
+    read -r owner START_DELAY < "$RUNTIME_DIR/start.retry" || return 0
+    [ "$owner" = "$$" ] || return 0
+    rm -f "$RUNTIME_DIR/start.retry"
+    [ "$MODE" != off ] || return 0
+    start
+}
+
 start_engine() {
     preflight_validate || return 1
     if [ "${preflight_policy_conflict:-0}" = 1 ]; then
@@ -2673,12 +2709,10 @@ start_engine() {
             return 0
         fi
         say "обнаружен частичный запуск — восстанавливаю весь движок"
-        engine_stop || return 1
-    else
-        # Контроллер может пережить упавший datapath и продолжать писать
-        # ложное live-состояние. Перед чистым запуском убираем весь остаток.
-        engine_stop || return 1
     fi
+    # Контроллер может пережить упавший datapath и продолжать писать
+    # ложное live-состояние. Перед чистым запуском убираем весь остаток.
+    engine_stop || { startup_failed cleanup; return 1; }
 
     # Файл сокета переживает SIGKILL и мешает следующему запуску.
     rm -f "$SOCK"
@@ -2706,11 +2740,11 @@ start_engine() {
     spawn_datapath
     case $? in
         0) ;;
-        1) die_with_log "датапат не запустился" "$LOG/d2kd.log" ;;
-        *) engine_stop; die "очередь $QUEUE_NUM или управляющий сокет не готовы — правила не ставлю" ;;
+        1) startup_failed datapath-spawn; die_with_log "датапат не запустился" "$LOG/d2kd.log" ;;
+        *) startup_failed datapath-ready; die "очередь $QUEUE_NUM или управляющий сокет не готовы — правила не ставлю" ;;
     esac
 
-    fw_up || { engine_stop; die "не поставить правила"; }
+    fw_up || { startup_failed firewall; die "не поставить правила"; }
     rm -f "$RUN/fw-ipv4-rebuilding"
     rmdir "$RUNTIME_DIR/d2kd.health.fw4" 2>/dev/null || :
     rm -f "$FW_V6_REBUILDING"
@@ -2724,8 +2758,9 @@ start_engine() {
     spawn_controller
     case $? in
         0) ;;
-        1) engine_stop; die_with_log "контроллер не запустился" "$LOG/d2kc.log" ;;
-        *) engine_stop; die_with_log "контроллер завершился сразу после запуска" "$LOG/d2kc.log" ;;
+        1) startup_failed controller-spawn; die_with_log "контроллер не запустился" "$LOG/d2kc.log" ;;
+        3) engine_stop; die "несовместимые настройки контроллера" ;;
+        *) startup_failed controller-ready; die_with_log "контроллер завершился сразу после запуска" "$LOG/d2kc.log" ;;
     esac
 
     shadow_reconcile
@@ -2794,14 +2829,20 @@ spawn_datapath() {
             pid_stamp "$DP_PID"
             return 0
         fi
-        [ "$i" -lt 50 ] || break
+        # Keep the normal fast path. A cold flash or a busy kernel can
+        # delay socket creation beyond five seconds on a verified child.
+        if [ "$i" -ge 50 ]; then
+            [ "$i" -lt 300 ] || break
+            running "$DP_PID" || break
+        fi
         wait_tenth
         i=$((i + D2K_WAIT_TICKS))
     done
     return 2
 }
 
-# Контроллер. 0 — работает, 1 — не запустился, 2 — завершился сразу.
+# Контроллер. 0 — работает, 1 — не запустился, 2 — завершился сразу,
+# 3 — несовместимые настройки.
 # Журнал задаётся ключом, а не перенаправлением: start-stop-daemon -b
 # потоки потомка не наследует, и вывод уходил бы в никуда — проверено на
 # роутере, файл оставался нулевым при исправно работающем движке.
@@ -2811,11 +2852,11 @@ spawn_controller() {
     rm -f "$CT_PID.start"
     if [ "${NEWCHAIN:-0}" = 1 ] && { [ "${SHADOW:-0}" != 1 ] || [ "${EXP_CONTROL:-0}" != 1 ]; }; then
         svc_log "контроллер не запущен: NEWCHAIN=1 требует SHADOW=1 и EXP_CONTROL=1"
-        return 1
+        return 3
     fi
     if [ "${SYNTHESIS_ONLY:-0}" = 1 ] && { [ "${SHADOW:-0}" != 1 ] || [ "${NEWCHAIN:-0}" != 1 ]; }; then
         svc_log "контроллер не запущен: SYNTHESIS_ONLY=1 требует SHADOW=1 и NEWCHAIN=1"
-        return 1
+        return 3
     fi
     set --
     if [ "${SYNTHESIS_ONLY:-0}" = 1 ]; then
@@ -2917,7 +2958,7 @@ stop_report() {
 # Штатная остановка снимает намерение и счёт попыток: после неё движок
 # своей волей не поднимается — ни сторожем, ни хуком NDM.
 engine_unwant() {
-    rm -f "$ENGINE_WANT" "$RECOVER_STATE"
+    rm -f "$ENGINE_WANT" "$RECOVER_STATE" "$RUNTIME_DIR/start.retry"
 }
 
 # Пауза между попытками: первая сразу, дальше RECOVER_BASE_S, удваиваясь до
@@ -3022,6 +3063,7 @@ start() {
     # подметание — улучшение, а не условие старта.
     command -v sweep_synthesis_temps >/dev/null 2>&1 && sweep_synthesis_temps
     start_engine || return $?
+    rm -f "$RUNTIME_DIR/start.retry"
     telegram_start || say "Telegram tunnel не поднят; D2K продолжает работу независимо"
     start_panel
     if [ -x "$UPDATER" ] && ! running "$UPD_PID"; then
@@ -3611,6 +3653,7 @@ clear_found() {
 case "$1" in
     openwrt-policies) openwrt_policies ;;
     start)   locked; start ;;
+    start-retry) locked; retry_start ;;
     recover) engine_lock 0 || exit 0; recover ;;
     heal) locked; if running "$DP_PID"; then fw_installed || reapply; ppe_ensure; dns_family_sync; fi
           telegram_reapply ;;

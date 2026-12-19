@@ -35,6 +35,7 @@ D2K_WAIT_TICKS=1
 policy_args() { :; }
 spawn_daemon() { :; }
 pid_stamp() { :; }
+running() { return 1; }
 # Simulate a queue already bound before d2kd finishes starting its socket.
 awk() { printf '%s\n' 1; }
 wait_tenth() { sleep 0.1; }
@@ -94,6 +95,15 @@ PY
 server=$!
 spawn_datapath || fail 'datapath did not become ready'
 [ -S "$SOCK" ] || fail 'queue binding was mistaken for control readiness'
+# Cold boot: a verified child needs six seconds to open its socket.
+# Advance a synthetic clock so this adds no real delay.
+mv "$SOCK" "$SOCK.pending"
+D2K_WAIT_TICKS=10
+i=0
+running() { [ "$1" = "$DP_PID" ]; }
+wait_tenth() { if [ "$i" -eq 50 ]; then mv "$SOCK.pending" "$SOCK"; fi; }
+spawn_datapath || fail 'live datapath stopped after five seconds during boot'
+[ "$i" -eq 60 ] || fail 'delayed readiness was not observed'
 wait "$server"
 server=
 rm -f "$SOCK"
@@ -102,4 +112,5 @@ rm -f "$SOCK"
 D2K_WAIT_TICKS=10
 wait_tenth() { :; }
 if spawn_datapath; then fail 'missing control socket was accepted'; fi
+[ "$i" -le 300 ] || fail 'startup wait must stay bounded'
 echo 'S99 control socket readiness: PASS'
