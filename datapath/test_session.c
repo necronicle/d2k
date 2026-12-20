@@ -3078,6 +3078,7 @@ static void test_bittorrent(void) {
     CHECK(peer_packet(s, 6, 1, 40001, tcp + 40, 20, 3), "BT reply");
     CHECK(!peer_packet(s, 6, 0, 40002, tcp, 19, 4), "short prefix");
     CHECK(!peer_packet(s, 6, 0, 40003, tcp + 1, 60, 5), "near match");
+    CHECK(!peer_packet(s, 6, 0, 40003, tcp, 68, 6), "midstream marker must not exempt a TCP flow");
     wr32(pkt + 24, 4000);
     d2k_session_packet(s, pkt, n, 6, buf, sizeof buf, &r);
     CHECK(!peer_packet(s, 6, 0, 40001, hello, build_hello(hello), 7), "new SYN treated as BT");
