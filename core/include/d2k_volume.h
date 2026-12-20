@@ -78,6 +78,8 @@ typedef struct {
     d2k_vol_verdict verdict;
     int      at_kb;       /* накопленный объём, на котором всё кончилось */
     int      rx_cut;      /* paired identity/gzip response cut, domain given by rx_wire_basis */
+    int      rx_from_client; /* inferred from client counters only */
+    int      rx_short_status; /* HTTP status of the completed short GET */
     int      rx_at_kb;    /* body bytes, or TLS wire bytes iff rx_wire_basis */
     int      rx_wire_basis; /* distinct rx-volume-wire signal, never compared to body size */
     int      rx_expected_kb; /* Content-Length, если известен */

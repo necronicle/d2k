@@ -4157,6 +4157,7 @@ static int worker_volume_cut(d2k_sched *s, task *t) {
            отпечаток коробки берёт исходящий at_kb, поэтому входящие КБ
            записываются и туда, иначе измеренная точка теряется. */
         t->vol.rx_cut = 1;
+        t->vol.rx_from_client = 1;
         t->vol.rx_at_kb = t->flow_cut_kb;
         t->vol.at_kb = t->flow_cut_kb;
         /* ОТДЕЛЬНАЯ ПРИЧИНА, А НЕ ПРИЧИНА КЛАССИФИКАТОРА (ревью п.3): без
@@ -8619,7 +8620,8 @@ static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
             }
             say(s, "по %s %s около %d КБ: проверю короткую fake-SNI + split-лестницу "
                    "(приманка «%s») после сохранённых планов",
-                t->name, t->vol.rx_cut ? "повторяемый обрыв входящего identity-тела"
+                t->name, t->vol.rx_from_client ? "остановка потока клиента" :
+                         t->vol.rx_cut ? "повторяемый обрыв входящего identity-тела"
                                        : "обрыв исходящей лестницы", vol_cut_kb(t),
                 rx_decoy_name(s));
         }
@@ -14824,9 +14826,19 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
      * the resource whose transfer was cut. Packet counts cannot upgrade it. */
     if(t->transport==6 && !encrypted_dns_task(t) && t->vol.rx_cut &&
        t->ver.status>=400 && t->ver.status<600) {
-        say(s,"по %s: HTTP %d — приложение ответило, восстановление прерванной загрузки не проверено",
+        say(s,"по %s: зонд получил HTTP %d, восстановление прерванной загрузки не проверено",
             t->name,t->ver.status);
         search_report(s,t,now_ms,"inconclusive","none","проверка получила страницу ошибки вместо ресурса");
+        /* #78: the same short denial before and during the trial tells
+           us nothing about the client download. Only defer late signals. */
+        if (t->vol.rx_from_client && t->vol.rx_short && t->vol.rx_short_status==403 &&
+            t->ver.status==403 && t->ver.body_complete &&
+            t->ver.body_bytes < (uint64_t)D2K_VOL_MIN_KB * 1024 &&
+            is_late_volume_suspicion(t->trigger_code)) {
+            cooldown_record(s,t,3);
+            say(s,"по %s оба запроса зонда получили короткий HTTP 403, повторный замер позднего обрыва отложен на %lld мин",
+                t->name,(long long)(SCHED_INCOMPLETE_BACKOFF_MS / 60000));
+        }
         trial_retire(s,t);task_done(s,t);return;
     }
 

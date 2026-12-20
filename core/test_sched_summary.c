@@ -1529,7 +1529,8 @@ static void measurement_timeout_does_not_cooldown(void) {
 
 /* A short refusal on the probe cannot decide the client's transfer.
    Carry the measured cut through the worker boundary and into planning. */
-static void client_cut_after_clear_handshake(int volume_only, int short_bytes) {
+static void client_cut_after_clear_handshake(int volume_only, int short_bytes, int direct_status,
+                                             int status, int complete, int defer) {
     d2k_catalog cat = {0};
     d2k_sched *s = d2k_sched_new(&cat, -1, 0x2d);
     task *t = fixture(s);
@@ -1539,6 +1540,7 @@ static void client_cut_after_clear_handshake(int volume_only, int short_bytes) {
     t->vol.verdict = D2K_VOL_SHORT;
     t->vol.rx_short = 1;
     t->vol.rx_short_bytes = short_bytes;
+    t->vol.rx_short_status = direct_status;
     CHECK(!worker_volume_cut(s, t) && !t->vol.rx_cut && !t->res_ready);
     t->flow_cut_kb = d2k_flow_cut_kb(16384, 3100, 2, 1, 1);
     t->vol.rx_direct_complete = 1;
@@ -1549,8 +1551,25 @@ static void client_cut_after_clear_handshake(int volume_only, int short_bytes) {
     int done = worker_volume_cut(s, t);
     CHECK(done && t->res_ready && t->res.verdict == D2K_V_INCONCLUSIVE);
     CHECK(!t->rx_volume_only && t->vol.rx_cut && t->vol.rx_at_kb == 16);
+    strcpy(cat.net.name,"example.org");
+    d2k_sched_set_say(s,collect,NULL);
     verdict_to_plans(s, t, done ? &t->res : &handshake);
     CHECK(t->n_plans > 0 && !cat.n_boxes);
+    /* #78: only the client's counters stalled. The anonymous resource
+       returns a complete error page, even with a plan. */
+    CHECK(strstr(rows,"остановка потока клиента") && !strstr(rows,"повторяемый обрыв входящего"));
+    t->state=T_VERIFY; t->next_plan=1;
+    t->ver.level=D2K_VER_APPLICATION; t->ver.name_ok=1; t->ver.negotiated_tls=1;
+    t->ver.status=status;
+    t->ver.body_complete=complete;
+    t->ver.body_bytes=111;
+    verify_confirm(s,t,900);
+    CHECK(!cat.n_boxes && !s->confirms && strstr(rows,"outcome=inconclusive"));
+    CHECK(cooldown_blocks(s,"summary.example",6,4,D2K_SUSPECT_TCP_STALL,NULL,NULL)==defer);
+    CHECK(!cooldown_blocks(s,"summary.example",6,4,D2K_SUSPECT_RST,NULL,NULL));
+    CHECK(!cooldown_blocks(s,"summary.example",6,6,D2K_SUSPECT_TCP_STALL,NULL,NULL));
+    s->now_ms+=SCHED_INCOMPLETE_BACKOFF_MS;
+    CHECK(!cooldown_blocks(s,"summary.example",6,4,D2K_SUSPECT_TCP_STALL,NULL,NULL));
     d2k_sched_free(s);
     d2k_catalog_free(&cat);
 }
@@ -2083,9 +2102,11 @@ int main(void) {
     CHECK(!name_hard_excluded("okko.tv.example"));
     CHECK(!name_hard_excluded("okko.tvx"));
     challenge_client_trial();
-    client_cut_after_clear_handshake(0, 1861);
-    client_cut_after_clear_handshake(0, 13);
-    client_cut_after_clear_handshake(1, 450);
+    client_cut_after_clear_handshake(0, 1861, 403, 503, 1, 0);
+    client_cut_after_clear_handshake(0, 13, 200, 403, 1, 0);
+    client_cut_after_clear_handshake(1, 450, 403, 403, 0, 0);
+    client_cut_after_clear_handshake(0, 111, 403, 403, 1, 1);
+    client_cut_after_clear_handshake(1, 111, 403, 403, 1, 1);
     synthesis_worker_measures_identity();
     synthesis_candidate_opens_rx_ladder();
     failed_synthesis_waits_for_new_own_plan();

@@ -656,7 +656,7 @@ int main(void) {
         CHECK(baseline_calls == 4);
         CHECK(hinted.rx_cut && !hinted.rx_wire_basis && hinted.rx_at_kb == 15);
         CHECK(hinted.rx_compressed_complete && hinted.rx_partial_bytes == 15985);
-        CHECK(!hinted.rx_short && !hinted.rx_short_bytes);
+        CHECK(!hinted.rx_short && !hinted.rx_short_bytes && !hinted.rx_short_status);
         CHECK(strstr(hinted.rx_reason, "/css/soehne-web.css") != NULL);
         CHECK(strstr(hinted.rx_reason, "15985/15968") != NULL);
         CHECK(strstr(hinted.rx_reason, "243") != NULL);
@@ -760,7 +760,7 @@ int main(void) {
     d2k_vol_result bare = {0};
     probe_response_volume(&bare, "127.0.0.1", 443, "context.test", 0, 1536, 0x2f, NULL);
     CHECK(baseline_calls == 1 && !bare.rx_cut);
-    CHECK(bare.rx_short && bare.rx_short_bytes == 243);
+    CHECK(bare.rx_short && bare.rx_short_bytes == 243 && bare.rx_short_status == 403);
     CHECK(strstr(bare.rx_reason, "повтор") == NULL);
     /* Подсказка на ЧУЖОЕ имя — это другая цель: адрес и SNI у зонда свои, и
        спросили бы мы чужой путь не у того сервера. */
