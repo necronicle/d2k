@@ -1017,11 +1017,17 @@ for tool in iptables ip6tables; do
         || fail "$tool: late STUN reply rule absent with VOICE_LATE=1"
 done
 S99_SNIPPET='MODE=apply; VOICE_LATE=1; fw_down' s99 >/dev/null 2>&1 || fail "VOICE_LATE fw_down"
-STUB_NO_U32=1 S99_SNIPPET='MODE=apply; VOICE_LATE=1; fw_up && fw_installed' s99 >"$TMP/late-nou32.out" 2>&1 || fail "VOICE_LATE without xt_u32 must still bring rules up"
+S99_SNIPPET='MODE=apply; VOICE_LATE=1; fw_up && fw_installed' s99 STUB_NO_U32=1 >"$TMP/late-nou32.out" 2>&1 || fail "VOICE_LATE without xt_u32 must still bring rules up"
 if rules iptables mangle | grep -q -- 'u32'; then fail "late STUN rule installed without xt_u32"; fi
 grep -q "xt_u32" "$TMP/late-nou32.out" || fail "missing xt_u32 fallback was not reported"
 S99_SNIPPET='MODE=apply; VOICE_LATE=0; fw_down; fw_up' s99 >/dev/null 2>&1 || fail "VOICE_LATE=0 fw_up"
-if rules iptables mangle | grep -q -- 'u32'; then fail "late STUN rule installed with VOICE_LATE=0"; fi
+# QUIC Initial uses the same module independently of VOICE_LATE.
+for tool in iptables ip6tables; do
+    if rules "$tool" mangle | grep -Eq -- '-m u32 --u32 .*=(0x2112A442|0x00010046|0x00020046) '; then
+        fail "$tool: late STUN/Discovery rule installed with VOICE_LATE=0"
+    fi
+    rules "$tool" mangle | grep -Fq -- '0xf0000000=0xc0000000' || fail "$tool: VOICE_LATE=0 disabled QUIC Initial"
+done
 S99_SNIPPET='MODE=apply; fw_down' s99 >/dev/null 2>&1 || true
 ok "late STUN visibility: opt-in rules with xt_u32, honest fallback without it"
 
@@ -1067,8 +1073,8 @@ if rules iptables mangle | grep -q -- 'connmark --mark 0x40000000'; then fail "l
 # и НЕ срывают запуск там, где нет. Ядро отвергло правило — режим auto
 # выключается с меткой, fw_installed это учитывает (иначе сторож гонял бы
 # reapply каждый круг); явное значение 1 по-прежнему отказывает громко.
-# Префикс VAR=… у вызова shell-функции переживает вызов (выше так ставится
-# STUB_NO_U32=1): снимаем, а свои флаги передаём аргументами s99.
+# Убираем внешние флаги стенда. Для отдельного сценария передаём их
+# аргументами s99, чтобы состояние не зависело от оболочки.
 unset STUB_NO_U32 STUB_NO_CONNMARK
 lw_rules() { rules iptables mangle | grep -c -- 'connmark --mark 0x40000000/0x40000000'; }
 S99_SNIPPET='MODE=apply; LATE_WATCH=auto; fw_down; fw_up && fw_installed' s99 >/dev/null 2>&1 || fail "LATE_WATCH=auto: fw_up/fw_installed"
@@ -1094,7 +1100,7 @@ fi
 S99_SNIPPET='fw_down' s99 >/dev/null 2>&1
 u32_rules() { rules iptables mangle | grep -c -- '-m u32'; }
 S99_SNIPPET='MODE=apply; VOICE_LATE=auto; fw_up && fw_installed' s99 >/dev/null 2>&1 || fail "VOICE_LATE=auto: fw_up/fw_installed"
-[ "$(u32_rules)" -ge 2 ] || fail "VOICE_LATE=auto с xt_u32: правил поздних STUN нет"
+[ "$(rules iptables mangle | grep -Fc -- '=0x2112A442 ')" -ge 2 ] || fail "VOICE_LATE=auto с xt_u32: правил поздних STUN нет"
 S99_SNIPPET='fw_down' s99 >/dev/null 2>&1
 S99_SNIPPET='MODE=apply; VOICE_LATE=auto; fw_up && fw_installed' s99 STUB_NO_U32=1 >/dev/null 2>&1 || fail "VOICE_LATE=auto без xt_u32 сорвал запуск"
 [ "$(u32_rules)" = 0 ] || fail "VOICE_LATE=auto без xt_u32 поставил правила"
