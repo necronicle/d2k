@@ -4895,9 +4895,19 @@ exact_program_test:
         d2k_sched_event(s, &h);
         d2k_ev su = ev_suspect(17, 39975);
         d2k_sched_event(s, &su);
+        /* This mock has no datapath ACK. Drive the snapshot timeout before
+           waiting for the worker that reports classifier progress. */
+        spin(s, 11);
         pthread_mutex_lock(&snapshot_mu);
-        while (!snapshot_entered) { pthread_cond_wait(&snapshot_cv, &snapshot_mu); }
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += 2;
+        int rc = 0;
+        while (!snapshot_entered && !rc)
+            rc = pthread_cond_timedwait(&snapshot_cv, &snapshot_mu, &deadline);
+        int entered = snapshot_entered;
         pthread_mutex_unlock(&snapshot_mu);
+        CHECK(entered, "QUIC progress worker did not start");
         const char *e = live_task_entry(s, "quic-progress.example");
         CHECK(strstr(e, "\"probes\": 6,") != NULL &&
               strstr(e, "\"question\": \"прямой зонд\"") != NULL,

@@ -348,7 +348,7 @@ int d2k_quic_actions_plan(const d2k_quic_actions *a, char *text, size_t cap) {
             if (++fake > 1 || i != (lp ? 1u : 0u)) { return -1; }
             if (!x->blob || x->blob_len == 0 ||
                 x->blob_len > sizeof ((d2k_quic_arm *)0)->bytes ||
-                x->copies == 0 || x->ttl > 255 || x->gap_us != 0 || x->place != 0) {
+                x->copies == 0 || x->gap_us != 0 || x->place != 0) {
                 return -1;
             }
             f = x;
