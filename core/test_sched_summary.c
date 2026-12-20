@@ -1566,6 +1566,7 @@ static void client_cut_after_clear_handshake(int volume_only, int short_bytes, i
     verify_confirm(s,t,900);
     CHECK(!cat.n_boxes && !s->confirms && strstr(rows,"outcome=inconclusive"));
     CHECK(cooldown_blocks(s,"summary.example",6,4,D2K_SUSPECT_TCP_STALL,NULL,NULL)==defer);
+    CHECK(cooldown_blocks(s,"summary.example",6,4,D2K_SUSPECT_RST_AFTER_APP,NULL,NULL)==defer);
     CHECK(!cooldown_blocks(s,"summary.example",6,4,D2K_SUSPECT_RST,NULL,NULL));
     CHECK(!cooldown_blocks(s,"summary.example",6,6,D2K_SUSPECT_TCP_STALL,NULL,NULL));
     s->now_ms+=SCHED_INCOMPLETE_BACKOFF_MS;
