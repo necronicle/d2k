@@ -68,6 +68,7 @@ HDR += ../datapath/include/d2k_dns_family.h
 HDR += ../datapath/include/d2k_http_response.h ../datapath/include/d2k_http_request_stream.h
 HDR += ../synthesis/verification_status.h
 HDR += include/d2k_boxprops.h include/d2k_shadow_queue.h include/d2k_doh_contract.h include/d2k_shadow_workers.h
+HDR += include/d2k_quicconn.h
 HDR += include/d2k_stunprobe.h
 HDR += include/d2k_stuntrial.h
 HDR += ../runtime/d2k_runtime.h ../runtime/d2k_protocol.h include/d2k_p256.h include/d2k_udpruntime.h
@@ -1311,7 +1312,7 @@ test-record-catalog: test_record_catalog
 	$(MAKE) -C ../detect test_raw
 	./test_record_catalog
 
-test_sched_summary: test_sched_summary.c sched.c test_task_slots.h stunprobe.c $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(HDR)
+test_sched_summary: test_sched_summary.c test_quic_pq.h sched.c test_task_slots.h stunprobe.c $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(TEST_LDFLAGS)
 .PHONY: test-sched-summary
 test-sched-summary: test_sched_summary
@@ -1683,6 +1684,7 @@ TESTS += test_application_provider
 .PHONY: test-application-provider
 check: test-application-provider
 test-application-provider: test_application_provider
+	./test_application_provider --record-only
 	./test_application_provider
 clean-diagnostics-runtime:
 	$(RM) test_diagnostics_runtime

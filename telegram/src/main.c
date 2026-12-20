@@ -310,17 +310,8 @@ static int media_alternative(void *ctx,const uint8_t *ip,uint8_t *out,size_t wid
     for (size_t i=0;i<lane->pair_count;i++) {
         media_pair *p=&lane->pairs[i];
         if (width!=p->width || memcmp(ip,p->media,width) || !p->regular[0]) continue;
+        if (width==4 && !general_destination(lane,p->regular)) return 0;
         memcpy(out,p->regular,width);
-        if (width==4 && !general_destination(lane,out)) {
-            /* A retired endpoint may fall back to a published media node. */
-            size_t j=0;
-            for (;j<lane->pair_count;j++) {
-                const media_pair *q=&lane->pairs[j];
-                if (q->width==4 && !memcmp(q->media,out,4) &&
-                    general_destination(lane,q->regular)) break;
-            }
-            if (j==lane->pair_count) return 0;
-        }
         return p->until>time(NULL) ? 2 : 1;
     }
     return 0;

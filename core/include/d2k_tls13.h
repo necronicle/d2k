@@ -135,6 +135,7 @@ long d2k_tls_read(d2k_tls *t, uint8_t *buf, size_t cap, int wait_ms,
 /* Consumed TLS record bytes (including headers); missing is declared body only. */
 uint16_t d2k_tls_version(const d2k_tls *t);
 uint64_t d2k_tls_rx_wire_bytes(const d2k_tls *t);
+uint8_t d2k_tls_rx_alert(const d2k_tls *t);
 uint32_t d2k_tls_rx_record_missing(const d2k_tls *t);
 
 int  d2k_tls_peer_name(const d2k_tls *t);

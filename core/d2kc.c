@@ -329,23 +329,6 @@ static d2k_syn_status synthesis_https_provider(const d2k_tls_stream *stream,
     }
     return status;
 }
-static d2k_syn_status synthesis_record_provider(const d2k_tls_stream *stream,
-    const d2k_experiment *experiment,uint64_t generation,d2k_vres *out)
-{
-    d2k_application_request request;
-    if(d2k_sched_application_request(&request)!=1 || request.doh || request.ech ||
-       request.by_addr || request.transport!=6 ||
-       (request.shape!=D2K_SHAPE_MODERN && request.shape!=D2K_SHAPE_LEGACY) ||
-       (request.resource[0] && request.resource[0]!='/') ||
-       !memchr(request.resource,0,sizeof request.resource)) {
-        memset(out,0,sizeof *out);out->verdict=D2K_V_INCONCLUSIVE;out->owns_search=1;
-        return D2K_SYN_CLOSED;
-    }
-    if(!request.resource[0])snprintf(request.resource,sizeof request.resource,"/");
-    request.record_only=1;
-    return application_search_provider(&request,stream,experiment,generation,out);
-}
-
 /* Потолок сегмента отправителя замера (detect/raw.c): ставится по пределу
  * датапата вместе с d2k_sched_set_send_cap, чтобы замер и план шли одними
  * сегментами (поле 22.10.2026, issue #5/#7). */
@@ -402,63 +385,6 @@ typedef struct {
     volatile sig_atomic_t halt;
     dns_journal_cursor cursor;
 } dns_journal_reader;
-/* Local Keenetic RCI handles show/log without opening an ndmc CLI session.
- * Ask for a small tail normally, the firmware ring on a burst. */
-static int journal_snapshot(unsigned lines,dns_journal_cursor *cursor,dns_journal_hits *hits) {
-    char command[256];
-    snprintf(command,sizeof command,
-        "curl -q -fs --noproxy '*' --max-time %u -H 'Content-Type: application/json' "
-        "-d '{\"once\":true,\"max-lines\":%u}' http://127.0.0.1:79/rci/show/log",lines>32 ? 12U : 3U,lines);
-    FILE *f=popen(command,"r");
-    if(!f)return -1;
-    char *data=NULL;
-    size_t used=0,cap=0;
-    int complete=0;
-    while(!feof(f) && !ferror(f)) {
-        if(used==cap) {
-            if(cap>=8*1024*1024)break;
-            size_t larger=cap ? cap*2 : 4096;
-            char *grown=realloc(data,larger);
-            if(!grown)break;
-            data=grown;cap=larger;
-        }
-        used+=fread(data+used,1,cap-used,f);
-    }
-    complete=feof(f) && !ferror(f);
-    int status=pclose(f);
-    int rc=complete && !status && used ? dns_journal_parse(data,used,cursor,hits) : -1;
-    free(data);
-    return rc;
-}
-
-static int journal_api_poll(dns_journal_cursor *next,dns_journal_hits *hits) {
-    dns_journal_cursor previous=*next;
-    int failed=journal_snapshot(next->ready ? 32 : 1,next,hits);
-    if(!failed && !previous.text_mode && previous.ready && next->first!=UINT64_MAX &&
-       next->first>previous.last && next->first-previous.last>1) {
-        uint64_t gap=next->last-previous.last;
-        unsigned lines=gap>=3000-32 ? 3000 : (unsigned)gap+32;
-        *next=previous;
-        failed=journal_snapshot(lines,next,hits);
-        /* If even the expanded tail moved past the cursor, read the ring. */
-        if(!failed && lines<3000 && next->first!=UINT64_MAX &&
-           next->first>previous.last && next->first-previous.last>1) {
-            *next=previous;
-            failed=journal_snapshot(3000,next,hits);
-        }
-    }
-    if(failed==1 && previous.text_mode) {
-        *next=previous;
-        failed=journal_snapshot(3000,next,hits);
-        if(failed==1) {
-            /* The CLI anchor has rolled out of the ring. Baseline as at startup. */
-            *next=(dns_journal_cursor){0};
-            failed=journal_snapshot(1,next,hits);
-        }
-    }
-    return failed;
-}
-
 /* Neither platform guarantees a timeout utility. Bound this child even if the
  * logging service accepts its connection and then stops responding. */
 static int journal_text_snapshot(int openwrt,int tail,dns_journal_cursor *next,dns_journal_hits *hits) {
@@ -473,7 +399,7 @@ static int journal_text_snapshot(int openwrt,int tail,dns_journal_cursor *next,d
         if(quiet<0 || dup2(quiet,STDERR_FILENO)<0)_exit(127);
         if(quiet!=STDERR_FILENO)close(quiet);
         alarm(20);
-        if(!openwrt)execl("/bin/ndmc","ndmc","-c","show log",(char *)NULL);
+        if(!openwrt)execl("/bin/ndmc","ndmc","-c",tail ? "show log 32" : "show log",(char *)NULL);
         else if(tail)execl("/sbin/logread","logread","-l","32",(char *)NULL);
         else execl("/sbin/logread","logread",(char *)NULL);
         _exit(127);
@@ -490,34 +416,27 @@ static int journal_text_snapshot(int openwrt,int tail,dns_journal_cursor *next,d
 }
 
 static int journal_cli_poll(int openwrt,dns_journal_cursor *next,dns_journal_hits *hits) {
-    if(openwrt) {
-        dns_journal_cursor previous=*next;
-        int rc=journal_text_snapshot(1,1,next,hits);
-        if(rc<=0)return rc;
-        /* Busy ring: the last read record may precede this tail. */
-        *next=previous;
-    }
+    /* Both readers return the oldest record first. A missing anchor means
+     * the tail rolled over. Older firmware may also reject the line count. */
+    dns_journal_cursor previous=*next;
+    int rc=journal_text_snapshot(openwrt,1,next,hits);
+    if(!rc || (openwrt && rc<0))return rc;
+    *next=previous;
+    hits->count=0;
     return journal_text_snapshot(openwrt,0,next,hits)<0 ? -1 : 0;
 }
 
 static void *dns_journal_run(void *context) {
     dns_journal_reader *reader=context;
-    int previous_mode=-1;
+    int unavailable=0;
     while(!reader->halt) {
         dns_journal_cursor next=reader->cursor;
         dns_journal_hits hits={0};
-        int failed=reader->openwrt || journal_api_poll(&next,&hits);
-        int mode=0;
-        if(failed) {
-            next=reader->cursor;
-            failed=journal_cli_poll(reader->openwrt,&next,&hits);
-            mode=failed ? 2 : 1;
-        }
-        if(mode!=previous_mode) {
-            if(mode==2)fprintf(stderr,"d2kc: DNS journal temporarily unavailable\n");
-            else if(!reader->openwrt && mode==1)fprintf(stderr,"d2kc: DNS journal using ndmc fallback\n");
-            else if(previous_mode>=0)fprintf(stderr,"d2kc: DNS journal using %s\n",reader->openwrt?"logread":"RCI");
-            previous_mode=mode;
+        int failed=journal_cli_poll(reader->openwrt,&next,&hits)!=0;
+        if(failed!=unavailable) {
+            if(failed)fprintf(stderr,"d2kc: DNS journal temporarily unavailable\n");
+            else fprintf(stderr,"d2kc: DNS journal using %s\n",reader->openwrt?"logread":"ndmc");
+            unavailable=failed;
         }
         if(!failed) {
             reader->cursor=next;
@@ -897,7 +816,7 @@ static void usage(void) {
         "  --mark     метка verifier-зондов; они идут через NFQUEUE (умолчание 0x2d)\n"
         "  --synthesis-only: disable all legacy searches and catalog plans (requires SHADOW+NEWCHAIN)\n"
         "  --synthesis-https: opt in to bounded HTTPS synthesis in the working controller\n"
-        "  --synthesis-record: ask measured TLS record questions in the working controller\n"
+        "  --synthesis-record: check TLS records only after a measured receive cutoff\n"
         "  --newchain-store PATH: opt-in working bindings from SHADOW (default disabled)\n"
         "  --shadow-queue ограниченная очередь TLS-подозрений для тени (умолчание — выключено)\n"
         "  --dns-upstreams снимок текущих DNS-апстримов; изменения подхватываются автоматически\n"
@@ -999,46 +918,6 @@ static int ct_peers_live(const d2k_ct_tuple *self, unsigned *flows, unsigned *ju
     if (d2k_ct_dump_fd(g_ct_fd, g_ct_seq, self->family, peers_cb, &c, 200) < 0) return -1;
     *flows = c.flows; *judged = c.judged; *answered = c.answered;
     return 0;
-}
-
-static d2k_diag *diagnostics;
-static void diagnostic_event(void *ctx,const d2k_diag_event *e) {
-    (void)ctx;d2k_diag_record(diagnostics,e);
-}
-static void diagnostic_tick(d2k_sched *s,int64_t now) {
-    static int64_t checked=-1000,written=-60000;
-    if(now>=checked && now-checked<1000)return;
-    checked=now;
-    if(!d2k_diag_enabled(D2K_DIAG_DIR)) {
-        /* Finish cleanup if an export raced the panel's disable operation. */
-        if(diagnostics) (void)d2k_diag_toggle(D2K_DIAG_DIR,0);
-        d2k_diag_free(diagnostics);diagnostics=NULL;
-        d2k_sched_diagnostics(s,NULL,NULL);
-        d2k_httpsearch_diagnostics(g_hs,NULL,NULL);
-        return;
-    }
-    if(!diagnostics) {
-        diagnostics=d2k_diag_new();if(!diagnostics)return;
-        d2k_sched_diagnostics(s,diagnostic_event,NULL);
-        d2k_httpsearch_diagnostics(g_hs,diagnostic_event,NULL);
-        written=now-60000;
-    }
-    if(now>=written && now-written<60000)return;
-    written=now;
-    d2k_diag_counts counts;d2k_sched_diagnostic_counts(s,&counts);
-    d2k_httpsearch_diagnostic_counts(g_hs,&counts);
-    d2k_diag_sample(diagnostics,now,&counts,"/proc","/opt/d2k/run");
-    char path[512],tmp[512];
-    if(d2k_diag_path(path,sizeof path,D2K_DIAG_DIR,"report.json") ||
-       d2k_diag_path(tmp,sizeof tmp,D2K_DIAG_DIR,"report.new"))return;
-    /* Directory is private; interrupted writes are never served by the panel. */
-    unlink(tmp);
-    int fd=open(tmp,O_WRONLY|O_CREAT|O_EXCL,0600);if(fd<0)return;
-    FILE *f=fdopen(fd,"w");if(!f){close(fd);unlink(tmp);return;}
-    int bad=d2k_diag_write(diagnostics,f);long size=ftell(f);
-    if(size<0||(unsigned long)size>D2K_DIAG_REPORT_MAX)bad=1;
-    if(fclose(f))bad=1;
-    if(bad||!d2k_diag_enabled(D2K_DIAG_DIR)||rename(tmp,path))unlink(tmp);
 }
 
 static void controller_stop_event(int poll_error,int proto_bad) {
@@ -1156,6 +1035,8 @@ int main(int argc, char **argv) {
     }
 
     d2k_life_start(D2K_DIAG_DIR,health_path,"d2kc");
+    /* Retire the optional recorder on upgrade, keeping lifecycle.log. */
+    if(d2k_diag_enabled(D2K_DIAG_DIR)) (void)d2k_diag_toggle(D2K_DIAG_DIR,0);
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa = {0};
     sigemptyset(&sa.sa_mask);
@@ -1377,7 +1258,6 @@ int main(int argc, char **argv) {
     /* Keep research searches out of the restored working controller. An
        experimental result must not delay or short-circuit its measurements. */
     d2k_detect_synthesis_set(synthesis_only ? synthesis_session_provider :
-                             synthesis_record ? synthesis_record_provider :
                              synthesis_https ? synthesis_https_provider : NULL);
     d2k_sched_application_synthesis_hook=synthesis_only ? application_synthesis_dispatch : NULL;
     d2k_sched_https_record_synthesis_hook=synthesis_record && !synthesis_only ?
@@ -1409,7 +1289,7 @@ int main(int argc, char **argv) {
         fprintf(stderr,"d2kc: SYNTHESIS_ONLY dependencies rejected\n");return 2;
     }
     if(synthesis_only)printf("d2kc: SYNTHESIS_ONLY=1: старый поиск и восстановление каталога отключены; цели владельца — в DIRECT тени\n");
-    else if(synthesis_record)printf("d2kc: SYNTHESIS_RECORD=1: измерительные вопросы TLS-записей включены\n");
+    else if(synthesis_record)printf("d2kc: SYNTHESIS_RECORD=1: проверка TLS-записей только после измеренного обрыва приёма\n");
     else if(synthesis_https)printf("d2kc: SYNTHESIS_HTTPS=1: HTTPS-опыты включены в рабочем контроллере\n");
     /* Restore acknowledged bindings before admitting client events or old
        catalog work. Five seconds bounds startup on a broken control peer;
@@ -1514,6 +1394,7 @@ int main(int argc, char **argv) {
     ct_worker_start();
     while (!stop_asked) {
         int64_t dns_now=now_ms();
+        d2k_sched_event_time(s,dns_now);
 #ifdef D2K_TRUSTED_DOH
         d2k_dns_capture_drain_full(dns_capture,dns_now,observe_dns_question,observe_dns_answer,s);
         if(provider_ips.dirty && provider_ips_path && dns_now-last_ip_save>=100) {
@@ -1550,6 +1431,9 @@ int main(int argc, char **argv) {
         int64_t t = now_ms();
         int wait = (int)(TICK_MS - (t - last_tick));
         if (wait < 0) { wait = 0; }
+        int queue_wait = d2k_sched_queue_wait_ms(s,t);
+        int64_t queue_due = queue_wait < 0 ? -1 : t + queue_wait;
+        if (queue_wait >= 0 && queue_wait < wait) wait = queue_wait;
         if (d2k_sched_sync_pending(s)) {
             /* Пока проход по каталогу не закончен, круг цикла не ждёт: каждая
                порция обязана идти сразу за чтением событий. */
@@ -1596,6 +1480,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "d2kc: poll: %s\n", strerror(errno));
             break;
         }
+        /* poll may have slept for almost a full scheduler tick. */
+        d2k_sched_event_time(s,now_ms());
         if(pr>0 && (pfd[4].revents&POLLIN)) {
             char domain[256];
             while(read(journal_pipe[0],domain,sizeof domain)==sizeof domain) {
@@ -1728,8 +1614,8 @@ int main(int argc, char **argv) {
         int more = d2k_sched_sync_step(s);
 
         t = now_ms();
-        if (more || t - last_tick >= TICK_MS || (pr > 0 && (pfd[1].revents & POLLIN))) {
-            diagnostic_tick(s,t);
+        if (more || d2k_sched_sync_pending(s) || (queue_due >= 0 && t >= queue_due) ||
+            t - last_tick >= TICK_MS || (pr > 0 && (pfd[1].revents & POLLIN))) {
             d2k_sched_tick(s, t);
             last_tick = t;
         }
@@ -1827,7 +1713,6 @@ int main(int argc, char **argv) {
     d2k_provider_ips_free(&provider_ips);
 #endif
     d2k_sched_free(s);
-    d2k_diag_free(diagnostics);diagnostics=NULL;
     if (cat.revision != saved_catalog_revision) {
         if (save_atomic(&cat, catpath, err, sizeof err) != 0) {
             fprintf(stderr, "d2kc: каталог не сохранён на выходе: %s\n", err);

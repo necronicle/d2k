@@ -98,6 +98,15 @@ static inline int d2k_resource_contract_ok(const char *path) {
     }
     return 1;
 }
+/* References are hints. Prefer render dependencies over generic URLs,
+ * retaining the latter when the document contains no better evidence. */
+static inline int d2k_resource_priority(const char *path) {
+    const char *ext = strrchr(path, '.');
+    if (!ext) return 1;
+    if (!strcmp(ext,".css")) return 3;
+    if (!strcmp(ext,".js") || !strcmp(ext,".mjs")) return 2;
+    return !strcmp(ext,".xml") || !strcmp(ext,".json") || !strcmp(ext,".ico") ? 0 : 1;
+}
 static inline void d2k_resource_add(d2k_resource_scan *s, const char *url) {
     const char *host = NULL;
     if (!strncmp(url, "https://", 8)) host = url + 8;
@@ -116,7 +125,11 @@ static inline void d2k_resource_add(d2k_resource_scan *s, const char *url) {
     }
     name[n] = 0;
     for (size_t i = 0; i < s->count; i++)
-        if (!strcmp(name, s->refs[i].host)) return; /* One resource per host. */
+        if (!strcmp(name, s->refs[i].host)) {
+            if (d2k_resource_priority(path) > d2k_resource_priority(s->refs[i].path))
+                strcpy(s->refs[i].path, path);
+            return;
+        }
     if (s->count == D2K_RESOURCE_COUNT) return;
     strcpy(s->refs[s->count].host, name);
     strcpy(s->refs[s->count++].path, path);

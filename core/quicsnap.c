@@ -8,6 +8,7 @@
 
 /* quicsnap.c — снимок QUIC-приветствия клиента из нескольких датаграмм.
  * Зачем, формат и контракты — в шапке d2k_quicsnap.h. */
+#include <stdio.h>
 #include <string.h>
 
 #include "d2k_quicsnap.h"
@@ -95,6 +96,32 @@ int d2k_qsnap_sni(const d2k_qsnap *s, char *out, size_t cap) {
     }
     return d2k_quic_hello_name(ch, chl, out, cap);
 }
+
+/* Исполним ли подтверждённый разрез CRYPTO на этой пачке: собираем ClientHello,
+   берём координату середины SNI и ищем датаграмму, кадр CRYPTO которой её
+   содержит и где хватает PADDING под второй заголовок. Это ровно то, что
+   сделает исполнитель (core/quic.c + plan_apply.c). */
+int d2k_qsnap_split_fit(const uint8_t *p, size_t n) {
+    d2k_qsnap s;
+    if (!p || d2k_qsnap_parse(p, n, &s) != 0) { return 0; }
+    uint8_t ch[QSN_CH_MAX];
+    size_t chl = 0;
+    uint64_t mid = 0;
+    if (d2k_qsnap_client_hello(&s, ch, sizeof ch, &chl) != 0 ||
+        d2k_quic_hello_sni_mid(ch, chl, &mid) != 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < s.n; i++) {
+        uint8_t out[D2K_QW_MAX_DGRAM];
+        size_t ol = 0;
+        if (s.len[i] <= sizeof out &&
+            d2k_quic_initial_split_crypto_at(s.dg[i], s.len[i], mid, out, sizeof out, &ol) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 
 int d2k_qsnap_form(const d2k_qsnap *s, d2k_quic_form *f) {
     uint8_t ch[QSN_CH_MAX];

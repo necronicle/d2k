@@ -301,8 +301,12 @@ async function main(){
    const b=await evaluate('(()=>{const r=document.querySelector("#telegram-body").getBoundingClientRect();return {x:r.x+scrollX,y:r.y+scrollY,width:r.width,height:r.height}})()');
    const s=await call('Page.captureScreenshot',{format:'png',clip:{...b,scale:2}});fs.writeFileSync(path.join(process.env.D2K_TUNNEL_SHOTS,'9-reduced-motion-connected.png'),Buffer.from(s.data,'base64'))}
   await call('Emulation.setEmulatedMedia',{features:[]});
-  await until('document.querySelector("#diagnostic-status").textContent.includes("Сбор выключен")','diagnostic collector is off by default');
-  assert.equal(await evaluate('document.querySelector("#diagnostic-download").hidden'),false,'basic diagnostic download while disabled');
+  await call('Page.setDownloadBehavior',{behavior:'allow',downloadPath:profile});
+  await evaluate('document.querySelector("#diagnostic-download").click()');
+  await until('document.querySelector("#diagnostic-status").textContent.includes("передан")','log download');
+  const download=path.join(profile,'d2k-logs.txt');
+  for(let i=0;i<50 && !fs.existsSync(download);i++) await wait(100);
+  assert.match(fs.readFileSync(download,'utf8'),/router_at_download[\s\S]*d2kc\.log/);
   assert.deepEqual(exceptions,[]);
   console.log('Browser + C panel: rendering, honesty, polling, layout and all six commands passed.');
  }finally{await panel.close()}

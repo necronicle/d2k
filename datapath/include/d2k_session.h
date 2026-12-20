@@ -33,6 +33,7 @@
 #include "d2k_nl.h"
 #include "d2k_preflight.h"
 #include "d2k_preflight_lease.h"
+#include "d2k_lowport.h"
 
 /* Что делать с пакетом, который нам дали. */
 typedef enum {
@@ -116,6 +117,12 @@ typedef struct {
     uint8_t  first_payload;
     uint8_t  udp_hold_wait;
     uint8_t  udp_hold_ready;
+    /* Внешний hold: выбранный план — разрез qsplit, и середина SNI из
+       собранного ClientHello (поток CRYPTO) для выбора датаграммы пачки. */
+    uint8_t  udp_hold_qsplit;
+    uint8_t  udp_hold_qsplit2;
+    uint8_t  udp_split_mid_valid;
+    uint64_t udp_split_mid;
     /* Датаграмма снята quicdeny (задача 50, раунд 2): QUIC для имени не
        пропускается. Удержанная пачка снимается целиком, хвосты не
        переотправляются. */
@@ -142,6 +149,11 @@ typedef struct {
        полный кортеж — те же байты, переустановленные заново, это ДРУГАЯ
        привязка. */
     uint8_t  udp_defer_pending;
+    /* Выбранный для этого потока низкий исходный порт (REC_LOWPORT), 0 — не
+       запрашивался. Правило точной четвёрки уже готово, если план применён. */
+    uint16_t lowport_port;
+    uint64_t lowport_wait_gen;
+    d2k_ct_tuple lowport_flow;
     d2k_key  udp_defer_key;
     uint8_t  udp_defer_plan_id[D2K_PLAN_ID_LEN];
     uint8_t  udp_defer_trial_id[D2K_TRIAL_ID_LEN];
@@ -156,6 +168,10 @@ typedef struct d2k_session d2k_session;
 typedef int (*d2k_record_gate_fn)(void *ctx, const d2k_ct_tuple *reply, uint64_t gen, int prepare);
 void d2k_session_set_record_gate(d2k_session *s, d2k_record_gate_fn gate, void *ctx);
 void d2k_session_set_record_shift(d2k_session *s,int enabled);
+/* The worker owns port allocation and firewall changes. */
+typedef int (*d2k_lowport_gate_fn)(void *, const d2k_ct_tuple *, uint64_t,
+                                   uint64_t, int, uint16_t *);
+void d2k_session_set_lowport(d2k_session *s, d2k_lowport_gate_fn gate, void *ctx);
 
 /* Startup configuration only. Disabled by default; no FSM calls while off.
  * DROP means the caller must NF_DROP the current ID BEFORE sending out,
@@ -283,6 +299,8 @@ void d2k_session_udp_hold_end(d2k_session *s, const d2k_key *key);
 /* End a successful hold and preserve first-packet semantics for the immediate
  * replay of its original client datagram. */
 void d2k_session_udp_hold_replay(d2k_session *s, const d2k_key *key);
+/* qsplit=2: пара датаграмм пересобрана внешним hold-replay (d2kd). */
+void d2k_session_udp_qsplit2_ready(d2k_session *s, const d2k_key *key, int ready);
 /* 1 when this already-processed UDP datagram was the first client-side
  * datagram the session counted on its flow (task 46: it opens the conntrack
  * clash window for the datagrams queued behind it).  Direction as in the UDP

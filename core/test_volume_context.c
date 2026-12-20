@@ -35,6 +35,7 @@ static int retry_outcome;
    при этом остальные identity режутся на ~23 КБ. Ответ не начался — мерить
    было нечем. Маска номеров вызовов, которые вернут пустой ответ. */
 static unsigned unstarted;
+static uint8_t peer_alert;
 static int short_206;
 static int complete_ok;
 static int send_fail;
@@ -215,6 +216,7 @@ d2k_ver_result d2k_verify_probe_baseline(const char *ip, uint16_t port,
     }
     if (unstarted & (1u << baseline_calls)) {
         memset(&r, 0, sizeof r); r.fd = -1;
+        r.rx_tls_alert=peer_alert;
         r.level = D2K_VER_HANDSHAKE; r.name_ok = 1; r.negotiated_tls = 0x0304;
         r.http_request_sent = 1;   /* запрос ушёл, ответа нет — молчание сервера */
         snprintf(r.reason, sizeof r.reason,
@@ -790,6 +792,12 @@ int main(void) {
     probe_response_volume(&mute, "127.0.0.1", 443, "context.test", 0, 1536, 0x2f, NULL);
     CHECK(baseline_calls == 4 && mute.rx_cut && mute.rx_silent_after_handshake && !mute.rx_unmeasured);
     CHECK(strstr(mute.rx_reason, "ответа нет") != NULL);
+    peer_alert=10;baseline_calls=0;
+    d2k_vol_result rejected={0};
+    probe_response_volume(&rejected,"127.0.0.1",443,"context.test",0,1536,0x2f,NULL);
+    CHECK(!rejected.rx_cut && !rejected.rx_silent_after_handshake && rejected.rx_unmeasured);
+    CHECK(rejected.rx_alert==10 && rejected.rx_alert_tls==0x0304);
+    peer_alert=0;
     /* ТИШИНА ПОСЛЕ СБОЯ — ТОЛЬКО ПРИ ПОВТОРЕ КОНТРОЛЕМ (ревью 02.12.2026).
        Первая попытка сорвалась, вторая дошла до рукопожатия и замолчала.
        Пока контрольная передача не повторила тишину, это не обрыв: сервис мог

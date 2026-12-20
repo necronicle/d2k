@@ -16,6 +16,7 @@
 #define d2k_tls_version fixture_version
 #define d2k_tls_rx_wire_bytes fixture_wire_bytes
 #define d2k_tls_rx_record_missing fixture_record_missing
+#define d2k_tls_rx_alert fixture_alert
 #include "quicconn.c"
 #include "verify.c"
 #include <assert.h>
@@ -64,6 +65,8 @@ void fixture_free_tls(d2k_tls *t){assert(t==(d2k_tls *)&token);freed++;}
 int fixture_peer_name(const d2k_tls *t){(void)t;return 1;}
 uint16_t fixture_version(const d2k_tls *t){(void)t;return 0x0304;}
 uint64_t fixture_wire_bytes(const d2k_tls *t){(void)t;return 100+position;}
+static uint8_t alert;
+uint8_t fixture_alert(const d2k_tls *t){(void)t;return alert;}
 uint32_t fixture_record_missing(const d2k_tls *t){(void)t;return 0;}
 static long unused_read(void *ctx,uint8_t *buf,size_t n,int wait,char *err,size_t cap) {
     (void)ctx;(void)buf;(void)n;(void)wait;(void)err;(void)cap;assert(0);return -1;
@@ -115,6 +118,9 @@ int main(void) {
     assert(r.local_refusal && connections==before);
     r=d2k_verify_https_probe_io(&io,seed,"bad\r\nHost: evil","/file",100,1200,0);
     assert(r.local_refusal && connections==before);
+    fail_tls=0;position=0;response="";alert=10;
+    r=d2k_verify_https_probe_io(&io,seed,"example.com","/file",100,1200,0);
+    assert(r.rx_tls_alert==10 && !r.status && r.http_request_sent);
     d2k_tls_probe_seed_free(seed);
     puts("owned HTTPS: complete/fractured/chunked HTTP, handshake failure, identity and input refusal pass");
     return 0;

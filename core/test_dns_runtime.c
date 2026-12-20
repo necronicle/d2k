@@ -66,7 +66,29 @@ static int verify(const char *name,const uint8_t ip[4],uint32_t *ms,void *ctx) {
     checks++;*ms=113;
     return ctx!=NULL;
 }
+static char jpeg_cmd[512];
+static FILE *jpeg_open(const char *cmd, const char *mode) {
+    (void)mode;
+    snprintf(jpeg_cmd,sizeof jpeg_cmd,"%s",cmd);
+    FILE *f=tmpfile();
+    T(f && fwrite("\xff\xd8\xff\xff\xd9" "200",1,8,f)==8);
+    rewind(f);
+    return f;
+}
+#define popen jpeg_open
+#define pclose fclose
+#include "d2k_thumbnail_jpeg.h"
+#undef popen
+#undef pclose
+
 int main(void) {
+    T(d2k_thumbnail_jpeg_tls("2001:4860:4830:600::","1.3",5));
+    T(strstr(jpeg_cmd," -6 ") && strstr(jpeg_cmd,"'i.ytimg.com:443:[2001:4860:4830:600::]'"));
+    T(!d2k_thumbnail_jpeg_tls("::1","1.3",5));
+    T(!d2k_thumbnail_jpeg_tls("fe80::1","1.3",5));
+    T(!d2k_thumbnail_jpeg_tls("2001:4860::1;true","1.3",5));
+    T(d2k_thumbnail_jpeg_tls("142.251.146.6","1.2",5));
+    T(strstr(jpeg_cmd," -4 ") && strstr(jpeg_cmd,"i.ytimg.com:443:142.251.146.6"));
     alarm(10);
     struct sockaddr_in a=loop(0),peer; socklen_t plen=sizeof peer;
     int udp=listener(SOCK_DGRAM,&a), tcp=listener(SOCK_STREAM,&a);

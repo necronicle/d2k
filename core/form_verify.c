@@ -59,6 +59,7 @@ d2k_ver_result d2k_verify_probe_form_on(int use_fd,const char *ip,uint16_t port,
     uint64_t before=d2k_tls_rx_wire_bytes(tls);
     d2k_app_result app={0};d2k_app_get(tls,sni,path,deadline_ms,&app);
     r.rx_tls_wire_bytes=d2k_tls_rx_wire_bytes(tls)-before;
+    r.rx_tls_alert=d2k_tls_rx_alert(tls);
     r.rx_tls_record_missing=d2k_tls_rx_record_missing(tls);
     r.status=app.status;r.body_bytes=app.body_bytes;
     r.http_version=app.http2?2:1;

@@ -913,12 +913,28 @@ static void test_quic_original_after_fakes(void) {
         CHECK(!memcmp(o + 28, v1_initial, sizeof v1_initial), "original bytes unchanged");
         CHECK(r.out[0].len == 31 && r.out[1].len == 31, "fakes unchanged");
     }
-    /* Всё ушло — исполнение доведено, повтор Initial плана не получает. */
+    /* Всё ушло — исполнение доведено. Новый Initial того же потока (повтор
+       по PTO или после Retry) — новый полёт приветствия: замер применяет
+       воздействие к КАЖДОМУ Initial, включая Retry, поэтому план снова
+       применяется, но молча: второго PLAN_DONE контроллер не получает. */
     for (size_t i = 0; i <= r.n_out; i++) d2k_session_sent(s, 1001 + i, &r.key, r.execution_id);
     CHECK(d2k_session_done(s) == 1, "fakes + original + verdict complete the execution");
     d2k_session_packet(s, pkt, n, 1300000000ull, buf, sizeof buf, &r);
+    CHECK(r.applied && r.n_out == 3 && r.verdict == D2K_VERDICT_DROP,
+          "a repeated Initial of the same flow receives the measured effect again");
+    CHECK(d2k_session_done(s) == 1 && d2k_session_applied(s) == 1,
+          "reapplying on a repeated Initial is silent, not a second completed trial");
+    for (size_t i = 0; i <= r.n_out; i++) d2k_session_sent(s, 1400000000ull + i, &r.key, r.execution_id);
+    CHECK(d2k_session_done(s) == 1, "silent reapply does not complete a trial again");
+    /* Короткий заголовок после рукопожатия — не Initial: воздействие не
+       повторяется. */
+    uint8_t short_dg[64];
+    memset(short_dg, 0, sizeof short_dg);
+    short_dg[0] = 0x40;
+    n = build_udp_pkt(pkt, 51700, 443, short_dg, sizeof short_dg);
+    d2k_session_packet(s, pkt, n, 1500000000ull, buf, sizeof buf, &r);
     CHECK(!r.applied && r.n_out == 0 && r.verdict == D2K_VERDICT_ACCEPT,
-          "a retransmit after a completed execution passes untouched");
+          "a short-header packet after the handshake passes untouched");
 
     /* 2. Фальшивка ушла, дальше отказ — оригинал отдан ядру после неё и
           снят conntrack. Повтор Initial того же потока обязан получить план. */
@@ -1014,6 +1030,117 @@ static void test_quic_crypto_split_name_in_second(void) {
     d2k_session_free(s);
 }
 
+/* Многодатаграммное приветствие, имя во второй: разрез исполняется по
+ * координатам собранного ClientHello в той датаграмме пачки, где лежит кадр
+ * с серединой имени. PN, длины, остальные байты CRYPTO и ClientHello целы. */
+static void test_quic_crypto_split_second_replay(void) {
+    d2k_session *s = d2k_session_new(64, 32);
+    d2k_plan *p = NULL;
+    char err[160];
+    uint8_t d1[1500], d2[1500], pkt[1600], buf[4096];
+    size_t l1 = 0, l2 = 0;
+    d2k_result r;
+    CHECK(s && d2k_plan_load(plan_qsplit, sizeof plan_qsplit, &p, err, sizeof err) == 0 &&
+          d2k_plantab_set_name(d2k_session_plans(s), (const uint8_t *)"example.com", 11, 1, p) == 0 &&
+          d2k_test_pq_initials("example.com", d1, &l1, d2, &l2) == 0,
+          "split/PQ second fixture");
+    if (!s || !l1) { d2k_session_free(s); return; }
+    d2k_key key;
+    size_t n = build_udp_pkt(pkt, 51910, 443, d1, l1);
+    CHECK(d2k_session_udp_hold_begin(s, pkt, n, 1000, &key) == 1, "PQ2: hold began");
+    d2k_session_packet(s, pkt, n, 1000, buf, sizeof buf, &r);
+    n = build_udp_pkt(pkt, 51910, 443, d2, l2);
+    d2k_session_packet(s, pkt, n, 1100, buf, sizeof buf, &r);
+    CHECK(r.udp_hold_ready && r.udp_hold_qsplit && r.udp_split_mid_valid && r.udp_split_mid > 0,
+          "PQ2: hold назвал разрез и координату середины имени");
+    uint64_t mid = r.udp_split_mid;
+    uint8_t want[1500];
+    size_t want_len = 0;
+    CHECK(d2k_quic_initial_split_crypto_at(d2, l2, mid, want, sizeof want, &want_len) == 0,
+          "PQ2: координата из hold режет вторую датаграмму");
+    uint8_t ch1[4096];
+    size_t chl1 = 0;
+    CHECK(d2k_quic_dgrams_hello((const uint8_t *const[]){d1, d2},
+                                (const size_t[]){l1, l2}, 2, ch1, sizeof ch1, &chl1) == 0,
+          "PQ2: исходный ClientHello пачки");
+    d2k_session_udp_hold_replay(s, &key);
+    n = build_udp_pkt(pkt, 51910, 443, d2, l2);
+    d2k_session_packet(s, pkt, n, 1200, buf, sizeof buf, &r);
+    CHECK(r.applied && r.n_out == 1 && r.verdict == D2K_VERDICT_DROP && r.first_payload == 0,
+          "PQ2: разрез применён ко второй датаграмме пачки");
+    if (r.n_out == 1) {
+        const uint8_t *o = buf + r.out[0].off;
+        CHECK(r.out[0].len == n && !memcmp(o + 28, want, want_len),
+              "PQ2: провод — разрез по собранной координате, длина та же");
+        uint8_t ch[4096];
+        size_t chl = 0;
+        CHECK(d2k_quic_dgrams_hello((const uint8_t *const[]){d1, o + 28},
+                                    (const size_t[]){l1, r.out[0].len - 28}, 2,
+                                    ch, sizeof ch, &chl) == 0 &&
+              chl == chl1 && !memcmp(ch, ch1, chl1),
+              "PQ2: ClientHello после разреза побайтно тот же");
+    }
+    d2k_session_free(s);
+}
+
+static const uint8_t plan_qsplit2[] = {
+    'D', '2', 'K', 'P', 0, 1, 0, 24, 0, 0, 0, 3,
+    0x00, 0x02, 0x00, 0x02, 17, 2,
+    0x01, 0x03, 0x00, 0x01, 0x00,
+    0x01, 0x0f, 0x00, 0x01, 0x02
+};
+
+/* quicsplit 2: разрез по ДВУМ уже присланным Initial. Пара готовится d2kd,
+ * сессия лишь удостоверяется, что флага пары нет — честный отказ, а с
+ * флагом — исполняет уже разрезанный хвост. */
+static void test_quic_crypto_split_two_datagrams(void) {
+    uint8_t d1[1500], d2[1500], tail[1500], head[1500], pkt[1600], buf[4096];
+    size_t l1 = 0, l2 = 0, tl = 0, hl = 0;
+    d2k_key key;
+    d2k_result r;
+    char err[160];
+    CHECK(d2k_test_pq_initials_sni_first("example.com", d1, &l1, d2, &l2) == 0 &&
+          d2k_quic_initial_split_datagrams(d1, l1, d2, l2, tail, sizeof tail, &tl,
+                                           head, sizeof head, &hl) == 0,
+          "split2: pair fixture assembled");
+    /* Имя в первой датаграмме ещё не весь ClientHello: пара обязана ждать. */
+    for (int ready = 0; ready < 2; ready++) {
+        d2k_session *s = d2k_session_new(64, 32);
+        d2k_plan *p = NULL;
+        size_t n = build_udp_pkt(pkt, 51920, 443, d1, l1);
+        CHECK(s && d2k_plan_load(plan_qsplit2, sizeof plan_qsplit2, &p, err, sizeof err) == 0 &&
+              d2k_plan_qsplit(p) == 2 &&
+              d2k_plantab_set_name(d2k_session_plans(s), (const uint8_t *)"example.com", 11, 1, p) == 0 &&
+              d2k_session_udp_hold_begin(s, pkt, n, 1000, &key) == 1,
+              "split2: plan loads and hold begins");
+        if (!s) { return; }
+        d2k_session_packet(s, pkt, n, 1000, buf, sizeof buf, &r);
+        CHECK(r.udp_hold_wait && !r.applied, "split2: first datagram held until full ClientHello");
+        n = build_udp_pkt(pkt, 51920, 443, d2, l2);
+        d2k_session_packet(s, pkt, n, 1100, buf, sizeof buf, &r);
+        CHECK(r.udp_hold_ready && r.udp_hold_qsplit2 && !r.udp_hold_qsplit && !r.applied,
+              "split2: hold asks for the two-datagram pair, not single qsplit");
+        d2k_session_udp_hold_replay(s, &key);
+        if (ready) { d2k_session_udp_qsplit2_ready(s, &key, 1); }
+        n = build_udp_pkt(pkt, 51920, 443, ready ? tail : d1, ready ? tl : l1);
+        d2k_session_packet(s, pkt, n, 1200, buf, sizeof buf, &r);
+        if (!ready) {
+            CHECK(!r.applied && r.n_out == 0 && r.skipped && strstr(r.skipped, "двумя датаграммами"),
+                  "split2: without prepared pair the plan refuses explicitly");
+        } else {
+            CHECK(r.applied && r.n_out == 1 && r.verdict == D2K_VERDICT_DROP,
+                  "split2: prepared tail executes");
+            if (r.n_out == 1) {
+                const uint8_t *o = buf + r.out[0].off;
+                CHECK(r.out[0].len == n && !memcmp(o + 28, tail, tl),
+                      "split2: wire bytes are the prepared tail");
+            }
+        }
+        if (ready) { d2k_session_udp_qsplit2_ready(s, &key, 0); }
+        d2k_session_free(s);
+    }
+}
+
 static void test_quic_crypto_split_plan(void) {
     d2k_session *s = d2k_session_new(64, 32);
     d2k_plan *p = NULL;
@@ -1046,8 +1173,170 @@ static void test_quic_crypto_split_plan(void) {
     for (size_t i = 0; i <= r.n_out; i++) d2k_session_sent(s, 1001 + i, &r.key, r.execution_id);
     CHECK(d2k_session_done(s) == 1, "split Initial + verdict complete the execution");
     d2k_session_packet(s, pkt, n, 1300000000ull, buf, sizeof buf, &r);
-    CHECK(!r.applied && r.n_out == 0 && r.verdict == D2K_VERDICT_ACCEPT,
-          "a retransmit after a completed split execution passes untouched");
+    CHECK(r.applied && r.n_out == 1 && r.verdict == D2K_VERDICT_DROP,
+          "a repeated Initial of the same flow is split again (Retry/PTO)");
+    if (r.n_out == 1) {
+        uint8_t want[1500];
+        size_t want_len = 0;
+        CHECK(d2k_quic_initial_split_crypto(v1_initial, sizeof v1_initial, want, sizeof want,
+                                            &want_len) == 0 &&
+              r.out[0].len == n && !memcmp(buf + r.out[0].off + 28, want, want_len),
+              "repeated split uses the same measured CRYPTO split");
+    }
+    CHECK(d2k_session_done(s) == 1 && d2k_session_applied(s) == 1,
+          "repeated split is silent, not a second completed trial");
+    d2k_session_free(s);
+}
+
+static size_t tlv_add(uint8_t *out, size_t n, uint16_t type,
+                      const uint8_t *data, size_t len) {
+    out[n++] = (uint8_t)(type >> 8); out[n++] = (uint8_t)type;
+    out[n++] = (uint8_t)(len >> 8); out[n++] = (uint8_t)len;
+    memcpy(out + n, data, len);
+    return n + len;
+}
+
+/* Составной план «фальшивка перед Initial + разрез CRYPTO» — ровно то, что
+ * замер задаёт составным вопросом. После завершённого исполнения новый Initial
+ * того же потока (Retry/PTO) обязан получить ОБА воздействия снова, а не
+ * только первое. */
+static void test_quic_composed_reapply_retry(void) {
+    uint8_t plan[128];
+    size_t pl = 0;
+    memcpy(plan, "D2KP", 4);
+    plan[4] = 0; plan[5] = 1;               /* schema */
+    plan[6] = 0; plan[7] = 10;              /* minexec: quicsplit */
+    plan[8] = 0; plan[9] = 0;               /* flags */
+    plan[10] = 0; plan[11] = 6;             /* records */
+    pl = 12;
+    const uint8_t proto[2] = {17, 2};
+    const uint8_t payload[5] = {0, 1, 0xDE, 0xAD, 0xBE};
+    const uint8_t poison[8] = {0, 1, 3, 0, 0, 0, 0, 0};
+    const uint8_t fake[10] = {0, 1, 0, 1, 2, 0, 0, 1, 0x30, 0xB0};
+    const uint8_t ord = 0, split = 1;
+    pl = tlv_add(plan, pl, 0x0002, proto, sizeof proto);
+    pl = tlv_add(plan, pl, 0x0010, payload, sizeof payload);
+    pl = tlv_add(plan, pl, 0x0011, poison, sizeof poison);
+    pl = tlv_add(plan, pl, 0x0101, fake, sizeof fake);
+    pl = tlv_add(plan, pl, 0x0103, &ord, 1);
+    pl = tlv_add(plan, pl, 0x010F, &split, 1);
+
+    d2k_session *s = d2k_session_new(64, 32);
+    d2k_plan *p = NULL;
+    char err[160];
+    uint8_t pkt[1600], buf[4096];
+    d2k_result r;
+    CHECK(s && d2k_plan_load(plan, pl, &p, err, sizeof err) == 0 &&
+          d2k_plantab_set_name(d2k_session_plans(s), (const uint8_t *)"example.com", 11, 1, p) == 0,
+          "composed fake+split plan loads for example.com");
+    if (!s || !p) { d2k_session_free(s); return; }
+    size_t n = build_udp_pkt(pkt, 51910, 443, v1_initial, sizeof v1_initial);
+    d2k_session_packet(s, pkt, n, 1000, buf, sizeof buf, &r);
+    CHECK(r.applied && r.n_out == 3 && r.verdict == D2K_VERDICT_DROP && r.first_payload == 2,
+          "composed plan emits both fakes and the split Initial");
+    for (size_t i = 0; i <= r.n_out; i++) d2k_session_sent(s, 1001 + i, &r.key, r.execution_id);
+    CHECK(d2k_session_done(s) == 1, "composed plan completes once");
+
+    uint8_t retry[1500];
+    size_t rl = 0;
+    CHECK(d2k_quic_probe_initial("example.com", retry, sizeof retry, &rl) == 0,
+          "second Initial (Retry/PTO) built");
+    n = build_udp_pkt(pkt, 51910, 443, retry, rl);
+    d2k_session_packet(s, pkt, n, 2000000000ull, buf, sizeof buf, &r);
+    CHECK(r.applied && r.n_out == 3 && r.verdict == D2K_VERDICT_DROP && r.first_payload == 2,
+          "new Initial of the same flow gets fakes AND the split again");
+    if (r.n_out == 3 && rl) {
+        uint8_t want[1500];
+        size_t wl = 0;
+        CHECK(d2k_quic_initial_split_crypto(retry, rl, want, sizeof want, &wl) == 0 &&
+              !memcmp(buf + r.out[2].off + 28, want, wl),
+              "reapply splits the Retry/PTO Initial itself, not the old first one");
+    }
+    CHECK(d2k_session_done(s) == 1 && d2k_session_applied(s) == 1,
+          "composed reapply is silent");
+    d2k_session_free(s);
+}
+
+static int test_pq_flight(const char *name, const uint8_t dcid[8],
+                          uint8_t *d1, size_t *l1, uint8_t *d2, size_t *l2) {
+    uint8_t ch[2048];
+    size_t chl = d2k_test_pq_hello(ch, sizeof ch, name);
+    if (chl <= D2K_TEST_PQ_CUT) return -1;
+    *l1 = d2k_test_pq_dgram(dcid, 0, 0, ch, D2K_TEST_PQ_CUT, d1, 1500);
+    *l2 = d2k_test_pq_dgram(dcid, 1, D2K_TEST_PQ_CUT, ch + D2K_TEST_PQ_CUT,
+                            chl - D2K_TEST_PQ_CUT, d2, 1500);
+    return (*l1 && *l2) ? 0 : -1;
+}
+
+/* Многодатаграммный клиент (Chrome ML-KEM) с планом «фальшивка перед головой
+ * пачки»: hold собирает имя по двум Initial, replay головы применяет план,
+ * хвост уходит сырым. Новый полёт того же потока (Retry/PTO, другой DCID)
+ * снова удерживается и получает воздействие — даже за окном HELLO_WINDOW,
+ * потому что это повторный Initial уже обслуженного потока, а не новый опыт. */
+static void test_quic_multi_reapply_retry(void) {
+    d2k_session *s = d2k_session_new(64, 32);
+    d2k_plan *p = NULL;
+    char err[160];
+    uint8_t pkt[1600], buf[4096];
+    d2k_result r;
+    CHECK(s && d2k_plan_load(plan_bytes, sizeof plan_bytes, &p, err, sizeof err) == 0 &&
+          d2k_plantab_set_name(d2k_session_plans(s), (const uint8_t *)"example.com", 11, 1, p) == 0,
+          "multi reapply plan fixture");
+    if (!s || !p) { d2k_session_free(s); return; }
+    static const uint8_t dcid1[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    static const uint8_t dcid2[8] = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28};
+    uint8_t d1[1500], d2[1500], e1[1500], e2[1500];
+    size_t l1 = 0, l2 = 0, m1 = 0, m2 = 0;
+    CHECK(test_pq_flight("example.com", dcid1, d1, &l1, d2, &l2) == 0 &&
+          test_pq_flight("example.com", dcid2, e1, &m1, e2, &m2) == 0,
+          "multi flight built");
+    d2k_key key;
+    size_t n = build_udp_pkt(pkt, 51921, 443, d1, l1);
+    CHECK(d2k_session_udp_hold_begin(s, pkt, n, 1000, &key) == 1, "multi2: hold began");
+    d2k_session_packet(s, pkt, n, 1000, buf, sizeof buf, &r);
+    CHECK(r.udp_hold_wait && !r.applied, "multi2: head held until name");
+    n = build_udp_pkt(pkt, 51921, 443, d2, l2);
+    CHECK(d2k_session_udp_hold_begin(s, pkt, n, 1050, NULL) == 1, "multi2: tail held");
+    d2k_session_packet(s, pkt, n, 1050, buf, sizeof buf, &r);
+    CHECK(r.udp_hold_ready && !r.applied, "multi2: ready");
+    d2k_session_udp_hold_replay(s, &key);
+    n = build_udp_pkt(pkt, 51921, 443, d1, l1);
+    d2k_session_packet(s, pkt, n, 1100, buf, sizeof buf, &r);
+    CHECK(r.applied && r.n_out == 3, "multi2: first flight applied");
+    uint64_t first_exec = r.execution_id;
+    for (size_t i = 0; i <= r.n_out; i++) d2k_session_sent(s, 1200 + i, &r.key, first_exec);
+    CHECK(d2k_session_done(s) == 1, "multi2: done once");
+    /* Заполнители с коротким заголовком уводят поток за окно HELLO_WINDOW. */
+    uint8_t short_dg[32];
+    memset(short_dg, 0, sizeof short_dg);
+    short_dg[0] = 0x40;
+    n = build_udp_pkt(pkt, 51921, 443, short_dg, sizeof short_dg);
+    for (int i = 0; i < 10; i++)
+        d2k_session_packet(s, pkt, n, 1300 + (uint64_t)i, buf, sizeof buf, &r);
+    /* Новый полёт после Retry: другой DCID, два Initial. */
+    n = build_udp_pkt(pkt, 51921, 443, e1, m1);
+    CHECK(d2k_session_udp_hold_begin(s, pkt, n, 2000000000ull, &key) == 1,
+          "multi2: Retry/PTO flight held beyond HELLO_WINDOW");
+    d2k_session_packet(s, pkt, n, 2000000000ull, buf, sizeof buf, &r);
+    CHECK(r.udp_hold_wait && !r.applied, "multi2: Retry head waits for name");
+    n = build_udp_pkt(pkt, 51921, 443, e2, m2);
+    CHECK(d2k_session_udp_hold_begin(s, pkt, n, 2000000100ull, NULL) == 1,
+          "multi2: Retry tail held");
+    d2k_session_packet(s, pkt, n, 2000000100ull, buf, sizeof buf, &r);
+    CHECK(r.udp_hold_ready && !r.applied, "multi2: Retry flight assembled");
+    d2k_session_udp_hold_replay(s, &key);
+    n = build_udp_pkt(pkt, 51921, 443, e1, m1);
+    d2k_session_packet(s, pkt, n, 2000000200ull, buf, sizeof buf, &r);
+    CHECK(r.applied && r.n_out == 3 && r.verdict == D2K_VERDICT_DROP &&
+          r.execution_id != first_exec,
+          "multi2: Retry flight head gets measured effect again");
+    if (r.n_out == 3) {
+        const uint8_t *o = buf + r.out[2].off;
+        CHECK(r.out[2].len == n && !memcmp(o + 28, e1, m1),
+              "multi2: replayed Retry head carries the new Initial bytes");
+    }
+    CHECK(d2k_session_done(s) == 1 && d2k_session_applied(s) == 1,
+          "multi2: reapply on Retry flight is silent");
     d2k_session_free(s);
 }
 
@@ -1298,6 +1587,7 @@ static void test_nameless_exchange(void) {
     d2k_session_free(s);
 }
 
+#include "test_media_hint.h"
 static void test_discord_voice(void) {
     /* STUN Binding — тот же voice-контекст, но отдельная строгая сигнатура и
        отдельное подтверждение ответа по transaction ID. */
@@ -1316,12 +1606,12 @@ static void test_discord_voice(void) {
                                           D2K_PLAN_SHAPE_VOICE) == 0,
               "STUN voice plan не загрузился");
         size_t sn = build_stun_binding(stun, 0x0001, txid);
-        /* Медиапорт Дискорда: STUN на него — голосовой класс (задача 17;
-           STUN на прочие порты класса не получает, см. test_stun_session). */
+        media_tls(s,"a.discord.media",67,4,500);
+        size_t prev=d2k_session_hellos(s);
         size_t n = build_udp_pkt(pkt, 64041, 50004, stun, sn);
         d2k_session_set_hook(s, D2K_HOOK_POSTROUTING);
         d2k_session_packet(s, pkt, n, 1000, buf, sizeof buf, &r);
-        CHECK(r.applied && d2k_session_hellos(s) == 1,
+        CHECK(r.applied && d2k_session_hellos(s) == prev+1,
               "STUN Binding Request не пошёл в voice Plan");
         CHECK(count_kind_name(s, D2K_JRN_HELLO_SNI, D2K_VOICE_CLASS) == 1,
               "STUN не назван классом voice");
@@ -3428,6 +3718,7 @@ static void test_udp_continue_stun(void) {
     uint8_t pkt[256], buf[4096], scratch[4096];
     d2k_result r;
     size_t sn = build_stun_binding(stun, 0x0001, txid);
+    media_tls(s,"a.discord.media",67,4,500);
     size_t n = build_udp_pkt(pkt, 64051, 50004, stun, sn);   /* Discord media port */
     d2k_session_set_hook(s, D2K_HOOK_POSTROUTING);
     d2k_session_packet(s, pkt, n, 1000, buf, sizeof buf, &r);
@@ -3641,9 +3932,13 @@ int main(void) {
     test_quic_first_packet_skips_conntrack_scan();
     test_routed_client_gets_no_plan_udp();
     test_quic_retry_resets_assembly();
+    test_quic_composed_reapply_retry();
+    test_quic_multi_reapply_retry();
     test_quic_original_after_fakes();
     test_quic_crypto_split_plan();
     test_quic_crypto_split_name_in_second();
+    test_quic_crypto_split_second_replay();
+    test_quic_crypto_split_two_datagrams();
     test_discord_voice();
     test_voice_trial_live_flow();
     test_nameless_initial();

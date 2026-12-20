@@ -58,11 +58,13 @@
 #include "d2k_udp_path.h"
 #include "d2k_routemark.h"
 #include "d2k_packet.h"
+#include "d2k_quic.h"
 #include "d2k_lateobs.h"
 #include "d2k_latewatch.h"
 #include "d2k_lwexec.h"
 #include "d2k_lwrules.h"
 #include "d2k_record_reply_rules.h"
+#include "d2k_lowport_rules.h"
 #include "d2k_http80.h"
 #include "d2k_http_trace.h"
 #include "d2k_icmpguard.h"
@@ -529,6 +531,7 @@ static void routes_refresh(void) {
     }
 }
 static d2k_udp_path udp_path;
+
 /* Предел длины посылки — по интерфейсу ВЫХОДА сырой посылки, а не по
    наименьшему MTU среди поднятых (поле 22.10.2026, issue #5/#7: VPN-туннель с
    MTU 1280 опускал предел всем, и каждый план с посылкой 1440 байт отвергался
@@ -650,20 +653,36 @@ static int hold_owns(const hold_context *c, const uint8_t *p, size_t n) {
    нельзя было понять, к какому потоку они относятся (разбор 13.12.2026).
    Печатаем только то, что уже лежит в пакете; нет разбора — вопросительный
    знак, а не выдуманный адрес. */
-static void log_flow_tuple(const d2k_nl_pkt *np, char *o, size_t cap) {
-    snprintf(o, cap, "?");
-    if (!np->have_payload || !np->payload || np->payload_len < 20) { return; }
-    const uint8_t *p = np->payload;
-    if ((p[0] >> 4) != 4) { return; }
-    const size_t ihl = (size_t)(p[0] & 0x0F) * 4;
-    if (ihl < 20 || np->payload_len < ihl + 8) { return; }
-    const uint8_t *src = p + 12, *dst = p + 16;
-    const uint8_t proto = p[9];
-    const uint8_t *sp = p + ihl, *dp = p + ihl + 2;
-    snprintf(o, cap, "%u.%u.%u.%u:%u->%u.%u.%u.%u:%u/%u",
-             src[0], src[1], src[2], src[3], (unsigned)((sp[0] << 8) | sp[1]),
-             dst[0], dst[1], dst[2], dst[3], (unsigned)((dp[0] << 8) | dp[1]),
-             (unsigned)proto);
+/* После перезаписи полезной нагрузки UDP в пачке qsplit 2 контрольная
+ * сумма обязана сойтись заново: d2k_udp_out_batch шлёт остаток пачки как
+ * есть и её не пересчитывает (проверено полем 20.12.2026). */
+static uint32_t q2_sum16(const uint8_t *p, size_t n, uint32_t s) {
+    while (n >= 2) { s += ((uint32_t)p[0] << 8) | p[1]; p += 2; n -= 2; }
+    if (n) { s += (uint32_t)*p << 8; }
+    return s;
+}
+
+static void q2_udp_checksum(uint8_t *pkt, size_t len, const d2k_packet_view *pv) {
+    if (!pkt || !pv || pv->l4 + 8 > len) { return; }
+    uint8_t *u = pkt + pv->l4;
+    size_t ulen = len - pv->l4;
+    u[6] = u[7] = 0;
+    uint32_t s = 0;
+    if (pv->family == 4) {
+        s = q2_sum16(pkt + 12, 8, s);
+    } else if (pv->family == 6) {
+        s = q2_sum16(pkt + 8, 32, s);
+    } else {
+        return;
+    }
+    s += 17u;
+    s += (uint32_t)(ulen & 0xffffu);
+    s = q2_sum16(u, ulen, s);
+    while (s >> 16) { s = (s & 0xffffu) + (s >> 16); }
+    uint16_t c = (uint16_t)~s;
+    if (c == 0) { c = 0xffffu; }
+    u[6] = (uint8_t)(c >> 8);
+    u[7] = (uint8_t)c;
 }
 
 typedef struct { d2k_raw *raw; char err[256]; } original_sender;
@@ -2303,6 +2322,7 @@ int main(int argc, char **argv) {
     d2k_nfq *record_queue = NULL;
     d2k_raw *record_raw = NULL;
     d2k_record_rules *record_rules = NULL;
+    d2k_lowport_rules *lowport_rules = NULL;
     if (mode == MODE_APPLY && record_shift_bit) {
         d2k_nfq_cfg strict = cfg;
         strict.queue ^= 0x8000u;
@@ -2350,6 +2370,17 @@ int main(int argc, char **argv) {
     d2k_session *sess = d2k_session_new(flows, journal);
     if(sess && record_queue && record_rules)
         d2k_session_set_record_gate(sess, d2k_record_rules_gate, record_rules);
+    if (sess && mode == MODE_APPLY) {
+        lowport_rules = d2k_lowport_rules_start(D2K_LOWPORT_SLOTS, 128);
+        if (lowport_rules) {
+            d2k_session_set_lowport(sess, d2k_lowport_rules_request, lowport_rules);
+        } else {
+            fprintf(stderr, "d2kd: низкий исходный порт недоступен "
+                            "(таблица/точные NAT-правила не созданы)\n");
+            d2k_lowport_rules_stop(lowport_rules);
+            lowport_rules = NULL;
+        }
+    }
     if (sess && preflight && mode == MODE_APPLY &&
         d2k_session_set_preflight(sess, 1) != 0)
         fprintf(stderr, "d2kd: preflight выключен: не удалось создать таблицу\n");
@@ -2393,6 +2424,7 @@ int main(int argc, char **argv) {
         d2k_ctl_close(ctl);
         d2k_sched_free(sched);
         d2k_session_free(sess);
+        d2k_lowport_rules_stop(lowport_rules);
         d2k_record_rules_stop(record_rules);
         d2k_raw_close(record_raw);
         d2k_nfq_close(record_queue);
@@ -2671,6 +2703,7 @@ int main(int argc, char **argv) {
             timeout_ms = (d > 200) ? 200 : (int)d;
         }
 
+        if (udp_path.port_wait_count && timeout_ms > 2) timeout_ms = 2;
         if (pn && postnat_pending(pn) && timeout_ms > 2) timeout_ms = 2;
         struct pollfd pfd[9+D2K_EXP_PEERS_MAX];
         nfds_t nfd = 0;
@@ -2789,8 +2822,11 @@ int main(int argc, char **argv) {
             read_record_queue(record_queue,sess,record_raw,record_shift_bit,rbuf,sizeof rbuf);
         int read_follows = pr > 0 && (pfd[iq].revents & POLLIN);
         (void)d2k_udp_path_expire(&udp_path, now_ns(), read_follows);
-        if (read_follows) {
-            ssize_t n = d2k_nfq_recv(q, rbuf, sizeof rbuf, err, sizeof err);
+        d2k_port_wait pending_udp = {0};
+        int resume = d2k_udp_port_resume(&udp_path,lowport_rules,d2k_lowport_rules_request,
+                                         d2k_lowport_rules_forget,&pending_udp);
+        if (read_follows || resume) {
+            ssize_t n = resume ? 0 : d2k_nfq_recv(q, rbuf, sizeof rbuf, err, sizeof err);
             if (n == -1) {
                 st.recv_err++;
                 fprintf(stderr, "d2kd: %s\n", err);
@@ -2803,50 +2839,56 @@ int main(int argc, char **argv) {
                 /* Чтения не было: его номер не достаётся никому. */
                 d2k_udp_path_read(&udp_path, now_ns());
                 (void)d2k_udp_path_expire(&udp_path, now_ns(), 0);
-            } else if (n > 0) {
+            } else if (n > 0 || resume) {
                 t = now_ns();
-                d2k_udp_path_read(&udp_path, t);
+                if (!resume) d2k_udp_path_read(&udp_path, t);
                 d2k_nl_iter it;
                 d2k_nl_msg m;
                 d2k_nl_iter_init(&it, rbuf, (size_t)n);
-                while (d2k_nl_next(&it, &m)) {
-                    int32_t kerr = 0;
-                    if (d2k_nl_errno(&m, &kerr) == 0) {
-                        if (kerr != 0) {
-                            /* Молчаливо копить пакеты, получая EINVAL, уже
-                               случалось на этапе 0. Больше не молча. */
-                            fprintf(stderr, "d2kd: ядро отвергло сообщение: %s\n",
-                                    strerror(-kerr));
-                        }
-                        continue;
-                    }
-                    if ((m.type & 0xff) != D2K_NFQNL_MSG_PACKET) {
-                        continue;
-                    }
-
+                int waking = resume;
+                while (waking || d2k_nl_next(&it, &m)) {
+                    waking = 0;
                     d2k_nl_pkt np;
-                    if (d2k_nl_packet(&m, &np) != 0 || !np.have_hdr) {
-                        st.no_hdr++;
-                        continue;   /* вердикт слать некому: нет номера пакета */
-                    }
+                    if (resume) {
+                        np = pending_udp.np;
+                    } else {
+                        int32_t kerr = 0;
+                        if (d2k_nl_errno(&m, &kerr) == 0) {
+                            if (kerr != 0) {
+                                /* Молчаливо копить пакеты, получая EINVAL, уже
+                                   случалось на этапе 0. Больше не молча. */
+                                fprintf(stderr, "d2kd: ядро отвергло сообщение: %s\n",
+                                        strerror(-kerr));
+                            }
+                            continue;
+                        }
+                        if ((m.type & 0xff) != D2K_NFQNL_MSG_PACKET) {
+                            continue;
+                        }
 
-                    d2k_nfq_release_packet(q, np.id, np.have_mark ? np.mark : 0, 0);
-                    d2k_session_trace_nfq_rst(sess, &np, t);
-                    /* Release requests never reach discovery, hold or the
-                     * normal fake sender. ACCEPT encodes NF_REPEAT with the
-                     * temporary bit; the firewall consumes control tokens. */
-                    if (preflight && mode==MODE_APPLY && np.have_mark &&
-                        (np.mark==D2K_PF_RELEASE_MARK || np.mark==D2K_PF_TOKEN_MARK)) {
-                        (void)preflight_repeat(q,&np);
-                        continue;
-                    }
-                    if(dns_family_step(q,&np,dns_family_path,mode))continue;
-                    st.seen++;
-                    st.bytes += np.payload_len;
-                    /* ICMP идёт в очередь только как time-exceeded (S99d2k,
-                       D2K_IN) и к сессии отношения не имеет. */
-                    if (icmp_step(q, &np, t)) {
-                        continue;
+                        if (d2k_nl_packet(&m, &np) != 0 || !np.have_hdr) {
+                            st.no_hdr++;
+                            continue;   /* вердикт слать некому: нет номера пакета */
+                        }
+
+                        d2k_nfq_release_packet(q, np.id, np.have_mark ? np.mark : 0, 0);
+                        d2k_session_trace_nfq_rst(sess, &np, t);
+                        /* Release requests never reach discovery, hold or the
+                         * normal fake sender. ACCEPT encodes NF_REPEAT with the
+                         * temporary bit; the firewall consumes control tokens. */
+                        if (preflight && mode==MODE_APPLY && np.have_mark &&
+                            (np.mark==D2K_PF_RELEASE_MARK || np.mark==D2K_PF_TOKEN_MARK)) {
+                            (void)preflight_repeat(q,&np);
+                            continue;
+                        }
+                        if(dns_family_step(q,&np,dns_family_path,mode))continue;
+                        st.seen++;
+                        st.bytes += np.payload_len;
+                        /* ICMP идёт в очередь только как time-exceeded (S99d2k,
+                           D2K_IN) и к сессии отношения не имеет. */
+                        if (icmp_step(q, &np, t)) {
+                            continue;
+                        }
                     }
                     /* Зонды контроллера (метка зондов) — не трафик человека:
                        их вставку не заменяем и о ней не сообщаем, иначе
@@ -2886,7 +2928,7 @@ int main(int argc, char **argv) {
                     const uint32_t preflight_path = outbound ? np.outdev : np.indev;
                     d2k_session_set_packet_path(sess,preflight_path);
                     const uint32_t route_gate = d2k_routemark_gate(&routes,
-                        (np.have_payload && np.payload_len)
+                        resume ? pending_udp.flow.family : (np.have_payload && np.payload_len)
                             ? (uint8_t)(np.payload[0] >> 4) : 4,
                         outbound, np.have_mark, np.mark, probe_mark, mark,
                         np.have_outdev, np.outdev);
@@ -2898,7 +2940,7 @@ int main(int argc, char **argv) {
 
                     /* Own SYN/replies before capture/hold/accounting. A raw
                      * sender is mandatory; observe mode never starts a probe. */
-                    if (preflight && mode == MODE_APPLY && raw && !route_gate &&
+                    if (!resume && preflight && mode == MODE_APPLY && raw && !route_gate &&
                         np.have_payload && !np.truncated && np.payload_len>=40 &&
                         (((np.payload[0]>>4)==4 && np.payload[9]==6) ||
                          (preflight_ipv6 && (np.payload[0]>>4)==6 &&
@@ -2920,10 +2962,10 @@ int main(int argc, char **argv) {
                        first tail cannot escape while the ClientHello is still
                        incomplete.  The session only classifies; it never
                        concatenates these datagrams. */
-                    int udp_fed = udp_holding && np.have_payload && !np.truncated &&
+                    int udp_fed = !resume && udp_holding && np.have_payload && !np.truncated &&
                         d2k_udp_path_pre(&udp_path, np.id, np.payload, np.payload_len,
                                          umark, t, &udp_key);
-                    if (holding && np.have_payload && !np.truncated) {
+                    if (!resume && holding && np.have_payload && !np.truncated) {
                         /* НАЧАЛО ПОТОКА — ИЗ САМОГО ПОТОКА, а не из первого
                            байта куска: куски приветствия приходят в любом
                            порядке (замерено 17.09), и угадывать по содержимому
@@ -2980,7 +3022,7 @@ int main(int argc, char **argv) {
                     /* Observe the same assembled request identity as Session.
                        WAIT owns all originals; a synthetic view is never sent. */
                     d2k_http80_res http_observation={0};
-                    if (np.have_payload && !np.truncated &&
+                    if (!resume && np.have_payload && !np.truncated &&
                         !(probe_mark && np.have_mark && np.mark == probe_mark) &&
                         http80_step(q, mode == MODE_APPLY ? raw : NULL, ctl, np.id,
                                     np.payload, np.payload_len, t,
@@ -3000,10 +3042,19 @@ int main(int argc, char **argv) {
                     res.first_payload = 0xFF;
                     int controller_probe = probe_mark != 0 && np.have_mark &&
                                            np.mark == probe_mark;
-                    size_t tcp_segment_cap = mode == MODE_APPLY
+                    size_t tcp_segment_cap = !resume && mode == MODE_APPLY
                         ? tls_route_segment_cap(raw, np.payload, np.payload_len) : 0;
 
-                    if (!np.have_payload) {
+                    if (resume) {
+                        udp_key = pending_udp.key;
+                        udp_fed = 1;
+                        res.key = pending_udp.key;
+                        res.udp_hold_ready = !route_gate;
+                        res.udp_hold_qsplit = pending_udp.split;
+                        res.udp_hold_qsplit2 = pending_udp.split2;
+                        res.udp_split_mid_valid = pending_udp.mid_valid;
+                        res.udp_split_mid = pending_udp.mid;
+                    } else if (!np.have_payload) {
                         st.no_payload++;
                         res.skipped = "ядро не отдало пакет";
                     } else if (np.truncated) {
@@ -3034,9 +3085,9 @@ int main(int argc, char **argv) {
                        packets; owned/delayed DROP IDs must never be re-injected. */
                     /* Пакет наблюдаемого потока (этап 49) не освобождается с битом
                        снятия: правило D2K_WCLR сняло бы метку наблюдения. */
-                    int late_observed = np.have_payload && !np.truncated &&
+                    int late_observed = !resume && np.have_payload && !np.truncated &&
                                         d2k_lw_packet(&lwt, np.payload, np.payload_len, t);
-                    if (release_bit && mode == MODE_APPLY && np.have_payload && !np.truncated &&
+                    if (!resume && release_bit && mode == MODE_APPLY && np.have_payload && !np.truncated &&
                         !late_observed && !(np.have_mark && (np.mark & release_bit)) &&
                         d2k_session_retry_watch(sess, np.payload, np.payload_len) == 0)
                         d2k_nfq_release_packet(q, np.id, np.have_mark ? np.mark : 0, release_bit);
@@ -3061,9 +3112,12 @@ int main(int argc, char **argv) {
                        через план; взят удержанием, но сессия не удержала и не
                        собрала (ранний выход) — ячейка выпущена целиком здесь,
                        этот ID в ней (ревью I1). */
+                    if (udp_fed && res.udp_hold_ready && res.lowport_wait_gen &&
+                        d2k_udp_port_defer(&udp_path,&np, &res, d2k_session_plan_revision(sess))) continue;
                     int udp_how = udp_holding
                         ? d2k_udp_path_post(&udp_path, udp_fed, &udp_key, &res, &udp_batch)
                         : D2K_UDP_PATH_NORMAL;
+                    if (resume && udp_how != D2K_UDP_PATH_REPLAY) continue;
                     /* РЕШЕНИЯ ПО КЛИЕНТСКОМУ QUIC — В ЖУРНАЛ (поле 15.10.2026).
                        Строки исполнения писались только для зондов контроллера,
                        и о потоке Chrome, на который план не лёг, датапат не
@@ -3105,9 +3159,78 @@ int main(int argc, char **argv) {
                     if (udp_how == D2K_UDP_PATH_REPLAY) {
                         udp_replay = 1;
                         /* Apply the ordinary plan to the first original
-                           datagram only.  The remaining originals retain
-                           their own datagram boundaries and are released
-                           separately below. */
+                           datagram only... unless the plan is qsplit and the
+                           SNI midpoint from the assembled ClientHello lies
+                           in a later datagram of the batch: that datagram is
+                           the one the split must rewrite. It is moved to the
+                           front of our copy/order so the plan emits it while
+                           the other originals keep their relative order. */
+                        uint8_t hold_qsplit = res.udp_hold_qsplit;
+                        uint8_t hold_qsplit2 = res.udp_hold_qsplit2;
+                        uint8_t hold_mid_valid = res.udp_split_mid_valid;
+                        uint64_t hold_mid = res.udp_split_mid;
+                        d2k_key replay_key = res.key;
+                        if (hold_qsplit && hold_mid_valid && udp_batch.count > 1) {
+                            (void)d2k_udp_path_split_target(&udp_batch, hold_mid);
+                        }
+                        int q2_ok = 0;
+                        if (hold_qsplit2 && udp_batch.count >= 2 &&
+                            udp_batch.count <= D2K_UDP_HOLD_PACKETS) {
+                            d2k_packet_view pv[D2K_UDP_HOLD_PACKETS];
+                            const uint8_t *up[D2K_UDP_HOLD_PACKETS];
+                            size_t ul[D2K_UDP_HOLD_PACKETS];
+                            size_t ql[D2K_UDP_HOLD_PACKETS], ti = 0;
+                            uint8_t qout[D2K_UDP_HOLD_PACKETS * D2K_UDP_HOLD_PACKET];
+                            int ok = 1;
+                            for (size_t qi = 0; qi < udp_batch.count; qi++) {
+                                if (!d2k_packet_parse(udp_batch.packets[qi], udp_batch.len[qi], &pv[qi]) ||
+                                    pv[qi].protocol != 17 || pv[qi].l4 + 8 >= udp_batch.len[qi]) {
+                                    ok = 0;
+                                    break;
+                                }
+                                up[qi] = udp_batch.packets[qi] + pv[qi].l4 + 8;
+                                ul[qi] = udp_batch.len[qi] - pv[qi].l4 - 8;
+                            }
+                            int q2sr = -99;
+                            if (ok) q2sr = d2k_quic_initial_split_datagrams_n(up, ul, udp_batch.count,
+                                    qout, D2K_UDP_HOLD_PACKET, D2K_UDP_HOLD_PACKET, ql, &ti);
+                            if (ok && q2sr == 0) {
+                                for (size_t qi = 0; qi < udp_batch.count; qi++) {
+                                    if (ql[qi] != ul[qi]) { ok = 0; break; }
+                                    memcpy(udp_batch.packets[qi] + pv[qi].l4 + 8,
+                                           qout + qi * D2K_UDP_HOLD_PACKET, ql[qi]);
+                                    q2_udp_checksum(udp_batch.packets[qi], udp_batch.len[qi], &pv[qi]);
+                                }
+                            } else {
+                                ok = 0;
+                            }
+                            if (ok) {
+                                /* Хвостовая датаграмма едет первой, остальные
+                                   сохраняют свой порядок (как в qsplit 1). */
+                                if (ti > 0 && ti < udp_batch.count) {
+                                    uint32_t rid = udp_batch.ids[ti];
+                                    size_t rlen = udp_batch.len[ti];
+                                    uint32_t rmark = udp_batch.marks[ti];
+                                    uint8_t rpkt[D2K_UDP_HOLD_PACKET];
+                                    memcpy(rpkt, udp_batch.packets[ti], rlen);
+                                    for (size_t qi = ti; qi > 0; qi--) {
+                                        udp_batch.ids[qi] = udp_batch.ids[qi - 1];
+                                        udp_batch.len[qi] = udp_batch.len[qi - 1];
+                                        udp_batch.marks[qi] = udp_batch.marks[qi - 1];
+                                        memcpy(udp_batch.packets[qi], udp_batch.packets[qi - 1],
+                                               udp_batch.len[qi - 1]);
+                                    }
+                                    udp_batch.ids[0] = rid;
+                                    udp_batch.len[0] = rlen;
+                                    udp_batch.marks[0] = rmark;
+                                    memcpy(udp_batch.packets[0], rpkt, rlen);
+                                }
+                                q2_ok = 1;
+                            }
+                        }
+                        if (hold_qsplit2) {
+                            d2k_session_udp_qsplit2_ready(sess, &replay_key, q2_ok);
+                        }
                         np.id = udp_batch.ids[0];
                         np.payload = udp_batch.packets[0];
                         np.payload_len = udp_batch.len[0];
@@ -3131,13 +3254,16 @@ int main(int argc, char **argv) {
                                                    obuf, sizeof obuf, &res);
                             }
                         }
+                        if (hold_qsplit2) {
+                            d2k_session_udp_qsplit2_ready(sess, &replay_key, 0);
+                        }
                         if (controller_probe) {
                             fprintf(stderr, "d2kd: verifier QUIC replay: %s; applied=%u emits=%zu\n",
                                     res.skipped ? res.skipped : "план исполнен",
                                     (unsigned)res.applied, res.n_out);
                         } else {
                             {
-                                char tuple[64]; log_flow_tuple(&np, tuple, sizeof tuple);
+                                char tuple[160]; d2k_udp_log_tuple(&np, tuple, sizeof tuple);
                                 struct timespec lts; clock_gettime(CLOCK_REALTIME, &lts);
                                 struct tm ltm; localtime_r(&lts.tv_sec, &ltm);
                                 fprintf(stderr, "d2kd: клиент QUIC replay головы имя=%s%s: %s; "
@@ -3585,6 +3711,7 @@ int main(int argc, char **argv) {
             d2k_session_expire(sess, t, idle_ns);
             d2k_record_rules_poll(record_rules);
             d2k_record_rules_sweep(record_rules, d2k_session_record_owner, sess);
+            d2k_lowport_rules_tick(lowport_rules, t);
             if (lwx) {
                 d2k_lw_done lwd;
                 while (d2k_lwexec_poll(lwx, &lwd)) { d2k_lw_complete(&lwt, &lwd, t); }
@@ -3739,6 +3866,7 @@ int main(int argc, char **argv) {
     udp_follow = NULL;
     d2k_http80_free(http80);
     d2k_session_free(sess);
+    d2k_lowport_rules_stop(lowport_rules);
     d2k_record_rules_stop(record_rules);
     d2k_raw_close(record_raw);
     d2k_nfq_close(record_queue);

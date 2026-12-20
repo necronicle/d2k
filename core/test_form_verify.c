@@ -35,6 +35,7 @@ int d2k_tls_peer_name(const d2k_tls *tls) {assert(tls==(d2k_tls *)expected_form)
 const char *d2k_tls_alpn(const d2k_tls *tls) {assert(tls==(d2k_tls *)expected_form);return "h2";}
 uint16_t d2k_tls_version(const d2k_tls *tls) {assert(tls==(d2k_tls *)expected_form);return 0x0304;}
 uint64_t d2k_tls_rx_wire_bytes(const d2k_tls *tls) {assert(tls==(d2k_tls *)expected_form);return 1024;}
+uint8_t d2k_tls_rx_alert(const d2k_tls *tls) {assert(tls==(d2k_tls *)expected_form);return 0;}
 uint32_t d2k_tls_rx_record_missing(const d2k_tls *tls) {assert(tls==(d2k_tls *)expected_form);return 0;}
 void d2k_tls_free(d2k_tls *tls) {assert(tls==(d2k_tls *)expected_form);}
 void d2k_app_get(d2k_tls *tls,const char *host,const char *path,int wait,d2k_app_result *out) {

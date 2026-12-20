@@ -55,6 +55,32 @@ int main(void) {
     d2k_sched_cpu_hook=stub_cpu;d2k_sched_mem_hook=stub_mem;d2k_sched_ct_hook=stub_ct;
     int sv[2];CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,sv),"raw refine socketpair");
     drain_fd=sv[1];fcntl(drain_fd,F_SETFL,fcntl(drain_fd,F_GETFL,0)|O_NONBLOCK);g_server_port=443;
+    /* Forwarded camera events can name either endpoint as the server. */
+    static const char *peers[]={"192.168.2.15","10.1.2.3","172.16.0.1","172.31.255.255",
+        "169.254.1.1","fd12::1","fe80::1","::ffff:192.168.2.15","172.32.0.1","2001:db8::1"};
+    for(size_t i=0;i<sizeof peers/sizeof *peers;i++)for(int side=0;side<2;side++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,sv[0],0x2d);CHECK(s,"local scheduler");if(!s)continue;
+        d2k_sched_set_say(s,collect_say,NULL);forget_sent();saidbuf[0]=0;
+        d2k_ev su=ev_suspect(17,40700);
+        su.family=strchr(peers[i],':')?6:4;
+        int af=su.family==6?AF_INET6:AF_INET;
+        su.client_side=side?D2K_CLIENT_SIDE_LOW:D2K_CLIENT_SIDE_HIGH;
+        su.low_port=side?40700:23054;su.high_port=side?23054:40700;
+        inet_pton(af,peers[i],side?su.high_ip:su.low_ip);
+        inet_pton(af,su.family==6?"fd00:1::2":"192.168.1.8",side?su.low_ip:su.high_ip);
+        su.client_shape=D2K_LINK_SHAPE_RAW;su.planned=D2K_LINK_PLANNED_NO;
+        su.code=D2K_SUSPECT_SILENT;su.flow_epoch[0]=1;su.flow_incarnation=42;
+        d2k_sched_event(s,&su);spin(s,3);drain();
+        CHECK(sent_command_count(D2K_CMD_RAW_MEASURE,NULL,0)==(i>=8),"wrong measurement for local or external peer");
+        if(i<8) {
+            CHECK(!d2k_sched_active(s),"local RAW target reached live searches");
+            su.client_shape=0; /* address-only UDP, no protocol classification */
+            d2k_sched_event(s,&su);
+            CHECK(!d2k_sched_active(s),"local UDP target reached live searches");
+        }
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
     for(int tr=6;tr<=17;tr+=11)for(int variant=0;variant<7;variant++) {
         const char *derived=tr==6?"raw-split-10":"raw-udp-fragment";
         d2k_catalog cat;catalogue(&cat,variant==0?8443:443,variant==3||variant==6,tr);

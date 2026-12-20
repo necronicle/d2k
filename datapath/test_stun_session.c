@@ -213,6 +213,7 @@ static void live_trial(void) {
 }
 
 /* STUN на медиапортах Discord получает общий план, прочий — только адресный. */
+#include "test_media_hint.h"
 static void discord_edge_ports(void) {
     static const uint16_t ports[] = {19293, 19294, 19331, 19344, 19345};
     const uint8_t txid[12] = {1};
@@ -232,13 +233,27 @@ static void discord_edge_ports(void) {
           d2k_plantab_set_name_shaped(d2k_session_plans(s),
               (const uint8_t *)D2K_VOICE_CLASS, strlen(D2K_VOICE_CLASS),
               1, plan, D2K_PLAN_SHAPE_VOICE) == 0, "install Discord class plan");
+    for(int i=0;i<6;i++) {
+        g_server_port=i==0?19302:19331;
+        if(i==1)media_tls(s,"notdiscord.media",67,4,100);
+        if(i==2)media_tls(s,"a.discord.media",68,4,200);
+        if(i==3)media_tls(s,"a.discord.media",67,5,300);
+        if(i==4)media_tls(s,"a.discord.media",67,4,400);
+        size_t before=d2k_session_hellos(s);
+        size_t n=udp_packet(pkt,0,64110+i,req,sizeof req);
+        d2k_result r;
+        d2k_session_packet(s,pkt,n,i==5?180000000000ull:(uint64_t)500+i,outbuf,sizeof outbuf,&r);
+        CHECK(!!r.applied==(i==4),"STUN requires matching recent media evidence");
+        CHECK(d2k_session_hellos(s)==before+(i==4),"STUN classification leaked");
+    }
+    media_tls(s,"a.discord.media",67,4,181000000001ull);
     for (size_t i = 0; i < sizeof ports / sizeof ports[0]; i++) {
         g_server_port = ports[i];
         int expected = ports[i] >= 19294 && ports[i] <= 19344;
         size_t before = d2k_session_hellos(s);
         size_t n = udp_packet(pkt, 0, 64070 + i, req, sizeof req);
         d2k_result result;
-        d2k_session_packet(s, pkt, n, 1000 + i, outbuf, sizeof outbuf, &result);
+        d2k_session_packet(s, pkt, n, 181000001000ull + i, outbuf, sizeof outbuf, &result);
         CHECK(!!result.applied == expected, "wrong Discord class plan for STUN port");
         CHECK(d2k_session_hellos(s) == before + expected, "wrong Discord HELLO count");
     }
@@ -283,12 +298,12 @@ static void generic_stun(void) {
     d2k_session_packet(s, pkt, n, 2000, outbuf, sizeof outbuf, &result);
     CHECK(result.applied, "STUN to a non-Discord port did not take its address-keyed plan");
 
-    /* Медиапорт Дискорда остаётся в голосовом классе. */
+    /* Без признаков Discord даже высокий медиапорт остаётся адресным. */
     g_server_port = 50004;
     n = udp_packet(pkt, 0, 64063, req, sizeof req);
     d2k_session_packet(s, pkt, n, 3000, outbuf, sizeof outbuf, &result);
-    CHECK(d2k_session_hellos(s) == 1 && journal_kind(s, D2K_JRN_HELLO_SNI, 0) == 1,
-          "STUN to a Discord media port left the voice class");
+    CHECK(d2k_session_hellos(s) == 0 && journal_kind(s, D2K_JRN_HELLO_SNI, 0) == 0,
+          "port alone classified STUN as Discord");
     g_server_port = 3478;
     d2k_session_free(s);
 }
@@ -651,12 +666,14 @@ int main(void) {
     CHECK(s != NULL, "session allocation");
     if (!s) { return 1; }
 
-    g_server_port = 50004;   /* медиапорт Дискорда: голосовой класс */
+    media_tls(s,"a.discord.media",67,4,500);
+    size_t prev=d2k_session_hellos(s);
+    g_server_port = 50004;
     size_t n = udp_packet(pkt, 0, 64041, req, sizeof req);
     d2k_session_set_hook(s, D2K_HOOK_POSTROUTING);
     d2k_session_packet(s, pkt, n, 1000, outbuf, sizeof outbuf, &result);
-    CHECK(d2k_session_hellos(s) == 1, "valid Binding Request is recognized");
-    CHECK(journal_kind(s, D2K_JRN_HELLO_SNI, 0) == 1,
+    CHECK(d2k_session_hellos(s) == prev+1, "valid Binding Request is recognized");
+    CHECK(journal_kind(s, D2K_JRN_HELLO_SNI, 0) == prev+1,
           "STUN request enters the voice-class observation path");
 
     binding(req, 0x0101, alien);

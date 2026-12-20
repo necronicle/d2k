@@ -241,8 +241,9 @@ static void baseline_download(const char *live,char *reply,size_t size) {
     assert(socketpair(AF_UNIX,SOCK_STREAM,0,sv)==0);
     char health[512];
     assert(!d2k_diag_path(health,sizeof health,D2K_DIAG_DIR,"d2kpanel.health"));
-    d2k_panel_config cfg={.diagnostics_dir=D2K_DIAG_DIR,.live_path=live,.health_path=health};
-    const char req[]="GET /api/diagnostics?download HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    d2k_panel_config cfg={.control_enabled=1,.diagnostics_dir=D2K_DIAG_DIR,
+                          .log_dir=D2K_DIAG_DIR,.live_path=live,.health_path=health};
+    const char req[]="POST /api/diagnostics?download HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nContent-Length: 0\r\n\r\n";
     assert(write(sv[0],req,sizeof req-1)==sizeof req-1);
     assert(!d2k_panel_handle_fd(sv[1],&cfg));
     close(sv[1]);
@@ -252,7 +253,8 @@ static void baseline_download(const char *live,char *reply,size_t size) {
     assert(n==0 && used<size-1);
     reply[used]=0;
     close(sv[0]);
-    assert(strstr(reply,"Content-Disposition: attachment") && strstr(reply,"\"enabled\":false"));
+    assert(strstr(reply,"Content-Disposition: attachment") && strstr(reply,"d2k-logs.txt"));
+    assert(strstr(reply,"\"router_at_download\":") && !d2k_diag_enabled(D2K_DIAG_DIR));
     assert(!strstr(reply,private_target) && !strstr(reply,"secret-token"));
 }
 
@@ -418,32 +420,24 @@ int main(void) {
     test_restart_and_stale_download(live);
     test_lifecycle_size(journal);
     assert(!unlink(live) && !unlink(journal));
-    diagnostic_tick(s,1000);assert(!diagnostics);
+    /* Downloads now read current logs directly, without a recording session.
+       Each request must release FDs and see the newest complete record. */
+    char log[512],report[512],reply[8192];
+    assert(!d2k_diag_path(log,sizeof log,D2K_DIAG_DIR,"d2kc.log"));
+    assert(!d2k_diag_path(report,sizeof report,D2K_DIAG_DIR,"report.json"));
+    int before=open_fd_count();
     for(int i=0;i<10;i++) {
-        int64_t now=2000+(int64_t)i*4000;
-        assert(d2k_diag_toggle(D2K_DIAG_DIR,1)==0);
-        diagnostic_tick(s,now);assert(diagnostics);
-        char p[512];assert(!d2k_diag_path(p,sizeof p,D2K_DIAG_DIR,"report.json"));
-        struct stat st;assert(!stat(p,&st));assert(st.st_size>0&&st.st_size<D2K_DIAG_REPORT_MAX);
-        assert((st.st_mode&077)==0);
-        assert(d2k_diag_sample_count(diagnostics)==1);
-        diagnostic_tick(s,now+1000);assert(d2k_diag_sample_count(diagnostics)==1);
-        diagnostic_tick(s,now+60000);assert(d2k_diag_sample_count(diagnostics)==2);
-        FILE *saved=fopen(p,"r");assert(saved);
-        char json[16384];size_t size=fread(json,1,sizeof json-1,saved);json[size]=0;fclose(saved);
-        assert(strstr(json,"\"owners\":{") && strstr(json,"\"worker_args_live_bytes\":0"));
-        assert(strstr(json,"\"catalog_boxes_bytes\":0"));
-        assert(strstr(json,"\"sample_interval_ms\":60000"));
-        /* Поле 04.12.2026: в файле с KN-1012 виновника нагрузки по процессору
-           назвать было нельзя — добавлены тики из /proc/PID/stat. */
-        assert(strstr(json,"\"utime_ticks\":") && strstr(json,"\"stime_ticks\":"));
-        assert(d2k_diag_toggle(D2K_DIAG_DIR,0)==0);
-        assert(stat(p,&st)<0);
-        /* Export can race the panel's disable; the next controller tick cleans it. */
-        FILE *late=fopen(p,"w");assert(late);fputs("{}",late);assert(!fclose(late));
-        diagnostic_tick(s,now+2000);assert(!diagnostics);
-        assert(stat(p,&st)<0);
+        FILE *fp=fopen(log,"w");assert(fp);
+        char row[64];
+        snprintf(row,sizeof row,"controller event %02d",i);
+        assert(fprintf(fp,"%s\n",row)>0 && !fclose(fp));
+        baseline_download(live,reply,sizeof reply);
+        assert(strstr(reply,row) && strstr(reply,"===== d2kc.log ====="));
+        assert(strstr(reply,"\"live_snapshot\":null"));
+        assert(access(report,F_OK)<0 && errno==ENOENT);
+        assert(open_fd_count()==before);
     }
+    assert(!unlink(log));
     d2k_sched_free(s);d2k_catalog_free(&cat);assert(rmdir(D2K_DIAG_DIR)==0);
-    puts("diagnostic runtime toggle/free/atomic export PASS");return 0;
+    puts("diagnostic runtime lifecycle/current logs/FD release PASS");return 0;
 }

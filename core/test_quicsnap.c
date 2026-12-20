@@ -62,6 +62,8 @@ int main(void) {
     char name[256];
     CHECK(d2k_qsnap_sni(&s, name, sizeof name) == 0 && !strcmp(name, "rutracker.org"),
           "имя из второй датаграммы");
+    CHECK(d2k_qsnap_split_fit(blob, bl) == 1,
+          "разрез CRYPTO по собранному ClientHello признан исполнимым для пачки");
 
     /* Первая датаграмма в одиночку — обрывок, а не приветствие. */
     d2k_qsnap one = s;
@@ -255,6 +257,40 @@ int main(void) {
     CHECK(d2k_qsnap_pack(dg, len, D2K_QSNAP_MAX_DGRAMS + 1, blob, sizeof blob) == 0,
           "пачка сверх предела собрана");
     CHECK(d2k_qsnap_pack(dg, len, 2, blob, 16) == 0, "пачка собрана в тесный буфер");
+
+    /* --- разрез датаграммной пачки: тот же путь, что у исполнителя ------ */
+    {
+        uint8_t out[D2K_SHAPE_MAX];
+        size_t ol = 0;
+        char why[160] = {0};
+        CHECK(d2k_qsnap_split_datagrams(blob, bl, 0, out, sizeof out, &ol,
+                                        why, sizeof why) == 0 && ol > 4,
+              "разрез пары Initial через общий d2k_qsnap_split_datagrams");
+        d2k_qsnap sp;
+        CHECK(d2k_qsnap_parse(out, ol, &sp) == 0 && sp.n == 2 &&
+              sp.len[0] == l1 && sp.len[1] == l2,
+              "разрез сохранил число и длины датаграмм");
+        uint8_t ch_sp[8192], ch_in[8192];
+        size_t ch_spl = 0, ch_inl = 0;
+        CHECK(d2k_qsnap_client_hello(&sp, ch_sp, sizeof ch_sp, &ch_spl) == 0 &&
+              d2k_qsnap_client_hello(&s, ch_in, sizeof ch_in, &ch_inl) == 0 &&
+              ch_spl == ch_inl && !memcmp(ch_sp, ch_in, ch_inl),
+              "разрез пары не изменил ClientHello");
+        int frc = d2k_qsnap_split_datagrams(blob, bl, 1, out, sizeof out, &ol,
+                                            why, sizeof why);
+        CHECK(frc == 0 && ol > 4,
+              "разрез пары со свежим DCID");
+        CHECK(d2k_qsnap_parse(out, ol, &sp) == 0 &&
+              memcmp(sp.dg[0] + 6, s.dg[0] + 6, 8) != 0 &&
+              !memcmp(sp.dg[0] + 6, sp.dg[1] + 6, 8),
+              "свежий DCID один на всю пересобранную пару");
+        uint8_t single[D2K_SHAPE_MAX];
+        size_t sl = d2k_qsnap_pack(dg, len, 1, single, sizeof single);
+        CHECK(sl > 0 && d2k_qsnap_split_datagrams(single, sl, 0, out, sizeof out,
+                                                  &ol, why, sizeof why) ==
+              D2K_QUIC_SPLIT_NOT_APPLICABLE && strstr(why, "неприменимо"),
+              "одиночный Initial: разрез двумя датаграммами явно неприменим");
+    }
 
     if (fails) { printf("test_quicsnap: провалов %d\n", fails); return 1; }
     printf("test_quicsnap: все проверки прошли\n");

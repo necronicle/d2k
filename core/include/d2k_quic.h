@@ -141,6 +141,15 @@ int d2k_quic_client_hello(const uint8_t *p, size_t n,
  * остальное (целое приветствие, не Initial, не ClientHello). */
 int d2k_quic_hello_incomplete(const uint8_t *p, size_t n);
 
+/* 1 — датаграмма это Initial, в расшифрованных кадрах которого есть байт
+ * потока CRYPTO со смещением 0. По нему датапат узнаёт НАЧАЛО полёта
+ * приветствия (в том числе повтор после Retry/PTO), которому уже
+ * установленный план обязан снова применить воздействие: замер применяет
+ * приманку к каждому Initial, включая Retry (core/quicprobe.c, qp_arm_*).
+ * 0 — всё остальное. */
+D2K_WARN_UNUSED
+int d2k_quic_initial_crypto_start(const uint8_t *p, size_t n);
+
 /* ClientHello из НЕСКОЛЬКИХ Initial одного полёта (задача 66): приветствие
  * Chrome с ML-KEM едет двумя датаграммами. Все датаграммы обязаны нести один
  * DCID и одну версию — иначе это разные полёты (Retry), и склейки нет. 0 —
@@ -153,6 +162,7 @@ int d2k_quic_dgrams_hello(const uint8_t *const *dg, const size_t *len, size_t n,
 /* Имя (SNI) из уже собранного ClientHello. 0 — успех, -1 — имени нет. */
 D2K_WARN_UNUSED
 int d2k_quic_hello_name(const uint8_t *ch, size_t n, char *out, size_t cap);
+int d2k_quic_hello_sni_mid(const uint8_t *ch, size_t n, uint64_t *mid);
 
 /* РАЗРЕЗ CLIENTHELLO НА КАДРЫ CRYPTO ВНУТРИ ОДНОГО INITIAL (задача 40).
  *
@@ -177,9 +187,42 @@ int d2k_quic_hello_name(const uint8_t *ch, size_t n, char *out, size_t cap);
  * сошёлся, в пакете кадр, кроме CRYPTO/PING/PADDING, или добивки не хватает
  * под заголовок второго кадра. При отказе out не считается собранным. */
 #define D2K_QUIC_SPLIT_NO_NAME (-2)
+/* Способ split_datagrams неприменим к этому входу: у клиента один Initial,
+   второй датаграммы для разреза нет (не ошибка разбора и не «не повезло»). */
+#define D2K_QUIC_SPLIT_NOT_APPLICABLE (-3)
 D2K_WARN_UNUSED
 int d2k_quic_initial_split_crypto(const uint8_t *in, size_t n,
                                   uint8_t *out, size_t cap, size_t *out_len);
+/* Разрез по координате середины SNI из СОБРАННОГО ClientHello (поток CRYPTO,
+   не с нуля этой датаграммы): для второй/следующей Initial пачки. */
+int d2k_quic_initial_split_crypto_at(const uint8_t *in, size_t n, uint64_t sni_mid,
+                                     uint8_t *out, size_t cap, size_t *out_len);
+int d2k_quic_assembly_sni_mid(const d2k_quic_assembly *a, uint64_t *mid);
+
+/* Разрез ClientHello ДВУМЯ датаграммами, когда обе уже прислал клиент.
+ * Оба Initial одного полёта (один DCID/SCID/версия), их CRYPTO-поток
+ * собирается и режется посередине SNI: хвост кладётся в одну датаграмму,
+ * начало — в другую, с прежними номерами пакетов, длинами и заголовками.
+ * Клиент действительно отправил оба номера, поэтому сервер вправе подтвердить
+ * оба, а клиент не увидит подтверждения неотправленного пакета. Для одного
+ * Initial невозможна: второго номера пакета у середины нет. */
+D2K_WARN_UNUSED
+int d2k_quic_initial_split_datagrams(const uint8_t *in0, size_t n0,
+                                     const uint8_t *in1, size_t n1,
+                                     uint8_t *tail, size_t tail_cap, size_t *tail_len,
+                                     uint8_t *head, size_t head_cap, size_t *head_len);
+
+/* То же для НЕСКОЛЬКИХ Initial клиента (2..8): выход в порядке входа,
+ * tail_index — какая датаграмма первой несёт хвост с середины SNI. */
+int d2k_quic_initial_split_datagrams_n(const uint8_t *const *dg, const size_t *len,
+                                       size_t n, uint8_t *out, size_t out_cap,
+                                       size_t out_stride, size_t *out_len,
+                                       size_t *tail_index);
+/* Проверка, что датаграмма — хвост такого разреза (Initial с CRYPTO, ни один
+   кадр CRYPTO не начинается с нуля). Нужна исполнителю, чтобы qsplit=2 не
+   выдавал нетронутый одиночный Initial за уже исполненную пару. */
+D2K_WARN_UNUSED
+int d2k_quic_initial_split_tail(const uint8_t *p, size_t n);
 
 /* Stateful counterpart for a real UDP flow. Feed Initial datagrams in any
  * order; return 0 while the contiguous CRYPTO prefix has no SNI, 1 when the

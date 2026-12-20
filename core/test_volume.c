@@ -279,6 +279,10 @@ int main(void) {
     CHECK(d2k_volume_rx_silent_after_handshake(&silent_handshake),
           "тишина за рукопожатием не признана блокировкой в другой форме");
     /* Ревью 02.12.2026: сорвавшаяся запись запроса — не молчание сервера. */
+    d2k_ver_result rejected = silent_handshake;
+    rejected.rx_tls_alert = 10;
+    CHECK(!d2k_volume_rx_silent_after_handshake(&rejected),
+          "полученная TLS-тревога не является тишиной после рукопожатия");
     d2k_ver_result notsent = silent_handshake; notsent.http_request_sent = 0;
     CHECK(!d2k_volume_rx_silent_after_handshake(&notsent),
           "сорвавшаяся запись запроса признана молчанием сервера");

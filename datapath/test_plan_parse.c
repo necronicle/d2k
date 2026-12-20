@@ -46,6 +46,28 @@ int main(void) {
 
     CHECK(loads(good, sizeof good), "правильный план не загрузился");
 
+    /* lowport: исполнитель 25, точный выбор низкого исходного порта, только
+       UDP/QUIC; старый исполнитель и не тот протокол отвергаются. */
+    {
+        uint8_t b[] = {'D','2','K','P',0,1,0,25,0,0,0,3,
+                       0,2,0,2,17,2,
+                       1,3,0,1,0,
+                       1,0x18,0,1,1};
+        d2k_plan *lp = NULL; char le[160];
+        CHECK(d2k_plan_load(b, sizeof b, &lp, le, sizeof le) == 0 &&
+              lp && d2k_plan_lowport(lp) == 1,
+              "lowport plan did not load with accessor");
+        d2k_plan_free(lp); lp = NULL;
+        b[7] = 24;
+        CHECK(!loads(b, sizeof b), "lowport plan accepted by executor 24");
+        b[7] = 25; b[17] = 6;
+        CHECK(!loads(b, sizeof b), "lowport plan accepted for TCP/TLS");
+        b[17] = 2; b[27] = 2;
+        CHECK(!loads(b, sizeof b), "lowport form 2 accepted");
+        b[27] = 1; b[27] = 0;
+        CHECK(!loads(b, sizeof b), "lowport form 0 accepted");
+    }
+
     /* A five-byte TCP stream change must never be silently ignored by an
      * older executor or smuggled into a UDP/HTTP plan. */
     {

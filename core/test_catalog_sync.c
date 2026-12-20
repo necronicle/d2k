@@ -53,6 +53,17 @@ int main(void) {
        legacy IPv4 and modern IPv6 remain independent valid bindings. */
     int failed = strstr(report, "привязкам: 3") == NULL;
     if (failed) fprintf(stderr, "catalog-sync: stale duplicate replaced newest binding: %s\n", report);
+    /* A pre-existing bank binding must not be restored or erased. */
+    d2k_cat_binding *bank = &c.boxes[1].binds[1];
+    strcpy(bank->target, "WWW.TBANK-ONLINE.COM.");
+    report[0] = 0;
+    d2k_sched_sync(s);
+    for (int i = 0; d2k_sched_sync_pending(s) && i < 10; i++) d2k_sched_sync_step(s);
+    if (!strstr(report, "привязкам: 2") || !bank->enabled) {
+        fprintf(stderr, "catalog-sync: tbank exclusion failed %s\n", report);
+        failed = 1;
+    }
+    strcpy(bank->target, "same-context.test");
     /* A newer but weak/disabled/missing-plan record must not suppress the
        older valid confirmation. Independent contexts still all survive. */
     for (int mode = 0; mode < 3; mode++) {

@@ -64,11 +64,13 @@ static int quic_arm_found(const d2k_quic_arm *a) {
 /* Задача 40: разрез ClientHello на два кадра CRYPTO внутри того же Initial —
    ответ вопроса стратегии, исполнитель 10 (quicsplit 1). Одно действие: ни
    приманок, ни «длины» — с ними сочетание не мерили. */
-static int quic_split_plan_text(char *buf, size_t cap) {
+static int quic_split_plan_text(char *buf, size_t cap, int form) {
     size_t pos = 0;
+    if (form != 1 && form != 2) { return -1; }
     return append_fmt(buf, cap, &pos,
-                      "d2k-plan 1 10\nid 00000000000000000000000000000000\n"
-                      "proto udp quic\nquicsplit 1\norder forward\n");
+                      "d2k-plan 1 %d\nid 00000000000000000000000000000000\n"
+                      "proto udp quic\nquicsplit %d\norder forward\n",
+                      form == 2 ? 24 : 10, form);
 }
 
 /* Один сборщик QUIC-плана на оба входа (плечо askArms и свойства вопросника)
@@ -188,7 +190,7 @@ int d2k_quic_arm_plan(const d2k_quic_arm *arm, const uint8_t *blob, size_t blen,
     }
     if(arm->udplen)return -1;
     if (arm->kind == D2K_QA_SPLIT && !arm->len) {
-        return arm->original && !blen ? quic_split_plan_text(buf, cap) : -1;
+        return arm->original && !blen ? quic_split_plan_text(buf, cap, 1) : -1;
     }
     return quic_plan_text(arm, blob, blen, 0, 0, buf, cap);
 }
@@ -201,11 +203,22 @@ int d2k_quic_compose_plan(const d2k_quic_arm *arm, const d2k_quic_props *p,
        того же прогона. */
     if (arm && arm->kind == D2K_QA_FLAKY) { return -1; }
     if (arm && arm->kind == D2K_QA_SPLIT && !arm->len) {
-        return arm->original && arm->len == 0 ? quic_split_plan_text(buf, cap) : -1;
+        return arm->original && arm->len == 0 ? quic_split_plan_text(buf, cap, 1) : -1;
     }
     const d2k_quic_arm *use = quic_arm_found(arm) ? arm : NULL;
     if(use)return d2k_quic_arm_plan(use,use->len?use->bytes:NULL,use->len,buf,cap);
     int junk=p->junk_ahead==D2K_PROP_YES;
+    /* Only an unconfirmed candidate. Never combine independent successes.
+       A measured, executable arm and the existing properties take priority. */
+    if (!junk && p->longer != D2K_PROP_YES && arm && arm->original &&
+        arm->kind == D2K_QA_NOT_FOUND && !arm->incomplete &&
+        (p->split_datagrams == D2K_PROP_YES || p->low_source_port == D2K_PROP_YES)) {
+        d2k_quic_actions actions = {0};
+        d2k_quic_action one = {.kind = p->split_datagrams == D2K_PROP_YES
+            ? D2K_QACT_SPLIT_DATAGRAMS : D2K_QACT_LOWPORT};
+        if (d2k_quic_actions_push(&actions,&one)) return -1;
+        return d2k_quic_actions_plan(&actions,buf,cap);
+    }
     return quic_plan_text(NULL,NULL,0,junk,
         !junk && p->longer==D2K_PROP_YES?QUIC_UDPLEN_INCREMENT:0,buf,cap);
 }
@@ -252,23 +265,164 @@ int d2k_voice_plan(const uint8_t *decoy, size_t dlen, char *buf, size_t cap) {
 
 
 #include "d2k_udpruntime.h"
-int d2k_quic_question_plan(const d2k_quic_arm_question *q,char *text,size_t cap) {
-    if(!q || !text || !cap || q->blob_len>sizeof ((d2k_quic_arm *)0)->bytes ||
-       (q->blob_len && !q->blob) || q->copies<0 || q->copies>255 ||
-       q->ttl<0 || q->ttl>255 || (q->frag && (q->split || q->blob_len)))return -1;
-    if(q->udplen) {
-        if(q->udplen!=D2K_QUIC_LENGTH_INCREMENT || q->blob_len || q->split ||
-           q->ttl || q->frag || q->control || q->benign || q->copies>1)return -1;
-        d2k_quic_arm a={0};a.original=1;a.kind=D2K_QA_UDPLEN;a.udplen=q->udplen;
-        return d2k_quic_arm_plan(&a,NULL,0,text,cap);
+
+void d2k_quic_actions_clear(d2k_quic_actions *a) {
+    if (!a) { return; }
+    memset(a, 0, sizeof *a);
+}
+
+int d2k_quic_actions_push(d2k_quic_actions *a, const d2k_quic_action *act) {
+    if (!a || !act || a->n >= D2K_QUIC_ACTIONS_MAX) { return -1; }
+    a->v[a->n++] = *act;
+    return 0;
+}
+
+int d2k_quic_actions_from_question(const d2k_quic_arm_question *q,
+                                   d2k_quic_actions *out) {
+    if (!q || !out) { return -1; }
+    d2k_quic_actions_clear(out);
+    if (q->blob_len > sizeof ((d2k_quic_arm *)0)->bytes ||
+        (q->blob_len && !q->blob) || q->copies < 0 || q->copies > 255 ||
+        q->ttl < 0 || q->ttl > 255 || (q->frag && (q->split || q->blob_len)) ||
+        q->split < 0 || q->split > 2) {
+        return -1;
     }
-    if(!q->blob_len && !q->split && !q->frag && !q->ttl)
-        return snprintf(text,cap,"d2k-plan 1 1\nid 00000000000000000000000000000000\nproto udp quic\norder forward\n")>=(int)cap?-1:0;
-    d2k_quic_arm a;memset(&a,0,sizeof a);a.original=1;
-    a.kind=q->frag?D2K_QA_FRAG:q->split?D2K_QA_SPLIT:q->ttl?D2K_QA_TTL:D2K_QA_BLOB;
-    a.frag_kind=q->frag;a.frag_survives=D2K_PROP_YES;
-    a.ttl=q->ttl;a.copies=q->copies>0?q->copies:1;
-    a.len=q->blob_len;
-    if(a.len)memcpy(a.bytes,q->blob,a.len);
-    return d2k_quic_arm_plan(&a,a.len?a.bytes:NULL,a.len,text,cap);
+    if (q->udplen) {
+        if (q->udplen != D2K_QUIC_LENGTH_INCREMENT || q->blob_len || q->split ||
+            q->ttl || q->frag || q->control || q->benign || q->copies > 1) {
+            return -1;
+        }
+        d2k_quic_action a = {.kind = D2K_QACT_UDPLEN, .udplen = (uint16_t)q->udplen};
+        return d2k_quic_actions_push(out, &a);
+    }
+    if (q->split == 2) {
+        if (q->blob_len || q->ttl || q->frag || q->control || q->benign || q->copies > 1) {
+            return -1;
+        }
+        d2k_quic_action a = {.kind = D2K_QACT_SPLIT_DATAGRAMS};
+        return d2k_quic_actions_push(out, &a);
+    }
+    if (q->frag) {
+        if (q->ttl || q->benign || q->copies > 1) { return -1; }
+        d2k_quic_action a = {.kind = D2K_QACT_IPFRAG, .frag = (uint8_t)q->frag};
+        return d2k_quic_actions_push(out, &a);
+    }
+    int copies = q->copies > 0 ? q->copies : 1;
+    if (q->blob_len) {
+        d2k_quic_action f = {.kind = D2K_QACT_FAKE, .copies = (uint8_t)copies,
+            .ttl = (uint8_t)q->ttl, .blob = q->blob, .blob_len = q->blob_len,
+            .gap_us = 0, .place = 0};
+        if (d2k_quic_actions_push(out, &f) != 0) { return -1; }
+    } else if (q->ttl) {
+        return -1;
+    }
+    if (q->split == 1) {
+        d2k_quic_action s = {.kind = D2K_QACT_SPLIT_CRYPTO};
+        if (d2k_quic_actions_push(out, &s) != 0) { return -1; }
+    }
+    if (out->n == 0 && q->control) {
+        /* control/benign без действия не меняют пакет; план-заголовок
+           выражает это без потери параметров. */
+    }
+    return 0;
+}
+
+int d2k_quic_actions_plan(const d2k_quic_actions *a, char *text, size_t cap) {
+    if (!a || !text || cap == 0 || a->n > D2K_QUIC_ACTIONS_MAX) { return -1; }
+    size_t fake = 0, sc = 0, sd = 0, ul = 0, ipf = 0, lp = 0;
+    int minexec = 1;
+    const d2k_quic_action *f = NULL, *sp = NULL, *le = NULL, *fr = NULL;
+    for (size_t i = 0; i < a->n; i++) {
+        const d2k_quic_action *x = &a->v[i];
+        if (i == 0 && x->kind != D2K_QACT_LOWPORT && x->kind != D2K_QACT_FAKE &&
+            x->kind != D2K_QACT_SPLIT_CRYPTO && x->kind != D2K_QACT_SPLIT_DATAGRAMS &&
+            x->kind != D2K_QACT_UDPLEN && x->kind != D2K_QACT_IPFRAG) {
+            return -1;
+        }
+        switch (x->kind) {
+        case D2K_QACT_LOWPORT:
+            if (i != 0 || ++lp > 1) { return -1; }
+            if (minexec < 25) { minexec = 25; }
+            break;
+        case D2K_QACT_FAKE:
+            if (++fake > 1 || i != (lp ? 1u : 0u)) { return -1; }
+            if (!x->blob || x->blob_len == 0 ||
+                x->blob_len > sizeof ((d2k_quic_arm *)0)->bytes ||
+                x->copies == 0 || x->ttl > 255 || x->gap_us != 0 || x->place != 0) {
+                return -1;
+            }
+            f = x;
+            break;
+        case D2K_QACT_SPLIT_CRYPTO:
+            if (++sc > 1 || x->blob_len || x->copies || x->ttl || x->frag ||
+                x->udplen) { return -1; }
+            /* сплит идёт после приманки, до полезной нагрузки */
+            if (i != (lp ? 1u : 0u) + fake) { return -1; }
+            if (minexec < 10) { minexec = 10; }
+            sp = x;
+            break;
+        case D2K_QACT_SPLIT_DATAGRAMS:
+            if (++sd > 1 || x->blob_len || x->copies || x->ttl || x->frag ||
+                x->udplen) { return -1; }
+            if (a->n != (size_t)1 + lp || fake || sc) { return -1; }
+            if (minexec < 24) { minexec = 24; }
+            sp = x;
+            break;
+        case D2K_QACT_UDPLEN:
+            if (++ul > 1 || x->udplen != D2K_QUIC_LENGTH_INCREMENT ||
+                x->blob_len || x->copies || x->ttl || x->frag) { return -1; }
+            if (a->n != (size_t)1 + lp || fake || sc || sd || ipf) { return -1; }
+            if (minexec < 9) { minexec = 9; }
+            le = x;
+            break;
+        case D2K_QACT_IPFRAG:
+            if (++ipf > 1 || x->frag < 1 || x->frag > 4 ||
+                x->blob_len || x->copies || x->ttl || x->udplen) { return -1; }
+            if (a->n != (size_t)1 + lp || fake || sc || sd || le) { return -1; }
+            if (minexec < 7) { minexec = 7; }
+            fr = x;
+            break;
+        default:
+            return -1;
+        }
+    }
+    size_t pos = 0;
+    if (append_fmt(text, cap, &pos,
+                   "d2k-plan 1 %d\nid 00000000000000000000000000000000\n"
+                   "proto udp quic\n", minexec) != 0) { return -1; }
+    if (lp) {
+        if (append_fmt(text, cap, &pos, "lowport\n") != 0) { return -1; }
+    }
+    if (sp && sp->kind == D2K_QACT_SPLIT_CRYPTO) {
+        if (append_fmt(text, cap, &pos, "quicsplit 1\n") != 0) { return -1; }
+    } else if (sp && sp->kind == D2K_QACT_SPLIT_DATAGRAMS) {
+        if (append_fmt(text, cap, &pos, "quicsplit 2\n") != 0) { return -1; }
+    }
+    if (f) {
+        if (append_fmt(text, cap, &pos, "payload 1 ") != 0 ||
+            append_hex(text, cap, &pos, f->blob, f->blob_len) != 0 ||
+            append_fmt(text, cap, &pos, "\n") != 0) { return -1; }
+        if (f->ttl) {
+            if (append_fmt(text, cap, &pos, "poison 1 ttl=%u\n", f->ttl) != 0) { return -1; }
+        } else if (append_fmt(text, cap, &pos, "poison 1\n") != 0) {
+            return -1;
+        }
+        if (append_fmt(text, cap, &pos,
+                       "fake payload=1 poison=1 repeats=%u gap_us=0 place=before\n",
+                       f->copies) != 0) { return -1; }
+    }
+    if (fr) {
+        if (append_fmt(text, cap, &pos, "ipfrag %u\n", fr->frag) != 0) { return -1; }
+    }
+    if (le) {
+        if (append_fmt(text, cap, &pos, "udplen %u\n", le->udplen) != 0) { return -1; }
+    }
+    if (append_fmt(text, cap, &pos, "order forward\n") != 0) { return -1; }
+    return 0;
+}
+
+int d2k_quic_question_plan(const d2k_quic_arm_question *q,char *text,size_t cap) {
+    d2k_quic_actions acts;
+    if (d2k_quic_actions_from_question(q, &acts) != 0) { return -1; }
+    return d2k_quic_actions_plan(&acts, text, cap);
 }

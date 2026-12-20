@@ -102,6 +102,7 @@ struct d2k_tls {
     d2k_tls_io io;
     uint64_t rx_wire_bytes;
     uint32_t rx_record_missing;
+    uint8_t rx_alert;
     uint8_t  c_key[32], c_iv[12];
     uint8_t  s_key[32], s_iv[12];
     d2k_suite suite;   /* шифр, выбранный сервером; без формы — всегда 0x1301 */
@@ -1092,6 +1093,7 @@ long d2k_tls_read(d2k_tls *t, uint8_t *buf, size_t cap, int wait_ms,
             /* close_notify (уровень 1, описание 0) — законный конец потока, а
                не отказ: сервер сказал «я всё». Остальные тревоги — отказ. */
             if (len >= 2 && t->plain[1] == 0) { return 0; }
+            if (len >= 2) t->rx_alert = t->plain[1];
             say(err, errcap, "тревога %u", len >= 2 ? (unsigned)t->plain[1] : 0u);
             return -1;
         }
@@ -1117,6 +1119,7 @@ void d2k_tls_free(d2k_tls *t) {
 }
 
 uint64_t d2k_tls_rx_wire_bytes(const d2k_tls *t) { return t ? t->rx_wire_bytes + (t->v12 ? d2k_tls12_rx_wire_bytes(t->v12) : 0) : 0; }
+uint8_t d2k_tls_rx_alert(const d2k_tls *t) { return t ? (t->v12 ? d2k_tls12_rx_alert(t->v12) : t->rx_alert) : 0; }
 uint32_t d2k_tls_rx_record_missing(const d2k_tls *t) { return t ? (t->v12 ? d2k_tls12_rx_record_missing(t->v12) : t->rx_record_missing) : 0; }
 
 uint16_t d2k_tls_version(const d2k_tls *t) { return t ? (t->v12 ? 0x0303 : 0x0304) : 0; }

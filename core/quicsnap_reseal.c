@@ -14,9 +14,11 @@
  * килобайт прошивки на счету, и класть в датапат код, который он не зовёт,
  * незачем.
  */
+#include <stdio.h>
 #include <string.h>
 
 #include "d2k_quicsnap.h"
+#include "d2k_quic.h"
 #include "d2k_quicwire.h"
 #include "d2k_tls13core.h"
 
@@ -210,5 +212,77 @@ int d2k_qsnap_retry(const d2k_qsnap *s, const uint8_t *dcid, size_t dcid_len,
         return -1;
     }
     *out_len = packed;
+    return 0;
+}
+
+int d2k_qsnap_split_datagrams(const uint8_t *snap, size_t snap_len,
+                              int fresh_dcid, uint8_t *out, size_t out_cap,
+                              size_t *out_len, char *why, size_t why_cap) {
+    if (why && why_cap) { why[0] = '\0'; }
+    if (out_len) { *out_len = 0; }
+    static __thread uint8_t work[D2K_SHAPE_MAX];
+    static __thread uint8_t split[D2K_QSNAP_MAX_DGRAMS][D2K_QW_MAX_DGRAM];
+    d2k_qsnap in;
+    if (!snap || !out || !out_len || d2k_qsnap_parse(snap, snap_len, &in) != 0) {
+        if (why && why_cap) { snprintf(why, why_cap, "снимок пачки не разобрался"); }
+        return -1;
+    }
+    if (in.n < 2) {
+        if (why && why_cap) {
+            snprintf(why, why_cap, "неприменимо: у клиента один Initial — "
+                     "второй датаграммы для разреза нет");
+        }
+        return D2K_QUIC_SPLIT_NOT_APPLICABLE;
+    }
+    if (in.n > D2K_QSNAP_MAX_DGRAMS) {
+        if (why && why_cap) { snprintf(why, why_cap, "датаграмм больше предела"); }
+        return -1;
+    }
+    const d2k_qsnap *use = &in;
+    d2k_qsnap fresh;
+    if (fresh_dcid) {
+        size_t wl = 0;
+        if (d2k_qsnap_recid(&in, work, sizeof work, &wl) != 0) {
+            if (why && why_cap) { snprintf(why, why_cap, "свежий DCID не собрался"); }
+            return -1;
+        }
+        if (d2k_qsnap_parse(work, wl, &fresh) != 0) {
+            if (why && why_cap) { snprintf(why, why_cap, "перезапечатанная пачка не разобралась"); }
+            return -1;
+        }
+        use = &fresh;
+    }
+    size_t ol[D2K_QSNAP_MAX_DGRAMS] = {0};
+    size_t ti = 0;
+    int rc = d2k_quic_initial_split_datagrams_n(use->dg, use->len, use->n,
+            &split[0][0], D2K_QW_MAX_DGRAM, D2K_QW_MAX_DGRAM, ol, &ti);
+    if (rc != 0) {
+        if (why && why_cap) {
+            snprintf(why, why_cap, rc == D2K_QUIC_SPLIT_NO_NAME
+                     ? "середина имени не найдена в CRYPTO потока"
+                     : "пачка не разрезалась на ту же форму");
+        }
+        return rc;
+    }
+    if (out_cap < 4 || out_cap > D2K_SHAPE_MAX) {
+        if (why && why_cap) { snprintf(why, why_cap, "буфер выхода мал"); }
+        return -1;
+    }
+    /* Тот же порядок отправки, что у исполнителя: хвостовая первой,
+       остальные в исходном порядке. */
+    const uint8_t *ord[D2K_QSNAP_MAX_DGRAMS];
+    size_t olen[D2K_QSNAP_MAX_DGRAMS];
+    size_t k = 0;
+    ord[k] = &split[ti][0]; olen[k] = ol[ti]; k++;
+    for (size_t i = 0; i < use->n; i++) {
+        if (i == ti) { continue; }
+        ord[k] = &split[i][0]; olen[k] = ol[i]; k++;
+    }
+    size_t plen = d2k_qsnap_pack(ord, olen, k, out, out_cap);
+    if (plen == 0) {
+        if (why && why_cap) { snprintf(why, why_cap, "пачка не поместилась в буфер"); }
+        return -1;
+    }
+    *out_len = plen;
     return 0;
 }

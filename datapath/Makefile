@@ -47,7 +47,7 @@ COREHDR  = $(CORE_DIR)/include/d2k_quicsnap.h $(CORE_DIR)/include/d2k_arm.h $(CO
 QUIC_FIXTURE_OBJ = core_quichello.o core_tls13core.o core_x25519.o
 
 # Переносимый датапат: собирается и проверяется на любой машине.
-SRC     = resend.c preflight_path.c preflight.c preflight_lease.c rawmeasure.c lwrules.c record_reply_rules.c lwexec.c latewatch.c lateobs.c icmpguard.c http80.c http_trace.c addr.c plan_parse.c plan_apply.c tls.c tls_record_boundary.c tls_record_tcp.c tls_record_packet.c capture.c hold.c udp_hold.c udp_release.c udp_path.c routemark.c wire.c wire_udp.c track.c session.c nat.c nl.c ctq.c sched.c journal.c plans.c ctl.c ctlsrv.c
+SRC     = resend.c preflight_path.c preflight.c preflight_lease.c rawmeasure.c lwrules.c record_reply_rules.c lowport.c lowport_rules.c lwexec.c latewatch.c lateobs.c icmpguard.c http80.c http_trace.c addr.c plan_parse.c plan_apply.c tls.c tls_record_boundary.c tls_record_tcp.c tls_record_packet.c capture.c hold.c udp_hold.c udp_release.c udp_path.c routemark.c wire.c wire_udp.c track.c session.c nat.c nl.c ctq.c sched.c journal.c plans.c ctl.c ctlsrv.c
 # Системный слой: только Linux. На маке не собирается намеренно — подделывать
 # сокеты ядра ради сборки значило бы проверять подделку. Проверяется целью
 # cross, которая линкует ПОЛНУЮ службу под обе целевые арки: полная сборка
@@ -67,6 +67,8 @@ HDR += include/d2k_dns_family.h
 HDR += include/d2k_tls_record_boundary.h
 HDR += include/d2k_tls_record_tcp.h
 HDR += include/d2k_record_reply_rules.h
+HDR += peer.h
+HDR += include/d2k_lowport.h include/d2k_lowport_rules.h
 
 test_tls_record_boundary: test_tls_record_boundary.c tls_record_boundary.c include/d2k_tls_record_boundary.h
 	$(CC) $(CFLAGS) -o $@ test_tls_record_boundary.c tls_record_boundary.c $(LDFLAGS)
@@ -234,8 +236,8 @@ udp_path.o: udp_path.c $(HDR)
 
 # Владение ID в обвязке d2kd (задача 46, ревью M4): сессия, удержание и
 # выпуск — настоящие модули, сокеты заменены записью вызовов.
-test_udp_path: test_udp_path.c udp_path.o udp_hold.o udp_release.o routemark.o session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(QUIC_FIXTURE_OBJ) $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_udp_path.c udp_path.o udp_hold.o udp_release.o routemark.o session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(QUIC_FIXTURE_OBJ) $(LDFLAGS)
+test_udp_path: test_udp_path.c udp_path.o udp_hold.o udp_release.o routemark.o session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(QUIC_FIXTURE_OBJ) $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_udp_path.c udp_path.o udp_hold.o udp_release.o routemark.o session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(QUIC_FIXTURE_OBJ) $(LDFLAGS)
 
 test-udp-path: test_udp_path
 	./test_udp_path
@@ -288,6 +290,7 @@ core_quic.o: $(CORE_DIR)/quic.c $(COREHDR)
 core_quicsnap.o: $(CORE_DIR)/quicsnap.c $(COREHDR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+
 core_quicwire.o: $(CORE_DIR)/quicwire.c $(COREHDR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -318,8 +321,8 @@ test-http80: test_http80
 check: test-http80
 
 # Запрос HTTP как вход плана (задача 51, шаг 4).
-test_http_hello: test_http_hello.c session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_http_hello.c session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(LDFLAGS)
+test_http_hello: test_http_hello.c session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_http_hello.c session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(LDFLAGS)
 
 .PHONY: test-http-hello
 test-http-hello: test_http_hello
@@ -365,21 +368,21 @@ plans.o: plans.c $(HDR)
 ctl.o: ctl.c $(HDR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-# ctlsrv.o и вся цепочка session.o preflight.o preflight_lease.o добавлены задачей про вытеснение таблицы
+# ctlsrv.o и вся цепочка session.o lowport.o preflight.o preflight_lease.o добавлены задачей про вытеснение таблицы
 # планов: test_ctl проверял только framing сокета (d2k_ctl.c), а разбор
 # команд SET_NAME/SET_ADDR (d2k_ctlsrv_command, ctlsrv.c) не проверялся
 # настоящим кадром вовсе — отказ «нет места» от отказа «план негоден»
 # различимы на уровне ЭТОГО разбора, и подделывать его нельзя (см. шапку
 # файла). Тот же список объектников, что у test_session/ctlprobe.
-test_ctl: test_ctl.c ctl.o ctlsrv.o session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o track.o tls.o wire.o \
+test_ctl: test_ctl.c ctl.o ctlsrv.o session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o track.o tls.o wire.o \
           wire_udp.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_ctl.c ctl.o ctlsrv.o session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o \
+	$(CC) $(CFLAGS) -o $@ test_ctl.c ctl.o ctlsrv.o session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o \
 	    track.o tls.o wire.o wire_udp.o plans.o plan_parse.o plan_apply.o \
 	    $(COREOBJ) $(LDFLAGS)
 
-test_probe_cleanup: test_probe_cleanup.c ctl.o ctlsrv.o session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o track.o tls.o wire.o \
+test_probe_cleanup: test_probe_cleanup.c ctl.o ctlsrv.o session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o track.o tls.o wire.o \
                     wire_udp.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_probe_cleanup.c ctl.o ctlsrv.o session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o \
+	$(CC) $(CFLAGS) -o $@ test_probe_cleanup.c ctl.o ctlsrv.o session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o \
 	    track.o tls.o wire.o wire_udp.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(LDFLAGS)
 .PHONY: test-probe-cleanup
 check: test-probe-cleanup
@@ -395,7 +398,7 @@ test_journal: test_journal.c journal.o track.o $(HDR)
 # wire_udp.o и core_quic.o/core_crypto.o добавлены задачей 4: session.c теперь
 # зовёт d2k_wire_build_udp и разбор QUIC на UDP-ветке пакетного пути, и без
 # них линковка падает неопределёнными ссылками.
-SESSION_TEST_OBJ = session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ)
+SESSION_TEST_OBJ = session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ)
 test_record_reply: test_record_reply.c record_reply_rules.o lwexec.o lwrules.o $(SESSION_TEST_OBJ) $(CORE_DIR)/plantlv.c $(HDR)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c %.o,$^) -lpthread $(LDFLAGS)
 
@@ -404,18 +407,27 @@ test-record-reply: test_record_reply
 	./test_record_reply
 check: test-record-reply
 
+test_lowport: test_lowport.c lowport.c lowport_rules.c lwexec.c lwrules.c $(HDR)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c %.o,$^) -lpthread $(LDFLAGS)
+
+.PHONY: test-lowport
+test-lowport: test_lowport
+	./test_lowport
+check: test-lowport
+
 test_session: test_session.c $(SESSION_TEST_OBJ) $(HDR) $(CORE_DIR)/plantlv.c
 	$(CC) $(CFLAGS) -o $@ test_session.c $(CORE_DIR)/plantlv.c $(SESSION_TEST_OBJ) $(LDFLAGS)
 
 # test_quic_session.c (задача 4) — то же самое дерево модулей, что и
 # test_session, тем же списком объектников: обе проверяют d2k_session_packet
 # целиком, только на разных транспортах.
-test_quic_session: test_quic_session.c session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(QUIC_FIXTURE_OBJ) $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_quic_session.c session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(QUIC_FIXTURE_OBJ) $(LDFLAGS)
+test_quic_session test_stun_session: test_media_hint.h
+test_quic_session: test_quic_session.c session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(QUIC_FIXTURE_OBJ) $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_quic_session.c session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(QUIC_FIXTURE_OBJ) $(LDFLAGS)
 
 # Keep the STUN datapath proof independently runnable while QUIC acceptance is deferred.
-test_stun_session: test_stun_session.c session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(QUIC_FIXTURE_OBJ) $(HDR)
-	$(CC) $(CFLAGS) -o $@ test_stun_session.c session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(QUIC_FIXTURE_OBJ) $(LDFLAGS)
+test_stun_session: test_stun_session.c session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(QUIC_FIXTURE_OBJ) $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_stun_session.c session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(QUIC_FIXTURE_OBJ) $(LDFLAGS)
 
 track.o: track.c $(HDR)
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -726,7 +738,7 @@ test-ctlprobe: test_ctlprobe
 check: all test-hold test-udp-hold test-udp-release test-udp-path test-routemark test-capture test-parse test-apply test-tls test-wire test-wire-udp test-track test-session test-nat test-nl test-sched test-journal test-plans test-ctl test-stun-session test-quic-session test-ctlprobe
 
 clean:
-	rm -f *.o test_record_reply $(TESTS) test_ctlprobe test_raw6 test_raw_cap test_postnat_daemon planlab ctlprobe d2kd
+	rm -f *.o test_record_reply test_lowport $(TESTS) test_ctlprobe test_raw6 test_raw_cap test_postnat_daemon planlab ctlprobe d2kd
 
 # Exact-flow measurement components (no packet mutation).
 .PHONY: test-rawmeasure test-rawmeasure-wire test-flow-identity
@@ -761,7 +773,7 @@ test-preflight: test_preflight
 	./test_preflight
 check: test-preflight
 
-PREFLIGHT_CTL_OBJ = ctlsrv.o session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o track.o tls.o wire.o wire_udp.o plans.o plan_apply.o $(COREOBJ)
+PREFLIGHT_CTL_OBJ = ctlsrv.o session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o track.o tls.o wire.o wire_udp.o plans.o plan_apply.o $(COREOBJ)
 
 TESTS += test_preflight_lease test_preflight_lease_control
 test_preflight_lease: test_preflight_lease.c preflight_lease.o plan_parse.o plan_apply.o wire.o wire_udp.o $(COREOBJ) $(HDR)
@@ -800,7 +812,7 @@ session.o: plan_internal.h quic_flow.h
 
 # Session wiring: use the same product objects as test_session, no listeners.
 TESTS += test_preflight_wiring
-PREFLIGHT_WIRING_OBJ = preflight_path.o preflight.o preflight_lease.o session.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ)
+PREFLIGHT_WIRING_OBJ = preflight_path.o preflight.o preflight_lease.o session.o lowport.o http80.o hold.o capture.o nat.o ctq.o nl.o track.o tls.o wire.o wire_udp.o journal.o plans.o plan_parse.o plan_apply.o $(COREOBJ)
 test_preflight_wiring: test_preflight_wiring.c $(PREFLIGHT_WIRING_OBJ) $(HDR) $(CORE_DIR)/plantlv.c
 	$(CC) $(CFLAGS) -o $@ test_preflight_wiring.c $(CORE_DIR)/plantlv.c $(PREFLIGHT_WIRING_OBJ) $(LDFLAGS)
 .PHONY: test-preflight-wiring
@@ -811,8 +823,8 @@ check: test-preflight-wiring
 TESTS += test_endpoint_trial
 
 # Conditional candidate removal through the actual decoder, without listen.
-test_endpoint_trial: test_endpoint_trial.c ctl.o ctlsrv.o session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o track.o tls.o wire.o wire_udp.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(HDR)
-	$(CC) $(CFLAGS) -o $@ $< ctl.o ctlsrv.o session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o track.o tls.o wire.o wire_udp.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(LDFLAGS)
+test_endpoint_trial: test_endpoint_trial.c ctl.o ctlsrv.o session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o track.o tls.o wire.o wire_udp.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(HDR)
+	$(CC) $(CFLAGS) -o $@ $< ctl.o ctlsrv.o session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o track.o tls.o wire.o wire_udp.o plans.o plan_parse.o plan_apply.o $(COREOBJ) $(LDFLAGS)
 test-endpoint-trial: test_endpoint_trial
 	./test_endpoint_trial
 check: test-endpoint-trial
@@ -827,7 +839,7 @@ test-resend: test_resend
 check: test-resend
 
 # Real SET_NAME_BOUND semantics, without opening a control socket.
-NEWCHAIN_SHAPE_OBJ = ctl.o ctlsrv.o session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o track.o tls.o wire.o wire_udp.o plans.o plan_parse.o plan_apply.o $(COREOBJ)
+NEWCHAIN_SHAPE_OBJ = ctl.o ctlsrv.o session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o track.o tls.o wire.o wire_udp.o plans.o plan_parse.o plan_apply.o $(COREOBJ)
 test_newchain_shape: test_newchain_shape.c $(NEWCHAIN_SHAPE_OBJ) $(HDR)
 	$(CC) $(CFLAGS) -o $@ test_newchain_shape.c $(NEWCHAIN_SHAPE_OBJ) $(LDFLAGS)
 TESTS += test_newchain_shape
@@ -837,7 +849,7 @@ test-newchain-shape: test_newchain_shape
 	./test_newchain_shape
 
 # No socket syscalls; production stream parser and exp command/receipt path.
-EXP_PEER_OBJ = ctlsrv.o session.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o track.o tls.o wire.o wire_udp.o plans.o plan_parse.o plan_apply.o $(COREOBJ)
+EXP_PEER_OBJ = ctlsrv.o session.o lowport.o preflight.o preflight_lease.o http80.o hold.o capture.o nat.o ctq.o nl.o journal.o track.o tls.o wire.o wire_udp.o plans.o plan_parse.o plan_apply.o $(COREOBJ)
 test_exp_peers: test_exp_peers.c ctl.c $(EXP_PEER_OBJ) $(HDR)
 	$(CC) $(CFLAGS) -o $@ test_exp_peers.c $(EXP_PEER_OBJ) $(LDFLAGS)
 .PHONY: test-exp-peers

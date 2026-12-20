@@ -178,6 +178,14 @@ static int ask_q(d2k_quic_arm_context *c, d2k_quic_arm *r, d2k_quic_arm_question
     } else {
         snprintf(step->data_note,sizeof step->data_note,"%s",d.note);
     }
+    if (d.verdict == D2K_QAD_SERVER_HELLO) {
+        /* Keep a handshake candidate for the normal verifier. It cannot
+           satisfy a task explicitly asking for a complete transfer. */
+        if (!c->need_complete && !c->budget_pk) return 1;
+        r->incomplete = 1;
+        *measured = 0;
+        return 0;
+    }
     if(d.verdict==D2K_QAD_PASS) return 1;
     if(d.verdict==D2K_QAD_NOT_RUN) {
         r->incomplete=1; step->not_measured=3; *measured=0; if(retry) *retry=1;
@@ -276,7 +284,9 @@ d2k_quic_arm d2k_quic_original_arms(d2k_quic_arm_context *c) {
                 memcpy(r.bytes,q.blob,q.blob_len);
                 snprintf(r.blob_name,sizeof r.blob_name,"%s",name);
                 snprintf(r.reason,sizeof r.reason,
-                         "приманка ×%d и разрез вместе: фильтр 3/3 и этап данных прошли",
+                         r.trace[r.n_trace-1].data == D2K_QAD_SERVER_HELLO
+                         ? "приманка ×%d и разрез вместе: получен ServerHello, HTTP/3 не измерен"
+                         : "приманка ×%d и разрез вместе: фильтр 3/3 и этап данных прошли",
                          D2K_QUIC_COPIES_B);
                 return r;
             }
@@ -434,7 +444,9 @@ d2k_quic_arm d2k_quic_strategy_arms(d2k_quic_arm_context *c) {
                 r.kind=c->marked?D2K_QA_UDPLEN:D2K_QA_FLAKY;
                 r.strategy=D2K_QS_LENGTH;r.udplen=length.udplen;r.incomplete=0;
                 snprintf(r.reason,sizeof r.reason,
-                    "удлинение UDP на 100 байт: фильтр 3/3 и тот же этап данных прошли");
+                    "%s", r.trace[r.n_trace-1].data == D2K_QAD_SERVER_HELLO
+                    ? "удлинение UDP на 100 байт: получен ServerHello, HTTP/3 не измерен"
+                    : "удлинение UDP на 100 байт: фильтр 3/3 и тот же этап данных прошли");
                 return r;
             }
             /* Оба «нет» — вопросы IP-фрагментации задаются (круг 1); форма,

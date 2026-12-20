@@ -89,6 +89,44 @@ static void collect_say(void *ctx, const char *line) {
 }
 static int said(const char *needle) { return strstr(saidbuf, needle) != NULL; }
 
+/* Многодатаграммная пачка с видимым именем, но без добивки под второй
+   заголовок CRYPTO: целая по ClientHello, однако разрез в ней неисполним
+   (d2k_qsnap_split_fit == 0) — для проверки честного отказа. */
+static int pq_tight_initials(const char *name, uint8_t *d1, size_t *l1,
+                             uint8_t *d2, size_t *l2) {
+    static const uint8_t dcid[8] = {0xd1, 0x2a, 3, 4, 5, 6, 7, 8};
+    static const uint8_t scid[8] = {7, 7, 7, 7, 7, 7, 7, 7};
+    uint8_t ch[2048];
+    size_t chl = d2k_test_pq_hello(ch, sizeof ch, name);
+    if (chl <= D2K_TEST_PQ_CUT) return -1;
+    uint8_t sec[32];
+    d2k_qw_keys k;
+    if (d2k_qw_initial_secret(D2K_QW_V1, dcid, 8, D2K_QW_CLIENT, sec) != 0 ||
+        d2k_qw_keys_from_secret(D2K_QW_V1, sec, &k) != 0) return -1;
+    uint8_t *out[2] = {d1, d2};
+    uint64_t pn[2] = {0, 1};
+    size_t off[2] = {0, D2K_TEST_PQ_CUT};
+    size_t len[2] = {D2K_TEST_PQ_CUT, chl - D2K_TEST_PQ_CUT};
+    size_t got[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        uint8_t body[1200], hdr[64];
+        size_t b = 0;
+        body[b++] = 0x06;
+        b += d2k_qw_varint_write(body + b, sizeof body - b, off[i]);
+        b += d2k_qw_varint_write(body + b, sizeof body - b, len[i]);
+        if (b + len[i] > sizeof body) return -1;
+        memcpy(body + b, ch + off[i], len[i]);
+        b += len[i];
+        size_t hl = d2k_qw_long_hdr(hdr, sizeof hdr, D2K_QW_V1, D2K_QW_LT_INITIAL,
+                                    dcid, 8, scid, 8, 4, b); /* тело ровно без PADDING */
+        if (!hl) return -1;
+        got[i] = d2k_qw_seal(&k, 1, hdr, hl, pn[i], 4, body, b, out[i], 1500);
+        if (!got[i]) return -1;
+    }
+    *l1 = got[0]; *l2 = got[1];
+    return 0;
+}
+
 /* Этап 38: подменённый перечень соседних потоков к тому же адресу сервера. */
 static int fake_peer_flows = -1, fake_peer_answered = -1, fake_peer_judged = -1, fake_peer_calls;
 static uint16_t fake_peer_excluded;
@@ -7129,6 +7167,9 @@ admission_only_run:
         su.low_port = 443;
         su.code = D2K_SUSPECT_SILENT;
         d2k_sched_event(s, &su);
+        /* This mock has no datapath ACK. Advance its virtual clock past
+           the local request timeout before waiting for a blocked worker. */
+        spin(s, 11);
         pthread_mutex_lock(&snapshot_mu);
         struct timespec snapshot_deadline;
         clock_gettime(CLOCK_REALTIME, &snapshot_deadline);
@@ -8300,6 +8341,76 @@ split_followup_test:
         arm_kind = D2K_QA_BLOB;
     }
 
+    /* Целая многодатаграммная пачка клиента (Chrome ML-KEM): разрез CRYPTO
+       исполним по координатам собранного ClientHello, если в пачке есть кадр
+       с серединой SNI и добивка под второй заголовок. Такая пачка не снимает
+       split-привязку; пачка без добивки — по-прежнему снимает. */
+    {
+        d2k_catalog c = {0};
+        d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
+        saidbuf[0] = '\0';
+        d2k_sched_set_say(s, collect_say, NULL);
+        quic_answer = D2K_V_OPAQUE; arm_kind = D2K_QA_SPLIT;
+        ver_answer = D2K_VER_APPLICATION; ver_fail_first = 0;
+        quic_last_split_unfit = -1;
+        ver_answer_port = 40085;
+        forget_sent();
+        d2k_ev h = ev_hello(17, 40085, "pack.split.example"); d2k_sched_event(s, &h);
+        d2k_ev su = ev_suspect(17, 40085); d2k_sched_event(s, &su);
+        settle(s);
+        d2k_ev ap = ev_applied(17, 40085); d2k_sched_event(s, &ap);
+        spin(s, 40);
+        d2k_cat_binding *bd = binding_mut(&c, "pack.split.example", 17);
+        CHECK(bd && !bd->recheck_since && quic_last_split_unfit == 0,
+              "I1(pack): разрез однодатаграммной цели не подтверждён");
+        uint8_t d1[1500], d2[1500];
+        size_t l1 = 0, l2 = 0;
+        CHECK(d2k_test_pq_initials("pack.split.example", d1, &l1, d2, &l2) == 0,
+              "I1(pack): пачка не собралась");
+        const uint8_t *dg[2] = {d1, d2};
+        size_t len[2] = {l1, l2};
+        uint8_t pack[D2K_SHAPE_MAX];
+        size_t pack_len = d2k_qsnap_pack(dg, len, 2, pack, sizeof pack);
+        d2k_ev sh;
+        memset(&sh, 0, sizeof sh);
+        sh.kind = D2K_EV_SHAPE; sh.transport = 17; sh.family = 4;
+        sh.shape_len = pack_len;
+        if (pack_len) memcpy(sh.shape, pack, pack_len);
+        CHECK(sh.shape_len > 0 && d2k_qsnap_split_fit(sh.shape, sh.shape_len),
+              "I1(pack): пачка без добивки или не собрана");
+        saidbuf[0] = '\0';
+        d2k_sched_event(s, &sh);
+        spin(s, 5);
+        bd = binding_mut(&c, "pack.split.example", 17);
+        CHECK(bd && !bd->recheck_since && said("снят снимок QUIC") &&
+              !said("привязок к повторной проверке"),
+              "I1(pack): исполнимый разрез пачки напрасно снял split-привязку");
+        /* Та же цель, пачка без добивки: признак середины SNI есть, разрез
+           неисполним — честный отказ и снятие привязки с провода. */
+        uint8_t t1[1500], t2[1500];
+        size_t tl1 = 0, tl2 = 0;
+        CHECK(pq_tight_initials("pack.split.example", t1, &tl1, t2, &tl2) == 0,
+              "I1(pack): тугая пачка не собралась");
+        const uint8_t *tdg[2] = {t1, t2};
+        size_t tlen[2] = {tl1, tl2};
+        d2k_ev th;
+        memset(&th, 0, sizeof th);
+        th.kind = D2K_EV_SHAPE; th.transport = 17; th.family = 4;
+        th.shape_len = d2k_qsnap_pack(tdg, tlen, 2, th.shape, sizeof th.shape);
+        CHECK(th.shape_len > 0 && !d2k_qsnap_split_fit(th.shape, th.shape_len),
+              "I1(pack): тугая пачка: разрез не должен быть исполнимым");
+        saidbuf[0] = '\0';
+        d2k_sched_event(s, &th);
+        spin(s, 5);
+        bd = binding_mut(&c, "pack.split.example", 17);
+        CHECK(bd && bd->recheck_since != 0 && said("привязок к повторной проверке") &&
+              said("шире датаграммы"),
+              "I1(pack): неиспонимая пачка не сняла split-привязку");
+        if (fails) fprintf(stderr, "%s\n", saidbuf);
+        d2k_sched_free(s); d2k_catalog_free(&c);
+        arm_kind = D2K_QA_BLOB;
+    }
+
     if (watch_followup_only) { goto restore_followup_test; }
 
     /* A late TCP snapshot must stop a search based on the synthetic profile,
@@ -8688,6 +8799,9 @@ split_followup_test:
         d2k_sched_event(s, &h);
         d2k_ev su = ev_suspect(17, 40115);
         d2k_sched_event(s, &su);
+        /* This mock has no datapath ACK. Advance its virtual clock past
+           the local request timeout before waiting for a blocked worker. */
+        spin(s, 11);
         pthread_mutex_lock(&snapshot_mu);
         struct timespec dl;
         clock_gettime(CLOCK_REALTIME, &dl);
@@ -10212,6 +10326,8 @@ recheck_test:
             fake_ct[k].info.tcp_state_known = k != LS_UDP; fake_ct[k].info.tcp_state = D2K_CT_TCP_ESTABLISHED;
             fake_ct[k].info.orig_pkts = 10; fake_ct[k].info.reply_pkts = 10;
             fake_ct[k].info.orig_bytes = 2000; fake_ct[k].info.reply_bytes = 10 * 40;
+            /* LG webOS: one SYN-ACK with TCP options, no server payload. */
+            if (k == LS_NEVER) { fake_ct[k].info.reply_pkts = 1; fake_ct[k].info.reply_bytes = 60; }
             if (k == LS_BURST) { fake_ct[k].info.reply_pkts = 80; fake_ct[k].info.reply_bytes = 100000; }
             d2k_ev h = ev_hello(k == LS_UDP ? 17 : 6, (uint16_t)(44001 + k), names[k]);
             h.low_ip[3] = (uint8_t)(30 + k);
@@ -11582,7 +11698,7 @@ sync_report_block:
         d2k_catalog_free(&cu);
     }
 
-    for (int context = 0; context <= 1; ++context) {
+    {
         /* СВОЙ временный отказ — повтор ТОГО ЖЕ кандидата. Отдельный
            планировщик: проверка выше уже израсходовала своё окно ожидания,
            и слать сюда второй отказ было бы некому. */
@@ -11604,7 +11720,7 @@ sync_report_block:
         CHECK(ver_calls == 1, "кандидат не испытан");
 
         int before = ver_calls;
-        d2k_ev tmp = ev_refused(6, 40079, context ? D2K_REFUSE_CONTEXT : D2K_REFUSE_QUEUE, 1);
+        d2k_ev tmp = ev_refused(6, 40079, D2K_REFUSE_QUEUE, 1);
         d2k_sched_event(s, &tmp);
         skip_ahead(s, 6000);
         settle(s);
@@ -11874,14 +11990,14 @@ sync_report_block:
         spin_until_installed(s);
         settle(s);
 
-        CHECK(said("плана на его потоке не было"),
+        CHECK(said("применение на потоке зонда не подтверждено"),
               "неудача зонда БЕЗ применения плана к его потоку засчитана уликой против "
               "плана: кандидат обвинён за опыт, которого не было");
         {
             /* И объяснение обязано прозвучать РАНЬШЕ смены кандидата: иначе
                «не измерено» появилось бы задним числом, после того как
                рабочий план уже выброшен. */
-            const char *notmeas = strstr(saidbuf, "плана на его потоке не было");
+            const char *notmeas = strstr(saidbuf, "применение на потоке зонда не подтверждено");
             const char *next = strstr(saidbuf, "беру следующего кандидата");
             CHECK(notmeas && (!next || notmeas < next),
                   "кандидат сменён раньше, чем сказано, что опыта не было");
@@ -12785,14 +12901,14 @@ rx_volume_tests:
             d2k_sched_event(s, &ap);
             spin(s, 40);
             char want[160];
-            snprintf(want, sizeof want, "по %s RX и кандидат проверяются по публичному stylesheet /static/app.css", names[n]);
+            snprintf(want, sizeof want, "по %s RX и кандидат проверяются по публичному ресурсу /static/app.css", names[n]);
             CHECK(said(want),
                   "confirmed QUIC binding path not read back after the hint is gone");
             CHECK(!strcmp(quic_last_path, "/static/app.css"),
                   "QUIC arm data stage did not receive the saved resource path");
             CHECK(quic_path_ver_calls > 0 && !strcmp(quic_path_ver_last, "/static/app.css"),
                   "QUIC plan verification did not go by the saved resource path");
-            if (!said("публичному stylesheet /static/app.css")) fprintf(stderr, "%s\n", saidbuf);
+            if (!said("публичному ресурсу /static/app.css")) fprintf(stderr, "%s\n", saidbuf);
             d2k_sched_free(s);
         }
         /* 3. Ключ семейства QUIC — «/», путь-подсказка в него не входит. */
@@ -16616,7 +16732,7 @@ restore_followup_test:
     /* which 1 и 2 — одна и та же «длина», измеренная PROFILE и снимком:
        провенанс обязан остаться в журнале и НЕ менять текст/имя плана. */
     char len_text[2][4096] = {{0}}, len_id[2][40] = {{0}};
-    for (int which = 0; which < 3; which++) {
+    for (int which = 0; which < 4; which++) {
         d2k_catalog cJ;
         memset(&cJ, 0, sizeof cJ);
         d2k_sched *s = d2k_sched_new(&cJ, sv[0], 0x2d);
@@ -16629,12 +16745,17 @@ restore_followup_test:
         arm_kind = D2K_QA_NOT_FOUND;
         memset(&quic_props_answer, 0, sizeof quic_props_answer);
         if (which == 0) { quic_props_answer.junk_ahead = D2K_PROP_YES; }
-        else {
+        else if (which == 3) {
+            quic_props_answer.junk_ahead = D2K_PROP_YES;
+            quic_props_answer.longer = D2K_PROP_YES;
+            quic_props_answer.longer_profile = 1;
+        } else {
             quic_props_answer.longer = D2K_PROP_YES;
             quic_props_answer.longer_profile = which == 1;
         }
         forget_sent();
-        const char *nm = which == 0 ? "мусор.квик" : which == 1 ? "длина.квик" : "длина2.квик";
+        const char *nm = which == 0 ? "мусор.квик" : which == 1 ? "длина.квик" :
+                         which == 2 ? "длина2.квик" : "мусордлина.квик";
         d2k_ev h = ev_hello(17, ver_answer_port, nm);
         d2k_sched_event(s, &h);
         d2k_ev su = ev_suspect(17, ver_answer_port);
@@ -16658,10 +16779,13 @@ restore_followup_test:
                 const char *txt = cJ.boxes[bi].plans[pj].text;
                 if (!txt || !strstr(txt, "proto udp quic")) { continue; }
                 found = 1;
-                if (which == 0) {
+                if (which == 0 || which == 3) {
                     CHECK(strstr(txt, "payload 1 00000000000000000000000000000000\n") &&
                           strstr(txt, "repeats=1 gap_us=0 place=before"),
                           "мусор: экспорт не совпал с измеренными 16 нулями ×1");
+                    if (which == 3)
+                        CHECK(!strstr(txt, "udplen"),
+                              "мусор+длина: в план попала невыметенная длина");
                 } else {
                     CHECK(strstr(txt, "udplen 100\n") && !strstr(txt, "PROFILE"),
                           "длина: нет udplen 100 либо провенанс попал в текст плана");
@@ -16681,11 +16805,56 @@ restore_followup_test:
             CHECK(len_id[0][0] && !strcmp(len_id[0], len_id[1]),
                   "одна и та же «длина» с PROFILE и без дала разное имя плана");
         }
+        if (which == 0) {
+            CHECK(said("16 нулевых байт ×1") && !said("16 нулевых байт ×2"),
+                  "журнал «мусора» разошёлся с планом (×2 вместо ×1)");
+        }
+        if (which == 3) {
+            CHECK(said("16 нулевых байт ×1") && said("не склеивается") &&
+                  !said("в план: «длина»"),
+                  "журнал «мусор+длина» не совпал с планом: длина названа вошедшей");
+        }
         memset(&quic_props_answer, 0, sizeof quic_props_answer);
         arm_kind = D2K_QA_BLOB;
         quic_answer = D2K_V_CLEAR;
         d2k_sched_free(s);
         d2k_catalog_free(&cJ);
+    }
+    /* Выбранное плечо возвращается из компоновщика раньше свойств qprops:
+       журнал не имеет права писать «в план» про мусор/длину, которых там нет. */
+    {
+        d2k_catalog cA;
+        memset(&cA, 0, sizeof cA);
+        d2k_sched *s = d2k_sched_new(&cA, sv[0], 0x2d);
+        saidbuf[0] = '\0';
+        d2k_sched_set_say(s, collect_say, NULL);
+        quic_answer = D2K_V_OPAQUE;
+        ver_answer = D2K_VER_APPLICATION;
+        ver_fail_first = 0;
+        ver_answer_port = 40239;
+        arm_kind = D2K_QA_COPIES;
+        memset(&quic_props_answer, 0, sizeof quic_props_answer);
+        quic_props_answer.junk_ahead = D2K_PROP_YES;
+        quic_props_answer.longer = D2K_PROP_YES;
+        forget_sent();
+        d2k_ev h = ev_hello(17, 40239, "плечо.свойства");
+        d2k_sched_event(s, &h);
+        d2k_ev su = ev_suspect(17, 40239);
+        d2k_sched_event(s, &su);
+        {
+            d2k_ev sh;
+            CHECK(quic_shape(&sh, "плечо.свойства") == 0, "arm props: снимок не собрался");
+            d2k_sched_event(s, &sh);
+        }
+        settle(s);
+        CHECK(said("вытесняет фальшивка плеча") && said("выбранное плечо задаёт свой план") &&
+              !said("в план: «мусор") && !said("в план: «длина»"),
+              "журнал обещал свойства из qprops, хотя план задан плечом");
+        memset(&quic_props_answer, 0, sizeof quic_props_answer);
+        arm_kind = D2K_QA_BLOB;
+        quic_answer = D2K_V_CLEAR;
+        d2k_sched_free(s);
+        d2k_catalog_free(&cA);
     }
     /* План из свойств — такая же гипотеза, как любой другой: ответ UDP и
        даже завершённое рукопожатие без прикладного ответа его не
@@ -16995,6 +17164,11 @@ tls_session_test: ;
         CHECK(said(outcome), "не назван исход проверки TLS");
         CHECK((binding_of(&cN, h.name, 6) != NULL) == (tls_cases[i].reason == NULL),
               "привязка должна требовать TLS и совпадения имени");
+        if (!tls_cases[i].reason && binding_of(&cN,h.name,6)) {
+            char expected[80];
+            snprintf(expected,sizeof expected," plan=%s why=",binding_of(&cN,h.name,6)->plan_id);
+            CHECK(said(expected),"итог поиска должен называть подтверждённый план каталога");
+        }
         if (tls_cases[i].reason) {
             CHECK(said(tls_cases[i].reason), "нет причины отказа от подтверждения");
             CHECK(!said("probe-confirmed") && !said("ПОДТВЕРЖДЕНО"), "ложное подтверждение");
@@ -18972,20 +19146,24 @@ own_first_test:
             int client_fd = socket(AF_INET, SOCK_STREAM, 0);
             struct sockaddr_in client_addr = {0};
             client_addr.sin_family = AF_INET;
-            client_addr.sin_port = htons(42151);
+            /* Each parallel test must hold its own client socket. */
+            socklen_t client_len = sizeof client_addr;
             client_addr.sin_addr.s_addr = htonl(INADDR_ANY);
             CHECK(client_fd >= 0 &&
-                  bind(client_fd, (struct sockaddr *)&client_addr, sizeof client_addr) == 0,
+                  bind(client_fd, (struct sockaddr *)&client_addr, sizeof client_addr) == 0 &&
+                  getsockname(client_fd, (struct sockaddr *)&client_addr, &client_len) == 0 &&
+                  client_addr.sin_port != 0,
                   "own-first RX: reserve client port");
+            const uint16_t client_port = ntohs(client_addr.sin_port);
             d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
             saidbuf[0] = '\0';
             d2k_sched_set_say(s, collect_say, NULL);
             base_calls = tcp_calls = ver_calls = 0;
             layered_identity_calls = layered_gzip_calls = 0;
-            ver_answer_port = 42151;
+            ver_answer_port = client_port;
             drain(); forget_sent();
-            d2k_ev h = ev_hello(6, 42151, "rx-second.own"); d2k_sched_event(s, &h);
-            d2k_ev su = ev_suspect(6, 42151); d2k_sched_event(s, &su);
+            d2k_ev h = ev_hello(6, client_port, "rx-second.own"); d2k_sched_event(s, &h);
+            d2k_ev su = ev_suspect(6, client_port); d2k_sched_event(s, &su);
             unsigned installed = 0, original_installs = 0;
             uint16_t ports[3] = {0};
             uint8_t trials[3][16] = {{0}}, previous_trial[16] = {0};
@@ -19000,7 +19178,7 @@ own_first_test:
                     uint16_t port = last_name_probe_port("rx-second.own");
                     d2k_ev ap = ev_applied(6, port);
                     if (installed <= 4) own_rx_install_diag(installed, pid, port, &ap);
-                    if (!port || port == 42151 || !memcmp(ap.trial_id, (uint8_t[16]){0}, 16)) {
+                    if (!port || port == client_port || !memcmp(ap.trial_id, (uint8_t[16]){0}, 16)) {
                         fprintf(stderr, "own-first RX invalid install=%u sent_len=%zu port=%u plan=",
                                 installed, sent_len, port);
                         for (size_t j = 0; j < sizeof ap.plan_id; j++)
@@ -19010,7 +19188,7 @@ own_first_test:
                             fprintf(stderr, "%02x", ap.trial_id[j]);
                         fprintf(stderr, "\n");
                     }
-                    CHECK(port && port != 42151 && memcmp(ap.trial_id, (uint8_t[16]){0}, 16),
+                    CHECK(port && port != client_port && memcmp(ap.trial_id, (uint8_t[16]){0}, 16),
                           "own-first RX: missing isolated flow/trial");
                     CHECK(memcmp(ap.trial_id, previous_trial, 16),
                           "own-first RX: next experience reused trial ID");

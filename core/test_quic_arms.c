@@ -649,6 +649,16 @@ static void quic_strategy_compose_checks(void) {
     p.split_crypto = D2K_PROP_YES;
     CHECK(d2k_quic_compose_plan(&nf, &p, plan, sizeof plan) != 0,
           "QUIC: свойство «кадры» само по себе стало планом");
+    p.low_source_port = D2K_PROP_YES;
+    CHECK(!d2k_quic_compose_plan(&nf,&p,plan,sizeof plan) && strstr(plan,"\nlowport\n") &&
+          !d2k_plan_text_to_tlv(plan,tlv,sizeof tlv,&n,err,sizeof err),
+          "lowport measurement must produce a verifiable candidate");
+    p.low_source_port = D2K_PROP_UNKNOWN;
+    p.split_datagrams = D2K_PROP_YES;
+    CHECK(!d2k_quic_compose_plan(&nf,&p,plan,sizeof plan) && strstr(plan,"\nquicsplit 2\n") &&
+          !d2k_plan_text_to_tlv(plan,tlv,sizeof tlv,&n,err,sizeof err),
+          "measured client batch must produce a verifiable candidate");
+    p.split_datagrams = D2K_PROP_UNKNOWN;
     sp.len=620; sp.bytes[0]=0x40; sp.copies=11;
     CHECK(d2k_quic_compose_plan(&sp,&p,plan,sizeof plan)==0 &&
           strstr(plan,"quicsplit 1") && strstr(plan,"repeats=11") && !strstr(plan,"udplen"),
@@ -677,11 +687,104 @@ static void quic_strategy_compose_checks(void) {
     sp.original = 0;
     CHECK(d2k_quic_compose_plan(&sp, &p, plan, sizeof plan) != 0,
           "QUIC разрез: плечо не из замера стало планом");
+
+    /* Ответ вопросника «две датаграммы» НЕ становится планом сам: проба
+       мерила своё приветствие с новым DCID, а не живой поток клиента. Форма
+       quicsplit 2 существует отдельно и на одном Initial честно отказывает. */
+    const char *q2text = "d2k-plan 1 24\nid 00000000000000000000000000000000\n"
+                         "proto udp quic\nquicsplit 2\norder forward\n";
+    CHECK(d2k_plan_text_to_tlv(q2text, tlv, sizeof tlv, &n, err, sizeof err) == 0 &&
+          d2k_plan_load(tlv, n, &runtime, err, sizeof err) == 0 &&
+          runtime && d2k_plan_qsplit(runtime) == 2,
+          "QUIC две датаграммы: форма quicsplit 2 переводится и загружается");
+    if (runtime) {
+        d2k_pkt in = {0}; d2k_actions out = {0};
+        in.payload = d2k_test_v1_initial; in.payload_len = sizeof d2k_test_v1_initial;
+        CHECK(d2k_plan_apply(runtime, NULL, &in, &out) != 0 && out.n == 0,
+              "quicsplit 2 без подготовленной пары не выдаёт одиночный Initial за исполнение");
+        d2k_actions_free(&out); d2k_plan_free(runtime); runtime = NULL;
+    }
+}
+
+static void test_quic_actions_order(void) {
+    /* Общее представление действий: порядок и параметры сохраняются; план
+       не выдаётся частично, если список не выразим без потерь/перестановки. */
+    uint8_t blob[4] = {0x40, 0x01, 0x02, 0x03};
+    d2k_quic_action a[4];
+    memset(a, 0, sizeof a);
+    a[0].kind = D2K_QACT_LOWPORT;
+    a[1].kind = D2K_QACT_FAKE;
+    a[1].blob = blob; a[1].blob_len = sizeof blob;
+    a[1].copies = 7; a[1].ttl = 5;
+    a[2].kind = D2K_QACT_SPLIT_CRYPTO;
+    d2k_quic_actions acts;
+    d2k_quic_actions_clear(&acts);
+    for (size_t i = 0; i < 3; i++) {
+        CHECK(d2k_quic_actions_push(&acts, &a[i]) == 0, "actions: push failed");
+    }
+    char text[4096], err[200];
+    CHECK(d2k_quic_actions_plan(&acts, text, sizeof text) == 0,
+          "actions: lowport+fake+split is expressible");
+    CHECK(strstr(text, "d2k-plan 1 25\n") && strstr(text, "lowport\n") &&
+          strstr(text, "quicsplit 1\n") && strstr(text, "repeats=7") &&
+          strstr(text, "ttl=5") && strstr(text, "40010203"),
+          "actions: order/parameters of composite plan preserved");
+    CHECK(strstr(text, "lowport\n") < strstr(text, "quicsplit 1\n") &&
+          strstr(text, "quicsplit 1\n") < strstr(text, "repeats=7"),
+          "actions: text keeps lowport then split then fake");
+    uint8_t tlv[4096]; size_t n = 0;
+    CHECK(d2k_plan_text_to_tlv(text, tlv, sizeof tlv, &n, err, sizeof err) == 0,
+          "actions: composite text translates to TLV");
+    d2k_plan *p = NULL;
+    CHECK(d2k_plan_load(tlv, n, &p, err, sizeof err) == 0 && p &&
+          d2k_plan_lowport(p) == 1 && d2k_plan_qsplit(p) == 1,
+          "actions: runtime loads lowport+quicsplit composite");
+    d2k_plan_free(p);
+
+    /* Порядок списка — часть действия: перестановка/дубль/несочетаемое
+       отвергаются целиком, а не собираются частично. */
+    d2k_quic_actions bad;
+    d2k_quic_actions_clear(&bad);
+    CHECK(d2k_quic_actions_push(&bad, &a[2]) == 0 &&
+          d2k_quic_actions_push(&bad, &a[0]) == 0 &&
+          d2k_quic_actions_plan(&bad, text, sizeof text) != 0,
+          "actions: lowport after split must be refused");
+    d2k_quic_actions_clear(&bad);
+    CHECK(d2k_quic_actions_push(&bad, &a[0]) == 0 &&
+          d2k_quic_actions_push(&bad, &a[0]) == 0 &&
+          d2k_quic_actions_plan(&bad, text, sizeof text) != 0,
+          "actions: duplicate lowport must be refused");
+    d2k_quic_actions_clear(&bad);
+    a[3] = a[1]; a[3].copies = 2;
+    CHECK(d2k_quic_actions_push(&bad, &a[1]) == 0 &&
+          d2k_quic_actions_push(&bad, &a[3]) == 0 &&
+          d2k_quic_actions_plan(&bad, text, sizeof text) != 0,
+          "actions: two different fake actions must not collapse");
+    d2k_quic_action u = {.kind = D2K_QACT_UDPLEN, .udplen = 100};
+    d2k_quic_actions_clear(&bad);
+    CHECK(d2k_quic_actions_push(&bad, &a[1]) == 0 &&
+          d2k_quic_actions_push(&bad, &u) == 0 &&
+          d2k_quic_actions_plan(&bad, text, sizeof text) != 0,
+          "actions: fake+udplen composition must be refused");
+
+    /* Вопрос с приманкой и разрезом CRYPTO даёт оба действия в порядке
+       исполнения, а не теряет одно из них. */
+    d2k_quic_arm_question q;
+    memset(&q, 0, sizeof q);
+    q.label = "составной"; q.blob = blob; q.blob_len = sizeof blob;
+    q.copies = 3; q.ttl = 4; q.split = 1;
+    d2k_quic_actions got;
+    CHECK(d2k_quic_actions_from_question(&q, &got) == 0 && got.n == 2 &&
+          got.v[0].kind == D2K_QACT_FAKE && got.v[1].kind == D2K_QACT_SPLIT_CRYPTO &&
+          got.v[0].copies == 3 && got.v[0].ttl == 4 &&
+          got.v[0].blob_len == sizeof blob,
+          "actions: question fake+split keeps both actions and parameters");
 }
 
 int main(void) {
     quic_props_compose_checks();
     quic_strategy_compose_checks();
+    test_quic_actions_order();
     test_real_ttl_hook_on_wire();
     test_real_arm_icmp_is_measured_silence();
 

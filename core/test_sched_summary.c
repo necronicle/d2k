@@ -1229,6 +1229,37 @@ static void retry_keeps_client_context(int completed_retry) {
         CHECK(t && t->own_first==1 && !t->ech_offer);
         CHECK(t && d2k_hello_shape(t->trig,t->trig_len)==(legacy?D2K_SHAPE_LEGACY:D2K_SHAPE_MODERN));
         if(t)t->th_live=0;
+        if(t && completed_retry) {
+            t->res.verdict=D2K_V_CLEAR;
+            t->res.base.valid=1;t->res.base.repeats=t->res.base.pass=3;
+            t->res_ready=1;
+            int64_t until=c->until_ms;
+            d2k_sched_tick(s,1010);
+            CHECK(!d2k_sched_sync_pending(s));
+            CHECK(c->until_ms==until && !c->n_failed_plans);
+            capture_spawn=1;
+            /* The field log contained 15 successful baseline checks for
+               the same host after unrelated targets gained a plan. */
+            for(int i=1;i<15;i++) {
+                s->plan_news=1;s->plan_gen++;
+                plan_news_tick(s,1010+i*1000);
+                t=task_of(s,"summary.example",6,4);
+                CHECK(!t || t->state!=T_ASKING);
+                if(t)t->th_live=0;
+                CHECK(!d2k_sched_sync_pending(s));
+            }
+            t=fixture(s);
+            t->trigger_shape=legacy?D2K_SHAPE_LEGACY:D2K_LINK_SHAPE_ECH_TCP;
+            t->ech_grease=!legacy;t->trigger_code=D2K_SUSPECT_RST;
+            s->now_ms=until+1;
+            cooldown_record(s,t,2);t->state=T_RESTING;
+            s->plan_news=1;s->plan_gen++;
+            plan_news_tick(s,s->now_ms);
+            t=task_of(s,"summary.example",6,4);
+            CHECK(t && t->state==T_ASKING);
+            if(t)t->th_live=0;
+            capture_spawn=0;
+        }
         d2k_sched_tcp_base_hook=saved;d2k_sched_free(s);d2k_catalog_free(&cat);
     }
 }
@@ -1587,7 +1618,430 @@ static void challenge_client_trial(void) {
     }
 }
 
+#include "test_quic_pq.h"
+static void survey_resume_cases(void) {
+    const char *paths[]={"свойство","составной","перебор","composition"};
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    for(int i=0;i<4;i++) {
+        task *t=fixture(s);
+        t->researched=1;
+        strcpy(t->arm_path,paths[i]);
+        strcpy(t->arm_name,"case");
+        CHECK(arm_survey_resume(s,t)==(i<2));
+        CHECK(t->n_arm_refuted==(i<2) && t->researched==(i>=2));
+        CHECK(!arm_survey_resume(s,t));
+        if(i<2)CHECK(!strcmp(t->arm_refuted[0],"case"));
+    }
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+static void alert_ladder_cases(void) {
+    for(int i=0;i<6;i++){
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        d2k_sched_set_say(s,collect,NULL);
+        t->state=T_VERIFY;t->trial_installed=1;t->next_plan=1;t->n_plans=8;
+        t->net_probing=1;strcpy(t->net_probe_name[0],"example.org");
+        t->vol.rx_cut=1;t->vol.rx_at_kb=27;t->flow_cut_kb=27;
+        t->vol.rx_alert=i==1?0:10;t->vol.rx_alert_tls=0x0304;
+        t->ver.level=D2K_VER_HANDSHAKE;t->ver.local_port=41922;
+        t->ver.name_ok=1;t->ver.http_request_sent=1;
+        t->ver.negotiated_tls=i==2?0x0303:0x0304;t->ver.rx_tls_alert=i==3?40:10;
+        t->ver.local_ip4[0]=127;t->ver.local_ip4[3]=2;
+        t->res_ready=1;t->started_ms=900;t->trial_ack_id[0]=1;t->ver_plan_id[0]=2;
+        d2k_ev e={.kind=D2K_EV_APPLIED,.transport=6,.family=4,.low_port=41922,.high_port=443};
+        inet_pton(AF_INET,t->ip,e.high_ip);memcpy(e.low_ip,t->ver.local_ip4,4);
+        e.plan_id[0]=2;e.trial_id[0]=1;
+        if(i!=4)d2k_sched_event(s,&e);
+        if(i==5)t->ver.http_request_sent=0;
+        (void)d2k_sched_tick(s,1000);
+        CHECK((strstr(rows,"outcome=inconclusive")!=NULL)==(i==0));
+        if(!i)CHECK(t->state==T_RESTING && !t->trial_installed && !cat.n_boxes);
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
+static void repeated_quic_case(int mode) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    task *t=fixture(s);
+    d2k_sched_set_say(s,collect,NULL);
+    t->transport=17;t->state=T_VERIFY;t->trigger_code=D2K_SUSPECT_QUIC_STALL;
+    t->trigger_planned=D2K_LINK_PLANNED_YES;
+    t->next_plan=t->n_plans=1;t->ver_ok=1;
+    strcpy(t->plans[0],"repeat-probe");
+    plan_ident(t->plans[0],t->bound_plan_id,sizeof t->bound_plan_id,t->ver_plan_id);
+    t->ver.replay_proof=1;t->ver.level=D2K_VER_HANDSHAKE;
+    t->trial_installed=1;t->trig_snapped=1;t->own_first=2;t->quic_ech=1;
+    verify_confirm(s,t,1000);
+    CHECK(t->state==T_PLANNING && !t->report_closed);
+    if(mode>=2){
+        t->n_plans=2;
+        strcpy(t->plans[1],"alternative");
+    }
+    if(mode&1){
+        t->own_first=3;t->next_plan=0;t->researched=1;
+        (void)d2k_sched_tick(s,1001);
+        CHECK(!t->probes && !t->trial_installed);
+    }else{
+        t->state=T_VERIFY;t->own_first=0;t->trial_installed=1;
+        verify_confirm(s,t,1001);
+    }
+    if(mode<2){
+        CHECK(t->state==T_RESTING && t->report_closed && !cat.n_boxes);
+        CHECK(strstr(rows,"outcome=inconclusive")!=NULL);
+    }else{
+        CHECK(!t->report_closed && !cat.n_boxes);
+        CHECK(t->state==T_PLANNING && t->next_plan==1);
+        CHECK(!strcmp(t->plans[t->next_plan],"alternative"));
+    }
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+static void client_snapshot_cases(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    task *t=fixture(s);
+    t->transport=17;
+    uint8_t a[1500],b[1500];size_t n[2]={0};const uint8_t *d[2]={a,b};
+    CHECK(!d2k_test_pq_initials(t->name,a,n,b,n+1));
+    d2k_ev e={.kind=D2K_EV_SHAPE,.transport=17,.family=4,.low_port=443,.high_port=50125};
+    e.shape_len=d2k_qsnap_pack(d,n,2,e.shape,sizeof e.shape);
+    CHECK(e.shape_len>0);
+    inet_pton(AF_INET,t->ip,e.low_ip);
+    on_shape(s,&e);
+    CHECK(t->snap_len==e.shape_len && !t->stop);
+    t->state=T_ASKING;t->job=JOB_CLASSIFY;t->snap_len=0;
+    e.low_ip[3]=2;
+    on_shape(s,&e);
+    CHECK(!t->stop && !t->snap_len);
+    e.low_ip[3]=1;
+    on_shape(s,&e);
+    CHECK(t->stop && t->snap_stop && t->snap_len==e.shape_len);
+    t->stop=t->snap_stop=0;t->trig_snapped=1;
+    on_shape(s,&e);
+    CHECK(!t->stop);
+    t->trig_snapped=0;t->state=T_QUEUED;
+    e.low_ip[3]=2;
+    on_shape(s,&e);
+    CHECK(quic_named_find(s,t->name,4,t->ip,443)>=0);
+    CHECK(quic_named_find(s,t->name,4,"127.0.0.2",443)>=0);
+    CHECK(quic_named_find(s,t->name,4,t->ip,8443)<0);
+    int slot=quic_named_find(s,t->name,4,t->ip,443);
+    if(slot>=0){
+        s->quic_named[3]=s->quic_named[slot];
+        s->quic_named[slot].endpoint.port=0;
+        CHECK(quic_named_find(s,t->name,4,t->ip,443)==3);
+    }
+    /* The per-task snapshot survives eviction while the task waits. */
+    memset(s->quic_named,0,sizeof s->quic_named);
+    CHECK(!fill_hellos(s,t));
+    CHECK(t->trig_snapped && t->trig_len==e.shape_len && !memcmp(t->trig,e.shape,e.shape_len));
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+static void quic_cached_before_launch(void) {
+    for (int mode=0;mode<3;mode++) {
+        int fd[2];
+        if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)) { CHECK(0); return; }
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+        task *t=fixture(s);
+        t->transport=17;t->shape_armed=0;
+        t->trigger_shape=D2K_LINK_SHAPE_QUIC;
+        t->trigger_code=D2K_SUSPECT_SILENT;
+        (void)launch_or_queue(s,t);
+        CHECK(!s->measure_start_seen);
+        CHECK(d2k_sched_queue_wait_ms(s,900)==SCHED_TRIAL_SETTLE_MS);
+        s->meas_limit=0; /* keep input inspectable before any worker starts */
+        CHECK(t->state==T_SHAPE_WAIT && t->shape_request_pending);
+        d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_ARM_SHAPE,.num=256};
+        memcpy(ack.trial_id,t->shape_request_id,16);
+        ack.trial_id[0]^=1;
+        d2k_sched_event(s,&ack);
+        CHECK(t->shape_request_pending);
+        if(!mode) {
+            uint8_t a[1500],b[1500];size_t n[2]={0};const uint8_t *d[2]={a,b};
+            CHECK(!d2k_test_pq_initials(t->name,a,n,b,n+1));
+            d2k_ev e={.kind=D2K_EV_SHAPE,.transport=17,.family=4,.low_port=443,.high_port=50125};
+            e.shape_len=d2k_qsnap_pack(d,n,2,e.shape,sizeof e.shape);
+            inet_pton(AF_INET,t->ip,e.low_ip);
+            on_shape(s,&e);
+            CHECK(t->trig_snapped && t->trig_len==e.shape_len && !t->shape_request_pending);
+        } else {
+            if(mode==1){ack.trial_id[0]^=1;d2k_sched_event(s,&ack);}
+            (void)d2k_sched_tick(s,mode==1?901:3000);
+            CHECK(t->state!=T_SHAPE_WAIT && !t->shape_request_pending);
+        }
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+    }
+}
+
+static void quic_silent_verification(void) {
+    for (int n=0;n<7;n++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        t->transport=17;t->state=T_VERIFY;t->trial_installed=1;
+        t->next_plan=t->n_plans=t->ver_retry_for=1;
+        strcpy(t->plans[0],"measured candidate");
+        t->arm_hash=fnv1a(t->plans[0]);
+        t->arm.n_trace=1;
+        t->arm.trace[0].data=D2K_QAD_PASS;
+        strcpy(t->arm.trace[0].addr,t->ip);
+        t->ver.level=D2K_VER_NOT_MEASURED;t->ver.local_port=41922;
+        t->ver.quic_silent=1;
+        t->ver_seen=1;
+        d2k_flowkey *f=&t->ver_early[0];
+        f->family=4;f->transport=17;f->a_port=t->ver.local_port;f->b_port=443;
+        inet_pton(AF_INET,"127.0.0.2",t->ver.local_ip4);
+        memcpy(f->a_ip,t->ver.local_ip4,4);
+        inet_pton(AF_INET,t->ip,f->b_ip);
+        if(n==1)t->ver.quic_silent=0;
+        if(n==2)t->arm.trace[0].data=0;
+        if(n==3)f->a_port++;
+        if(n==4)t->ver_arm_retries=1;
+        if(n==5)strcpy(t->arm.trace[0].addr,"127.0.0.3");
+        if(n==6)t->arm_hash++;
+        t->res_ready=1;t->started_ms=900;t->trial_ack_id[0]=1;
+        (void)d2k_sched_tick(s,1000);
+        CHECK((t->ver_arm_retries==1 && !t->ver_seen && t->state==T_PLANNING)==(n==0));
+        CHECK(!t->ver_ok);
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
+static void late_execution_case(int delayed) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    task *t=fixture(s);
+    t->state=T_VERIFY;t->trial_installed=1;t->next_plan=t->n_plans=1;
+    t->ver.level=D2K_VER_TRANSPORT;t->ver.local_port=41922;
+    t->ver.local_ip4[0]=127;t->ver.local_ip4[3]=2;
+    t->res_ready=1;t->started_ms=900;t->trial_ack_id[0]=1;
+    (void)d2k_sched_tick(s,1000);
+    CHECK(t->state==T_VERIFY && !t->ver_bare_retries);
+    CHECK(d2k_sched_queue_wait_ms(s,1000)==SCHED_TRIAL_SETTLE_MS);
+    if(delayed) {
+        t->ver_plan_id[0]=2;
+        d2k_ev e={.kind=D2K_EV_APPLIED,.transport=6,.family=4,.low_port=41922,.high_port=443};
+        inet_pton(AF_INET,t->ip,e.high_ip);
+        memcpy(e.low_ip,t->ver.local_ip4,4);
+        e.plan_id[0]=2;e.trial_id[0]=3;
+        d2k_sched_event(s,&e);
+        CHECK(!t->ver_seen);
+        e.trial_id[0]=1;e.low_ip[3]=3;
+        d2k_sched_event(s,&e);
+        (void)d2k_sched_tick(s,1001);
+        CHECK(t->ver_seen==1 && t->state==T_VERIFY && !t->ver_bare_retries);
+        e.low_ip[3]=2;
+        d2k_sched_event(s,&e);
+        (void)d2k_sched_tick(s,1002);
+        CHECK(t->state!=T_VERIFY && !t->ver_bare_retries);
+    } else {
+        (void)d2k_sched_tick(s,1000+SCHED_TRIAL_SETTLE_MS);
+        CHECK(t->state!=T_VERIFY && t->ver_bare_retries==1);
+    }
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+static void queue_event_time(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    task *t=fixture(s);
+    t->report_id=0;t->state=T_RESTING;
+    s->meas_limit=1;
+    task *other=test_task_at(s,1);task_reset(s,other);other->state=T_ASKING;
+    /* Last tick at 900. The event arrives just before the next tick. */
+    d2k_sched_event_time(s,3890);
+    launch_or_queue(s,t);
+    CHECK(t->state==T_QUEUED && t->queued_ms==3890 && t->report_admitted_ms==3890);
+    d2k_sched_set_say(s,collect,NULL);
+    search_report(s,t,3900,"inconclusive","none","clock test");
+    CHECK(strstr(rows,"elapsed_ms=10 queue_ms=10 "));
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+static void queue_wakeup_and_address_report(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    task *t=fixture(s);
+    s->measure_start_seen=1;s->last_measure_start_ms=900;
+    CHECK(d2k_sched_queue_wait_ms(s,900)==250);
+    CHECK(d2k_sched_queue_wait_ms(s,1149)==1);
+    CHECK(d2k_sched_queue_wait_ms(s,1150)==0);
+    s->cpu_valid=1;s->cpu_free_u=90000;
+    CHECK(d2k_sched_queue_wait_ms(s,1150)==44750);
+    s->cpu_free_u=700000;s->mem_valid=1;s->mem_avail_kb=260000;s->mem_total_kb=500000;
+    s->meas_limit=measure_slots(s);
+    measure_limit_update(s,0);
+    CHECK(!(s->limiter & MEAS_LIM_SLOTS));
+    s->cpu_valid=s->mem_valid=0;
+    s->meas_limit=1;
+    task *other=test_task_at(s,1);task_reset(s,other);other->state=T_ASKING;
+    CHECK(d2k_sched_queue_wait_ms(s,1150)==-1);
+    other->state=T_FREE;
+    t->state=T_ASKING;
+    CHECK(d2k_sched_queue_wait_ms(s,1150)==-1);
+    d2k_sched_set_say(s,collect,NULL);
+    t->res_ready=1;t->res.verdict=D2K_V_ADDRESS;
+    d2k_sched_tick(s,1150);
+    CHECK(strstr(rows,"outcome=address-unreachable") && !strstr(rows,"кандидаты кончились"));
+    CHECK(!d2k_sched_sync_pending(s));
+    for(int mode=0;mode<3;mode++) {
+        s->sync_active=0;s->sync_pending=mode==2;
+        t=fixture(s);t->state=T_ASKING;t->res_ready=1;
+        t->res.verdict=D2K_V_INCONCLUSIVE;
+        t->trial_installed=mode==1;
+        if(t->trial_installed) candidate_retire(s,t);
+        d2k_sched_tick(s,1250+mode);
+        CHECK(!!d2k_sched_sync_pending(s)==(mode!=0));
+    }
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+static void bound_h3_stall(void) {
+    int fd[2];
+    if (socketpair(AF_UNIX,SOCK_STREAM,0,fd)) { CHECK(0); return; }
+    d2k_cat_plan *plans=calloc(2,sizeof *plans);
+    d2k_cat_binding *b=calloc(2,sizeof *b);
+    d2k_catalog cat={.boxes=calloc(1,sizeof *cat.boxes),.n_boxes=1};
+    if (!plans || !b || !cat.boxes) { CHECK(0); free(plans); free(b); free(cat.boxes); close(fd[0]); close(fd[1]); return; }
+    strcpy(plans[0].id,"tcp"); plans[0].enabled=plans[1].enabled=1;
+    plans[0].text=strdup("T"); plans[1].text=strdup("U");
+    *cat.boxes=(d2k_cat_box){.id="box-test",.plans=plans,.n_plans=2,.binds=b,.n_binds=2};
+    d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+    uint8_t wire[D2K_PLAN_ID_LEN];
+    plan_ident(plans[1].text,plans[1].id,sizeof plans[1].id,wire);
+    task *t=fixture(s);
+    t->transport=17; t->family=6; t->trigger_code=D2K_SUSPECT_QUIC_STALL;
+    t->trigger_planned=D2K_LINK_PLANNED_YES;
+    strcpy(t->bound_plan_id,plans[1].id);
+    for(int i=0;i<2;i++) {
+        strcpy(b[i].kind,"name"); strcpy(b[i].target,t->name); strcpy(b[i].plan_id,plans[i].id);
+        b[i].family=6; b[i].enabled=1; b[i].level=3;
+        b[i].shape=i?D2K_LINK_SHAPE_QUIC:D2K_SHAPE_MODERN;
+        b[i].transport=i?17:6;
+        b[i].budget=i?D2K_CAT_BUDGET_CUT:D2K_CAT_BUDGET_PASSED;
+    }
+    t->partial_valid=1;
+    strcpy(t->partial_box,cat.boxes->id);
+    strcpy(t->partial_text,plans[1].text);
+    t->partial_ver=(d2k_ver_result){.level=D2K_VER_APPLICATION,.fd=-1,.status=200,
+        .budget=D2K_BUDGET_CUT,.budget_packets=51,.budget_requests=2};
+    b[0].family=4; CHECK(!bound_h3_cut_with_tcp(s,t)); b[0].family=6;
+    b[0].recheck_since=1; CHECK(!bound_h3_cut_with_tcp(s,t)); b[0].recheck_since=0;
+    b[0].budget=D2K_CAT_BUDGET_CUT; CHECK(!bound_h3_cut_with_tcp(s,t)); b[0].budget=D2K_CAT_BUDGET_PASSED;
+    t->partial_ver.replay_proof=1; CHECK(!bound_h3_cut_with_tcp(s,t)); t->partial_ver.replay_proof=0;
+    t->trigger_code=D2K_SUSPECT_SILENT; CHECK(!bound_h3_cut_with_tcp(s,t)); t->trigger_code=D2K_SUSPECT_QUIC_STALL;
+    strcpy(t->partial_text,"other"); CHECK(!bound_h3_cut_with_tcp(s,t)); strcpy(t->partial_text,plans[1].text);
+    CHECK(partial_finish(s,t,1000));
+    CHECK(!t->partial_valid && !s->confirms && t->state==T_RESTING);
+    CHECK(quic_deny_active(s,t->name,6) && !quic_deny_active(s,t->name,4));
+    CHECK(cat.boxes[0].binds[1].recheck_since && !cat.boxes[0].binds[0].recheck_since);
+    d2k_sched_free(s); d2k_catalog_free(&cat); close(fd[0]); close(fd[1]);
+}
+
+static void late_quic_plan(void) {
+    d2k_cat_plan plan={.id="new",.proto="quic",.text="quic",.enabled=1};
+    d2k_cat_binding bd={.kind="name",.target="other.example",.transport=17,.family=4,
+        .shape=D2K_LINK_SHAPE_QUIC,.level=3,.enabled=1,.verified_by=D2K_VERBY_PROBE,.plan_id="new"};
+    d2k_cat_box box={.id="test",.plans=&plan,.n_plans=1,.binds=&bd,.n_binds=1};
+    d2k_catalog cat={.boxes=&box,.n_boxes=1};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    task *t=fixture(s);
+    t->transport=17; t->own_first=3; t->state=T_ASKING; t->started_ms=900;
+    t->res_ready=1; t->res.verdict=D2K_V_OPAQUE; t->res.probes=57;
+    t->yield_to_own_plan=1;
+    CHECK(own_first_plans(s,t,0)==1);
+    CHECK(pthread_create(&t->th,NULL,finished_worker,NULL)==0);
+    t->th_live=1;
+    (void)d2k_sched_tick(s,1000);
+    CHECK(t->state==T_PLANNING && t->n_known==1);
+    CHECK(t->own_first!=2 && t->cached_measure_valid && t->res.probes==57);
+    t->next_plan=t->n_plans;
+    (void)d2k_sched_tick(s,1100);
+    CHECK(!t->th_live && !t->cached_measure_valid && t->state!=T_ASKING);
+    t->transport=6;
+    CHECK(!finish_quic_before_reuse(t));
+    d2k_sched_free(s);
+}
+
+#include "test_quic_pq.h"
+static void split_forms(void) {
+    static task t;
+    t.transport=17;
+    t.trig_snapped=1;
+    uint8_t a[1500],b[1500];
+    size_t al=0,bl=0;
+    CHECK(d2k_test_pq_initials("pack.split.example",a,&al,b,&bl)==0);
+    memcpy(t.trig,a,al);
+    t.trig_len=al;
+    CHECK(quic_plan_unfit(NULL,&t,"\nquicsplit 2\n"));
+    CHECK(!quic_text_is_frame_split("\nquicsplit 2\n"));
+    CHECK(quic_text_is_frame_split("\nquicsplit 1\n"));
+    const uint8_t *ds[]={a,b};
+    size_t ns[]={al,bl};
+    t.trig_len=d2k_qsnap_pack(ds,ns,2,t.trig,sizeof t.trig);
+    CHECK(t.trig_len && quic_snap_is_multi(t.trig,t.trig_len));
+    CHECK(!quic_plan_unfit(NULL,&t,"\nquicsplit 2\n"));
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0);
+    t.arm_ready=1;
+    t.arm.kind=D2K_QA_NOT_FOUND;
+    t.arm.original=1;
+    snprintf(t.name,sizeof t.name,"pack.split.example");
+    d2k_vres r={.verdict=D2K_V_OPAQUE};
+    r.qprops.split_datagrams=D2K_PROP_YES;
+    r.qprops.low_source_port=D2K_PROP_YES;
+    verdict_to_plans(s,&t,&r);
+    CHECK(t.n_plans==2 && strstr(t.plans[0],"quicsplit 2") &&
+          !strstr(t.plans[0],"lowport") && strstr(t.plans[1],"lowport") &&
+          !strstr(t.plans[1],"quicsplit") && !cat.n_boxes);
+    t.trig_snapped=0;
+    CHECK(quic_plan_unfit(NULL,&t,"\nquicsplit 2\n"));
+    verdict_to_plans(s,&t,&r);
+    CHECK(t.n_plans==1 && strstr(t.plans[0],"lowport"));
+    t.arm.incomplete=1;
+    verdict_to_plans(s,&t,&r);
+    CHECK(!t.n_plans);
+    t.arm.incomplete=0;
+    r.verdict=D2K_V_CLEAR;
+    verdict_to_plans(s,&t,&r);
+    CHECK(!t.n_plans);
+    d2k_sched_free(s);
+    d2k_catalog_free(&cat);
+}
+
 int main(void) {
+    split_forms();
+    late_quic_plan();
+    bound_h3_stall();
+    {
+        d2k_ev e={.transport=17,.family=4,.low_port=50004,.high_port=40200};
+        inet_pton(AF_INET,"192.0.2.1",e.low_ip);
+        inet_pton(AF_INET,"192.168.1.67",e.high_ip);
+        CHECK(server_is_low(&e) && !local_measurement_target(&e));
+        e.client_side=D2K_CLIENT_SIDE_LOW;
+        CHECK(!server_is_low(&e) && local_measurement_target(&e));
+        e.client_side=0;
+        inet_pton(AF_INET,"10.1.2.3",e.low_ip);
+        CHECK(local_measurement_target(&e));
+        inet_pton(AF_INET,"192.0.2.1",e.high_ip);
+        e.low_port=40200; e.high_port=50004;
+        CHECK(!server_is_low(&e) && !local_measurement_target(&e));
+    }
+    survey_resume_cases();
+    for(int mode=0;mode<4;mode++)repeated_quic_case(mode);
+    alert_ladder_cases();
+    client_snapshot_cases();
+    quic_cached_before_launch();
+    quic_silent_verification();
+    late_execution_case(0);late_execution_case(1);
+    queue_event_time();
+    queue_wakeup_and_address_report();
     CHECK(!name_hard_excluded("seasonvar.ru"));
     CHECK(!name_hard_excluded("www.seasonvar.ru"));
     CHECK(!name_hard_excluded("fastpic.ru"));
@@ -1597,8 +2051,24 @@ int main(void) {
     CHECK(name_hard_excluded("notgoogle.ru"));
     CHECK(name_hard_excluded("google.ru.example.ru"));
     CHECK(name_hard_excluded("app.avito.ru."));
+    CHECK(name_hard_excluded("tanki.su"));
+    CHECK(name_hard_excluded("CDN.KORABLI.SU."));
+    CHECK(name_hard_excluded("example.su"));
+    CHECK(!name_hard_excluded("example.notsu"));
+    CHECK(!name_hard_excluded("tanki.su.example"));
+    CHECK(name_hard_excluded("lesta.pw"));
+    CHECK(name_hard_excluded("Login.Lesta.PW."));
+    CHECK(!name_hard_excluded("notlesta.pw"));
+    CHECK(!name_hard_excluded("lesta.pw.example"));
+    CHECK(!name_hard_excluded("example.pw"));
     CHECK(name_hard_excluded("site.moscow"));
     CHECK(name_hard_excluded("site.xn--80adxhks"));
+    CHECK(name_hard_excluded("tbank-online.com"));
+    CHECK(name_hard_excluded("www.tbank-online.com"));
+    CHECK(name_hard_excluded("Login.WWW.TBANK-ONLINE.COM."));
+    CHECK(!name_hard_excluded("nottbank-online.com"));
+    CHECK(!name_hard_excluded("tbank-online.com.example"));
+    CHECK(!name_hard_excluded("tbank-online.comx"));
     CHECK(name_hard_excluded("ozonusercontent.com"));
     CHECK(name_hard_excluded("CDN.OZONUSERCONTENT.COM."));
     CHECK(!name_hard_excluded("notozonusercontent.com"));
@@ -1702,14 +2172,14 @@ int main(void) {
                       "кандидат подтверждён собственным зондом на проводе");
         CHECK(strstr(rows,ladder?"path=fallback":"path=property"));
     }
-    const char *synthesis_paths[]={"composition","fallback"};
+    const char *synthesis_paths[]={"composition","fallback","составной"};
     for(size_t i=0;i<sizeof synthesis_paths/sizeof synthesis_paths[0];i++) {
         task *q=fixture(s);q->n_plans=q->next_plan=1;
         strcpy(q->plans[0],"synthesized candidate");
         q->arm_hash=fnv1a(q->plans[0]);
         snprintf(q->arm_path,sizeof q->arm_path,"%s",synthesis_paths[i]);
         search_report(s,q,900,"probe-confirmed",NULL,"own application receipt");
-        char expected[64];snprintf(expected,sizeof expected,"path=%s",synthesis_paths[i]);
+        char expected[64];snprintf(expected,sizeof expected,"path=%s",i==2?"composition":synthesis_paths[i]);
         CHECK(strstr(rows,expected));
     }
     task *t = fixture(s);
@@ -1939,6 +2409,22 @@ int main(void) {
                                      sizeof t->trig, &t->trig_len) == 0);
         select_resource_path(s, t);
         CHECK(!strcmp(t->measure_path, "/witness.css"));
+        if (cat.n_boxes && cat.boxes[0].n_binds) {
+            d2k_cat_binding *saved = &cat.boxes[0].binds[0];
+            strcpy(saved->probe_path, "/opensearch.xml");
+            saved->budget = D2K_CAT_BUDGET_PASSED;
+            select_resource_path(s,t);
+            CHECK(!strcmp(t->measure_path, "/observed.css"));
+            CHECK(!strcmp(t->measure_alt, "/opensearch.xml"));
+            CHECK(!strcmp(saved->probe_path, "/opensearch.xml"));
+            saved->budget = D2K_CAT_BUDGET_CUT;
+            select_resource_path(s,t);
+            CHECK(!strcmp(t->measure_path, "/opensearch.xml"));
+            CHECK(!strcmp(t->measure_alt, "/observed.css"));
+            saved->budget = 0;
+            strcpy(saved->probe_path, "/witness.css");
+            select_resource_path(s,t);
+        }
         d2k_sched_vol_path_hook = stub_vol_path;
         d2k_sched_vol_hook = stub_vol_root;
         vol_cut_path = "/observed.css";

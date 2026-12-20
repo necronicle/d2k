@@ -97,6 +97,7 @@ typedef struct {
      * Для WARP это разные диагнозы, и обход у них разный. */
     uint64_t server_records;
     uint8_t  http_version;   /* 1 or 2, from authenticated ALPN */
+    uint8_t rx_tls_alert; /* explicit peer alert after handshake, zero otherwise */
     uint64_t rx_tls_wire_bytes; /* actual TLS recv bytes after handshake, incl. record headers */
     uint32_t rx_tls_record_missing; /* missing declared record body; not plaintext */
     uint64_t body_bytes;    /* прочитанное тело HTTP, без chunk framing */
@@ -153,6 +154,7 @@ typedef struct {
     int      unsupported;
     /* Зонд не состоялся из-за локального отказа (например, не поставилась
        метка SO_MARK): наружу не ушло ни одного пакета, это не обрыв на проводе. */
+    int      quic_silent; /* Sent, no datagram received before handshake timeout. */
     int      local_refusal;
     int      ech_accepted; /* own ECH acceptance, not extension presence/GREASE */
     /* Зонд говорил ALPN клиента, и этот протокол — НЕ HTTP (задача 37, F3).

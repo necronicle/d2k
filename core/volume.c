@@ -90,7 +90,7 @@ int d2k_volume_rx_silent_after_handshake(const d2k_ver_result *r) {
        02.12.2026): нулевой статус после сорвавшейся записи в TLS — это
        «запроса не было», и обрывом ответа такой исход называть нельзя. */
     return r && r->level == D2K_VER_HANDSHAKE && r->name_ok == 1 &&
-        !r->local_limit && !r->replay_proof && r->http_request_sent &&
+        !r->local_limit && !r->replay_proof && !r->rx_tls_alert && r->http_request_sent &&
         (r->negotiated_tls == 0x0303 || r->negotiated_tls == 0x0304) &&
         r->status == 0 && r->body_bytes == 0 &&
         r->rx_tls_wire_bytes < (uint64_t)D2K_VOL_MIN_KB * 1024;
@@ -712,6 +712,11 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
     int retried_after_failure = 0;
     d2k_ver_result a = rx_probe(res, ip, port, sni, hello_wire, tls12, 0, mark, path,
                                 &retried_after_failure);
+    /* A redirect or retry replaces the previous observation. */
+    res->rx_alert = a.level == D2K_VER_HANDSHAKE && a.name_ok == 1 &&
+        a.http_request_sent && !a.status && !a.body_bytes && !a.local_limit &&
+        !a.peer_auth_failed && !a.replay_proof ? a.rx_tls_alert : 0;
+    res->rx_alert_tls = res->rx_alert ? a.negotiated_tls : 0;
     /* Длина диапазона, которой мерили, — вместе с путём (T006). */
     res->range_len = d2k_volume_range_for_path(path);
     /* ДИАПАЗОН БЕЗ ОПОРЫ (поле 30.11.2026): ответ 206 обязан назвать свой

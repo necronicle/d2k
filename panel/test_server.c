@@ -598,27 +598,29 @@ static void test_disconnected_client_cannot_sigpipe_server(void) {
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
-static void test_diagnostic_history_controls_and_download(void) {
-    char dir[128],path[256],reply[8192];
-    snprintf(dir,sizeof dir,"/tmp/d2k-panel-diag-api-%ld",(long)getpid());assert(mkdir(dir,0700)==0);
-    d2k_panel_config cfg={.control_enabled=1,.diagnostics_dir=dir};
-    request(&cfg,"GET /api/diagnostics HTTP/1.1\r\nHost: localhost\r\n\r\n",reply,sizeof reply);
-    assert(strstr(reply,"\"enabled\":false"));assert(strstr(reply,"Cache-Control: no-store"));
-    const char *enable="POST /api/diagnostics?enable HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nContent-Length: 0\r\n\r\n";
-    request(&cfg,enable,reply,sizeof reply);assert(strstr(reply,"200 OK"));assert(strstr(reply,"\"enabled\":true"));
+static void test_log_download(void) {
+    char dir[]="/tmp/d2k-panel-logs-XXXXXX",path[256],reply[8192];
+    assert(mkdtemp(dir));
+    d2k_panel_config cfg={.control_enabled=1,.diagnostics_dir=dir,.log_dir=dir};
+    snprintf(path,sizeof path,"%s/d2kc.log",dir);
+    FILE *f=fopen(path,"w");assert(f);
+    fputs("first line\nurl?token=do-not-share\nlast line",f);fclose(f);
+    snprintf(path,sizeof path,"%s/config",dir);
+    f=fopen(path,"w");assert(f);fputs("private-config",f);fclose(f);
+    snprintf(path,sizeof path,"%s/d2kd.log",dir);assert(!symlink("config",path));
+    request(&cfg,"POST /api/diagnostics?download HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.invalid\r\nContent-Length: 0\r\n\r\n",reply,sizeof reply);
+    assert(strstr(reply,"403 Forbidden"));
     request(&cfg,"GET /api/diagnostics?download HTTP/1.1\r\nHost: localhost\r\n\r\n",reply,sizeof reply);
-    assert(strstr(reply,"200 OK"));assert(strstr(reply,"\"pending\":true"));assert(strstr(reply,"\"router_at_download\":"));
-    snprintf(path,sizeof path,"%s/report.json",dir);FILE *f=fopen(path,"w");assert(f);fputs("{\"schema\":1,\"enabled\":true,\"samples\":[],\"events\":[{\"target\":\"private.example\",\"ip\":\"192.0.2.17\",\"reason\":\"https://private.example/?token=secret-token\",\"outcome\":\"unknown\"}]}",f);fclose(f);
-    request(&cfg,"GET /api/diagnostics?download HTTP/1.1\r\nHost: localhost\r\n\r\n",reply,sizeof reply);
-    assert(strstr(reply,"200 OK"));assert(strstr(reply,"Content-Disposition: attachment"));assert(strstr(reply,"\"samples\":[]"));
-    assert(!strstr(reply,"private.example") && !strstr(reply,"192.0.2.17") && !strstr(reply,"secret-token"));
-    assert(strstr(reply,"\"outcome\":\"unknown\""));
-    assert(truncate(path,256*1024+1)==0);
-    request(&cfg,"GET /api/diagnostics?download HTTP/1.1\r\nHost: localhost\r\n\r\n",reply,sizeof reply);assert(strstr(reply,"500 Internal Server Error"));
-    request(&cfg,"POST /api/diagnostics?disable HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.invalid\r\nContent-Length: 0\r\n\r\n",reply,sizeof reply);assert(strstr(reply,"403 Forbidden"));
-    snprintf(path,sizeof path,"%s/report.new",dir);f=fopen(path,"w");assert(f);fputs("partial",f);fclose(f);
-    request(&cfg,"POST /api/diagnostics?disable HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nContent-Length: 0\r\n\r\n",reply,sizeof reply);assert(strstr(reply,"\"enabled\":false"));assert(access(path,F_OK)!=0);
-    assert(rmdir(dir)==0);
+    assert(strstr(reply,"405 Method Not Allowed"));
+    request(&cfg,"POST /api/diagnostics?download HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nContent-Length: 0\r\n\r\n",reply,sizeof reply);
+    assert(strstr(reply,"200 OK") && strstr(reply,"d2k-logs.txt") && strstr(reply,"no-store"));
+    assert(strstr(reply,"router_at_download") && strstr(reply,"d2kc.log") && strstr(reply,"first line") && strstr(reply,"last line"));
+    assert(strstr(reply,"telegram.log") && !strstr(reply,"private-config") && !strstr(reply,"do-not-share"));
+    assert(strstr(reply,"Content-Length: ") && strtoul(strstr(reply,"Content-Length: ")+16,NULL,10)==strlen(strstr(reply,"\r\n\r\n")+4));
+    unlink(path);
+    snprintf(path,sizeof path,"%s/config",dir);unlink(path);
+    snprintf(path,sizeof path,"%s/d2kc.log",dir);unlink(path);
+    assert(!rmdir(dir));
 }
 
 static void test_keen_router_upstream(void) {
@@ -661,7 +663,7 @@ static void test_keen_router_upstream(void) {
 int main(void) {
     test_keen_router_upstream();
     signal(SIGPIPE, SIG_IGN);
-    test_diagnostic_history_controls_and_download();
+    test_log_download();
     test_api_exposes_live_knowledge();
     test_invalid_live_json_is_not_reported_as_empty_knowledge();
     test_telegram_status_is_dynamic_and_never_exposes_secret();

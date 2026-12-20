@@ -1628,6 +1628,7 @@ static d2k_ver_result verify_probe13_internal(int use_fd, const char *ip, uint16
                         deadline_ms, 0, &io, g_verify_budget, &r, err, sizeof err, explicit_fetch,
                         range_len);
     r.rx_tls_wire_bytes=d2k_tls_rx_wire_bytes(t)-wire_before;
+    r.rx_tls_alert=d2k_tls_rx_alert(t);
     r.rx_tls_record_missing=d2k_tls_rx_record_missing(t);
     long dp = d2k_verify_packets_hook(r.fd);
     r.data_packets = dp > 0 ? (unsigned)dp : 0;
@@ -1885,6 +1886,7 @@ static d2k_ver_result verify_probe12_internal(int use_fd, const char *ip, uint16
                             explicit_fetch, range_len);
     }
     r.rx_tls_wire_bytes=d2k_tls12_rx_wire_bytes(t)-wire_before;
+    r.rx_tls_alert=d2k_tls12_rx_alert(t);
     r.rx_tls_record_missing=d2k_tls12_rx_record_missing(t);
     long dp = d2k_verify_packets_hook(r.fd);
     r.data_packets = dp > 0 ? (unsigned)dp : 0;
@@ -2323,7 +2325,16 @@ static d2k_ver_result verify_quic_response(int full_response, int use_fd, const 
     d2k_qc *c = NULL;
     char err[200];
     err[0] = '\0';
+    struct d2k_qc_timeout silent = {0};
+    o.silent_timeout = &silent;
     int qc_rc = d2k_qc_connect(&o, &c, err, sizeof err);
+    if (qc_rc == -1 && silent.port) {
+        r.quic_silent = 1;
+        r.local_port = silent.port;
+        r.family = silent.family;
+        memcpy(r.local_addr, silent.addr, sizeof silent.addr);
+        if (r.family == 4) memcpy(r.local_ip4, silent.addr, 4);
+    }
     if (qc_rc != 0) {
         if (qc_rc == -2) {
             r.local_refusal = 1;
@@ -2508,6 +2519,7 @@ static int observe_doh_tls(void *ctx,const d2k_doh_observation *observation) {
     doh_tls_observer *w=ctx;
     d2k_doh_observation current=*observation;
     current.response.rx_tls_wire_bytes=d2k_tls_rx_wire_bytes(w->tls)-w->before;
+    current.response.rx_tls_alert=d2k_tls_rx_alert(w->tls);
     current.response.rx_tls_record_missing=d2k_tls_rx_record_missing(w->tls);
     return w->observer(w->ctx,&current);
 }
@@ -2570,6 +2582,7 @@ static d2k_ver_result verify_https_owned(const d2k_tls_io *transport,const d2k_t
     request_page_budget(https_read,https_write,&watch,host,encoding,path,timeout,legacy,NULL,0,
         &r,err,sizeof err,1, 0);
     r.rx_tls_wire_bytes=(legacy?d2k_tls12_rx_wire_bytes(tls12):d2k_tls_rx_wire_bytes(tls))-before;
+    r.rx_tls_alert=legacy?d2k_tls12_rx_alert(tls12):d2k_tls_rx_alert(tls);
     r.rx_tls_record_missing=legacy?d2k_tls12_rx_record_missing(tls12):d2k_tls_rx_record_missing(tls);
     if(https_notify(&watch,D2K_HTTPS_EXCHANGE_END,NULL,0,&r)) {
         r.local_refusal=1;
@@ -2617,6 +2630,7 @@ static d2k_ver_result verify_doh_io(const d2k_tls_io *transport,const d2k_tls_pr
     request_doh_h2_observed(read13,write13,tls,host,path,timeout,&counter,budget,&r,err,sizeof err,
         observer?observe_doh_tls:NULL,observer?&watcher:NULL);
     r.rx_tls_wire_bytes=d2k_tls_rx_wire_bytes(tls)-before;
+    r.rx_tls_alert=d2k_tls_rx_alert(tls);
     r.rx_tls_record_missing=d2k_tls_rx_record_missing(tls);
     if(packets) {
         long count=packets(ctx);

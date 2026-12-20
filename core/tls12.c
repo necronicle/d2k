@@ -98,6 +98,7 @@ struct d2k_tls12 {
     int have_io;
     uint64_t rx_wire_bytes;
     uint32_t rx_record_missing;
+    uint8_t rx_alert;
     d2k_suite suite;       /* hash/HMAC/AEAD family from suite.c */
     size_t   iv_len;       /* GCM: 4; ChaCha20-Poly1305: 12 */
     int      extended_master_secret;
@@ -922,6 +923,7 @@ long d2k_tls12_read(d2k_tls12 *t, uint8_t *buf, size_t cap, int wait_ms,
             /* Закрытие — это конец потока, а не отказ: сервер вправе закрыть
                сессию после ответа. */
             if (len >= 2 && t->plain[1] == 0) { return 0; }
+            if (len >= 2) t->rx_alert = t->plain[1];
             say(err, errcap, "тревога %u уровня %u",
                 len >= 2 ? t->plain[1] : 0, len >= 1 ? t->plain[0] : 0);
             return -1;
@@ -946,4 +948,5 @@ const char *d2k_tls12_alpn(const d2k_tls12 *t) { return t ? t->alpn : ""; }
 void d2k_tls12_free(d2k_tls12 *t) { free(t); }
 
 uint64_t d2k_tls12_rx_wire_bytes(const d2k_tls12 *t) { return t ? t->rx_wire_bytes : 0; }
+uint8_t d2k_tls12_rx_alert(const d2k_tls12 *t) { return t ? t->rx_alert : 0; }
 uint32_t d2k_tls12_rx_record_missing(const d2k_tls12 *t) { return t ? (t->rx_record_missing) : 0; }

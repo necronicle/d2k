@@ -1107,6 +1107,33 @@ ok "late delivery/STUN auto: on where possible, never blocks start, kernel rejec
 S99_SNIPPET='MODE=apply; fw_down' s99 >/dev/null 2>&1 || true
 ok "late delivery: opt-in connmark queue rules before the connbytes window, no duplicates with TCP_WATCH, bits validated"
 
+# Повторный QUIC Initial (Retry/PTO) за окном CONNBYTES: правило по заголовку
+# QUIC v1 Initial в обеих семьях; без xt_u32 и при отказе ядра старт не
+# срывается, fw_installed учитывает метку (без шторма reapply).
+quic_init_rules() { rules "$1" mangle | grep -c -- '-m u32 --u32 .*0xf0000000=0xc0000000.*-j NFQUEUE'; }
+quic_init_v2_rules() { rules "$1" mangle | grep -c -- '-m u32 --u32 .*0xf0000000=0xd0000000.*0x6b3343.*-j NFQUEUE'; }
+S99_SNIPPET='MODE=apply; fw_down; fw_up && fw_installed' s99 >/dev/null 2>&1 || fail "QUIC Initial: fw_up/fw_installed"
+[ "$(quic_init_rules iptables)" = 1 ] || fail "QUIC Initial: ipv4 v1 rule absent/duplicated"
+[ "$(quic_init_rules ip6tables)" = 1 ] || fail "QUIC Initial: ipv6 v1 rule absent/duplicated"
+[ "$(quic_init_v2_rules iptables)" = 1 ] || fail "QUIC Initial: ipv4 v2 rule absent/duplicated"
+[ "$(quic_init_v2_rules ip6tables)" = 1 ] || fail "QUIC Initial: ipv6 v2 rule absent/duplicated"
+rules ip6tables mangle | grep -qF -- '0x4>>0x8&0xff=0x11&&0x30&0xf0000000=0xc0000000&&0x30&0xffffff=0&&0x34>>24=1' \
+    || fail "QUIC Initial: ipv6 v1 u32 expression changed"
+rules ip6tables mangle | grep -qF -- '0x4>>0x8&0xff=0x11&&0x30&0xf0000000=0xd0000000&&0x30&0xffffff=0x6b3343&&0x34>>24=0xcf' \
+    || fail "QUIC Initial: ipv6 v2 u32 expression changed"
+rules iptables mangle | grep -qF -- '0>>22&0x3C@8&0xf0000000=0xd0000000&&0>>22&0x3C@8&0xffffff=0x6b3343&&0>>22&0x3C@12>>24=0xcf' \
+    || fail "QUIC Initial: ipv4 v2 u32 expression changed"
+S99_SNIPPET='fw_down' s99 >/dev/null 2>&1
+S99_SNIPPET='MODE=apply; fw_up && fw_installed' s99 STUB_NO_U32=1 >/dev/null 2>&1 \
+    || fail "QUIC Initial: без xt_u32 сорвал запуск"
+[ "$(quic_init_rules iptables)" = 0 ] || fail "QUIC Initial: правило поставлено без xt_u32"
+S99_SNIPPET='fw_down' s99 >/dev/null 2>&1
+S99_SNIPPET='MODE=apply; fw_up && fw_installed' s99 STUB_FAIL_MATCH=--u32 STUB_FAIL_TOOL=iptables >/dev/null 2>&1 \
+    || fail "QUIC Initial: отказ ядра сорвал fw_up/fw_installed (шторм reapply)"
+[ "$(quic_init_rules iptables)" = 0 ] || fail "QUIC Initial: правило осталось после отказа ядра"
+S99_SNIPPET='fw_down' s99 >/dev/null 2>&1
+ok "QUIC Retry/PTO: late Initial header rule, honest fallback without xt_u32 or on kernel refusal"
+
 # Этап 53 (ревью 30.10.2026): содержимое D2K_LATE_OUT/IN — живое состояние
 # d2kd (правила точного кортежа его наблюдений, он подтвердил их готовность).
 # reapply (сторож NDM, d2k-fw-heal) при живом d2kd пересобирает цепочки

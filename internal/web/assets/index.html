@@ -184,34 +184,13 @@
         </header>
         <section class="diag-history" aria-labelledby="diagnostic-history-title">
           <div class="diag-history-head">
-            <div><h3 id="diagnostic-history-title">Память и подборы</h3><p>Локальная история работы движка</p></div>
-            <span class="diag-collection-state" id="diagnostic-state">Проверяем…</span>
-          </div>
-          <p id="diagnostic-status" class="diag-history-note" role="status">Проверяем состояние сбора…</p>
-          <div id="diagnostic-data" class="diag-history-data" hidden>
             <div>
-              <h4>Память процессов</h4>
-              <table class="diag-memory"><thead><tr><th scope="col">Процесс</th><th scope="col">RAM, МиБ</th><th scope="col">Изменение</th></tr></thead><tbody id="diagnostic-processes"></tbody></table>
-              <p class="diag-history-note">Изменение с первого снимка этого процесса. Рост памяти сам по себе не означает утечку.</p>
+              <h3 id="diagnostic-history-title">Журналы D2K</h3>
+              <p>Скачайте файл сразу после сбоя. В нём есть состояние служб и доступные журналы, включая домены и IP-адреса. Перед отправкой проверьте содержимое.</p>
             </div>
-            <div>
-              <h4>История подбора</h4>
-              <dl class="diag-history-counts">
-                <div><dt>Завершений поиска</dt><dd id="diagnostic-events">—</dd></div>
-                <div><dt>Без подтверждённого результата</dt><dd id="diagnostic-unconfirmed">—</dd></div>
-                <div><dt>Привязок / планов</dt><dd id="diagnostic-catalog">—</dd></div>
-                <div><dt>Снимков памяти</dt><dd id="diagnostic-samples">—</dd></div>
-              </dl>
-              <p class="diag-history-note">Неподтверждённый результат поиска не равен недоступности сайта.</p>
-            </div>
+            <button type="button" class="btn" data-variant="primary" id="diagnostic-download">Скачать журналы</button>
           </div>
-          <div class="diag-history-footer">
-            <div class="diag-history-actions">
-              <a class="btn" data-variant="primary" id="diagnostic-download" href="/api/diagnostics?download" download="d2k-diagnostics.json">Скачать отчёт</a>
-              <button type="button" class="btn" id="diagnostic-toggle">Включить сбор</button>
-            </div>
-            <details class="diag-history-help"><summary>Что сохраняется</summary><p>Базовый отчёт можно скачать сразу после сбоя. В нём есть версии и heartbeat обоих процессов, возраст live.json, состояние очереди пакетов и журнал запусков, остановок и ошибок. При включённом сборе добавляются последние 120 минутных снимков и 64 исхода поиска, а также первый и последний подробные снимки памяти процессов. Адреса целей и текст подсказок классификатора исключаются из скачиваемого отчёта. При выключении сбора история замеров удаляется. Базовый журнал хранится в оперативной памяти до перезагрузки.</p></details>
-          </div>
+          <p id="diagnostic-status" class="diag-history-note" role="status"></p>
         </section>
         <div id="diagnostics-body"></div>
       </section>

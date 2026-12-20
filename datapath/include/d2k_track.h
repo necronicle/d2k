@@ -204,6 +204,8 @@ struct d2k_flow {
      * решений не нужно. Имя живёт в журнале, у которого свой предел. */
     int      saw_hello;
     uint8_t  client_shape;
+    /* Peer flags and uTP IDs occupy alignment gaps in the existing flow. */
+    uint8_t bt_state, bt_syn_low;
     /* КЛИЕНТСКИЙ INITIAL ВИДЕН, А ИМЯ ИЗ НЕГО НЕ ПРОЧИТАНО.
      *
      * Отдельно от saw_hello, и различие несущее: saw_hello значит «приветствие
@@ -238,6 +240,7 @@ struct d2k_flow {
     /* Identity of a bounded session-owned retransmission snapshot. */
     uint64_t retry_plan_revision;
     uint32_t retry_tls_len;
+    uint16_t bt_id, bt_seq; /* uTP handshake, see peer.h */
     uint64_t retry_token;
     uint8_t retry_slot;
     uint8_t tcp_payload_seen;
@@ -364,6 +367,14 @@ struct d2k_flow {
        означает успеха: пока префикс ClientHello не собран, пакет проходит
        без имени и без применения плана. */
     d2k_quic_assembly *quic_assembly;
+    /* Середина SNI в координатах потока CRYPTO собранного ClientHello: по ней
+       qsplit режет кадр той датаграммы пачки, где имя оказалось. */
+    uint64_t quic_split_mid;
+    uint8_t  quic_split_mid_valid;
+    /* Пара Initial уже пересобрана qsplit=2 в d2kd: plan_apply лишь
+       удостоверяется, что первый - хвост разреза, а не выдаёт нетронутый
+       одиночный Initial за исполненную пару. */
+    uint8_t  quic_split2_ready;
     d2k_flow_protocol_storage *storage; /* Reserved with the table, follows the flow during rehash. */
     /* Полёт приветствия этого потока уже снят (задача 66): повторы Initial
        по PTO и подтверждения после рукопожатия в снимок не идут. */
@@ -492,6 +503,11 @@ struct d2k_flow {
        целиком: этот повтор получает план (задача 42). Сбрасывается новой
        попыткой. */
     uint8_t udp_replan;
+    /* Повтор воздействия на новом Initial того же потока (Retry/PTO) не
+       является новым опытом: исход посылок и вердикт уже учтены контроллером
+       на первом полёте. Флаг не даёт повторно объявить PLAN_DONE/PLAN_UNSENT
+       или PLAN_DAMAGED и снять план с потока. */
+    uint8_t exec_silent;
     d2k_binding_context execution_binding;
     uint64_t execution_id; /* distinguishes reuse of the same 5-tuple */
     uint8_t execution_plan_id[16];

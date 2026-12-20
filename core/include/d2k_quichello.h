@@ -126,6 +126,14 @@ typedef enum {
 int d2k_quic_hello_ask(const uint8_t *in, size_t n, d2k_quic_ask ask,
                        const char *sni, uint8_t *out, size_t cap, size_t *out_len);
 
+/* Допустимо ли гасить фиксированный бит (clear_fixed_bit) для ЭТОГО
+ * соединения по его байтам. По RFC 9287 §3.1 для раннего Initial нужен NEW_TOKEN
+ * моложе 7 суток от соединения с grease_quic_bit. Из снимка это не следует; если бит уже погашен, действие не
+ * требуется. in — один Initial или QSN-пачка. 1 — допустимо; 0 — нет, why
+ * называет причину (в том числе «уже снят»). */
+int d2k_quic_clear_fixed_applicable(const uint8_t *in, size_t n,
+                                    char *why, size_t why_cap);
+
 /* Собирает из снятого клиентского Initial новый — с именем sni.
  *
  * Длина датаграммы сохраняется: добивка PADDING доводит её ровно до длины

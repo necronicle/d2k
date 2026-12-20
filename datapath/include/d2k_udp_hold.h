@@ -62,6 +62,9 @@ int d2k_udp_hold_feed_marked(d2k_udp_hold *h, const d2k_key *key, uint32_t id,
                              const uint8_t *packet, size_t len, uint32_t mark,
                              uint64_t now_ns, d2k_udp_hold_release release, void *ctx);
 
+/* Verify ownership before resuming an asynchronous operation. */
+int d2k_udp_hold_has(const d2k_udp_hold *h, const d2k_key *key, uint32_t id);
+
 /* Removes one flow from the table without releasing its IDs.  The caller owns
  * the returned batch and must issue the final verdict for every ID.  Call
  * d2k_udp_hold_flush with the release callback before take when deadlines are

@@ -15,6 +15,7 @@ typedef struct {
     const char *live_path;
     const char *health_path; /* panel heartbeat; engine heartbeats are siblings */
     const char *diagnostics_dir; /* default private /tmp directory */
+    const char *log_dir; /* defaults to /opt/d2k/log */
     const char *asset_dir;
     const char *version;
     const char *commit;

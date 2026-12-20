@@ -76,7 +76,8 @@ enum {
     REC_PREFLIGHT = 0x0114,
     REC_PREFLIGHT_RESYN = 0x0115,
     REC_HANDOVER_APPLY = 0x0116,
-    REC_RECORD_BOUNDARY = 0x0117
+    REC_RECORD_BOUNDARY = 0x0117,
+    REC_LOWPORT = 0x0118
 };
 
 /* Пределы одного плана. Не выдуманы: столько же держит датапат в разобранном
@@ -155,6 +156,7 @@ typedef struct {
     uint16_t   udplen;    /* 0 — записи нет */
     uint8_t    qsplit;    /* 0 — записи нет; 1 — кадры CRYPTO, хвост первым */
     uint8_t    qdeny;     /* 0 — записи нет; 1 — QUIC для имени не пропускается */
+    uint8_t    lowport;   /* 0 — записи нет; 1 — низкий исходный порт (minexec 25) */
 } pl_plan;
 
 static int b64_value(unsigned char c) {
@@ -695,8 +697,9 @@ static int parse_text(const char *text, pl_plan *p, char *err, size_t errcap) {
                (задача 40, d2k_quic_initial_split_crypto). Форма одна: 1 —
                два кадра, хвост первым; другие формы не мерились. */
             unsigned long u = 0;
-            if (nf != 2 || p->qsplit || parse_uint(f[1], 1, &u) != 0 || u != 1) {
-                say(err, errcap, "строка %zu: quicsplit ждёт форму 1", lineno); goto bad;
+            if (nf != 2 || p->qsplit || parse_uint(f[1], 2, &u) != 0 ||
+                (u != 1 && u != 2)) {
+                say(err, errcap, "строка %zu: quicsplit ждёт форму 1 или 2", lineno); goto bad;
             }
             p->qsplit = (uint8_t)u;
         } else if (strcmp(f[0], "quicdeny") == 0) {
@@ -708,6 +711,14 @@ static int parse_text(const char *text, pl_plan *p, char *err, size_t errcap) {
                 say(err, errcap, "строка %zu: quicdeny ждёт форму 1", lineno); goto bad;
             }
             p->qdeny = (uint8_t)u;
+        } else if (strcmp(f[0], "lowport") == 0) {
+            /* НИЗКИЙ ИСХОДНЫЙ ПОРТ (свойство low_source_port): выбрать для
+               ЭТОГО потока порт ниже порта назначения и вернуть ответы
+               обратной трансляцией. Форма одна; minexec=25. */
+            if (p->lowport || nf > 2 || (nf == 2 && strcmp(f[1], "1") != 0)) {
+                say(err, errcap, "строка %zu: lowport ждёт форму 1", lineno); goto bad;
+            }
+            p->lowport = 1;
         } else if (strcmp(f[0], "delay") == 0) {
             /* ВЫДЕРЖКА ПЕРЕД ПЕРВОЙ ПОСЫЛКОЙ НАГРУЗКИ, микросекунды. Ни pace,
                ни settle её не выражают: первый задерживает посылки ПОСЛЕ
@@ -818,7 +829,7 @@ static int parse_text(const char *text, pl_plan *p, char *err, size_t errcap) {
        p->n_payloads!=1 || p->n_poisons || p->n_splits || p->n_fakes || p->n_seqovls ||
        p->order || p->guards || p->pace_us || p->input_len || p->settle_us || p->segment_size ||
        p->wire_profile || p->input_tls || p->has_stream_offset || p->after_length ||
-       p->delay_us || p->ipfrag || p->oob_enabled || p->udplen || p->qsplit || p->qdeny)) {
+       p->delay_us || p->ipfrag || p->oob_enabled || p->udplen || p->qsplit || p->qdeny || p->lowport)) {
         say(err,errcap,"preflight requires minexec=18 and a standalone TCP/TLS plan");goto bad;
     }
     if(p->preflight) {
@@ -845,7 +856,7 @@ static int parse_text(const char *text, pl_plan *p, char *err, size_t errcap) {
        (p->transport!=6 || p->proto!=1 || p->n_splits || p->n_fakes ||
         p->n_seqovls || p->n_payloads || p->n_poisons || p->order ||
         p->guards || p->pace_us || p->delay_us || p->segment_size ||
-        p->settle_us || p->after_length || p->preflight || p->qdeny ||
+        p->settle_us || p->after_length || p->preflight || p->qdeny || p->lowport ||
         p->oob_enabled || p->wire_profile)) {
         say(err,errcap,"record-boundary requires a standalone TCP/TLS plan");goto bad;
     }
@@ -873,16 +884,20 @@ static int parse_text(const char *text, pl_plan *p, char *err, size_t errcap) {
         p->settle_us || p->segment_size || p->wire_profile || p->guards || p->oob_enabled)) {
         say(err, errcap, "udplen требует minexec=9 и UDP без фрагментации и TCP-операций"); goto bad;
     }
-    if (p->qsplit && (p->minexec < 10 || p->transport != 17 || p->ipfrag || p->udplen ||
+    if (p->qsplit && (p->minexec < (p->qsplit == 2 ? 24 : 10) || p->transport != 17 ||
+        p->ipfrag || p->udplen ||
         p->n_splits || p->n_seqovls || p->order || p->input_len || p->input_tls ||
         p->settle_us || p->segment_size || p->wire_profile || p->guards || p->oob_enabled)) {
-        say(err, errcap, "quicsplit требует minexec=10 и UDP без фрагментации, удлинения и TCP-операций"); goto bad;
+        say(err, errcap, "quicsplit требует minexec=10 (форма 2 — minexec=24) и UDP без фрагментации, удлинения и TCP-операций"); goto bad;
+    }
+    if (p->lowport && (p->minexec < 25 || p->transport != 17 || p->proto != 2)) {
+        say(err, errcap, "lowport требует minexec=25, UDP/QUIC и отдельный поток"); goto bad;
     }
     if (p->qdeny && (p->minexec < 11 || p->transport != 17 || p->ipfrag || p->udplen ||
         p->qsplit || p->n_payloads || p->n_poisons || p->n_splits || p->n_fakes ||
         p->n_seqovls || p->order || p->input_len || p->input_tls || p->settle_us ||
         p->segment_size || p->wire_profile || p->guards || p->oob_enabled || p->pace_us ||
-        p->delay_us)) {
+        p->delay_us || p->lowport)) {
         say(err, errcap, "quicdeny требует minexec=11, UDP и план без воздействий"); goto bad;
     }
     for (size_t i = 0; i < p->n_poisons; i++) {
@@ -1066,7 +1081,7 @@ int d2k_plan_text_to_tlv(const char *text, uint8_t *out, size_t cap,
                        (p.segment_size ? 1u : 0u) + (p.wire_profile ? 1u : 0u) +
                        (p.input_tls ? 1u : 0u) + (p.has_stream_offset ? 1u : 0u) + (p.after_length ? 1u : 0u) + (p.delay_us ? 1u : 0u) +
                        (p.ipfrag ? 1u : 0u) + (p.oob_enabled ? 1u : 0u) +
-                       (p.udplen ? 1u : 0u) + (p.qsplit ? 1u : 0u) + (p.qdeny ? 1u : 0u) + (p.preflight ? 1u : 0u) + (p.pf_resyn_delay_ms ? 1u : 0u) + (p.pf_handover_apply ? 1u : 0u) + (p.record_boundary_offset ? 1u : 0u);
+                       (p.udplen ? 1u : 0u) + (p.qsplit ? 1u : 0u) + (p.qdeny ? 1u : 0u) + (p.lowport ? 1u : 0u) + (p.preflight ? 1u : 0u) + (p.pf_resyn_delay_ms ? 1u : 0u) + (p.pf_handover_apply ? 1u : 0u) + (p.record_boundary_offset ? 1u : 0u);
     if (n_records > 0xFFFFu) {
         plan_free(&p);
         say(err, errcap, "слишком много записей (%zu)", n_records);
@@ -1175,6 +1190,7 @@ int d2k_plan_text_to_tlv(const char *text, uint8_t *out, size_t cap,
     if (p.udplen) { put_u16(&w, REC_UDPLEN); put_u16(&w, 2); put_u16(&w, p.udplen); }
     if (p.qsplit) { put_rec(&w, REC_QSPLIT, &p.qsplit, 1); }
     if (p.qdeny) { put_rec(&w, REC_QDENY, &p.qdeny, 1); }
+    if (p.lowport) { put_rec(&w, REC_LOWPORT, &p.lowport, 1); }
     if(p.preflight) {
         /* W:u16, S:u8, K:u8, own:u8, timeout:u32, payload id:u16, white name bytes (no NUL). */
         size_t name_len=strlen(p.pf_name);

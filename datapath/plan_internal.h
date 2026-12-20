@@ -62,7 +62,8 @@ enum {
     REC_PREFLIGHT = 0x0114,
     REC_PREFLIGHT_RESYN = 0x0115,
     REC_HANDOVER_APPLY = 0x0116,
-    REC_RECORD_BOUNDARY = 0x0117
+    REC_RECORD_BOUNDARY = 0x0117,
+    REC_LOWPORT = 0x0118
 };
 
 /* Якоря семантических позиций. */
@@ -188,6 +189,7 @@ struct d2k_plan {
        браузер ушёл на TCP. Ставит контроллер, только когда обрыв QUIC
        воспроизведён своим запросом и обхода по QUIC нет. */
     uint8_t qdeny;
+    uint8_t lowport;
 
     struct d2k_payload *payloads; size_t n_payloads;
     struct d2k_poison  *poisons;  size_t n_poisons;

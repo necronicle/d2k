@@ -24,6 +24,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,7 +89,21 @@ static void send_synthetic(int fd, uint16_t kind, const uint8_t *rest, size_t re
     if (rest_len) {
         memcpy(frame + 6 + D2K_KEY_WIRE_LEN, rest, rest_len);
     }
-    (void)!write(fd, frame, 6 + body_len);
+    /* Читатель стартует после отправки. Граничный SHAPE больше штатного
+       буфера socketpair на macOS. Не зависать даже при нехватке места. */
+    if (kind == D2K_EV_SHAPE) {
+        int capacity = 2 * (int)sizeof frame;
+        CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &capacity, sizeof capacity) == 0,
+              "не удалось увеличить буфер для SHAPE");
+    }
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        CHECK(0, "не удалось включить неблокирующую запись");
+        return;
+    }
+    CHECK(write(fd, frame, 6 + body_len) == (ssize_t)(6 + body_len),
+          "синтетический кадр записан не полностью");
+    CHECK(fcntl(fd, F_SETFL, flags) == 0, "не удалось восстановить режим сокета");
 }
 
 /* --- запуск и остановка стенда ------------------------------------------ */

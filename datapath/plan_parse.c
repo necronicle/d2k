@@ -124,10 +124,12 @@ static int scan(const uint8_t *b, size_t len, struct counts *c,
             }
             break;
         case REC_QSPLIT:
-            /* minexec=10: старый исполнитель записи не знает и выпустил бы
-               Initial целым — то есть не то, что мерили. Форма одна. */
-            if (rd16(b + 6) < 10 || ln != 1 || b[off] != 1) {
-                fail(err, errlen, "quicsplit требует minexec=10 и форму 1"); return -1;
+            /* minexec=10: форма 1 — разрез CRYPTO внутри одного Initial.
+               minexec=24: форма 2 — разрез по двум уже присланным Initial;
+               старый исполнитель прочёл бы её как одиночный разрез. */
+            if (ln != 1 || (b[off] != 1 && b[off] != 2) ||
+                rd16(b + 6) < (b[off] == 2 ? 24 : 10)) {
+                fail(err, errlen, "quicsplit требует форму 1 (minexec=10) или 2 (minexec=24)"); return -1;
             }
             break;
         case REC_QDENY:
@@ -135,6 +137,13 @@ static int scan(const uint8_t *b, size_t len, struct counts *c,
                QUIC — то есть не сделал бы того, ради чего план поставлен. */
             if (rd16(b + 6) < 11 || ln != 1 || b[off] != 1) {
                 fail(err, errlen, "quicdeny требует minexec=11 и форму 1"); return -1;
+            }
+            break;
+        case REC_LOWPORT:
+            /* minexec=25: старый исполнитель запись не знает и пустил бы
+               поток без выбора низкого исходного порта. */
+            if (rd16(b + 6) < 25 || ln != 1 || b[off] != 1) {
+                fail(err, errlen, "lowport требует minexec=25 и форму 1"); return -1;
             }
             break;
         case REC_OOB:
@@ -320,7 +329,7 @@ static int check_refs(d2k_plan *p, char *err, size_t errlen) {
        (p->transport!=6 || p->proto!=1 || p->n_splits || p->n_fakes ||
         p->n_seqovls || p->n_payloads || p->n_poisons || p->order ||
         p->guards || p->pace_us || p->delay_us || p->segment_size ||
-        p->settle_us || p->after_length || p->preflight || p->qdeny ||
+        p->settle_us || p->after_length || p->preflight || p->qdeny || p->lowport ||
         p->oob_enabled || p->wire_profile)) {
         fail(err,errlen,"TLS record boundary requires a standalone TCP/TLS plan");return -1;
     }
@@ -373,18 +382,23 @@ static int check_refs(d2k_plan *p, char *err, size_t errlen) {
     }
     /* Разрез CRYPTO — отдельное измеренное действие: с фрагментами и
        удлинением его не мерили, а TCP-операций у датаграммы нет. */
-    if (p->qsplit && (p->transport != 17 || p->ipfrag || p->udplen || p->n_splits ||
+    if (p->qsplit && (p->minexec < (p->qsplit == 2 ? 24 : 10) || p->transport != 17 ||
+        p->ipfrag || p->udplen || p->n_splits ||
         p->n_seqovls || p->order || p->input_len || p->input_tls || p->settle_us ||
         p->segment_size || p->wire_profile || p->guards || p->oob_enabled)) {
         fail(err, errlen, "quicsplit требует UDP без фрагментации, удлинения и TCP-операций");
         return -1;
+    }
+    if (p->lowport && (p->transport != 17 || p->proto != 2)) {
+        fail(err, errlen, "lowport требует UDP/QUIC"); return -1;
     }
     /* Снятие QUIC — единственное содержание своего плана: с воздействиями
        оно не смешивается, и у TCP его нет. */
     if (p->qdeny && (p->transport != 17 || p->ipfrag || p->udplen || p->qsplit ||
         p->n_splits || p->n_seqovls || p->n_fakes || p->n_payloads || p->n_poisons ||
         p->order || p->input_len || p->input_tls || p->settle_us || p->segment_size ||
-        p->wire_profile || p->guards || p->oob_enabled || p->pace_us || p->delay_us)) {
+        p->wire_profile || p->guards || p->oob_enabled || p->pace_us || p->delay_us ||
+        p->lowport)) {
         fail(err, errlen, "quicdeny требует UDP и план без воздействий");
         return -1;
     }
@@ -398,7 +412,8 @@ static int check_refs(d2k_plan *p, char *err, size_t errlen) {
        p->n_payloads!=1 || p->n_poisons || p->n_splits || p->n_fakes || p->n_seqovls ||
        p->order || p->guards || p->pace_us || p->input_len || p->settle_us || p->segment_size ||
        p->wire_profile || p->input_tls || p->has_stream_offset || p->after_length ||
-       p->delay_us || p->ipfrag || p->oob_enabled || p->udplen || p->qsplit || p->qdeny)) {
+       p->delay_us || p->ipfrag || p->oob_enabled || p->udplen || p->qsplit || p->qdeny ||
+       p->lowport)) {
         fail(err,errlen,"preflight requires minexec=18 and a standalone TCP/TLS plan");return -1;
     }
     if(p->preflight) {
@@ -611,6 +626,15 @@ int d2k_plan_load(const uint8_t *buf, size_t len,
                 d2k_plan_free(p); fail(err, errlen, "повторная запись quicdeny"); return -1;
             }
             p->qdeny = v[0];
+            break;
+        case REC_LOWPORT:
+            if (p->lowport) {
+                d2k_plan_free(p); fail(err, errlen, "повторная запись lowport"); return -1;
+            }
+            if (v[0] != 1) {
+                d2k_plan_free(p); fail(err, errlen, "lowport ждёт форму 1"); return -1;
+            }
+            p->lowport = v[0];
             break;
         case REC_OOB:
             p->oob_enabled = 1;
@@ -986,6 +1010,14 @@ int d2k_plan_stream_input(const d2k_plan *p) {
     return p && p->transport == 6 && (p->exact || (
            (p->wire_profile == D2K_WIRE_DETECT_TCP || p->wire_profile == D2K_WIRE_TCP_TEMPLATE) &&
            (p->input_tls || p->input_len)));
+}
+
+int d2k_plan_qsplit(const d2k_plan *p) {
+    return p ? p->qsplit : 0;
+}
+
+int d2k_plan_lowport(const d2k_plan *p) {
+    return p ? p->lowport : 0;
 }
 
 const uint8_t *d2k_plan_id(const d2k_plan *p) {

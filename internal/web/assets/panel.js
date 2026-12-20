@@ -48,7 +48,8 @@
   function list(v) { return Array.isArray(v) ? v : []; }
   function str(v) { return v === undefined || v === null ? "" : String(v); }
 
-  function shapeLabel(shape, transport) {
+  function shapeLabel(shape, transport, target) {
+    if (shape === 5 && target && target !== "@discord-voice") return "STUN";
     var s = SHAPES[shape];
     if (s) return s;
     if (transport === 17) return "UDP";
@@ -1238,7 +1239,7 @@
         var wait = el(doc, "span", "queue-wait");
         wait.__since = parseTime(s.since);
         add(row, el(doc, "span", "queue-target", targetLabel(s.target)),
-          tag(doc, shapeLabel(s.shape, s.transport)), tag(doc, familyLabel(s.family)), wait);
+          tag(doc, shapeLabel(s.shape, s.transport, s.target)), tag(doc, familyLabel(s.family)), wait);
         ul.appendChild(row);
       });
       li.replaceChildren(head, ul);
@@ -1272,13 +1273,13 @@
   App.prototype.updateSearch = function (li, s) {
     var doc = this.doc, p = li.__parts;
     p.target.textContent = targetLabel(s.target);
-    var metaKey = JSON.stringify([s.shape, s.transport, s.family, s.ip, s.port, s.source, s.attempts, s.probes]);
+    var metaKey = JSON.stringify([s.target, s.shape, s.transport, s.family, s.ip, s.port, s.source, s.attempts, s.probes]);
     if (p.meta.__d2kKey !== metaKey) {
       p.meta.__d2kKey = metaKey;
       var addr = s.ip ? (s.family === 6 ? "[" + s.ip + "]" : s.ip) + (s.port ? ":" + s.port : "") : "";
       p.meta.replaceChildren();
       add(p.meta,
-        tag(doc, shapeLabel(s.shape, s.transport)),
+        tag(doc, shapeLabel(s.shape, s.transport, s.target)),
         tag(doc, familyLabel(s.family)),
         addr ? el(doc, "span", "mono", addr) : null,
         s.source ? el(doc, "span", "", s.source) : null);
@@ -1749,7 +1750,7 @@
   function boxFacts(binds) {
     var protos = {}, v6 = false, recheck = 0, off = 0;
     binds.forEach(function (bd) {
-      protos[shapeLabel(bd.shape, bd.transport)] = true;
+      protos[shapeLabel(bd.shape, bd.transport, bd.target)] = true;
       if (bd.family === 6) v6 = true;
       if (bd.recheck) recheck++;
       if (bd.enabled === false) off++;
@@ -1862,7 +1863,7 @@
         tr.setAttribute("data-enabled", String(bd.enabled !== false));
         var t = el(doc, "td", "t", targetLabel(bd.target));
         if (bd.kind === "addr") t.appendChild(el(doc, "small", "", "адрес"));
-        var proto = el(doc, "td", "n c-proto", shapeLabel(bd.shape, bd.transport) + " · " + familyLabel(bd.family));
+        var proto = el(doc, "td", "n c-proto", shapeLabel(bd.shape, bd.transport, bd.target) + " · " + familyLabel(bd.family));
         var lv = el(doc, "td", "c-level");
         add(lv, tag(doc, str(bd.level_name) || "не измерено", (bd.level || 0) >= 3 ? "ok" : (bd.level || 0) > 0 ? "warn" : "mute"));
         if (bd.recheck) add(lv, " ", tag(doc, "перепроверяется", "live"));

@@ -18,6 +18,13 @@ static int flow_quic_feed(d2k_flow *f, const uint8_t *payload, size_t len,
         d2k_quic_assembly_init(f->quic_assembly);
     }
     int named = d2k_quic_assembly_feed(f->quic_assembly, payload, len, name, 256);
+    if (named >= 1) {
+        uint64_t mid = 0;
+        if (d2k_quic_assembly_sni_mid(f->quic_assembly, &mid) == 0) {
+            f->quic_split_mid = mid;
+            f->quic_split_mid_valid = 1;
+        }
+    }
     *complete = named >= 0 && d2k_quic_assembly_complete(f->quic_assembly);
     return named;
 }

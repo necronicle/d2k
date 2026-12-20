@@ -92,6 +92,8 @@ typedef struct {
        направления не сливаются в одну строку. */
     char     tx_reason[160];
     char     rx_reason[256]; /* отдельный исход GET, даже если TX не дошёл до TLS */
+    uint16_t rx_alert_tls; /* TLS version of the rejected identity request */
+    uint8_t  rx_alert;     /* explicit post-handshake alert before HTTP */
     int      rx_tls_unavailable; /* прямой GET не дошёл до TLS; RX-тела ещё не измерить */
     /* ОТВЕТ ЗОНДА ЗАВЕРШИЛСЯ, НЕ ДОЙДЯ ДО ИЗМЕРЯЕМОЙ ПОЛОСЫ: бюджет объёма
      * НЕ ПРОВЕРЕН. Это D2K_VOL_SHORT в домене RX, то есть отсутствие

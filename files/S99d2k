@@ -749,6 +749,72 @@ voice_late_rules() {
     return 0
 }
 
+# Повторный QUIC Initial (Retry/PTO) ПОСЛЕ окна CONNBYTES. Замер задаёт
+# воздействие каждому Initial полёта, включая Retry; датапат обязан видеть
+# второй Initial и после того, как его собственные посылки (приманки плана)
+# израсходовали окно 0:8. Правило узкое: только датаграммы с заголовком
+# QUIC v1 или родного клиенту v2 Initial (long header, type 0 в v1 / типы v2,
+# version 1 или 0x6b3343cf) в сторону сервера — не данные потока. Версию
+# клиента правило не меняет и не подменяет: обе версии идут в ту же очередь,
+# разбирает их датапат по собственному заголовку. Без xt_u32 правило не
+# ставится, видимость остаётся прежней.
+# quic_initial_u32 <tool> [1|2]:
+#   v1: version 0x00000001; v2: version 0x6b3343cf (RFC 9369 §3.1), long
+#   header type Initial у v2 — 1, поэтому старшая тетрада первого байта 0xd0
+#   (0xc0 у v1 с фиксированным битом 0x40).
+quic_initial_u32() {
+    case "$1" in
+        *ip6tables*)
+            if [ "${2:-1}" = 2 ]; then
+                # IPv6 base header fixed; next-header=UDP ensures no extension
+                # headers. Payload word at 48: high nibble 0xd (long/initial v2),
+                # low 24 bits are version bytes 1..3 = 0x6b3343; byte 4 at 52 = 0xcf.
+                echo '0x4>>0x8&0xff=0x11&&0x30&0xf0000000=0xd0000000&&0x30&0xffffff=0x6b3343&&0x34>>24=0xcf'
+            else
+                # IPv6 base header fixed; next-header=UDP ensures no extension
+                # headers. Payload word at 48: high nibble 0xc (long/initial),
+                # low 24 bits are version bytes 1..3 = 0; byte 4 at 52 = 1.
+                echo '0x4>>0x8&0xff=0x11&&0x30&0xf0000000=0xc0000000&&0x30&0xffffff=0&&0x34>>24=1'
+            fi ;;
+        *)
+            if [ "${2:-1}" = 2 ]; then
+                echo '0>>22&0x3C@8&0xf0000000=0xd0000000&&0>>22&0x3C@8&0xffffff=0x6b3343&&0>>22&0x3C@12>>24=0xcf'
+            else
+                # IPv4: same four version bytes; high nibble of the protected
+                # first byte and bytes 1..3 zero, then byte 4 = 1.
+                echo '0>>22&0x3C@8&0xf0000000=0xc0000000&&0>>22&0x3C@8&0xffffff=0&&0>>22&0x3C@12>>24=1'
+            fi ;;
+    esac
+}
+quic_initial_rules() {
+    wt=$1; op=$2
+    [ "$op" != -A ] || [ ! -f "$RUN/quic-initial-off.$wt" ] || return 0
+    [ "$op" != -A ] || "$wt" -m u32 --help >/dev/null 2>&1 || {
+        mkdir -p "$RUN" && : > "$RUN/quic-initial-off.$wt"
+        say "QUIC Retry/PTO: модуля xt_u32 нет — повторный Initial за окном в очередь не идёт"
+        return 0
+    }
+    quic_initial_rules_do "$wt" "$op" && return 0
+    if [ "$op" = -A ]; then
+        quic_initial_rules_do "$wt" -D >/dev/null 2>&1 || true
+        mkdir -p "$RUN" && : > "$RUN/quic-initial-off.$wt"
+        say "QUIC Retry/PTO: ядро не приняло правило ($wt) — повторный Initial за окном в очередь не идёт"
+        return 0
+    fi
+    return 1
+}
+quic_initial_rules_do() {
+    wt=$1; op=$2
+    local expr
+    # v1 и v2 — два узких правила, версия остаётся той, что прислал клиент.
+    for qver in 1 2; do
+        expr=$(quic_initial_u32 "$wt" "$qver") || return 1
+        "$wt" -t mangle "$op" "$CHAIN_OUT" -p udp -m conntrack --ctdir ORIGINAL \
+            -m multiport --dports "$PORTS" -m u32 --u32 "$expr" \
+            -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
+    done
+}
+
 # Поздняя доставка (этап 17): пакеты записей с битом 0x40000000 — в очередь,
 # TCP и UDP, обе стороны. При TCP_WATCH=1 TCP-правила уже стоят (watch_rules),
 # ставятся только UDP. Перед connbytes-правилами: те пакеты за окном не видят.
@@ -1150,6 +1216,7 @@ fw_family_up() (
         -m connbytes --connbytes "$CONNBYTES" --connbytes-dir reply \
         --connbytes-mode packets \
         -j NFQUEUE --queue-num "$QUEUE_NUM" --queue-bypass || return 1
+    quic_initial_rules "$fw_tool" -A || return 1
 
     # Голос: первые пакеты туда (IP Discovery и повторы — по ним датапат
     # узнаёт голос и приговаривает «молчат») и первые оттуда (ответ сервера —
@@ -1472,7 +1539,7 @@ fw_iptables_down() {
     dns_local_routes_down || dns_shutdown_rc=1
     rm -f "$RUN/dns-routes.applied" "$RUN/dns-routes.reconciled"
     user_rules_save
-    rm -f "$RUN"/late-watch-off.* "$RUN"/voice-late-off.* 2>/dev/null
+    rm -f "$RUN"/late-watch-off.* "$RUN"/voice-late-off.* "$RUN"/quic-initial-off.* 2>/dev/null
     ppe_down
     for fw_tool in iptables ip6tables; do
         command -v "$fw_tool" >/dev/null 2>&1 && fw_family_down "$fw_tool"
@@ -1612,6 +1679,8 @@ $( [ "${D2K_PREFLIGHT:-0}" != 1 ] || printf '        %smeta l4proto tcp ct direc
 		meta l4proto tcp ct direction original th dport { $ports } ct original packets $late tcp flags & fin == fin $q
 		meta l4proto tcp ct direction original th dport { $(nft_list "$HTTP_KEEPALIVE_PORTS") } ct original packets $late $q
 		meta l4proto udp ct direction original th dport { $ports } ct original packets $win $q
+		meta l4proto udp ct direction original th dport { $ports } @th,64,32 & 0xf0000000 == 0xc0000000 @th,72,24 == 0 @th,96,8 == 1 $q
+		meta l4proto udp ct direction original th dport { $ports } @th,64,32 & 0xf0000000 == 0xd0000000 @th,72,24 == 0x6b3343 @th,96,8 == 0xcf $q
 		meta l4proto udp ct direction original th dport { $voice } ct original packets $voicewin $q
 	}
 	chain in_rules {
@@ -2307,6 +2376,7 @@ fw_family_installed() (
             --connbytes-mode packets -j NFQUEUE --queue-num "$QUEUE_NUM" \
             --queue-bypass 2>/dev/null || return 1
     done
+    [ -f "$RUN/quic-initial-off.$fw_tool" ] || quic_initial_rules "$fw_tool" -C 2>/dev/null || return 1
     fw_icmp_te_rule "$fw_tool" -C 2>/dev/null || return 1
     "$fw_tool" -t mangle -C "$CHAIN_OUT" -p tcp -m conntrack --ctdir ORIGINAL -m multiport --dports "$PORTS" \
         -m connbytes --connbytes "$late_from": --connbytes-dir original --connbytes-mode packets \

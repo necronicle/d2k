@@ -92,8 +92,14 @@ static int direct(const char *name,const uint8_t *ip,uint32_t *ms,void *ctx) {
     if(l->port==5222){
         if(!trial_connect(ip,l->width))return 0;
     } else if(!strcmp(name,"i.ytimg.com")){
-        if(t+4000>=l->end || !d2k_thumbnail_jpeg_tls(addr,"1.2",2) ||
-           !d2k_thumbnail_jpeg_tls(addr,"1.3",2))return 0;
+        for(int version=2;version<=3;version++){
+            int64_t now=millis();
+            if(now<0 || now>=l->end)return 0;
+            int seconds=(int)((l->end-now-1)/1000);
+            if(version==2)seconds--; /* Reserve time for TLS 1.3. */
+            if(seconds<1 || !d2k_thumbnail_jpeg_tls(addr,version==2?"1.2":"1.3",
+                                                    seconds>5?5:seconds))return 0;
+        }
     } else if(capture(args,code,sizeof code)!=3 || !d2k_dns_http_reachable(name,code))return 0;
     int64_t finish=millis();
     if(finish<t || finish>=l->end)return 0;

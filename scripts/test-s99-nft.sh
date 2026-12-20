@@ -156,7 +156,9 @@ want 'icmp type time-exceeded icmp code 0 queue num 2000 bypass'
 want 'icmpv6 type time-exceeded icmpv6 code 0 queue num 2000 bypass'
 want 'meta nfproto ipv4 meta l4proto udp meta mark 0x2d masquerade'
 want 'jump in_rules'
-[ "$(printf '%s\n' "$r" | grep -c 'queue num 2000 bypass')" -eq 18 ] || fail "expected 18 queue rules with preflight"
+want 'meta l4proto udp ct direction original th dport { 0-65535 } @th,64,32 & 0xf0000000 == 0xc0000000 @th,72,24 == 0 @th,96,8 == 1 queue num 2000 bypass'
+want 'meta l4proto udp ct direction original th dport { 0-65535 } @th,64,32 & 0xf0000000 == 0xd0000000 @th,72,24 == 0x6b3343 @th,96,8 == 0xcf queue num 2000 bypass'
+[ "$(printf '%s\n' "$r" | grep -c 'queue num 2000 bypass')" -eq 20 ] || fail "expected 20 queue rules with preflight"
 # Marked preflight packets enter the queue before ordinary exclusions. Every
 # unmarked client packet must encounter the exclusions before its first queue.
 printf '%s\n' "$r" | sed -n '/chain out {/,/^	}/p' | awk '

@@ -100,6 +100,8 @@ assert.equal(ui.trackFor('новый этап из будущей сборки')
 assert.equal(ui.shapeLabel(1, 6), 'TLS 1.3');
 assert.equal(ui.shapeLabel(2, 6), 'TLS 1.2');
 assert.equal(ui.shapeLabel(3, 17), 'QUIC');
+assert.equal(ui.shapeLabel(5, 17, '74.125.250.129'), 'STUN');
+assert.equal(ui.shapeLabel(5, 17, '@discord-voice'), 'голос');
 assert.equal(ui.shapeLabel(6, 6), 'TLS 1.3 + ECH');
 assert.equal(ui.shapeLabel(0, 17), 'UDP', 'unknown shape must not be guessed as QUIC');
 assert.equal(ui.shapeLabel(undefined, undefined), 'протокол не указан');

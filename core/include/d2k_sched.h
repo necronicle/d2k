@@ -537,6 +537,11 @@ void d2k_sched_set_ct_peers(d2k_sched *s, d2k_sched_peers_fn fn);
 /* Идёт ли проход по каталогу прямо сейчас. Цикл по этому признаку не засыпает:
  * порция обязана идти сразу за чтением событий, иначе смысл порций теряется. */
 int d2k_sched_sync_pending(const d2k_sched *s);
+/* Next admission or execution receipt deadline in ms, or -1 if none. */
+int d2k_sched_queue_wait_ms(d2k_sched *s, int64_t now_ms);
+
+/* Время поступления пачки событий. Не запускает таймеры и обход задач. */
+void d2k_sched_event_time(d2k_sched *s, int64_t now_ms);
 
 /* Разбирает ОДНО событие датапата. Возвращает 1, если поиск начат или
  * продвинут, 0 — если событие к поискам отношения не имеет (или задача по этой

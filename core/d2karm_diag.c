@@ -34,6 +34,7 @@ static const char *note_of(const d2k_quic_arm_step *s) {
         d2k_quic_why(buf + strlen(buf), sizeof buf - strlen(buf), s->why);
         return buf;
     }
+    if (s->data == D2K_QAD_SERVER_HELLO) return "получен ServerHello, передача HTTP/3 не измерена";
     if (s->data == D2K_QAD_NO_HANDSHAKE) return "ответ есть, рукопожатия нет";
     if (s->data == D2K_QAD_CUT) return "рукопожатие есть, поток встал";
     if (s->data == D2K_QAD_PASS || s->answered == D2K_QUIC_REPEATS) return "прошло";

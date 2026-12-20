@@ -470,7 +470,8 @@ typedef enum {
     D2K_QAD_PASS,         /* рукопожатие и ответ целиком либо не меньше порога */
     D2K_QAD_NO_HANDSHAKE, /* фильтр прошёл, а рукопожатия нет: не прошло */
     D2K_QAD_CUT           /* рукопожатие есть, поток встал без полного ответа
-                             ниже порога (или с дырой перед FIN): не прошло */
+                             ниже порога (или с дырой перед FIN): не прошло */,
+    D2K_QAD_SERVER_HELLO  /* повтор снимка: начало ServerHello, HTTP/3 не измерен */
 } d2k_quic_arm_data_verdict;
 
 /* Вердикт по наблюдениям одного соединения — без сети и одно правило для
@@ -982,5 +983,14 @@ int d2k_quic_verify_bound(const uint8_t *p, size_t n, d2k_hello msg);
  * NULL. Нужен, чтобы проверить ветку «ошибка чтения не ECONNREFUSED — тишина,
  * не отказ» (донор probe.go:660-663) без настоящего ICMP host-unreachable. */
 extern int (*d2k_quic_recv_fault_hook)(int fd);
+
+/* Шов для тестов: отправка плана из зонда (обычно d2k_udp_plan_send).
+ * Позволяет проверить, что этап данных на пачке клиента собирает и
+ * отправляет план воздействия (например, ipfrag) для головы пачки, а не
+ * шлёт её сырой. По умолчанию NULL — боевой d2k_udp_plan_send. */
+typedef int (*d2k_quic_plan_send_fn)(int fd, const char *plan,
+                                     const uint8_t *payload, size_t len,
+                                     uint32_t mark);
+extern d2k_quic_plan_send_fn d2k_quic_plan_send_hook;
 
 #endif /* D2K_QUICPROBE_H */

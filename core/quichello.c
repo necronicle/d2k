@@ -15,6 +15,7 @@
  * только связывает три готовых шага, и это намеренно: любой четвёртый разбор
  * QUIC в проекте был бы вторым экземпляром уже существующего (§2.5).
  */
+#include <stdio.h>
 #include <string.h>
 #include <arpa/inet.h>
 
@@ -335,6 +336,51 @@ int d2k_quic_hello_rename(const uint8_t *in, size_t n, const char *sni,
  * старый SCID, вывести ключи, сложить кадры, добить до длины, запечатать.
  * Второй экземпляр этой последовательности разошёлся бы с первым на первой же
  * правке, и разошёлся бы молча: оба собирают «похожий» пакет. */
+int d2k_quic_clear_fixed_applicable(const uint8_t *in, size_t n,
+                                    char *why, size_t why_cap) {
+    if (why && why_cap) { why[0] = '\0'; }
+    if (!in || n == 0) {
+        if (why && why_cap) { snprintf(why, why_cap, "нет Initial клиента"); }
+        return 0;
+    }
+    const uint8_t *p = in;
+    size_t len = n;
+    d2k_qsnap pk;
+    if (d2k_qsnap_is(in, n)) {
+        if (d2k_qsnap_parse(in, n, &pk) != 0 || pk.n == 0) {
+            if (why && why_cap) { snprintf(why, why_cap, "снимок пачки не разобрался"); }
+            return 0;
+        }
+        p = pk.dg[0];
+        len = pk.len[0];
+    }
+    d2k_qw_hdr h;
+    if (d2k_qw_hdr_parse(p, len, 0, &h) != 0 || !h.long_hdr ||
+        h.type != D2K_QW_LT_INITIAL ||
+        (h.version != D2K_QW_V1 && h.version != D2K_QW_V2)) {
+        if (why && why_cap) { snprintf(why, why_cap, "это не Initial QUIC"); }
+        return 0;
+    }
+    if (!(p[0] & 0x40u)) {
+        if (why && why_cap) { snprintf(why, why_cap, "фиксированный бит уже снят клиентом — действие не требуется"); }
+        return 0;
+    }
+    if (h.token_len == 0) {
+        if (why && why_cap) {
+            snprintf(why, why_cap, "в Initial нет NEW_TOKEN — "
+                     "RFC 9287 §3.1 не разрешает гасить фиксированный бит этому соединению");
+        }
+        return 0;
+    }
+    /* RFC 9287 §3.1. Token байтами не доказывает ни его происхождение,
+       ни его возраст, ни параметры предыдущей сессии. У зонда нет истории
+       транспорта клиента. Retry сам по себе разрешения не даёт. */
+    if (why && why_cap) {
+        snprintf(why, why_cap, "RFC 9287: нет подтверждения grease_quic_bit и NEW_TOKEN моложе 7 суток");
+    }
+    return 0;
+}
+
 int d2k_quic_hello_ask(const uint8_t *in, size_t n, d2k_quic_ask ask,
                        const char *sni, uint8_t *out, size_t cap, size_t *out_len) {
     /* ПАЧКА СЮДА НЕ ХОДИТ (задача 66). Вопрос собран для одиночной

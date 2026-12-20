@@ -43,6 +43,50 @@ typedef struct {
     size_t snap_len;
 } d2k_quic_arm_question;
 
+/* ОБЩЕЕ ПРЕДСТАВЛЕНИЕ СОСТАВНЫХ ДЕЙСТВИЙ — одно для зонда и плана движка.
+ * Зонд (d2k_quic_question_plan) и сборщик планов не выводят порядок и
+ * параметры каждый по-своему из полей вопроса: они заполняют этот список,
+ * затем текст плана строится из него в том же порядке. Исполнитель получает
+ * тот же текст и тот же порядок; если действие нельзя выразить текстом без
+ * потери параметра или перестановки, сборка отказывает целиком, а не
+ * отсылает часть и засчитывает её за полное исполнение. */
+typedef enum {
+    D2K_QACT_FAKE = 0,          /* приманка перед полезной нагрузкой */
+    D2K_QACT_SPLIT_CRYPTO = 1,  /* quicsplit 1: два кадра CRYPTO */
+    D2K_QACT_SPLIT_DATAGRAMS = 2, /* quicsplit 2: пара/пачка Initial */
+    D2K_QACT_UDPLEN = 3,        /* udplen: удлинение датаграммы */
+    D2K_QACT_IPFRAG = 4,        /* ipfrag: разбиение на фрагменты */
+    D2K_QACT_LOWPORT = 5        /* lowport: выбор низкого исходного порта */
+} d2k_quic_action_kind;
+
+#define D2K_QUIC_ACTIONS_MAX 8
+typedef struct {
+    uint8_t kind;
+    uint8_t copies;
+    uint8_t ttl;
+    uint8_t frag;
+    uint16_t udplen;
+    uint16_t reserved;
+    const uint8_t *blob;
+    size_t blob_len;
+    uint32_t gap_us;
+    uint8_t place; /* 0 — before (порядок по списку) */
+} d2k_quic_action;
+
+typedef struct {
+    d2k_quic_action v[D2K_QUIC_ACTIONS_MAX];
+    size_t n;
+} d2k_quic_actions;
+
+void d2k_quic_actions_clear(d2k_quic_actions *a);
+int d2k_quic_actions_push(d2k_quic_actions *a, const d2k_quic_action *act);
+/* Собирает действия вопроса в порядке исполнения; отказ, если поля нельзя
+ * представить без потери или смешения несовместимых действий. */
+int d2k_quic_actions_from_question(const d2k_quic_arm_question *q,
+                                   d2k_quic_actions *out);
+/* Текст плана ровно из этого упорядоченного списка (0 — успех). */
+int d2k_quic_actions_plan(const d2k_quic_actions *a, char *text, size_t cap);
+
 /* БЕЗОБИДНАЯ ДАТАГРАММА ВОПРОСА «ОСТАТОЧНОЕ РАЗРЕШЕНИЕ» (задача 40).
  *
  * Heitmann et al., FOCI 2026: для части имён (discord.com, *.googlevideo.com,

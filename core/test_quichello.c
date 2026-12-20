@@ -222,6 +222,20 @@ int main(int argc, char **argv) {
               "ClientHello между датаграммами не собрался");
     }
 
+    {
+        /* Один непрозрачный байт в поле Token не доказывает NEW_TOKEN,
+           возраст и согласие предыдущего сервера. Проверяется только заголовок. */
+        uint8_t token[sizeof d2k_test_v1_initial + 1];
+        memcpy(token, d2k_test_v1_initial, 15);
+        token[15] = 1;
+        token[16] = 42;
+        memcpy(token + 17, d2k_test_v1_initial + 16, sizeof d2k_test_v1_initial - 16);
+        char why[192];
+        CHECK(!d2k_quic_clear_fixed_applicable(token, sizeof token, why, sizeof why)
+                  && strstr(why, "grease_quic_bit"),
+              "opaque token alone does not establish RFC 9287 eligibility");
+    }
+
     /* --- ВОПРОС: ПОГАШЕННЫЙ ФИКСИРОВАННЫЙ БИТ --------------------------
      *
      * По RFC 9000 §17.2 второй по старшинству бит первого байта обязан быть

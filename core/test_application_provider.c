@@ -137,6 +137,16 @@ static void check_https_override(char *catalog) {
 int main(int argc,char **argv) {
     char directory[]="/tmp/d2k-app-provider-XXXXXX";assert(mkdtemp(directory));
     char catalog[512];snprintf(catalog,sizeof catalog,"%s/catalog.json",directory);
+    if(argc==2 && !strcmp(argv[1],"--record-only")) {
+        assert(!unsetenv("D2K_SYNTHESIS_HTTPS"));
+        assert(!unsetenv("D2K_SYNTHESIS_RECORD"));
+        char *args[]={"d2kc","--control","stub","--catalog",catalog,"--synthesis-record",NULL};
+        selected_provider=synthesis_https_provider;
+        assert(controller_main(6,args)==0);
+        assert(!selected_provider && d2k_sched_https_record_synthesis_hook==record_synthesis_dispatch);
+        assert(!d2k_sched_application_synthesis_hook);
+        goto cleanup;
+    }
     if(argc==2 && !strcmp(argv[1],"--https-override")) {
         check_https_override(catalog);
         goto cleanup;
@@ -217,26 +227,26 @@ int main(int argc,char **argv) {
     assert(synthesis_https_provider(&stream,&network,7,result)==D2K_SYN_CLOSED &&
            created==5 && !result->program_len);
     synthesis_catalog_path=catalog;
-    request.resource[0]=0;
+    request.record_only=1;strcpy(request.resource,"/");
     trigger->len=167;trigger->payload[61]='a';
-    assert(synthesis_record_provider(&stream,&network,7,result)==D2K_SYN_CLOSED &&
+    assert(application_search_provider(&request,&stream,&network,7,result)==D2K_SYN_CLOSED &&
            record_calls==1 && created==6);
-    record_late=1;request.record_only=1;
-    strcpy(request.ip,"192.0.2.1");strcpy(request.resource,"/");
+    record_late=1;
+    strcpy(request.ip,"192.0.2.1");
     d2k_hello captured={.bytes=trigger->payload,.len=trigger->len};
     assert(!record_synthesis_dispatch(&request,captured,5000,0x2f,NULL,result));
     assert(record_calls==2 && created==7);
     int before=next_calls;
     record_constructor_refusal=1;
-    assert(synthesis_record_provider(&stream,&network,7,result)==D2K_SYN_CLOSED &&
+    assert(application_search_provider(&request,&stream,&network,7,result)==D2K_SYN_CLOSED &&
            !result->program_len && !result->probes && next_calls==before);
     record_constructor_refusal=0;
     synthesis_catalog_path="/nonexistent-d2k-parent/catalog.json";
-    assert(synthesis_record_provider(&stream,&network,7,result)==D2K_SYN_CLOSED &&
+    assert(application_search_provider(&request,&stream,&network,7,result)==D2K_SYN_CLOSED &&
            !result->program_len && !result->probes && next_calls==before);
     synthesis_catalog_path=catalog;
     record_effect_error=1;
-    assert(synthesis_record_provider(&stream,&network,7,result)==D2K_SYN_ERROR &&
+    assert(application_search_provider(&request,&stream,&network,7,result)==D2K_SYN_ERROR &&
            !result->program_len && result->probes==1);
     free(trigger);free(result);
     check_https_override(catalog);

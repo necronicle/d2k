@@ -677,6 +677,27 @@ int d2k_quic_hello_name(const uint8_t *ch, size_t n, char *out, size_t cap) {
     return 0;
 }
 
+/* Координаты середины SNI в собранном ClientHello (смещение в потоке CRYPTO:
+   Handshake-сообщение начинается с CRYPTO-смещения 0). */
+int d2k_quic_hello_sni_mid(const uint8_t *ch, size_t n, uint64_t *mid) {
+    size_t off = 0, len = 0;
+    if (!ch || !mid || find_client_hello_sni(ch, n, &off, &len) != 0 || len < 2) {
+        return -1;
+    }
+    *mid = (uint64_t)off + len / 2;
+    return 0;
+}
+
+int d2k_quic_assembly_sni_mid(const d2k_quic_assembly *a, uint64_t *mid) {
+    if (!a || !mid || !a->active) { return -1; }
+    size_t filled = 0;
+    while (filled < sizeof a->stream &&
+           (a->seen[filled / 8] & (uint8_t)(1u << (filled % 8)))) {
+        filled++;
+    }
+    return d2k_quic_hello_sni_mid(a->stream, filled, mid);
+}
+
 int d2k_quic_hello_incomplete(const uint8_t *p, size_t n) {
     if (!p) {
         return 0;
@@ -846,8 +867,21 @@ static int put_split_frame(uint8_t *body, size_t cap, size_t *pos,
     return 0;
 }
 
-int d2k_quic_initial_split_crypto(const uint8_t *in, size_t n,
-                                  uint8_t *out, size_t cap, size_t *out_len) {
+int d2k_quic_initial_crypto_start(const uint8_t *p, size_t n) {
+    if (!p || n == 0) { return 0; }
+    quic_hdr h;
+    if (parse_initial_header(p, n, &h) != 0) { return 0; }
+    uint8_t plain[D2K_QUIC_MAX_DGRAM];
+    size_t plain_len = 0;
+    if (decrypt_initial(p, &h, plain, &plain_len) != 0) { return 0; }
+    /* Достаточно карты на один байт: collect_crypto_frames выставит его,
+       только если какой-то кадр CRYPTO несёт смещение 0. */
+    uint8_t stream[1] = {0}, seen[1] = {0};
+    return collect_crypto_frames(plain, plain_len, stream, seen, 1, NULL) > 0;
+}
+
+static int split_crypto_at(const uint8_t *in, size_t n, int have_mid, uint64_t mid,
+                           uint8_t *out, size_t cap, size_t *out_len) {
     if (!in || !out || !out_len || cap < n) { return -1; }
     d2k_qw_hdr h;
     if (d2k_qw_hdr_parse(in, n, 0, &h) != 0 || !h.long_hdr ||
@@ -896,14 +930,23 @@ int d2k_quic_initial_split_crypto(const uint8_t *in, size_t n,
     }
     if (nfr == 0) { return -1; }
 
-    /* Где резать: середина имени в координатах потока CRYPTO. */
+    /* Где резать: середина имени в координатах потока CRYPTO. Для одной
+       датаграммы её берём из неё самой; для многодатаграммной пачки
+       вызывающий передаёт координаты собранного ClientHello (have_mid), и
+       кадр ищется по абсолютному смещению — вторая датаграмма потока не
+       считается с нуля. */
     size_t target = SPLIT_MAX_FRAMES, cut = 0;
-    uint8_t stream[D2K_QUIC_MAX_DGRAM];
-    size_t filled = crypto_stream_of(in, h.packet_len, stream, sizeof stream);
-    size_t sni_off = 0, sni_len = 0;
-    if (filled && find_client_hello_sni(stream, filled, &sni_off, &sni_len) == 0 &&
-        sni_len >= 2) {
-        uint64_t mid = (uint64_t)sni_off + sni_len / 2;
+    if (!have_mid) {
+        uint8_t stream[D2K_QUIC_MAX_DGRAM];
+        size_t filled = crypto_stream_of(in, h.packet_len, stream, sizeof stream);
+        size_t sni_off = 0, sni_len = 0;
+        if (filled && find_client_hello_sni(stream, filled, &sni_off, &sni_len) == 0 &&
+            sni_len >= 2) {
+            have_mid = 1;
+            mid = (uint64_t)sni_off + sni_len / 2;
+        }
+    }
+    if (have_mid) {
         for (size_t f = 0; f < nfr; f++) {
             if (fr[f].off < mid && mid < fr[f].off + fr[f].len) {
                 target = f;
@@ -913,10 +956,10 @@ int d2k_quic_initial_split_crypto(const uint8_t *in, size_t n,
         }
     }
     if (target == SPLIT_MAX_FRAMES) {
-        /* Имени в этой датаграмме нет (ClientHello с ML-KEM: имя во второй)
-           или середина имени на границе кадров. Разрез где-то ещё никто не
-           мерил, и имя всё равно уйдёт целиком — отказ, а не догадка
-           (задача 40, круг 1). */
+        /* Середины имени нет в кадрах этой датаграммы (например ClientHello
+           ещё идёт в следующей) или она на границе кадров. Разрез где-то
+           ещё никто не мерил, и имя всё равно уйдёт целиком — отказ, а не
+           догадка (задача 40, круг 1). */
         return D2K_QUIC_SPLIT_NO_NAME;
     }
 
@@ -953,4 +996,300 @@ int d2k_quic_initial_split_crypto(const uint8_t *in, size_t n,
     }
     *out_len = n;
     return 0;
+}
+
+int d2k_quic_initial_split_crypto(const uint8_t *in, size_t n,
+                                  uint8_t *out, size_t cap, size_t *out_len) {
+    return split_crypto_at(in, n, 0, 0, out, cap, out_len);
+}
+
+int d2k_quic_initial_split_crypto_at(const uint8_t *in, size_t n, uint64_t sni_mid,
+                                     uint8_t *out, size_t cap, size_t *out_len) {
+    return split_crypto_at(in, n, 1, sni_mid, out, cap, out_len);
+}
+
+/* Разрез ClientHello по двум УЖЕ ПРИСЛАННЫМ клиентом Initial: оба их номера
+   пакета принадлежат клиенту, поэтому сервер подтверждает оба, а клиент не
+   получает ACK за неотправленный пакет. Собираем ClientHello из обоих
+   (та же общепринятая d2k_quic_dgrams_hello), режем по середине SNI и
+   перезапечатываем каждый Initial своим прежним заголовком, номером и
+   длиной. Хвост получает датаграмма, которой удобнее вместить хвост; если
+   обе вмещают — первая. Вызывающий шлёт tail раньше head. */
+#define D2K_SplitMax 8
+
+static size_t split_frame_hdr(uint64_t off, size_t len) {
+    return 1 + d2k_qw_varint_len(off) + d2k_qw_varint_len(len);
+}
+
+static size_t split_max_fit(size_t cap, uint64_t off, size_t want) {
+    if (want > cap) { want = cap; }
+    while (want > 0 && split_frame_hdr(off, want) + want > cap) { want--; }
+    return want;
+}
+
+/* Разрез ClientHello, присланного НЕСКОЛЬКИМИ датаграммами (две и больше):
+ * каждая датаграмма перезапечатывается СВОИМИ ключами, своим номером пакета
+ * и прежней длиной. Хвост, начиная с середины SNI, кладётся в одну датаграмму
+ * (tail_index), остаток начала и хвоста — в остальные по порядку. Ни в одной
+ * датаграмме имя не лежит целиком: вторая половина имени в хвостовой, первая
+ * остаётся в начале у другой. Сетка CRYPTO произвольна по RFC 9000 §19.6. */
+int d2k_quic_initial_split_datagrams_n(const uint8_t *const *dg, const size_t *len,
+                                       size_t n, uint8_t *out, size_t out_cap,
+                                       size_t out_stride, size_t *out_len,
+                                       size_t *tail_index) {
+    if (n == 1) { return D2K_QUIC_SPLIT_NOT_APPLICABLE; }
+    if (!dg || !len || n < 2 || n > D2K_SplitMax || !out || !out_len || !tail_index ||
+        out_stride < out_cap) {
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (!dg[i] || len[i] > out_cap || len[i] > D2K_QUIC_MAX_DGRAM) { return -1; }
+    }
+    uint8_t ch[8192];
+    size_t ch_len = 0;
+    if (d2k_quic_dgrams_hello(dg, len, n, ch, sizeof ch, &ch_len) != 0 ||
+        ch_len < 4) {
+        return -1;
+    }
+    size_t sni_off = 0, sni_len = 0;
+    if (find_client_hello_sni(ch, ch_len, &sni_off, &sni_len) != 0 || sni_len < 2) {
+        return D2K_QUIC_SPLIT_NO_NAME;
+    }
+    size_t mid = sni_off + sni_len / 2;
+    size_t sni_end = sni_off + sni_len;
+    if (mid == 0 || mid >= ch_len) { return -1; }
+
+    d2k_qw_hdr h[D2K_SplitMax];
+    d2k_qw_keys k[D2K_SplitMax];
+    uint64_t pn[D2K_SplitMax];
+    size_t pn_len[D2K_SplitMax], plain_len[D2K_SplitMax];
+    uint8_t sec[32];
+    for (size_t i = 0; i < n; i++) {
+        if (d2k_qw_hdr_parse(dg[i], len[i], 0, &h[i]) != 0 || !h[i].long_hdr ||
+            h[i].type != D2K_QW_LT_INITIAL ||
+            (h[i].version != D2K_QUIC_V1 && h[i].version != D2K_QUIC_V2) ||
+            h[i].packet_len != len[i] || h[i].packet_len > D2K_QUIC_MAX_DGRAM) {
+            return -1;
+        }
+        if (i && (h[i].version != h[0].version || h[i].dcid_len != h[0].dcid_len ||
+                  memcmp(dg[i] + h[i].dcid_off, dg[0] + h[0].dcid_off, h[0].dcid_len) != 0 ||
+                  h[i].scid_len != h[0].scid_len ||
+                  memcmp(dg[i] + h[i].scid_off, dg[0] + h[0].scid_off, h[0].scid_len) != 0)) {
+            return -1;
+        }
+        uint8_t plain[D2K_QUIC_MAX_DGRAM];
+        if (d2k_qw_initial_secret(h[i].version, dg[i] + h[i].dcid_off, h[i].dcid_len,
+                                  D2K_QW_CLIENT, sec) != 0 ||
+            d2k_qw_keys_from_secret(h[i].version, sec, &k[i]) != 0 ||
+            d2k_qw_open(&k[i], &h[i], dg[i], 0, plain, &plain_len[i], &pn[i]) != 0) {
+            return -1;
+        }
+        if (h[i].length_claimed < plain_len[i] + 16) { return -1; }
+        pn_len[i] = h[i].length_claimed - plain_len[i] - 16;
+        if (pn_len[i] < 1 || pn_len[i] > 4) { return -1; }
+    }
+
+    /* Хвост — в самую вместительную датаграмму (обычно они равны). */
+    size_t ti = 0;
+    for (size_t i = 1; i < n; i++) {
+        if (plain_len[i] > plain_len[ti]) { ti = i; }
+    }
+    uint8_t body[D2K_QUIC_MAX_DGRAM];
+    uint8_t hdr[D2K_QUIC_MAX_DGRAM];
+
+    /* Пара датаграмм: хвостовая начинается с хвоста (середина SNI), а
+       головная — с кадра смещения 0. Если всё начало не влезает в головную,
+       часть ДО имени переносится в хвостовую вторым кадром: имя всё равно
+       разрезано серединой, и в головной первым остаётся кадр с нуля — как
+       у измеренного вопроса «две датаграммы». */
+    if (n == 2) {
+        size_t bi = 1 - ti;
+        size_t capT = plain_len[ti], capH = plain_len[bi];
+        size_t x_min = sni_end - mid;
+        size_t x = ch_len - mid;
+        if (x > capT) { x = capT; }
+        while (x > 0 && split_frame_hdr(mid, x) + x > capT) { x--; }
+        if (x < x_min) { return -1; }
+        size_t trem_s = mid + x;
+        size_t trem_l = ch_len - trem_s;
+        int optA = 0;
+        size_t needH = split_frame_hdr(0, mid) + mid;
+        if (trem_l) { needH += split_frame_hdr(trem_s, trem_l) + trem_l; }
+        if (needH <= capH) { optA = 1; }
+        size_t p = 0, q = 0;
+        if (!optA) {
+            if (sni_off == 0 || sni_off >= mid) { return -1; }
+            for (size_t pp = 1; pp <= sni_off; pp++) {
+                size_t hb = pp + (mid - sni_off) + trem_l;
+                size_t hh = split_frame_hdr(0, pp) +
+                            split_frame_hdr(sni_off, mid - sni_off);
+                if (trem_l) { hh += split_frame_hdr(trem_s, trem_l) + trem_l; }
+                size_t tb = x + (sni_off - pp);
+                size_t th = split_frame_hdr(mid, x) +
+                            split_frame_hdr(pp, sni_off - pp);
+                if (hh + hb <= capH && th + tb <= capT) {
+                    p = pp;
+                    q = sni_off;
+                    break;
+                }
+            }
+            if (p == 0) { return -1; }
+        }
+        size_t pos = 0;
+        if (put_split_frame(body, capT, &pos, mid, ch + mid, x) != 0) { return -1; }
+        if (!optA && q > p &&
+            put_split_frame(body, capT, &pos, p, ch + p, q - p) != 0) {
+            return -1;
+        }
+        memset(body + pos, 0, capT - pos);
+        memcpy(hdr, dg[ti], h[ti].pn_offset);
+        hdr[0] = (uint8_t)(dg[ti][0] & 0xf0u);
+        size_t mt = d2k_qw_seal(&k[ti], 1, hdr, h[ti].pn_offset, pn[ti], pn_len[ti],
+                                body, capT, out + ti * out_stride, out_cap);
+        if (mt != len[ti]) { return -1; }
+        out_len[ti] = mt;
+
+        pos = 0;
+        if (optA) {
+            if (put_split_frame(body, capH, &pos, 0, ch, mid) != 0) { return -1; }
+        } else {
+            if (put_split_frame(body, capH, &pos, 0, ch, p) != 0 ||
+                put_split_frame(body, capH, &pos, sni_off, ch + sni_off,
+                                mid - sni_off) != 0) {
+                return -1;
+            }
+        }
+        if (trem_l &&
+            put_split_frame(body, capH, &pos, trem_s, ch + trem_s, trem_l) != 0) {
+            return -1;
+        }
+        memset(body + pos, 0, capH - pos);
+        memcpy(hdr, dg[bi], h[bi].pn_offset);
+        hdr[0] = (uint8_t)(dg[bi][0] & 0xf0u);
+        size_t mh = d2k_qw_seal(&k[bi], 1, hdr, h[bi].pn_offset, pn[bi], pn_len[bi],
+                                body, capH, out + bi * out_stride, out_cap);
+        if (mh != len[bi]) { return -1; }
+        out_len[bi] = mh;
+        *tail_index = ti;
+        return 0;
+    }
+    size_t x_min = sni_end - mid;
+    size_t x_max = ch_len - mid;
+    size_t x = x_max < plain_len[ti] ? x_max : plain_len[ti];
+    while (x > 0 && split_frame_hdr(mid, x) + x > plain_len[ti]) { x--; }
+    if (x < x_min) { return -1; }
+    size_t pos = 0;
+    if (put_split_frame(body, plain_len[ti], &pos, mid, ch + mid, x) != 0) { return -1; }
+    /* Остаток хвостовой датаграммы можно занять только безопасным
+       префиксом ДО имени: он не добавляет в неё первую половину SNI. */
+    size_t hp = 0;
+    if (pos < plain_len[ti] && sni_off > 0) {
+        size_t pb = split_max_fit(plain_len[ti] - pos, 0, sni_off);
+        if (pb && put_split_frame(body, plain_len[ti], &pos, 0, ch, pb) == 0) {
+            hp = pb;
+        }
+    }
+    memset(body + pos, 0, plain_len[ti] - pos);
+    memcpy(hdr, dg[ti], h[ti].pn_offset);
+    hdr[0] = (uint8_t)(dg[ti][0] & 0xf0u);
+    size_t mt = d2k_qw_seal(&k[ti], 1, hdr, h[ti].pn_offset, pn[ti], pn_len[ti],
+                            body, plain_len[ti], out + ti * out_stride, out_cap);
+    if (mt != len[ti]) { return -1; }
+    out_len[ti] = mt;
+
+    size_t tp = mid + x;
+    for (size_t j = 0; j < n; j++) {
+        if (j == ti) { continue; }
+        size_t cap = plain_len[j];
+        size_t bp = 0;
+        if (hp < mid) {
+            size_t take = split_max_fit(cap - bp, hp, mid - hp);
+            if (take && put_split_frame(body, cap, &bp, hp, ch + hp, take) == 0) {
+                hp += take;
+            }
+        }
+        if (tp < ch_len) {
+            size_t take = split_max_fit(cap - bp, tp, ch_len - tp);
+            if (take && put_split_frame(body, cap, &bp, tp, ch + tp, take) == 0) {
+                tp += take;
+            }
+        }
+        memset(body + bp, 0, cap - bp);
+        memcpy(hdr, dg[j], h[j].pn_offset);
+        hdr[0] = (uint8_t)(dg[j][0] & 0xf0u);
+        size_t mj = d2k_qw_seal(&k[j], 1, hdr, h[j].pn_offset, pn[j], pn_len[j],
+                                body, cap, out + j * out_stride, out_cap);
+        if (mj != len[j]) { return -1; }
+        out_len[j] = mj;
+    }
+    if (hp != mid || tp != ch_len) { return -1; }
+    *tail_index = ti;
+    return 0;
+}
+
+int d2k_quic_initial_split_datagrams(const uint8_t *in0, size_t n0,
+                                     const uint8_t *in1, size_t n1,
+                                     uint8_t *tail, size_t tail_cap, size_t *tail_len,
+                                     uint8_t *head, size_t head_cap, size_t *head_len) {
+    if (!in0 || !in1 || !tail || !head || !tail_len || !head_len) { return -1; }
+    if (n0 > D2K_QUIC_MAX_DGRAM || n1 > D2K_QUIC_MAX_DGRAM ||
+        tail_cap < n0 || tail_cap < n1 || head_cap < n0 || head_cap < n1) {
+        return -1;
+    }
+    const uint8_t *dg[2] = {in0, in1};
+    const size_t len[2] = {n0, n1};
+    size_t ol[2] = {0, 0}, ti = 0;
+    uint8_t buf[2 * D2K_QUIC_MAX_DGRAM];
+    size_t cap = D2K_QUIC_MAX_DGRAM;
+    size_t stride = cap;
+    if (d2k_quic_initial_split_datagrams_n(dg, len, 2, buf, cap, stride, ol, &ti) != 0) {
+        return -1;
+    }
+    const uint8_t *t = buf + ti * stride, *hh = buf + (1 - ti) * stride;
+    size_t tl = ol[ti], hl = ol[1 - ti];
+    if (tl > tail_cap || hl > head_cap) { return -1; }
+    memcpy(tail, t, tl);
+    memcpy(head, hh, hl);
+    *tail_len = tl;
+    *head_len = hl;
+    return 0;
+}
+
+int d2k_quic_initial_split_tail(const uint8_t *p, size_t n) {
+    if (!p || n == 0) { return -1; }
+    d2k_qw_hdr h;
+    if (d2k_qw_hdr_parse(p, n, 0, &h) != 0 || !h.long_hdr ||
+        h.type != D2K_QW_LT_INITIAL ||
+        (h.version != D2K_QUIC_V1 && h.version != D2K_QUIC_V2) ||
+        h.packet_len == 0 || h.packet_len > n || h.packet_len > D2K_QUIC_MAX_DGRAM) {
+        return -1;
+    }
+    uint8_t sec[32], plain[D2K_QUIC_MAX_DGRAM];
+    d2k_qw_keys k;
+    size_t plain_len = 0;
+    uint64_t pn = 0;
+    if (d2k_qw_initial_secret(h.version, p + h.dcid_off, h.dcid_len,
+                              D2K_QW_CLIENT, sec) != 0 ||
+        d2k_qw_keys_from_secret(h.version, sec, &k) != 0 ||
+        d2k_qw_open(&k, &h, p, 0, plain, &plain_len, &pn) != 0) {
+        return -1;
+    }
+    int crypto = 0;
+    for (size_t i = 0; i < plain_len;) {
+        uint8_t t = plain[i];
+        if (t == 0x00 || t == 0x01) { i++; continue; }
+        if (t != 0x06) { return -1; }
+        i++;
+        uint64_t off = 0, len = 0;
+        size_t w = 0;
+        if (read_varint(plain + i, plain_len - i, &off, &w) != 0) { return -1; }
+        i += w;
+        if (read_varint(plain + i, plain_len - i, &len, &w) != 0) { return -1; }
+        i += w;
+        if (len > plain_len - i) { return -1; }
+        if (crypto == 0 && off == 0) { return -1; }
+        crypto++;
+        i += (size_t)len;
+    }
+    return crypto > 0 ? 0 : -1;
 }

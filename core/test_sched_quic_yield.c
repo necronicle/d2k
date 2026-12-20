@@ -65,6 +65,38 @@ static task *target(d2k_sched *s,int index,int transport,task_state state) {
     t->prop_fd=t->prop_q=t->prop_bound_fd=t->probe_fd=t->ver.fd=t->c_fd=-1;
     return t;
 }
+static void queued_pair(int variant) {
+    d2k_catalog cat = {0};
+    d2k_sched *s = d2k_sched_new(&cat,-1,0x2d);
+    CHECK(s != NULL);
+    if (!s) return;
+    s->clock_seen=1; s->now_ms=1000; s->meas_limit=1;
+    task *q=target(s,0,17,T_QUEUED), *tcp=target(s,1,6,T_QUEUED);
+    q->queued_event=1; tcp->queued_event=2;
+    strcpy(tcp->name,q->name);
+    switch (variant) {
+    case 1: strcpy(tcp->name,"other.example"); break;
+    case 2: tcp->family=6; strcpy(tcp->ip,"2001:db8::1"); break;
+    case 3: s->meas_limit=2; break;
+    case 4: q->stun_target=1; break;
+    case 5: q->hot_event=10; break;
+    case 6: tcp->port=80; break;
+    case 7: q->by_addr=1; break;
+    case 8: q->queued_response_priority=1; break;
+    case 9: strcpy(tcp->doh_path,"/dns-query"); break;
+    case 10: strcpy(q->doh_path,"/dns-query"); break;
+    case 11: s->meas_limit=2; target(s,2,6,T_ASKING); break;
+    }
+    CHECK(queued_release(s,1000));
+    if (!variant || variant==5 || variant==11) {
+        CHECK(s->tcp_admission_sequence==1 && q->state==T_QUEUED && q->queued_ms==100);
+        CHECK(queued_pick(s)==q);
+    } else {
+        CHECK(s->tcp_admission_sequence==0 && tcp->state==T_QUEUED);
+    }
+    d2k_sched_free(s);
+}
+
 static void scenario(int selected) {
     mode=selected;first=release_first=done=tcp_started=probes=early_probe=0;
     data_entered=release_data=benign_calls=0;paused_total=0;
@@ -178,6 +210,7 @@ int main(void){
     d2k_sched_mem_hook = NULL;
     d2k_sched_ct_hook = NULL;
 
+    for(int i=0;i<12;i++)queued_pair(i);
     for(int i=0;i<6;i++)scenario(i);
     printf("QUIC question yield: %d failures\n",fails);return fails?1:0;
 }

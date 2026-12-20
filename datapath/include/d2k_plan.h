@@ -66,7 +66,15 @@
 /* Version 23: порча-отказ по флагам и заголовкам (datanoack, hopbyhop,
    destopt из zapret/zapret2). */
 #define D2K_EXEC_FOOL_FILTERS 23
-#define D2K_EXEC_VERSION D2K_EXEC_FOOL_FILTERS
+/* Version 24 adds REC_QSPLIT form 2: the client's two Initial datagrams are
+ * re-sealed with the ClientHello split across them, tail first, keeping both
+ * client packet numbers. Only a two-datagram client flight can use it. */
+#define D2K_EXEC_QSPLIT_PAIR 24
+/* Version 25 adds REC_LOWPORT: the datapath chooses a free source port below
+ * the destination port for this flow and installs an exact-tuple reverse
+ * translation rule (conntrack returns server replies to the client's port). */
+#define D2K_EXEC_LOWPORT 25
+#define D2K_EXEC_VERSION D2K_EXEC_LOWPORT
 #define D2K_RECORD_BOUNDARY_SNI 0x8000u
 #define D2K_RECORD_BOUNDARY_VALUE 0x7fffu
 #define D2K_PLAN_PROTO_HTTP 4
@@ -113,6 +121,9 @@ static inline int d2k_emission_order_valid(const uint8_t *order, size_t count) {
 
 typedef struct d2k_plan d2k_plan;
 int d2k_plan_stream_input(const d2k_plan *p);
+int d2k_plan_qsplit(const d2k_plan *p);
+/* 1 — план просит низкий исходный порт для потока (REC_LOWPORT). */
+int d2k_plan_lowport(const d2k_plan *p);
 
 /* Судьба оригинального пакета. Задаётся ВСЕГДА: умолчания здесь нет, потому
  * что §4.1 документа требует определённой судьбы оригиналов при отмене и
@@ -270,6 +281,14 @@ typedef struct {
     int      is_http;
     int      have_stream_offset;
     uint32_t stream_offset;
+    /* Координата середины SNI из СОБРАННОГО ClientHello пачки (поток CRYPTO).
+       Заполняется сессией для разреза qsplit: вторая Initial пачки начинает
+       кадры не с нуля, одной этой датаграммой имя не собирается. */
+    int      have_split_mid;
+    uint64_t split_mid;
+    /* Сессия подтверждает: пара для quicsplit=2 пересобрана d2kd, вход —
+       уже хвост разреза. Без этого флага форма 2 честно отказывает. */
+    int      qsplit2_ready;
     /* Session-authorized retransmission of an already completed late range. */
     int after_split_retry;
     /* Optional immutable complete IP packet for preflight (not payload).

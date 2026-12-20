@@ -42,6 +42,9 @@ typedef struct {
     uint16_t slot;
     uint64_t gen;
     d2k_ct_tuple t;
+    /* Для NAT-правила низкого исходного порта: выбранный порт (0 — не
+       используется прочими операциями). lwexec копирует поле в итог. */
+    uint16_t port;
 } d2k_lw_req;
 
 typedef struct {
@@ -50,6 +53,7 @@ typedef struct {
     uint16_t slot;
     uint64_t gen;
     d2k_ct_tuple t;
+    uint16_t port;
     int rc;
     /* INIT: выбранный способ (D2K_LW_BACKEND_*). */
     int backend;

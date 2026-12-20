@@ -1127,20 +1127,6 @@ static int sweep_poisons(const char *host, const char *port, const d2k_trigger *
                 merge_known_box(&opt->known, &eff);
                 d2k_poison comp[2];
                 int nc = d2k_compose_composite_needed(&eff, comp, 2);
-                if (nc == 0) {
-                    /* Одиночный проход — одна ось. Для коробки, которая
-                       пересобирает поток (на это уже указал сам проход:
-                       срочный байт, перекрытие, метка, MD5...), пробуем
-                       составной из принятой оси порчи и мультиразреза имени;
-                       он сильнее одиночного и переживает смену приветствия
-                       приложения (ALPN, длина). Проход составного — отдаём
-                       его плану. */
-                    d2k_dprops force;
-                    memset(&force, 0, sizeof force);
-                    force = eff;
-                    force.parses_l7 = D2K_TRI_TRUE;
-                    nc = d2k_compose_composite_needed(&force, comp, 2);
-                }
                 const d2k_trigger *dm = d2k_opts_decoy(opt);
                 for (int ci = 0; ci < nc && dm && dm->len >= 10; ci++) {
                     if (d2k_opts_skipped(opt, comp[ci].name) ||
@@ -1358,7 +1344,28 @@ static int measure_response_gate(const char *addr, const char *host, const d2k_t
      * ClientHello, so it cannot rule out the candidate supplied now. */
     if (from_known && !gate && opt->preflight_auto)
         from_known = 0;
-    if (!from_known) gate = d2k_probe_preflight(addr, tr, opt, &res->preflight);
+    /* bind_run_cache ties this negative answer to the exact experiment.
+     * Never transfer a timeout across tasks or cache incomplete probes. */
+    const int key[] = {0x47415445, opt->preflight_auto, opt->preflight_ipv6,
+                       opt->preflight_combined};
+    d2k_run_entry *silent = d2k_run_cache_get(opt->run_cache,key,sizeof key,NULL,0);
+    if (!from_known && silent) {
+        gate = 0;
+        from_known = 1;
+        res->preflight.response_gate = silent->pass;
+        res->preflight.baseline_acked = silent->fail;
+        res->preflight.hello_own = 1;
+        snprintf(res->preflight.reason,sizeof res->preflight.reason,
+                 "сервер не прислал данных в малом окне");
+    }
+    if (!from_known) {
+        gate = d2k_probe_preflight(addr, tr, opt, &res->preflight);
+        if (!gate && res->preflight.baseline_probes >= 2 && res->preflight.probes &&
+            res->preflight.hello_own && !res->preflight.pieces_pass &&
+            !d2k_detect_stopped(&opt->cancel))
+            d2k_run_cache_put(opt->run_cache,key,sizeof key,NULL,0,
+                              res->preflight.response_gate,res->preflight.baseline_acked);
+    }
     res->probes += (int)(d2k_raw_dial_count() - before);
     d2k_obs *o = d2k_trace_add(res, "response-gate");
     o->pass = gate == 1; o->fail = gate == 0;

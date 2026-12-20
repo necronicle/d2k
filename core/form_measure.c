@@ -90,6 +90,7 @@ d2k_ver_result d2k_verify_https_observe_form_probe_io(const d2k_tls_io *io,
     if(!watch.sent)result.local_refusal=1;
     if(result.body_complete)result.level=D2K_VER_APPLICATION;
     result.rx_tls_wire_bytes=d2k_tls_rx_wire_bytes(tls)-before;
+    result.rx_tls_alert=d2k_tls_rx_alert(tls);
     result.rx_tls_record_missing=d2k_tls_rx_record_missing(tls);
     snprintf(result.reason,sizeof result.reason,"form HTTP/%s: %.170s",
         app.http2?"2":"1.1",app.reason);

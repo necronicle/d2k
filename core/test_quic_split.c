@@ -81,6 +81,12 @@ static void check_v1_vector(void) {
     size_t out_len = 0;
     CHECK(d2k_quic_initial_split_crypto(in, n, out, sizeof out, &out_len) == 0,
           "RFC 9001 A.2: разрез собрался");
+    CHECK(d2k_quic_initial_crypto_start(in, n) == 1 &&
+          d2k_quic_initial_crypto_start(out, out_len) == 1,
+          "начало потока CRYPTO (смещение 0) видно и до, и после разреза");
+    CHECK(!d2k_quic_initial_crypto_start(NULL, 0) &&
+          !d2k_quic_initial_crypto_start(d2k_test_v1_initial, 600),
+          "не Initial / обрезок не приняты за начало потока CRYPTO");
     CHECK(out_len == n, "длина датаграммы та же");
 
     char a[256], b[256];
@@ -227,14 +233,169 @@ static void check_name_in_second_datagram(void) {
               "приветствие не объявлено целым после последней датаграммы");
         CHECK(d2k_quic_assembly_complete(&a), "целое приветствие (имя во второй) не признано целым");
     }
+    CHECK(d2k_quic_initial_crypto_start(d1, l1) == 1 &&
+          d2k_quic_initial_crypto_start(d2, l2) == 0,
+          "первая датаграмма пачки — начало потока CRYPTO, вторая — нет");
     CHECK(d2k_quic_initial_split_crypto(d1, l1, out, sizeof out, &out_len) ==
           D2K_QUIC_SPLIT_NO_NAME, "первая датаграмма без имени: разрез отказан");
     CHECK(d2k_quic_initial_split_crypto(d2, l2, out, sizeof out, &out_len) != 0,
           "вторая датаграмма (поток не с нуля): разрез не выдумывается");
+    /* Координаты собранного ClientHello: середина имени во второй датаграмме.
+       По ним режется именно соответствующий кадр, PN и длина те же, а
+       собранный после замены ClientHello побайтно прежний. */
+    uint8_t ch1[4096], ch2[4096];
+    size_t chl1 = 0, chl2 = 0;
+    uint64_t mid = 0;
+    CHECK(d2k_quic_dgrams_hello((const uint8_t *const[]){d1, d2}, (const size_t[]){l1, l2},
+                                2, ch1, sizeof ch1, &chl1) == 0 &&
+          d2k_quic_hello_sni_mid(ch1, chl1, &mid) == 0, "середина SNI собрана");
+    CHECK(d2k_quic_initial_split_crypto_at(d1, l1, mid, out, sizeof out, &out_len) ==
+          D2K_QUIC_SPLIT_NO_NAME, "по координатам: первая датаграмма не режется");
+    uint8_t out2[4096];
+    size_t out2_len = 0;
+    CHECK(d2k_quic_initial_split_crypto_at(d2, l2, mid, out2, sizeof out2, &out2_len) == 0 &&
+          out2_len == l2, "по координатам: вторая датаграмма разрезана");
+    CHECK(d2k_quic_dgrams_hello((const uint8_t *const[]){d1, out2}, (const size_t[]){l1, out2_len},
+                                2, ch2, sizeof ch2, &chl2) == 0 &&
+          chl1 == chl2 && !memcmp(ch1, ch2, chl1),
+          "ClientHello пачки после разреза второй датаграммы тот же");
+    char nm2[64];
+    CHECK(d2k_quic_hello_name(ch2, chl2, nm2, sizeof nm2) == 0 && !strcmp(nm2, "example.com"),
+          "имя из разрезанной пачки то же");
+
+    /* Разрез по двум УЖЕ ПРИСЛАННЫМ Initial: оба номера пакета клиента
+       сохраняются, ClientHello раскладывается на хвост и начало, оба не
+       содержат имени целиком. */
+    uint8_t tail[1500], head[1500];
+    size_t tl = 0, hl2 = 0;
+    CHECK(d2k_quic_initial_split_datagrams(d1, l1, d2, l2, tail, sizeof tail, &tl,
+                                           head, sizeof head, &hl2) == 0 &&
+          tl == l1 && hl2 == l2, "пара Initial: разрез двумя датаграммами собрался");
+    uint8_t ptail[1500], phead[1500];
+    size_t ptlen = 0, phlen = 0, ptn = 0, phn = 0, tpad = 0, hpad = 0, tping = 0, hping = 0;
+    uint64_t pn_tail = 99, pn_head = 98;
+    frame ft[16], fh[16];
+    d2k_qw_hdr ht, hh;
+    CHECK(open_frames(tail, tl, ptail, &ptlen, &pn_tail, ft, &ptn, &tpad, &tping, &ht) == 0 &&
+          open_frames(head, hl2, phead, &phlen, &pn_head, fh, &phn, &hpad, &hping, &hh) == 0,
+          "пара Initial: хвост и начало раскрываются своими ключами");
+    CHECK(pn_tail != pn_head, "пара Initial: номера пакетов оба клиентские и разные");
+    CHECK(ptn >= 1 && ft[0].off == mid && ft[0].len >= 1,
+          "пара Initial: первая датаграмма начинает хвост с середины SNI");
+    CHECK(phn >= 1, "пара Initial: вторая датаграмма несёт остаток начала");
+    CHECK(!name_in_one_frame(ft, ptn, "example.com") &&
+          !name_in_one_frame(fh, phn, "example.com"),
+          "пара Initial: имя целиком не лежит ни в одной датаграмме");
+    uint8_t ch3[4096];
+    size_t chl3 = 0;
+    CHECK(d2k_quic_dgrams_hello((const uint8_t *const[]){head, tail},
+                                (const size_t[]){hl2, tl}, 2, ch3, sizeof ch3, &chl3) == 0 &&
+          chl3 == chl1 && !memcmp(ch3, ch1, chl1),
+          "пара Initial: ClientHello из хвоста и начала тот же");
+    CHECK(d2k_quic_initial_split_tail(tail, tl) == 0 &&
+          d2k_quic_initial_split_tail(d1, l1) != 0,
+          "проверка хвоста отличает разрезанный хвост от целого Initial");
+
+    /* Три датаграммы (пусть первая повторена): общая форма тоже обязана
+       собрать ClientHello без потерь и не оставить имя целиком в одной. */
+    const uint8_t *d3in[3] = {d1, d1, d2};
+    size_t d3len[3] = {l1, l1, l2};
+    uint8_t d3out[3 * 1500], d3ch[4096];
+    size_t d3ol[3] = {0, 0, 0}, d3ti = 99, d3chl = 0;
+    CHECK(d2k_quic_initial_split_datagrams_n(d3in, d3len, 3, d3out, 1500, 1500,
+                                             d3ol, &d3ti) == 0 &&
+          d3ti < 3 && d3ol[0] == l1 && d3ol[1] == l1 && d3ol[2] == l2 &&
+          d2k_quic_dgrams_hello((const uint8_t *const[]){d3out, d3out + 1500,
+                                  d3out + 3000},
+                                (const size_t[]){d3ol[0], d3ol[1], d3ol[2]}, 3,
+                                d3ch, sizeof d3ch, &d3chl) == 0 &&
+          d3chl == chl1 && !memcmp(d3ch, ch1, chl1),
+          "три Initial: разрез собрался и ClientHello тот же");
+    for (size_t i = 0; i < 3; i++) {
+        uint8_t dp[1500], dpl[1500];
+        size_t dplen = 0, dpn = 0, dpad = 0, dping = 0;
+        uint64_t pn_i = 0;
+        frame df[16];
+        d2k_qw_hdr dh;
+        CHECK(open_frames(d3out + i * 1500, d3ol[i], dp, &dplen, &pn_i, df, &dpn,
+                          &dpad, &dping, &dh) == 0 &&
+              !name_in_one_frame(df, dpn, "example.com"),
+              "три Initial: ни одна датаграмма не несёт имя целиком");
+        (void)dpl;
+    }
+
+    /* Тот же разрез, когда server_name стоит первым (Chrome переставляет
+       расширения): начало почти целиком в хвосте, но имя всё равно разрезано. */
+    uint8_t e1[1500], e2[1500], etail[1500], ehead[1500], ech[4096];
+    size_t el1 = 0, el2 = 0, etl = 0, ehl = 0, echl = 0;
+    CHECK(d2k_test_pq_initials_sni_first("example.com", e1, &el1, e2, &el2) == 0 &&
+          d2k_quic_dgrams_hello((const uint8_t *const[]){e1, e2},
+                                (const size_t[]){el1, el2}, 2, ech, sizeof ech, &echl) == 0 &&
+          d2k_quic_initial_split_datagrams(e1, el1, e2, el2, etail, sizeof etail, &etl,
+                                           ehead, sizeof ehead, &ehl) == 0,
+          "пара Initial (имя первым): разрез собрался");
+    uint8_t ep1[1500], ep2[1500], epch[4096];
+    size_t epl1 = 0, epl2 = 0, epn1 = 0, epn2 = 0, epad1 = 0, epad2 = 0, eping1 = 0, eping2 = 0;
+    uint64_t epn_t = 0, epn_h = 0;
+    frame eft[16], efh[16];
+    d2k_qw_hdr eht, ehh;
+    size_t echl2 = 0;
+    CHECK(open_frames(etail, etl, ep1, &epl1, &epn_t, eft, &epn1, &epad1, &eping1, &eht) == 0 &&
+          open_frames(ehead, ehl, ep2, &epl2, &epn_h, efh, &epn2, &epad2, &eping2, &ehh) == 0 &&
+          d2k_quic_dgrams_hello((const uint8_t *const[]){ehead, etail},
+                                (const size_t[]){ehl, etl}, 2, epch, sizeof epch, &echl2) == 0 &&
+          echl2 == echl && !memcmp(epch, ech, echl) &&
+          !name_in_one_frame(eft, epn1, "example.com") &&
+          !name_in_one_frame(efh, epn2, "example.com"),
+          "пара Initial (имя первым): ClientHello тот же, имя разрезано");
+}
+
+static void check_token_initial(void) {
+    const uint8_t *in = d2k_test_v1_initial;
+    size_t n = sizeof d2k_test_v1_initial;
+    uint8_t plain[1500], out[1500];
+    size_t pl = 0, nf = 0, pad = 0, ping = 0, out_len = 0;
+    uint64_t pn = 0;
+    frame fr[16];
+    d2k_qw_hdr h;
+    CHECK(open_frames(in, n, plain, &pl, &pn, fr, &nf, &pad, &ping, &h) == 0,
+          "token: вектор раскрылся");
+    size_t pn_len = h.length_claimed > pl + 16 ? h.length_claimed - pl - 16 : 0;
+    CHECK(pn_len >= 1 && pn_len <= 4 && pad >= 4,
+          "token: в векторе есть место под Retry-token");
+    if (pn_len < 1 || pn_len > 4 || pad < 4) return;
+    size_t newpl = pl - 4;
+    memset(plain + newpl, 0, 4);
+    uint8_t tokbuf[1500], hdr[128];
+    const uint8_t token[4] = {0xde, 0xad, 0xbe, 0xef};
+    uint8_t sec[32];
+    d2k_qw_keys k;
+    CHECK(d2k_qw_initial_secret(D2K_QW_V1, in + h.dcid_off, h.dcid_len, D2K_QW_CLIENT, sec) == 0 &&
+          d2k_qw_keys_from_secret(D2K_QW_V1, sec, &k) == 0,
+          "token: ключи Initial выведены");
+    size_t hl = d2k_qw_long_hdr_token(hdr, sizeof hdr, D2K_QW_V1, D2K_QW_LT_INITIAL,
+        in + h.dcid_off, h.dcid_len, in + h.scid_off, h.scid_len,
+        token, sizeof token, pn_len, newpl);
+    size_t toklen = hl ? d2k_qw_seal(&k, 1, hdr, hl, pn, pn_len, plain, newpl,
+                                     tokbuf, sizeof tokbuf) : 0;
+    CHECK(toklen == n, "token: Initial с Retry-token той же длины");
+    if (toklen != n) return;
+    CHECK(d2k_quic_initial_crypto_start(tokbuf, toklen) == 1,
+          "token: начало потока CRYPTO видно и в Initial с токеном");
+    CHECK(d2k_quic_initial_split_crypto(tokbuf, toklen, out, sizeof out, &out_len) == 0 &&
+          out_len == toklen, "token: разрез CRYPTO исполним на Initial после Retry");
+    d2k_qw_hdr h2;
+    CHECK(d2k_qw_hdr_parse(out, out_len, 0, &h2) == 0 &&
+          h2.token_len == sizeof token && !memcmp(out + h2.token_off, token, sizeof token),
+          "token: Retry-token сохранён разрезом");
+    char nm[64];
+    CHECK(d2k_quic_sni(out, out_len, nm, sizeof nm) == 0 && !strcmp(nm, "example.com"),
+          "token: имя собирается из разрезанного Initial после Retry");
 }
 
 int main(void) {
     check_v1_vector();
+    check_token_initial();
     check_coalesced_tail();
     check_refusals();
     check_unknown_frame();

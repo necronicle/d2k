@@ -232,11 +232,14 @@ int main(void) {
         o.port = ntohs(a.sin_port);
         o.sni = "rutracker.org";
         o.alpn = "h3";
+        struct d2k_qc_timeout timeout = {0};
+        o.silent_timeout = &timeout;
         o.deadline_ms = 50;
         o.form = &form;
         d2k_qc *c = NULL;
         char err[256] = {0};
         (void)d2k_qc_connect(&o, &c, err, sizeof err); /* сервера нет: важен первый полёт */
+        CHECK(timeout.family==4 && timeout.port && timeout.addr[0]==127, "silent UDP socket missing");
         uint8_t got[2048];
         size_t seen = 0, lens[4] = {0};
         for (;;) {

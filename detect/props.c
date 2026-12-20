@@ -365,9 +365,9 @@ static void apply_set(d2k_dprops *pr, prop_set s, int ok, const d2k_poison *p)
             if (p && p->badsum) { pr->validates_checksum = D2K_TRI_FALSE; }
         }
         break;
-    case SET_SPLIT2:        if (ok) { pr->split2_unblocks = D2K_TRI_TRUE; } break;
-    case SET_SPLIT_SNI_START: if (ok) { pr->sni_start_unblocks = D2K_TRI_TRUE; } break;
-    case SET_SPLIT_SNI_MID: if (ok) { pr->sni_mid_unblocks = D2K_TRI_TRUE; } break;
+    case SET_SPLIT2:        pr->split2_unblocks = ok ? D2K_TRI_TRUE : D2K_TRI_FALSE; break;
+    case SET_SPLIT_SNI_START: pr->sni_start_unblocks = ok ? D2K_TRI_TRUE : D2K_TRI_FALSE; break;
+    case SET_SPLIT_SNI_MID: pr->sni_mid_unblocks = ok ? D2K_TRI_TRUE : D2K_TRI_FALSE; break;
     case SET_TLSREC:        if (ok) { pr->tlsrec_unblocks = D2K_TRI_TRUE; } break;
     case SET_BADSEQ:        if (ok) { pr->accepts_badseq = D2K_TRI_TRUE; } break;
     case SET_NOACK:         if (ok) { pr->accepts_fake_noack = D2K_TRI_TRUE; } break;
@@ -930,7 +930,9 @@ int d2k_run_properties_family(const uint8_t *ip4, uint8_t family, uint16_t port,
         if (opt->on_obs) { opt->on_obs(opt->on_obs_ctx, obs); }
         got = d2k_prop_majority(pass, opt->repeats);
         /* A local compile/apply/send refusal is not an answer from the box. */
-        if (!local_err) apply_set(&res->props, pp[i].set, got, &p);
+        if (!local_err && !d2k_detect_stopped(&opt->cancel) &&
+            (got || !d2k_prop_majority(pass + opt->repeats - done, opt->repeats)))
+            apply_set(&res->props, pp[i].set, got, &p);
         /* Находку, которую план не выражает (фильтр дерева, d2k_opts.accept),
          * не берём и не останавливаемся: ответ уже в векторе, а следующие
          * вопросы могут найти выразимый приём — в переборе их может не быть. */
@@ -1015,48 +1017,40 @@ static int tri_yes(d2k_tri t) { return t == D2K_TRI_TRUE; }
  * принятая, а чистый TCP-разрез сам не проходит (иначе он и был бы ответом). */
 int d2k_compose_composite_needed(const d2k_dprops *pr, d2k_poison *out, int cap)
 {
+    /* A successful overlap does not measure a different modifier. */
     int l7 = tri_yes(pr->parses_l7);
-    int poison_ok =
-        tri_no(pr->validates_checksum) || tri_no(pr->validates_md5) ||
-        tri_no(pr->validates_seq_window) || tri_no(pr->validates_timestamps) ||
-        tri_no(pr->tolerates_left_overlap) || tri_no(pr->tolerates_reorder) ||
-        tri_yes(pr->overlap_covers_sni) || tri_no(pr->handles_urgent) ||
-        tri_yes(pr->accepts_badseq) || tri_yes(pr->accepts_fake_noack) ||
-        tri_yes(pr->accepts_fake_tlsmod_rnd) || tri_yes(pr->accepts_fake_tlsmod_dupsid) ||
-        tri_yes(pr->accepts_fake_hopbyhop) || tri_yes(pr->accepts_fake_destopt);
-    int tcp_split_ok = tri_yes(pr->split2_unblocks) ||
-                       tri_yes(pr->sni_start_unblocks) ||
+    int split_failed = tri_no(pr->split2_unblocks) || tri_no(pr->sni_start_unblocks) ||
+                       tri_no(pr->sni_mid_unblocks);
+    int tcp_split_ok = tri_yes(pr->split2_unblocks) || tri_yes(pr->sni_start_unblocks) ||
                        tri_yes(pr->sni_mid_unblocks);
     d2k_poison c;
     int n = 0;
-    if (!out || cap <= 0 || !l7 || !poison_ok || tcp_split_ok) { return 0; }
+    if (!out || cap <= 0 || !l7 || !split_failed || tcp_split_ok) { return 0; }
     memset(&c, 0, sizeof c);
-    /* Точный замеренный рецепт zapret/zapret2 для такой коробки:
-       фальшивка-приветствие с принятой порчей (MD5, если коробка её не
-       сверяет; иначе битая сумма) ×6 + мультиразрез по 1,midsld. */
-    snprintf(c.name, sizeof(c.name), "СОСТАВНОЙ: fake+multisplit-1,mid+md5x6");
     c.decoy_hello = 1;
     c.split_start1 = 1;
     c.split_sni_mid = 1;
     c.repeats = tri_yes(pr->counts_duplicates) ? 7 : 6;
-    /* MD5 — проверенный рецепт zapret; неизвестное свойство не запрет:
-       спрашиваем с MD5, как только коробка не доказала, что его сверяет. */
-    if (pr->validates_md5 != D2K_TRI_TRUE) { c.md5 = 1; }
-    else if (pr->validates_checksum != D2K_TRI_TRUE) { c.badsum = 1; }
+    const char *modifier = NULL;
+    if (tri_no(pr->validates_md5)) { c.md5 = 1; modifier = "md5"; }
+    else if (tri_no(pr->validates_checksum)) { c.badsum = 1; modifier = "badsum"; }
     else if (tri_no(pr->validates_seq_window) || tri_yes(pr->accepts_badseq)) {
-        c.seq_shift = -10000;
+        c.seq_shift = -10000; modifier = "badseq";
     }
-    out[n++] = c;
-    if (n < cap && (tri_yes(pr->accepts_fake_tlsmod_rnd) ||
-                    tri_yes(pr->accepts_fake_tlsmod_dupsid) ||
-                    tri_yes(pr->accepts_fake_noack) || tri_yes(pr->accepts_badseq))) {
+    if (modifier) {
+        snprintf(c.name, sizeof c.name, "СОСТАВНОЙ: fake+multisplit-1,mid+%sx%d", modifier, c.repeats);
+        out[n++] = c;
+    }
+    if (n < cap) {
         d2k_poison e = c;
-        snprintf(e.name, sizeof(e.name), "СОСТАВНОЙ: fake+multisplit-1,mid+оси");
-        if (tri_yes(pr->accepts_fake_tlsmod_rnd)) { e.tls_mod |= 1u; }
-        if (tri_yes(pr->accepts_fake_tlsmod_dupsid)) { e.tls_mod |= 2u; }
-        if (tri_yes(pr->accepts_badseq)) { e.seq_shift = -10000; }
-        if (tri_yes(pr->accepts_fake_noack)) { e.noack = 1; }
-        out[n++] = e;
+        if (tri_yes(pr->accepts_fake_tlsmod_rnd)) e.tls_mod |= 1u;
+        if (tri_yes(pr->accepts_fake_tlsmod_dupsid)) e.tls_mod |= 2u;
+        if (tri_yes(pr->accepts_badseq)) e.seq_shift = -10000;
+        if (tri_yes(pr->accepts_fake_noack)) e.noack = 1;
+        if (e.tls_mod || e.noack || e.seq_shift != c.seq_shift) {
+            snprintf(e.name, sizeof e.name, "СОСТАВНОЙ: fake+multisplit-1,mid+оси");
+            out[n++] = e;
+        }
     }
     return n;
 }

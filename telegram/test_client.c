@@ -186,7 +186,7 @@ static void test_general_publish(void) {
     FILE *map=fopen(path,"r");assert(map);
     size_t got=fread(actual,1,sizeof(actual)-1,map);assert(!ferror(map));
     actual[got]=0;assert(fclose(map)==0);
-    snprintf(expected,sizeof(expected),"%lld\n149.154.175.52\n149.154.167.50\nM 149.154.175.54 149.154.175.52\n",(long long)(now+600));
+    snprintf(expected,sizeof(expected),"%lld\n149.154.175.52\nM 149.154.175.54 149.154.175.52\n",(long long)(now+600));
     assert(!strcmp(actual,expected));
     assert(check_dc_map(path)==0);
     map=fopen(path,"a");assert(map);
@@ -243,23 +243,27 @@ static void test_media_rotation(void) {
     };
     tg_dc_snapshot map={.config_expires=now+600,.endpoints=ep,.endpoint_count=3};
     general_lane lane={0};
-    uint8_t old[4]={149,154,162,123},prev[4]={149,154,167,151},dst[16],alt[16];
+    uint8_t old[4]={149,154,162,123},prev[4]={149,154,167,151},dst[16];
     assert(!tg_general_map_publish(path,&map,now));
-    assert(media_alternative(&lane,old,dst,4)==1 && !memcmp(dst,prev,4));
-    assert(media_alternative(&lane,dst,alt,4)==1 && !memcmp(alt,ep[0].address,4));
+    assert(!media_alternative(&lane,old,dst,4));
+    assert(media_alternative(&lane,prev,dst,4)==1 && !memcmp(dst,ep[0].address,4));
     ep[1].address[3]=152;
     for (int i=0;i<3;i++) {
         assert(!tg_general_map_publish(path,&map,now));
         lane.reload_at=0;
         assert(!media_alternative(&lane,prev,dst,4));
-        assert(media_alternative(&lane,old,dst,4)==1 && !memcmp(dst,ep[1].address,4));
+        assert(!media_alternative(&lane,old,dst,4));
+        assert(media_alternative(&lane,ep[1].address,dst,4)==1 && !memcmp(dst,ep[0].address,4));
     }
     char marker[1024];
     snprintf(marker,sizeof marker,"%s.refresh",path);
     observe_destination(&lane,old,4);
-    assert(access(marker,F_OK)!=0);
-    observe_destination(&lane,prev,4);
     assert(!unlink(marker));
+    FILE *legacy=fopen(path,"a");assert(legacy);
+    fputs("M 149.154.162.123 149.154.167.152\n",legacy);
+    assert(!fclose(legacy));
+    lane.reload_at=0;
+    assert(!media_alternative(&lane,old,dst,4));
     map.endpoint_count=4;
     assert(!tg_general_map_publish(path,&map,now));
     lane.reload_at=0;
@@ -270,7 +274,7 @@ static void test_media_rotation(void) {
     map.endpoint_count=3;
     lane.reload_at=0;
     assert(!tg_general_map_publish(path,&map,now));
-    assert(!media_alternative(&lane,old,dst,4));
+    assert(!media_alternative(&lane,ep[1].address,dst,4));
     assert(!unlink(path));
     general_map_path=NULL;
 }

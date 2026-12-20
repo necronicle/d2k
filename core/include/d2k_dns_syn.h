@@ -19,6 +19,7 @@ struct dns_syn_entry {
     uint8_t client[4],ip[4],seq[4],port[2];
     int64_t until,first,last,quiet;
     unsigned attempts,ambiguous;
+    int64_t answered_until;
     char name[256];
 };
 /* AAAA can arrive over IPv4 DNS and the client can use a privacy IPv6.
@@ -211,16 +212,30 @@ static inline const char *dns_syn_packet(struct dns_syn_table *t,const uint8_t *
     struct dns_syn_entry *e=dns_syn_find(t,p+(reply?16:12),p+(reply?12:16),now,NULL);
     if(!e||e->ambiguous||now<e->quiet)return NULL;
     if(reply) {
+        /* A delayed reply belongs to the original opening, even when
+           a new connection reused its port. ACK advances SYN by one. */
+        if(!e->attempts || memcmp(e->port,port,2))return NULL;
         if((tcp[13]&0x16)==0x12||(tcp[13]&4)){
-            e->attempts=0;e->quiet=now+10000;
+            if(tcp[13]&0x10) {
+                uint32_t initial=0,ack=0;
+                for(unsigned i=0;i<4;i++){
+                    initial=(initial<<8)|e->seq[i];
+                    ack=(ack<<8)|tcp[8+i];
+                }
+                if(ack!=initial+1u)return NULL;
+            }
+            e->attempts=0;e->answered_until=now+10000;
         }
         return NULL;
     }
     if((tcp[13]&0x3f)!=2)return NULL;
+    int same_open=!memcmp(e->port,port,2)&&!memcmp(e->seq,tcp+4,4);
+    if(same_open && now<e->answered_until)return NULL;
     if(!e->attempts||now-e->last>8000) {
+        e->answered_until=0;
         memcpy(e->port,port,2);memcpy(e->seq,tcp+4,4);
         e->first=e->last=now;e->attempts=1;
-    } else if(!memcmp(e->port,port,2)&&!memcmp(e->seq,tcp+4,4)&&now-e->last>=250) {
+    } else if(same_open&&now-e->last>=250) {
         e->last=now;
         if(++e->attempts>=3&&now-e->first>=1500) {
             e->attempts=0;e->quiet=now+30000;

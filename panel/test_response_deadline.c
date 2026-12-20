@@ -51,7 +51,9 @@ static void slow_reader(const d2k_panel_config *assets) {
     static char body[BODY_MAX];
     int flags = fcntl(fds[1], F_GETFL);
     long long start = monotonic_ms();
-    int rc = assets ? static_file(fds[1], assets, NULL, "asset", "text/plain")
+    int rc = assets && assets->log_dir ? api_diagnostics(fds[1],assets,
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n\r\n","POST","download")
+                    : assets ? static_file(fds[1], assets, NULL, "asset", "text/plain")
                     : response(fds[1], 200, "OK", "text/plain", body, sizeof body);
     int saved_errno = errno;
     long long elapsed = monotonic_ms() - start;
@@ -85,7 +87,13 @@ int main(void) {
     assert(asset >= 0 && ftruncate(asset, BODY_MAX) == 0 && close(asset) == 0);
     d2k_panel_config cfg = { .asset_dir = dir };
     slow_reader(&cfg);
-    assert(unlink(path) == 0 && rmdir(dir) == 0);
+    char logpath[256];
+    snprintf(logpath,sizeof logpath,"%s/d2kc.log",dir);
+    assert(!rename(path,logpath));
+    cfg.log_dir=dir;
+    cfg.control_enabled=1;
+    slow_reader(&cfg);
+    assert(unlink(logpath) == 0 && rmdir(dir) == 0);
     puts("HTTP responses: complete response accepted; slow reader total deadline enforced PASS");
     return 0;
 }

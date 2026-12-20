@@ -24,13 +24,22 @@ static inline int d2k_thumbnail_public_ip(const char *s) {
  * final JPEG marker separate from curl's HTTP status. No image on flash. */
 static inline int d2k_thumbnail_jpeg_tls(const char *ip, const char *tls, int timeout) {
     char cmd[512], resolve[80] = "";
+    int family = 4;
     if (ip) {
-        if (!d2k_thumbnail_public_ip(ip)) return 0;
-        snprintf(resolve, sizeof resolve, "--resolve " "i.ytimg.com" ":443:%s", ip);
+        struct in6_addr addr;
+        if (inet_pton(AF_INET6, ip, &addr) == 1) {
+            /* Only global unicast candidates from the DNS worker. */
+            if ((addr.s6_addr[0] & 0xe0) != 0x20) return 0;
+            family = 6;
+            snprintf(resolve, sizeof resolve, "--resolve 'i.ytimg.com:443:[%s]'", ip);
+        } else {
+            if (!d2k_thumbnail_public_ip(ip)) return 0;
+            snprintf(resolve, sizeof resolve, "--resolve i.ytimg.com:443:%s", ip);
+        }
     }
-    snprintf(cmd, sizeof cmd, "curl -q -4 --noproxy '*' -s --connect-timeout 3 "
+    snprintf(cmd, sizeof cmd, "curl -q -%d --noproxy '*' -s --connect-timeout 3 "
              "--max-time %d --max-filesize 524288 --tlsv%s --tls-max %s %s -w '%%{http_code}' "
-             "https://" "i.ytimg.com" "/vi/dQw4w9WgXcQ/hqdefault.jpg", timeout, tls, tls, resolve);
+             "https://" "i.ytimg.com" "/vi/dQw4w9WgXcQ/hqdefault.jpg", family, timeout, tls, tls, resolve);
     FILE *fp = popen(cmd, "r");
     if (!fp) return 0;
     unsigned char first[3], tail[5] = {0}, buf[4096];

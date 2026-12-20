@@ -1214,10 +1214,12 @@ int main(int argc, char **argv) {
            и пара датаграмм честно НЕ СОБИРАЮТСЯ и остаются неизмеренными:
            несобравшийся зонд не измерение. */
         CHECK(r.qprops.split_crypto == D2K_PROP_UNKNOWN &&
-              r.qprops.split_datagrams == D2K_PROP_UNKNOWN,
-              "несобравшийся зонд обязан оставить свойство неизмеренным, а не «не помогает»");
-        CHECK(strstr(r.reason, "не задано 4 (не собралось)") != NULL,
-              "несобранные вопросы обязаны быть названы прямо");
+              r.qprops.split_datagrams == D2K_PROP_UNKNOWN &&
+              r.qprops.clear_fixed_bit == D2K_PROP_UNKNOWN,
+              "несобравшийся или неприменимый зонд обязан оставить свойство неизмеренным");
+        CHECK(strstr(r.reason, "не задано 2 (не собралось)") != NULL &&
+              strstr(r.reason, "не задано 2 (неприменимо") != NULL,
+              "несобранные и неприменимые вопросы обязаны быть названы прямо и раздельно");
         CHECK(r.probes == 15, "3(база)+3(прямой)+3(шаг2)+3(мусор)+3(низкий порт) на pool[0]");
     }
 
@@ -1355,11 +1357,15 @@ int main(int argc, char **argv) {
         CHECK(r.qprops.longer_profile == 0, "«длина» снимком помечена PROFILE");
         CHECK(r.qprops.junk_ahead != D2K_PROP_UNKNOWN &&
               r.qprops.split_crypto != D2K_PROP_UNKNOWN &&
-              r.qprops.split_datagrams != D2K_PROP_UNKNOWN &&
-              r.qprops.clear_fixed_bit != D2K_PROP_UNKNOWN &&
               r.qprops.low_source_port != D2K_PROP_UNKNOWN &&
               r.qprops.longer != D2K_PROP_UNKNOWN,
-              "хоть одно свойство осталось неизмеренным — вопрос не задан, а вывод по нему будет");
+              "хоть одно измеримое свойство осталось неизмеренным — вопрос не задан, а вывод по нему будет");
+        CHECK(r.qprops.split_datagrams == D2K_PROP_UNKNOWN &&
+              strstr(r.reason, "неприменимо") != NULL,
+              "одиночный Initial: разрез двумя датаграммами обязан быть явно неприменим");
+        CHECK(r.qprops.clear_fixed_bit == D2K_PROP_UNKNOWN &&
+              strstr(r.reason, "RFC 9287") != NULL,
+              "первый Initial без токена: гашение фиксированного бита неприменимо с причиной");
         /* Восьмой вопрос оригинала (фальшивка с разрешённым именем) здесь не
            задаётся намеренно: он живёт в задаче 6 вместе с числом копий и
            развёрткой TTL. Незаданное обязано остаться неизмеренным. */
@@ -1375,8 +1381,8 @@ int main(int argc, char **argv) {
         for (size_t qi = 0; qi < D2K_QTRACE_MAX; qi++)
             CHECK(strcmp(r.qtrace[qi].label, "версия2") != 0,
                   "в трассе вопрос «версия2», которого больше нет");
-        CHECK(r.probes == 9 + 6 * D2K_QUIC_REPEATS,
-              "3(база)+3(прямой)+3(шаг2)+шесть вопросов по три");
+        CHECK(r.probes == 9 + 4 * D2K_QUIC_REPEATS,
+              "3(база)+3(прямой)+3(шаг2)+четыре измеримых вопроса по три");
 
         /* ТРАССА: по строке на КАЖДЫЙ заданный вопрос, с числами. Из одних
            свойств «приём не сработал» неотличимо от «зонд не долетел по
@@ -1385,12 +1391,38 @@ int main(int argc, char **argv) {
         for (size_t qi = 0; qi < D2K_QTRACE_MAX; qi++) {
             if (!r.qtrace[qi].label[0]) { continue; }
             lines++;
+            if (strstr(r.qtrace[qi].label, "(неприменимо)") != NULL) {
+                CHECK(r.qtrace[qi].sent == 0 &&
+                      r.qtrace[qi].outcome == D2K_PROP_UNKNOWN,
+                      "неприменимый вопрос не отправляет зондов и не даёт исхода");
+                continue;
+            }
             CHECK(r.qtrace[qi].sent == D2K_QUIC_REPEATS,
                   "в трассе не столько зондов, сколько ушло на провод");
             CHECK(r.qtrace[qi].answered <= r.qtrace[qi].sent,
                   "ответов больше, чем зондов");
         }
         CHECK(lines == 6, "трасса обязана нести строку на каждый заданный вопрос");
+    }
+
+    /* Пачка из двух Initial (Chrome ML-KEM): вопрос «датаграммы» обязан
+       задаться по той же паре, а не остаться «не собралось». */
+    {
+        mock_reset();
+        g_mock_poison_on_trigger = 0;
+        g_extra_n = 0;
+        uint8_t d1[1500], d2[1500], pack[D2K_SHAPE_MAX];
+        size_t l1 = 0, l2 = 0;
+        CHECK(d2k_test_pq_initials("www.example.com", d1, &l1, d2, &l2) == 0,
+              "pack: две Initial построены");
+        const uint8_t *dgs[2] = {d1, d2};
+        size_t lens[2] = {l1, l2};
+        size_t plen = d2k_qsnap_pack(dgs, lens, 2, pack, sizeof pack);
+        CHECK(plen > 0 && d2k_qsnap_is(pack, plen), "pack: пачка собрана");
+        d2k_hello snap = {pack, plen, NULL, 0, 0, 0};
+        d2k_vres r = d2k_quic_classify("10.0.23.1", 443, "www.example.com", snap, ctl_hello(), 0);
+        CHECK(r.qprops.split_datagrams != D2K_PROP_UNKNOWN,
+              "pack: вопрос «датаграммы» задан на паре Initial, а не пропущен");
     }
 
     /* --- СЫРОЙ TTL ОТВЕТА: ФАКТ, А НЕ РАССТОЯНИЕ ------------------------
@@ -1446,8 +1478,9 @@ int main(int argc, char **argv) {
         p.split_crypto = D2K_PROP_UNKNOWN;
         p.split_datagrams = D2K_PROP_YES;
         CHECK(d2k_quic_props_findings(&p, out, sizeof out) == 1 &&
-              strstr(out, "не умеет") != NULL,
-              "находку нельзя выдавать за готовый обход: две датаграммы движок не исполняет");
+              strstr(out, "quicsplit 2") != NULL &&
+              strstr(out, "план сам не ставится") != NULL,
+              "находка двух датаграмм обязана отделить форму quicsplit 2 от подтверждённого обхода");
         p.split_datagrams = D2K_PROP_UNKNOWN;
         p.split_crypto = D2K_PROP_YES;
         (void)d2k_quic_props_findings(&p, out, sizeof out);

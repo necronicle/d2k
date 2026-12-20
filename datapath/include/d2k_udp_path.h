@@ -20,8 +20,19 @@
 #include <stdint.h>
 
 #include "d2k_session.h"
+#include "d2k_nl.h"
 #include "d2k_udp_hold.h"
 #include "d2k_udp_release.h"
+
+/* Hold owns the actual packets and their unchanged deadline. Only keep enough
+   metadata to resume the normal replay path. Never retain a receive pointer. */
+typedef struct {
+    d2k_nl_pkt np;
+    d2k_key key;
+    d2k_ct_tuple flow;
+    uint64_t gen, revision, mid;
+    uint8_t split, split2, mid_valid;
+} d2k_port_wait;
 
 typedef struct {
     d2k_session *sess;
@@ -30,7 +41,15 @@ typedef struct {
     uint64_t now_ns;   /* set by the caller before d2k_udp_hold_flush */
     uint64_t seq;      /* receive batch of the packets now being read */
     uint64_t rseq;     /* last receive batch number handed out */
+    d2k_port_wait port_waits[D2K_UDP_HOLD_SLOTS];
+    size_t port_wait_count;
 } d2k_udp_path;
+
+void d2k_udp_log_tuple(const d2k_nl_pkt *, char *, size_t);
+int d2k_udp_port_defer(d2k_udp_path *, const d2k_nl_pkt *, const d2k_result *, uint64_t);
+/* Call after d2k_udp_path_expire. Returns a live replay at most once. */
+int d2k_udp_port_resume(d2k_udp_path *, void *, d2k_lowport_gate_fn,
+                        d2k_lowport_expire_fn, d2k_port_wait *);
 
 /* No read ever gets this number (reads start at 1). */
 #define D2K_UDP_SEQ_NONE 0
@@ -70,6 +89,12 @@ int d2k_udp_path_pre(d2k_udp_path *pp, uint32_t id, const uint8_t *pkt,
  * would verdict it again and re-send datagrams already on the wire. */
 int d2k_udp_path_post(d2k_udp_path *pp, int fed, const d2k_key *key,
                       const d2k_result *res, d2k_udp_hold_batch *batch);
+
+/* qsplit поверх многодатаграммной пачки: выбрать датаграмму с кадром,
+ * содержащим середину SNI из собранного ClientHello, и поставить её первой
+ * для replay (остальные сохраняют порядок). Возвращает индекс до поворота
+ * или SIZE_MAX, если ни одна датаграмма не режется по этой координате. */
+size_t d2k_udp_path_split_target(d2k_udp_hold_batch *b, uint64_t mid);
 
 /* A datagram d2kd has just ACCEPTed plainly (no hold, no plan).  When it opened
  * a client UDP flow (the session's first client datagram on the tuple), the

@@ -839,7 +839,7 @@ int main(void) {
         for(size_t i=12;i+sizeof rec<=n;i++) if(!memcmp(out+i,rec,sizeof rec)) found=1;
         CHECK(rc==0&&found,"quicsplit 1 не дал записи 010f 0001 01");
         CHECK(rc==0&&out[7]==10,"quicsplit: исполнитель не 10");
-        const char *bad[]={"quicsplit 0\n","quicsplit 2\n","quicsplit\n","quicsplit 1 1\n",
+        const char *bad[]={"quicsplit 0\n","quicsplit 3\n","quicsplit\n","quicsplit 1 1\n",
             "quicsplit 1\nquicsplit 1\n","quicsplit 1\nipfrag 1\n","quicsplit 1\nudplen 100\n",
             "quicsplit 1\nsplit payload_start +1\n","quicsplit 1\norder reverse\n"};
         for(size_t i=0;i<sizeof bad/sizeof bad[0];i++) {
@@ -851,6 +851,43 @@ int main(void) {
               out,sizeof out,&n,err,sizeof err)!=0,"quicsplit with old executor");
         CHECK(d2k_plan_text_to_tlv("d2k-plan 1 10\nproto tcp tls\nquicsplit 1\n",
               out,sizeof out,&n,err,sizeof err)!=0,"quicsplit with TCP text");
+        /* Форма 2 (пара/пачка Initial, хвост первым) — исполнитель 24. */
+        rc=d2k_plan_text_to_tlv("d2k-plan 1 24\nproto udp quic\nquicsplit 2\norder forward\n",
+                                out,sizeof out,&n,err,sizeof err);
+        if(rc)printf("quicsplit 2: %s\n",err);
+        static const uint8_t rec2[]={0x01,0x0f,0x00,0x01,0x02};
+        found=0;
+        for(size_t i=12;i+sizeof rec2<=n;i++) if(!memcmp(out+i,rec2,sizeof rec2)) found=1;
+        CHECK(rc==0&&found&&out[7]==24,"quicsplit 2 не дал записи 010f 0001 02 с исполнителем 24");
+        CHECK(d2k_plan_text_to_tlv("d2k-plan 1 23\nproto udp quic\nquicsplit 2\n",
+              out,sizeof out,&n,err,sizeof err)!=0,"quicsplit 2 with old executor");
+        CHECK(d2k_plan_text_to_tlv("d2k-plan 1 24\nproto tcp tls\nquicsplit 2\n",
+              out,sizeof out,&n,err,sizeof err)!=0,"quicsplit 2 with TCP text");
+    }
+
+    /* lowport — выбор исходного порта ниже порта назначения для потока,
+       запись 0x0118, форма 1, исполнитель 25, только UDP/QUIC. */
+    {
+        uint8_t out[256];size_t n=0;char err[200],text[256];
+        int rc=d2k_plan_text_to_tlv("d2k-plan 1 25\nproto udp quic\nlowport\norder forward\n",
+                                    out,sizeof out,&n,err,sizeof err);
+        if(rc)printf("lowport: %s\n",err);
+        CHECK(rc==0,"lowport не переведён");
+        static const uint8_t rec[]={0x01,0x18,0x00,0x01,0x01};
+        int found=0;
+        for(size_t i=12;i+sizeof rec<=n;i++) if(!memcmp(out+i,rec,sizeof rec)) found=1;
+        CHECK(rc==0&&found&&out[7]==25,"lowport не дал записи 0118 0001 01 с исполнителем 25");
+        const char *bad[]={"lowport 0\n","lowport 2\n","lowport 1\nlowport 1\n",
+            "lowport\nquicdeny 1\n"};
+        for(size_t i=0;i<sizeof bad/sizeof bad[0];i++) {
+            snprintf(text,sizeof text,"d2k-plan 1 25\nproto udp quic\n%s",bad[i]);
+            CHECK(d2k_plan_text_to_tlv(text,out,sizeof out,&n,err,sizeof err)!=0,
+                  "invalid lowport text accepted");
+        }
+        CHECK(d2k_plan_text_to_tlv("d2k-plan 1 24\nproto udp quic\nlowport\n",
+              out,sizeof out,&n,err,sizeof err)!=0,"lowport with old executor");
+        CHECK(d2k_plan_text_to_tlv("d2k-plan 1 25\nproto tcp tls\nlowport\n",
+              out,sizeof out,&n,err,sizeof err)!=0,"lowport with TCP text");
     }
 
     /* quicdeny — QUIC для имени не пропускается (задача 50, раунд 2):

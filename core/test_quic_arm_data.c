@@ -35,6 +35,8 @@
 #include "d2k_quicprobe.h"
 #include "d2k_quic_arms.h"
 #include "d2k_quicwire.h"
+#include "d2k_quicsnap.h"
+#include "test_quic_pq.h"
 #ifndef HEAD_API
 #include "d2k_meas.h"
 #endif
@@ -48,7 +50,7 @@ static int fails;
 /* --- стенд: UDP-сервер с режимами ответа ------------------------------- */
 
 enum { M_SILENT, M_BOUND, M_RETRY, M_RETRY_BADTAG, M_RETRY_FOREIGN, M_RETRY_NOTOKEN, M_RETRY_NOSCID,
-       M_RETRY_SCID_IS_DCID, M_RETRY_BIG, M_VN, M_FAKE_KEYS, M_WRONG_CID };
+       M_RETRY_SCID_IS_DCID, M_RETRY_BIG, M_VN, M_FAKE_KEYS, M_WRONG_CID, M_HELLO_ONLY };
 
 #define MAX_SEEN 256
 static volatile int g_mode;
@@ -79,6 +81,11 @@ static size_t server_initial(const uint8_t *key_dcid, size_t key_len,
     if (d2k_qw_initial_secret(D2K_QW_V1, key_dcid, key_len, D2K_QW_SERVER, secret) != 0 ||
         d2k_qw_keys_from_secret(D2K_QW_V1, secret, &k) != 0) return 0;
     uint8_t body[40] = {0x02, 0x00, 0x00, 0x00, 0x00}; /* ACK 0, далее PADDING */
+    if (g_mode == M_HELLO_ONLY) {
+        /* CRYPTO offset 0, начало ServerHello. Сервер не отправляет HTTP. */
+        const uint8_t start[] = {6, 0, 4, 2, 0, 0, 80};
+        memcpy(body, start, sizeof start);
+    }
     static const uint8_t scid[8] = {0x5e, 0x5e, 0x5e, 0x5e, 0x5e, 0x5e, 0x5e, 0x5e};
     uint8_t hdr[64];
     size_t hl = d2k_qw_long_hdr(hdr, sizeof hdr, D2K_QW_V1, D2K_QW_LT_INITIAL,
@@ -164,6 +171,9 @@ static void *stand_run(void *arg) {
         size_t ol = 0;
         static const uint8_t other[8] = {9, 9, 9, 9, 9, 9, 9, 9};
         switch (g_mode) {
+        case M_HELLO_ONLY:
+            ol = server_initial(dcid, h.dcid_len, scid, h.scid_len, out, sizeof out);
+            break;
         case M_BOUND:
             if (ours) ol = server_initial(dcid, h.dcid_len, scid, h.scid_len, out, sizeof out);
             break;
@@ -406,7 +416,8 @@ static d2k_quic_arm_data fixed_data(const d2k_quic_arm_question *q, void *u) {
     } else if (d.verdict == D2K_QAD_NOT_RUN) {
         strcpy(d.reason, "TLS certificate_required (372)");
     }
-    d.app_bytes = g_data_verdict == D2K_QAD_PASS ? 3000 : 6144;
+    d.app_bytes = g_data_verdict == D2K_QAD_PASS ? 3000 :
+                  g_data_verdict == D2K_QAD_CUT ? 6144 : 0;
     return d;
 }
 
@@ -453,6 +464,19 @@ static void test_ladder_with_data_stage(void) {
           g_calls == 1 && g_data_calls == 1,
           "первое плечо с прошедшим этапом данных завершает поиск");
 
+    g_data_verdict = D2K_QAD_SERVER_HELLO;
+    r = d2k_quic_original_arms(&c);
+    CHECK(r.kind == D2K_QA_COPIES && r.n_trace && r.trace[0].data == D2K_QAD_SERVER_HELLO &&
+          r.trace[0].data_bytes == 0,
+          "ServerHello оставляет кандидата с явным уровнем доказательства");
+    c.need_complete = 1;
+    r = d2k_quic_original_arms(&c);
+    CHECK(r.incomplete && !r.len, "ServerHello не подтверждает восстановление передачи");
+    c.need_complete = 0;
+    c.budget_pk = 25;
+    r = d2k_quic_original_arms(&c);
+    CHECK(r.incomplete && !r.len, "ServerHello не подтверждает бюджет передачи");
+    c.budget_pk = 0;
     c.data = NULL;
     g_calls = g_data_calls = 0;
     r = d2k_quic_original_arms(&c);
@@ -749,6 +773,57 @@ static void test_certificate_request(void) {
 }
 #endif
 
+static char g_plan_seen[16384];
+static int g_plan_calls;
+static int capture_plan_send(int fd, const char *plan, const uint8_t *payload,
+                             size_t len, uint32_t mark) {
+    (void)fd; (void)payload; (void)len; (void)mark;
+    g_plan_calls++;
+    if (plan) snprintf(g_plan_seen, sizeof g_plan_seen, "%s", plan);
+    return 0;
+}
+
+/* Этап данных на многодатаграммной пачке клиента обязан применять
+ * воздействие к голове пачки (включая ipfrag), а не отправлять её сырой:
+ * иначе замер подтверждает форму клиента, а датапат с той же формой не
+ * получает воздействия. */
+static void test_snap_frag_plan(uint16_t port) {
+    uint8_t d1[1500], d2[1500];
+    size_t l1 = 0, l2 = 0;
+    CHECK(d2k_test_pq_initials(TARGET, d1, &l1, d2, &l2) == 0, "пачка клиента собралась");
+    const uint8_t *dg[2] = {d1, d2};
+    size_t len[2] = {l1, l2};
+    uint8_t snap[4096];
+    size_t snap_len = d2k_qsnap_pack(dg, len, 2, snap, sizeof snap);
+    CHECK(snap_len > 0, "пачка упакована");
+    d2k_quic_form form = {2, 1200, (uint16_t)(l1 + l2 - 256)};
+    d2k_quic_arm_question q;
+    memset(&q, 0, sizeof q);
+    q.addr = "127.0.0.1";
+    q.frag = 1;
+    q.form = &form;
+    q.snap = snap;
+    q.snap_len = snap_len;
+    q.copies = 1;
+    g_plan_calls = 0; g_plan_seen[0] = '\0';
+    d2k_quic_plan_send_hook = capture_plan_send;
+    d2k_quic_arm_data d = d2k_quic_arm_data_hook(&q, TARGET, "/", port, 30, 0);
+    d2k_quic_plan_send_hook = NULL;
+    CHECK(g_plan_calls >= 1 && strstr(g_plan_seen, "\nipfrag 1") != NULL,
+          "этап данных пачки не собрал план ipfrag для головы");
+    CHECK(strstr(d.note, "приманка перед каждым Initial") != NULL,
+          "пачка не пошла путём снимка клиента");
+    CHECK(d.verdict == D2K_QAD_NO_HANDSHAKE || d.verdict == D2K_QAD_NOT_RUN,
+          "без ответа сервера этап данных не объявил успех");
+    q.frag = 0;
+    g_mode = M_HELLO_ONLY;
+    d = d2k_quic_arm_data_hook(&q, TARGET, "/", port, 100, 0);
+    g_mode = M_SILENT;
+    CHECK(strstr(d.reason, "ServerHello 3/3") != NULL, "снимок получил три ServerHello");
+    CHECK(d.verdict == D2K_QAD_SERVER_HELLO && !d.app_bytes,
+          "три ServerHello без HTTP/3 не доказывают передачу данных");
+}
+
 int main(void) {
 #ifndef HEAD_API
     test_certificate_request();
@@ -757,6 +832,7 @@ int main(void) {
     d2k_quic_allow_local = 1;
     uint16_t port = stand_start();
     if (!port) { puts("FAIL stand"); return 1; }
+    test_snap_frag_plan(port);
     test_length_runtime(port);
     test_bound_replies_only(port);
     test_ladder_handshake_without_data(port);

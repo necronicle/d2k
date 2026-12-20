@@ -173,6 +173,16 @@
 #include "d2k_volume.h"  /* D2K_VOLUME_PACKET_SLACK — один допуск с TCP-веткой */
 #include "d2k_catalog.h"  /* D2K_VOLUME_SLACK — тот же допуск по байтам */
 
+d2k_quic_plan_send_fn d2k_quic_plan_send_hook = NULL;
+
+static int qp_plan_send(int fd, const char *plan, const uint8_t *payload,
+                        size_t len, uint32_t mark) {
+    if (d2k_quic_plan_send_hook) {
+        return d2k_quic_plan_send_hook(fd, plan, payload, len, mark);
+    }
+    return d2k_udp_plan_send(fd, plan, payload, len, mark);
+}
+
 /* ---------------------------------------------------------------------
  * Умолчание и тестовый шов. См. шапку d2k_quicprobe.h про то, почему
  * они именно такие (и почему шов ниже — не точка расширения).
@@ -795,7 +805,7 @@ static int qp_send_one(const char *addr, uint16_t port,
             q.blob=prefix;q.blob_len=prefix_len;q.ttl=prefix_ttl;q.copies=prefix_copies;q.split=split;
             q.udplen=longer;
             rc=d2k_quic_question_plan(&q,plan,sizeof plan);
-            if(!rc)rc=d2k_udp_plan_send(fd,plan,head.bytes,head.len,mark);
+            if(!rc)rc=qp_plan_send(fd,plan,head.bytes,head.len,mark);
         }else if(send(fd,head.bytes,head.len,0)!=(ssize_t)head.len)
             rc=errno==ECONNREFUSED?-2:-1;
         for(size_t i=1;!rc && i<pack.n;i++){
@@ -807,7 +817,7 @@ static int qp_send_one(const char *addr, uint16_t port,
         q.blob=prefix;q.blob_len=prefix_len;q.ttl=prefix_ttl;q.copies=prefix_copies;q.split=split;
         q.udplen=longer;
         rc=d2k_quic_question_plan(&q,plan,sizeof plan);
-        if(!rc)rc=d2k_udp_plan_send(fd,plan,msg.bytes,msg.len,mark);
+        if(!rc)rc=qp_plan_send(fd,plan,msg.bytes,msg.len,mark);
     }else if(send(fd,msg.bytes,msg.len,0)!=(ssize_t)msg.len)rc=errno==ECONNREFUSED?-2:-1;
     if(rc){qp_reason_errno(D2K_QERR_SEND, errno);close(fd);return rc;}
     return fd;
@@ -1063,7 +1073,7 @@ static int qp_send_fragmented(const char *addr,uint16_t port,d2k_hello msg,
         if(!d2k_ipfrag_shape(i,&candidate) && !memcmp(&candidate,plan,sizeof candidate)){shape=i;break;}}
     char text[16384];d2k_quic_arm_question q={0};q.frag=shape;
     if(!shape || d2k_quic_question_plan(&q,text,sizeof text) ||
-       d2k_udp_plan_send(rx,text,msg.bytes,msg.len,mark)){
+       qp_plan_send(rx,text,msg.bytes,msg.len,mark)){
         qp_reason(!shape ? D2K_QERR_FRAGSHAPE : D2K_QERR_FRAGPLAN);
         close(rx);return -1;}
     return rx;
@@ -1230,7 +1240,26 @@ static d2k_tally quic_ask_core(const char *addr, uint16_t port,
                (sent[i].bytes=NULL даст "не отправилось"), и вопрос останется
                незаданным: подменить пару одиночным снимком значило бы
                измерить другой вопрос под этим именем. */
-            if (msg.bytes && msg.len &&
+            int spl_ok = 0;
+            if (msg.bytes && msg.len && d2k_qsnap_is(msg.bytes, msg.len)) {
+                /* ОТ ДВУХ ДО ВОСЬМИ ДАТАГРАММ КЛИЕНТА: ТА ЖЕ ФОРМА, ЧТО У
+                   ИСПОЛНИТЕЛЯ quicsplit 2. Общий d2k_qsnap_split_datagrams
+                   режет весь CRYPTO-поток посередине SNI, сохраняет все
+                   номера пакетов и отдаёт пачку в порядке отправки (хвост
+                   первой); свежий DCID на попытку — один на всю пачку.
+                   Один Initial — способ неприменим, а не «не собралось». */
+                char why[160] = {0};
+                size_t plen = 0;
+                int src = d2k_qsnap_split_datagrams(msg.bytes, msg.len, 1,
+                    packs[i], sizeof packs[i], &plen, why, sizeof why);
+                if (src == 0) {
+                    sent[i].bytes = packs[i];
+                    sent[i].len = plen;
+                    pfx[i] = NULL;
+                    pfx_len[i] = 0;
+                    spl_ok = 1;
+                }
+            } else if (msg.bytes && msg.len &&
                 d2k_quic_hello_split(msg.bytes, msg.len, split_sni,
                                      copies[i], COPY_CAP, &clen,
                                      tails[i], COPY_CAP, &tlen) == 0) {
@@ -1238,7 +1267,9 @@ static d2k_tally quic_ask_core(const char *addr, uint16_t port,
                 sent[i].len = clen;
                 pfx[i] = tails[i];   /* хвост уезжает ПЕРВЫМ */
                 pfx_len[i] = tlen;
-            } else {
+                spl_ok = 1;
+            }
+            if (!spl_ok) {
                 sent[i].bytes = NULL;
                 sent[i].len = 0;
             }
@@ -1541,7 +1572,7 @@ static int qp_arm_first_send(int fd, const uint8_t *initial, size_t len, void *u
         ntohs(((struct sockaddr_in6 *)&me)->sin6_port):ntohs(((struct sockaddr_in *)&me)->sin_port);
     char plan[16384];
     if(d2k_quic_question_plan(a->q,plan,sizeof plan) ||
-       d2k_udp_plan_send(fd,plan,initial,len,a->mark))return -1;
+       qp_plan_send(fd,plan,initial,len,a->mark))return -1;
     a->initial_out=1;return 1;
 }
 
@@ -1649,11 +1680,11 @@ static int qp_snap_send_pack(int fd, const d2k_quic_arm_question *q,
     d2k_qsnap pk;
     if (d2k_qsnap_parse(pack_bytes, pack_len, &pk) != 0 || pk.n == 0) return -1;
     int rc = 0;
-    int need_plan = (q->blob && q->blob_len) || q->udplen || q->split;
+    int need_plan = (q->blob && q->blob_len) || q->udplen || q->split || q->frag;
     if (need_plan) {
         char plan[16384];
         if (d2k_quic_question_plan(q, plan, sizeof plan) != 0) return -1;
-        if (d2k_udp_plan_send(fd, plan, pk.dg[0], pk.len[0], mark) != 0) return -1;
+        if (qp_plan_send(fd, plan, pk.dg[0], pk.len[0], mark) != 0) return -1;
     } else if (send(fd, pk.dg[0], pk.len[0], 0) != (ssize_t)pk.len[0]) {
         return -1;
     }
@@ -1784,8 +1815,9 @@ static void qp_snap_probe(const d2k_quic_arm_question *q, uint16_t port,
         snprintf(out->reason, sizeof out->reason, "снимок не ушёл на провод");
         return;
     }
-    out->app_bytes = pass ? 1 : 0;
-    out->verdict = pass == D2K_QUIC_REPEATS ? D2K_QAD_PASS : D2K_QAD_NO_HANDSHAKE;
+    /* Replay cannot read HTTP/3. A ServerHello is not application data. */
+    out->app_bytes = 0;
+    out->verdict = pass == D2K_QUIC_REPEATS ? D2K_QAD_SERVER_HELLO : D2K_QAD_NO_HANDSHAKE;
     snprintf(out->reason, sizeof out->reason,
              "снимок клиента: ServerHello %d/%d", pass, D2K_QUIC_REPEATS);
 }
@@ -2413,8 +2445,11 @@ static void qp_questions_step(d2k_vres *r, const char pool[][D2K_QUIC_ADDR_LEN],
 
     char took[192];
     size_t tn = 0;
-    int n_budget = 0, n_addr = 0, n_unbuilt = 0, n_strategy = 0;
-    uint8_t shaped[D2K_QW_MAX_DGRAM], scratch[D2K_QW_MAX_DGRAM];
+    int n_budget = 0, n_addr = 0, n_unbuilt = 0, n_strategy = 0, n_notapp = 0;
+    char notapp_why[400] = {0};
+    size_t notapp_why_len = 0;
+    uint8_t shaped[D2K_QW_MAX_DGRAM];
+    static __thread uint8_t packbuf[D2K_SHAPE_MAX];
 
     for (size_t qi = 0; qi < QP_N_QUESTIONS; qi++) {
         const qp_question *q = &qp_list[qi];
@@ -2460,6 +2495,30 @@ static void qp_questions_step(d2k_vres *r, const char pool[][D2K_QUIC_ADDR_LEN],
         size_t slen = 0;
         int src_port = 0;
         const char *label = q->label;
+        /* clear_fixed_bit допустим не для всякого соединения: первому Initial
+           нужны подтверждённые параметры RFC 9287 §3.1.
+           Проверяем ИМЕННО байты клиента и исключаем вопрос из кандидатов,
+           называя причину, а не выдаём «не помогает». */
+        if (q->ask == D2K_QASK_CLEAR_FIXED_BIT && q->kind == QK_RESHAPE) {
+            char why[160] = {0};
+            if (!trigger.bytes || !d2k_quic_clear_fixed_applicable(trigger.bytes,
+                    trigger.len, why, sizeof why)) {
+                n_notapp++;
+                if (why[0] && notapp_why_len + 3 < sizeof notapp_why) {
+                    int w = snprintf(notapp_why + notapp_why_len,
+                                     sizeof notapp_why - notapp_why_len,
+                                     "%s%s", notapp_why_len ? "; " : "", why);
+                    if (w > 0) notapp_why_len += (size_t)w < sizeof notapp_why - notapp_why_len
+                        ? (size_t)w : sizeof notapp_why - notapp_why_len - 1;
+                }
+                if (qi < D2K_QTRACE_MAX) {
+                    d2k_quic_step *st = &r->qtrace[qi];
+                    snprintf(st->label, sizeof st->label, "%s (неприменимо)", q->label);
+                    st->sent = 0; st->answered = 0; st->outcome = D2K_PROP_UNKNOWN;
+                }
+                continue;
+            }
+        }
         if (q->kind == QK_RESHAPE) {
             int built = trigger.bytes &&
                 d2k_quic_hello_ask(trigger.bytes, trigger.len,
@@ -2472,16 +2531,45 @@ static void qp_questions_step(d2k_vres *r, const char pool[][D2K_QUIC_ADDR_LEN],
             msg.bytes = shaped;
             msg.len = slen;
         } else if (q->kind == QK_SPLIT) {
-            size_t tlen = 0;
-            if (!trigger.bytes ||
-                d2k_quic_hello_split(trigger.bytes, trigger.len, sni,
-                                     shaped, sizeof shaped, &slen,
-                                     scratch, sizeof scratch, &tlen) != 0) {
+            char why[160] = {0};
+            int rc = -1;
+            if (!trigger.bytes) {
+                rc = -1;
+            } else if (d2k_qsnap_is(trigger.bytes, trigger.len)) {
+                /* ОДНА ФОРМА С ИСПОЛНИТЕЛЕМ: от 2 до 8 Initial клиента,
+                   d2k_qsnap_split_datagrams; один Initial — неприменимо. */
+                rc = d2k_qsnap_split_datagrams(trigger.bytes, trigger.len, 0,
+                    packbuf, sizeof packbuf, &slen, why, sizeof why);
+            } else {
+                /* Одиночный Initial (не пачка): разрезать на две датаграммы
+                   нечего — второй номер пакета у клиента не отправлен.
+                   Явный и независимый от сборки отказ. */
+                rc = D2K_QUIC_SPLIT_NOT_APPLICABLE;
+                snprintf(why, sizeof why,
+                         "неприменимо: у клиента один Initial — разрез двумя датаграммами невыразим");
+            }
+            if (rc == D2K_QUIC_SPLIT_NOT_APPLICABLE) {
+                n_notapp++;
+                if (why[0] && notapp_why_len + 3 < sizeof notapp_why) {
+                    int w = snprintf(notapp_why + notapp_why_len,
+                                     sizeof notapp_why - notapp_why_len,
+                                     "%s%s", notapp_why_len ? "; " : "", why);
+                    if (w > 0) notapp_why_len += (size_t)w < sizeof notapp_why - notapp_why_len
+                        ? (size_t)w : sizeof notapp_why - notapp_why_len - 1;
+                }
+                if (qi < D2K_QTRACE_MAX) {
+                    d2k_quic_step *st = &r->qtrace[qi];
+                    snprintf(st->label, sizeof st->label, "%s (неприменимо)", q->label);
+                    st->sent = 0; st->answered = 0; st->outcome = D2K_PROP_UNKNOWN;
+                }
+                continue;
+            }
+            if (rc != 0) {
                 n_unbuilt++;
                 continue;
             }
-            /* Пара собирается заново внутри оракула, на каждую попытку: здесь
-               она построена только чтобы убедиться, что вопрос ВЫРАЗИМ. */
+            /* Пачка собирается заново внутри оракула, на каждую попытку:
+               здесь она построена только чтобы убедиться, что вопрос ВЫРАЗИМ. */
         } else if (q->kind == QK_SRCPORT) {
             /* Порт ниже порта назначения, свой на каждую попытку (оракул
                вычитает номер попытки). Ниже 1024 bind требует прав — тогда
@@ -2550,6 +2638,10 @@ static void qp_questions_step(d2k_vres *r, const char pool[][D2K_QUIC_ADDR_LEN],
     if (n_budget) { reason_append(r, "; не задано %d (бюджет)", n_budget); }
     if (n_addr) { reason_append(r, "; не задано %d (адреса)", n_addr); }
     if (n_unbuilt) { reason_append(r, "; не задано %d (не собралось)", n_unbuilt); }
+    if (n_notapp) {
+        reason_append(r, "; не задано %d (неприменимо%s%s)", n_notapp,
+                      notapp_why[0] ? ": " : "", notapp_why[0] ? notapp_why : "");
+    }
 
 }
 
@@ -2568,20 +2660,21 @@ int d2k_quic_props_findings(const d2k_quic_props *p, char *out, size_t cap) {
           "Исполнимо (задача 40): план quicsplit — датапат перекладывает кадры CRYPTO в Initial "
           "клиента; ставится ответом вопроса стратегии с этапом данных." },
         { offsetof(d2k_quic_props, split_datagrams),
-          "приветствие, разложенное на две датаграммы, проходит — коробка их не собирает. "
-          "Движок так не умеет: второму пакету нужен свой номер, а следующий номер принадлежит "
-          "клиенту — сервер отбросил бы его настоящий пакет как повтор." },
+          "На пачке клиента получен ответ с quicsplit 2. Это кандидат для проверки, "
+          "по одному ответу план сам не ставится." },
         { offsetof(d2k_quic_props, version2),
-          "Initial второй версии проходит — коробка знает только первую. На живом пакете версию "
-          "не переписать: она входит в связанные данные AEAD, и правка ломает рукопожатие самого "
-          "пользователя. Движок так не умеет; это довод для клиента, не для движка." },
+          "Initial второй версии проходит — коробка знает только первую. Версия меняет ключи и "
+          "метки защиты всех уровней: переписать v1-пакет в v2 нельзя — сервер ответит v2, а "
+          "клиент v1 этого ответа не расшифрует. Разбор и разрез v2 движок поддерживает для "
+          "клиента, который сам говорит v2; это довод для клиента, не обход для v1." },
         { offsetof(d2k_quic_props, clear_fixed_bit),
-          "с погашенным фиксированным битом Initial проходит. Сервер обязан такой пакет принять "
-          "только если сам объявил grease_quic_bit, поэтому приём ненадёжен, а движок его не умеет." },
+          "с погашенным фиксированным битом Initial проходит. Сервер обязан принять такой пакет "
+          "только если объявил grease_quic_bit; в первом Initial без токена NEW_TOKEN клиент не "
+          "вправе гасить бит (RFC 9287 §3.1). Перезапечатать пакет можно, но это нарушит правило "
+          "клиента, и движок этого не делает." },
         { offsetof(d2k_quic_props, low_source_port),
-          "с исходным портом ниже порта назначения Initial проходит — коробка так экономит на "
-          "разборе. Десинком это не выражается и движок так не умеет: нужен SNAT исходного порта, "
-          "отдельное правило фаервола." },
+          "Ответ с низким исходным портом. lowport требует отдельной проверки "
+          "на потоке с установленным правилом NAT." },
         /* Мусор перед Initial и удлинённая датаграмма ИСПОЛНИМЫ — их
            подхватывает подбор плеча (задача 6), и повторять их здесь значило
            бы называть находкой то, что уже стало плечом. */
@@ -2614,6 +2707,19 @@ static int arm_budget_left(void *budget) { return budget_left(budget); }
 static void arm_budget_spent(void *budget, uint32_t ms) {
     qp_budget *b = budget;
     b->limit_ms = UINT32_MAX - b->limit_ms < ms ? UINT32_MAX : b->limit_ms + ms;
+}
+
+/* A client snapshot may supersede the profile before the arm phase. */
+static int qp_interrupted(qp_budget *budget, d2k_vres *r) {
+    uint32_t paused = 0;
+    if (!d2k_quic_yield_hook) return 0;
+    if (d2k_quic_yield_hook(&paused) < 0) {
+        r->verdict = D2K_V_INCONCLUSIVE;
+        reason_set(r, "замер остановлен между вопросами");
+        return 1;
+    }
+    if (paused) arm_budget_spent(budget, paused);
+    return 0;
 }
 
 /* base_only — только базовый вопрос (шаги 0 и 1: контроль живости и прямой
@@ -2768,6 +2874,7 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
         }
         r.probes += base_sent; /* сколько реально ушло на провод, не pass+fail (находка 4 ревью, круг 5) */
         qp_progress("контроль живости", base_sent);
+        if (qp_interrupted(&start, &r)) return r;
         if (!base_ctl.marked) {
             all_marked = 0;
         }
@@ -2926,6 +3033,7 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
             }
             r.probes += base_sent2; /* сколько реально ушло на провод (находка 4 ревью, круг 5) */
             qp_progress("прямой зонд", base_sent2);
+            if (qp_interrupted(&start, &r)) return r;
             if (!base.marked) {
                 all_marked = 0;
             }
@@ -2997,16 +3105,15 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                             arm_path[0] ? arm_path : NULL, port, dyn_wait, mark);
                         r.probes += 1;
                         qp_progress("прямой запрос HTTP/3", 1);
+                        if (qp_interrupted(&start, &r)) return r;
                     }
-                    /* For ECH, a second attempt is comparable only when the
-                     * data hook can replay the same captured flight. */
                     if (!cached_handshake_stall && (dd.verdict == D2K_QAD_CUT ||
-                        (dd.verdict == D2K_QAD_NO_HANDSHAKE &&
-                         (!handshake_replay_only || dq.snap)))) {
+                        (dd.verdict == D2K_QAD_NO_HANDSHAKE && !handshake_replay_only))) {
                         dd2 = d2k_quic_arm_data_hook(&dq, sni,
                             arm_path[0] ? arm_path : NULL, port, dyn_wait, mark);
                         r.probes += 1;
                         qp_progress("прямой запрос HTTP/3, повтор", 1);
+                        if (qp_interrupted(&start, &r)) return r;
                     }
                     if (dd.verdict == D2K_QAD_NO_HANDSHAKE &&
                         dd2.verdict == D2K_QAD_NO_HANDSHAKE) {
@@ -3054,6 +3161,9 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                         r.verdict = D2K_V_INCONCLUSIVE;
                         reason_set(&r, "Initial проходит (%d/%d), второй свой запрос HTTP/3 не "
                                        "измерен: %.120s", base.pass, D2K_QUIC_REPEATS, dd2.reason);
+                    } else if (dd.verdict == D2K_QAD_SERVER_HELLO) {
+                        r.verdict = D2K_V_INCONCLUSIVE;
+                        reason_set(&r, "прямой повтор снимка: ServerHello 3/3, передача HTTP/3 не измерена");
                     } else if (dd.verdict == D2K_QAD_PASS) {
                         r.verdict = D2K_V_CLEAR;
                         reason_set(&r, "Initial проходит (%d/%d), свои запросы HTTP/3 прошли бюджет "
@@ -3280,17 +3390,16 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                                 snprintf(arm->reason, sizeof arm->reason, "budget exhausted before askArms");
                             }
                         }
-                        /* The arm already passed its handshake AND data stage.
-                           Unrelated diagnostics cannot improve this candidate
-                           and must not delay it or poison its mark evidence.
-                           Classify-only and failed searches retain diagnostics. */
-                        int have_arm=arm && arm->original && arm->n_trace &&
-                                     arm->kind!=D2K_QA_NOT_FOUND && arm->kind!=D2K_QA_FLAKY &&
-                                     arm->trace[arm->n_trace-1].data==D2K_QAD_PASS &&
-                                     arm->trace[arm->n_trace-1].answered==D2K_QUIC_REPEATS &&
-                                     !arm->trace[arm->n_trace-1].not_measured;
-                        if(have_arm) reason_append(&r,"; кандидат прошёл этап данных — дальнейшие вопросы не нужны");
-                        else qp_questions_step(&r, pool, n_pool, &next_addr, residual,
+                        /* Both levels yield a candidate for the verifier. Only
+                           an actual application probe can establish data progress. */
+                        const d2k_quic_arm_step *last = arm && arm->original && arm->n_trace &&
+                            arm->kind!=D2K_QA_NOT_FOUND && arm->kind!=D2K_QA_FLAKY
+                            ? &arm->trace[arm->n_trace-1] : NULL;
+                        int ready = last && last->answered == D2K_QUIC_REPEATS && !last->not_measured;
+                        if (ready && last->data == D2K_QAD_SERVER_HELLO)
+                            reason_append(&r,"; повтор снимка дал ServerHello, передача HTTP/3 не измерена");
+                        else if (ready && last->data == D2K_QAD_PASS) reason_append(&r,"; кандидат прошёл этап данных — дальнейшие вопросы не нужны");
+                        else if (!qp_interrupted(&start, &r)) qp_questions_step(&r, pool, n_pool, &next_addr, residual,
                                           port, sni, trigger, dyn_wait, mark,
                                           &all_marked, &start,
                                           arm ? arm->clearance_asked : 0,

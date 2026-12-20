@@ -812,7 +812,7 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
             e->seq = in->seq + (uint32_t)start;
             e->bytes = in->payload + start;
             e->len = end - start;
-            if (p->qsplit) {
+            if (p->qsplit == 1) {
                 /* Тот же разрез, что задал вопрос замера (ядро), в копии:
                    вход принадлежит пакету. Разрезов при qsplit нет
                    (plan_parse.c), кусок один и он весь пакет. Не Initial,
@@ -820,8 +820,11 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
                    нетронутым, а не «почти так, как мерили». */
                 uint8_t *re = malloc(e->len);
                 size_t re_len = 0;
-                int src = re ? d2k_quic_initial_split_crypto(e->bytes, e->len, re, e->len,
-                                                             &re_len) : -1;
+                int src = re ? (in->have_split_mid
+                                ? d2k_quic_initial_split_crypto_at(e->bytes, e->len,
+                                                                    in->split_mid, re, e->len, &re_len)
+                                : d2k_quic_initial_split_crypto(e->bytes, e->len, re, e->len,
+                                                                &re_len)) : -1;
                 if (src != 0 || re_len != e->len) {
                     /* Причина — вызывающему (журнал отказов): разрез, которого
                        не мерили, не выдаётся за применённый план. */
@@ -833,6 +836,17 @@ int d2k_plan_apply(const d2k_plan *p, const d2k_flow *f,
                 }
                 e->owned_bytes = re;
                 e->bytes = re;
+            } else if (p->qsplit == 2) {
+                /* Пару уже пересобрал d2kd из двух Initial клиента (оба
+                   номера пакетов его). Здесь только удостоверяемся, что на
+                   входе — хвост разреза, а не нетронутый одиночный Initial:
+                   иначе план не исполнен и отказ честный. */
+                if (!in->qsplit2_ready || d2k_quic_initial_split_tail(e->bytes, e->len) != 0) {
+                    out->refuse_why = in->qsplit2_ready
+                        ? "разрез двумя датаграммами: вход не хвост разреза"
+                        : "разрез двумя датаграммами требует двух Initial клиента: в пачке одна датаграмма или нет середины имени";
+                    free(pts); emit_vec_free(v, n); return -1;
+                }
             }
             if (p->udplen) {
                 /* zapret udplen: payload .. pattern("\x00", 1, increment).

@@ -62,6 +62,7 @@ int main(void) {
           "first datagram owned");
     CHECK(d2k_udp_hold_feed(h, &k, 11, b, sizeof b, 101, release_one, NULL) == 1,
           "second datagram owned");
+    CHECK(d2k_udp_hold_has(h,&k,11) && !d2k_udp_hold_has(h,&k,99), "only owned IDs can resume");
     d2k_udp_hold_batch out;
     CHECK(d2k_udp_hold_take(h, &k, 102, &out) == 1 && out.count == 2,
           "take returns complete flow");
@@ -71,6 +72,7 @@ int main(void) {
           "original datagrams preserved without concatenation");
     CHECK(d2k_udp_hold_take(h, &k, 103, &out) == 0, "taken flow removed");
 
+    CHECK(!d2k_udp_hold_has(h,&k,11), "a late completion cannot replay a released ID");
     CHECK(d2k_udp_hold_next_ns(h) == 0, "empty table has no deadline");
     CHECK(d2k_udp_hold_feed(h, &k, 12, a, sizeof a, 200, release_one, NULL) == 1,
           "timeout candidate owned");

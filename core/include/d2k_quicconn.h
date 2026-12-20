@@ -82,6 +82,11 @@ typedef struct {
      * хук не видят. */
     int       (*first_send)(int fd, const uint8_t *initial, size_t len, void *user);
     void       *first_send_user;
+    /* Optional output for a silent handshake timeout only. */
+    struct d2k_qc_timeout {
+        uint8_t addr[16], family;
+        uint16_t port;
+    } *silent_timeout;
 } d2k_qc_opts;
 
 /* Server requires client authentication. No application test is possible. */

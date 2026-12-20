@@ -822,6 +822,28 @@ int main(void) {
     test_quicsplit();
     test_own_after_fakes();
 
+    /* lowport — действие вне полезной нагрузки: план остаётся годным, оригинал
+       идёт PASS (его трансляцию ставит датапат), а не отвергается как
+       «пустой». Составной lowport + fake сохраняет действие приманки. */
+    {
+        uint8_t plan[] = {'D','2','K','P',0,1,0,25,0,0,0,3,
+                          0,2,0,2,17,2,
+                          1,3,0,1,0,
+                          1,0x18,0,1,1};
+        d2k_plan *lp = NULL;
+        CHECK(d2k_plan_load(plan, sizeof plan, &lp, err, sizeof err) == 0 && lp,
+              "lowport plan should load");
+        d2k_pkt pkt = {0};
+        uint8_t body[16] = {0x01, 0x02, 0x03, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        pkt.payload = body; pkt.payload_len = sizeof body; pkt.seq = 1;
+        d2k_actions acts = {0};
+        CHECK(d2k_plan_apply(lp, NULL, &pkt, &acts) == 0 && acts.n == 0 &&
+              acts.fate == D2K_ORIG_PASS && d2k_plan_lowport(lp) == 1,
+              "lowport-only plan must pass the original without emits");
+        d2k_actions_free(&acts);
+        d2k_plan_free(lp);
+    }
+
     /* A TCP route hint must not turn one QUIC datagram into fragments. */
     {
         uint8_t plan[128], body[64]={0}, proto[2]={17,2};

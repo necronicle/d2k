@@ -1117,6 +1117,7 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
     if (err && errcap) { err[0] = '\0'; }
     if (!o || !o->ip || !out) { say(err, errcap, "нечем поднимать соединение"); return -1; }
     *out = NULL;
+    if (o->silent_timeout) memset(o->silent_timeout, 0, sizeof *o->silent_timeout);
 
     d2k_qc *c = calloc(1, sizeof *c);
     if (!c) { say(err, errcap, "не хватило памяти"); return -1; }
@@ -1418,6 +1419,10 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
      * Текст короткий и цифры в конце: вызывающий печатает его через «%.120s»,
      * кириллица идёт по два байта. */
     if (!c->closed) {
+        if (o->silent_timeout && !c->rx_dgrams && c->local_port) {
+            struct d2k_qc_timeout *result = o->silent_timeout;
+            d2k_qc_local_addr(c, result->addr, &result->family, &result->port);
+        }
         uint64_t ini = c->lv[D2K_QW_LEVEL_INITIAL].rx_pkts;
         uint64_t hs = c->lv[D2K_QW_LEVEL_HANDSHAKE].rx_pkts;
         size_t hs_crypto = c->lv[D2K_QW_LEVEL_HANDSHAKE].crypto.high;

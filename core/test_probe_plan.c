@@ -537,6 +537,17 @@ int main(void) {
             fprintf(stderr, "составной по измеренной коробке не собран (%d)\n", cn);
             failures++;
         }
+        d2k_dprops partial = cp;
+        partial.validates_md5 = D2K_TRI_UNSET;
+        cn = d2k_compose_composite_needed(&partial, co, 2);
+        if (cn != 1 || co[0].md5 || !co[0].badsum) {
+            fprintf(stderr,"unmeasured MD5 selected over observed checksum\n"); failures++;
+        }
+        partial.validates_checksum = D2K_TRI_UNSET;
+        partial.tolerates_left_overlap = D2K_TRI_FALSE;
+        if (d2k_compose_composite_needed(&partial, co, 2)) {
+            fprintf(stderr,"overlap alone cannot establish a composite modifier\n"); failures++;
+        }
         cp.accepts_badseq = D2K_TRI_TRUE;
         cp.accepts_fake_noack = D2K_TRI_TRUE;
         cp.accepts_fake_tlsmod_rnd = D2K_TRI_TRUE;

@@ -70,7 +70,7 @@ async function main() {
       assert.equal(await request(remote,name,null,'/'),200);
       assert.equal(await request(remote,'127.0.0.1:'+remote,null,'/api/status'),200);
       assert.equal(await request(remote,name+'.invalid',null,'/'),403);
-      for (const p of ['/api/control/stop','/api/policies','/api/diagnostics?enable']) {
+      for (const p of ['/api/control/stop','/api/policies','/api/diagnostics?download']) {
         for (const o of ['', 'null','http://'+name,origin+'.invalid',origin+':444'])
           assert.equal(await request(remote,name,o,p,'X-Forwarded-Proto: https\r\n'),403);
       }

@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 enum { GENERAL_MAP_MAX = 128 };
-static const char fallback_dc[] = "149.154.167.50";
+
 
 static int usable(const tg_dc_endpoint *endpoint)
 {
@@ -67,14 +67,9 @@ static int candidate(const tg_dc_snapshot *map, size_t index, int media)
 static int write_media(FILE *out,const tg_dc_snapshot *map)
 {
     unsigned pairs=0;
-    /* Former DC2 media endpoint. Never override a published role. */
-    const uint8_t legacy[4]={149,154,162,123};
-    char backup[INET_ADDRSTRLEN]={0};
-    int ambiguous=0;
     for (size_t i=0; i<map->endpoint_count; i++) {
         const tg_dc_endpoint *m=&map->endpoints[i];
         int v6=m->family==AF_INET6;
-        if (!v6 && !memcmp(m->address,legacy,4)) ambiguous=1;
         char src[INET6_ADDRSTRLEN], dst[INET6_ADDRSTRLEN]="-";
         if (v6 && m->port==5222) {
             if (!inet_ntop(AF_INET6,m->address,src,sizeof src) ||
@@ -93,13 +88,7 @@ static int write_media(FILE *out,const tg_dc_snapshot *map)
         if (!v6 && dst[0]=='-') continue;
         if (++pairs>GENERAL_MAP_MAX || !inet_ntop(m->family,m->address,src,sizeof src) ||
             fprintf(out,"%c %s %s\n",v6?'V':'M',src,dst)<0) return 0;
-        if (!v6 && m->id==2) {
-            if (*backup) ambiguous=1;
-            else strcpy(backup,src);
-        }
     }
-    if (!ambiguous && *backup && pairs<GENERAL_MAP_MAX &&
-        fprintf(out,"M 149.154.162.123 %s\n",backup)<0) return 0;
     return 1;
 }
 
@@ -126,15 +115,11 @@ int tg_general_map_publish(const char *path, const tg_dc_snapshot *snapshot, int
     }
 
     size_t count = 0;
-    struct in_addr fallback;
-    (void)inet_pton(AF_INET, fallback_dc, &fallback);
-    int listed = 0, ok = fprintf(out, "%lld\n", (long long)snapshot->config_expires) > 0;
+    int ok = fprintf(out, "%lld\n", (long long)snapshot->config_expires) > 0;
     for (size_t i = 0; ok && i < snapshot->endpoint_count; i++) {
         const tg_dc_endpoint *entry = &snapshot->endpoints[i];
         if (!usable(entry))
             continue;
-        if (!memcmp(entry->address, &fallback, 4))
-            listed = 1;
         if (general_address(snapshot, i)) {
             char ip[INET_ADDRSTRLEN];
             ok = ++count <= GENERAL_MAP_MAX &&
@@ -142,8 +127,6 @@ int tg_general_map_publish(const char *path, const tg_dc_snapshot *snapshot, int
                  fprintf(out, "%s\n", ip) > 0;
         }
     }
-    if (ok && !listed)
-        ok = ++count <= GENERAL_MAP_MAX && fprintf(out, "%s\n", fallback_dc) > 0;
     if (ok)
         ok = write_media(out,snapshot) && fflush(out) == 0;
     if (fclose(out) != 0)
@@ -156,7 +139,8 @@ int tg_general_map_publish(const char *path, const tg_dc_snapshot *snapshot, int
 
 int tg_general_map_refresh(const char *path)
 {
-    const char *ips[] = {fallback_dc, "149.154.167.91"};
+    /* Bootstrap only. Routes come from the returned configuration. */
+    const char *ips[] = {"149.154.167.50", "149.154.167.91"};
     const uint32_t ids[] = {2, 4};
     for (size_t i = 0; i < 2; ++i) {
         tg_dc_snapshot snapshot = {0};

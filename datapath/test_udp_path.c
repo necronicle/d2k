@@ -22,6 +22,9 @@
 #include "d2k_plan.h"
 #include "d2k_plans.h"
 #include "d2k_routemark.h"
+#include "d2k_quic.h"
+#include "d2k_quicsnap.h"
+#include "../core/test_quic_pq.h"
 
 static int fails;
 #define CHECK(x, m) do { if (!(x)) { fprintf(stderr, "udp_path:%d: %s\n", __LINE__, m); fails++; } } while (0)
@@ -999,7 +1002,186 @@ static void test_owned_deferred_tail(void) {
     done(s, h, f);
 }
 
+static void test_split_target_second(void) {
+    uint8_t d1[1500], d2[1500], hello[4096], out[1500];
+    size_t l1 = 0, l2 = 0, hl = 0, ol = 0;
+    uint64_t mid = 0;
+    CHECK(d2k_test_pq_initials("example.com", d1, &l1, d2, &l2) == 0,
+          "split target: PQ fixture");
+    const uint8_t *dg[2] = {d1, d2};
+    size_t len[2] = {l1, l2};
+    CHECK(d2k_quic_dgrams_hello(dg, len, 2, hello, sizeof hello, &hl) == 0 &&
+          d2k_quic_hello_sni_mid(hello, hl, &mid) == 0, "split target: hello/mid");
+    d2k_udp_hold_batch b;
+    memset(&b, 0, sizeof b);
+    b.count = 2;
+    b.ids[0] = 21; b.ids[1] = 22;
+    b.marks[0] = 0x11; b.marks[1] = 0x22;
+    b.len[0] = build(b.packets[0], 21, 53000, d1, l1);
+    b.len[1] = build(b.packets[1], 22, 53000, d2, l2);
+    CHECK(d2k_udp_path_split_target(&b, mid) == 1,
+          "split target: выбрана вторая датаграмма пачки");
+    CHECK(b.ids[0] == 22 && b.ids[1] == 21 && b.marks[0] == 0x22 && b.marks[1] == 0x11 &&
+          b.len[0] == 28 + l2 && b.len[1] == 28 + l1,
+          "split target: вторая датаграмма впереди, остальные сохранили порядок");
+    CHECK(d2k_quic_initial_split_crypto_at(b.packets[0] + 28, b.len[0] - 28, mid,
+                                           out, sizeof out, &ol) == 0, "split target: режется");
+    uint8_t ch[4096];
+    size_t chl = 0;
+    const uint8_t *dg2[2] = {b.packets[1] + 28, out};
+    size_t len2[2] = {b.len[1] - 28, ol};
+    CHECK(d2k_quic_dgrams_hello(dg2, len2, 2, ch, sizeof ch, &chl) == 0 &&
+          chl == hl && !memcmp(ch, hello, hl),
+          "split target: ClientHello после поворота и разреза тот же");
+    /* Имя в первой датаграмме: она и выбирается, порядок не меняется. */
+    uint8_t f1[1500], f2[1500];
+    size_t fl1 = 0, fl2 = 0, fhl = 0;
+    uint64_t fmid = 0;
+    CHECK(d2k_test_pq_initials_sni_first("example.com", f1, &fl1, f2, &fl2) == 0,
+          "split target: fixture SNI-first");
+    const uint8_t *fdg[2] = {f1, f2};
+    size_t flen[2] = {fl1, fl2};
+    CHECK(d2k_quic_dgrams_hello(fdg, flen, 2, hello, sizeof hello, &fhl) == 0 &&
+          d2k_quic_hello_sni_mid(hello, fhl, &fmid) == 0, "split target: SNI-first hello");
+    memset(&b, 0, sizeof b);
+    b.count = 2;
+    b.ids[0] = 31; b.ids[1] = 32;
+    b.len[0] = build(b.packets[0], 31, 53001, f1, fl1);
+    b.len[1] = build(b.packets[1], 32, 53001, f2, fl2);
+    CHECK(d2k_udp_path_split_target(&b, fmid) == 0 && b.ids[0] == 31 && b.ids[1] == 32,
+          "split target: первая датаграмма выбрана без перестановки");
+}
+
+static int wait_state, forgot;
+static int mock_port(void *ctx,const d2k_ct_tuple *t,uint64_t gen,uint64_t now,
+                     int prepare,uint16_t *port) {
+    (void)ctx; (void)t; (void)now;
+    CHECK(gen==7 && !prepare,"wait poll must only read its own generation");
+    *port=442;
+    return wait_state;
+}
+static void mock_forget(void *ctx,const d2k_ct_tuple *t,uint16_t port,uint64_t gen) {
+    (void)ctx; (void)t; (void)port;
+    CHECK(gen==7,"forget only the waiting generation");
+    forgot++;
+}
+static void test_port_wait(void) {
+    for(int mode=0;mode<4;mode++) {
+        d2k_udp_hold *h; d2k_udp_follow *f;
+        d2k_session *s=fresh(&h,&f);
+        reset(); forgot=0;
+        uint8_t pay[1300], pkt[1400];
+        size_t pn=unnamed_initial(pay,1), n=build(pkt,17,50100,pay,pn);
+        d2k_result res={0};
+        d2k_nl_pkt np={.id=17,.payload=pkt};
+        CHECK(d2k_udp_path_pre(&path,17,pkt,n,0,1000,&res.key),"hold before port wait");
+        res.lowport_wait_gen=7;
+        uint64_t rev=d2k_session_plan_revision(s);
+        CHECK(d2k_udp_port_defer(&path,&np,&res,rev),"queue first packet");
+        d2k_port_wait w;
+        wait_state=-1;
+        CHECK(!d2k_udp_port_resume(&path,NULL,mock_port,mock_forget,&w) &&
+              path.port_wait_count==1 && !verdicts_of[17],"pending stays held");
+        CHECK(run_packet(s,18,pkt,0,1100,1)==D2K_UDP_PATH_NORMAL && verdicts_of[18]==1,
+              "another ID receives a verdict while firewall is busy");
+        if(mode==1) {
+            d2k_udp_path_expire(&path,1000+D2K_UDP_HOLD_WAIT_NS,0);
+            CHECK(d2k_udp_hold_feed(h,&res.key,19,pkt,n,path.now_ns,NULL,NULL),"new batch");
+        }
+        if(mode==2) CHECK(d2k_udp_port_defer(&path,&np,&res,rev+1),"stale revision");
+        wait_state=mode==3 ? 0 : 1;
+        int ready=d2k_udp_port_resume(&path,NULL,mock_port,mock_forget,&w);
+        CHECK(ready==(mode==0) && !path.port_wait_count,"only a ready live ID may resume");
+        if (ready) {
+            CHECK(w.np.id==17 && !w.np.payload,"no receive buffer retained");
+            d2k_udp_path_expire(&path,2000+D2K_UDP_HOLD_WAIT_NS,0);
+        }
+        CHECK(!d2k_udp_port_resume(&path,NULL,mock_port,mock_forget,&w),"no double replay");
+        CHECK(verdicts_of[17]==1 && forgot==(mode!=0),"release stale/failure exactly once");
+        if(mode==1) CHECK(d2k_udp_hold_has(h,&res.key,19),"late completion cannot take new ID");
+        done(s,h,f);
+    }
+}
+
+static int session_gate(void *ctx,const d2k_ct_tuple *flow,uint64_t gen,uint64_t now,
+                        int prepare,uint16_t *port) {
+    uint64_t *saved=ctx;
+    (void)now;
+    CHECK(flow->family==4 && flow->proto==17 && gen,"port request needs original UDP tuple");
+    if (prepare) { *saved=gen; return -1; }
+    CHECK(*saved==gen,"replay uses the same flow generation");
+    *port=442;
+    return 1;
+}
+
+static void test_first_packet_lowport(void) {
+    const uint8_t plan[]={'D','2','K','P',0,1,0,25,0,0,0,3,
+                           0,2,0,2,17,2,1,3,0,1,0,1,0x18,0,1,1};
+    d2k_udp_hold *h; d2k_udp_follow *f;
+    d2k_session *s=fresh(&h,&f);
+    reset();
+    char err[160];
+    d2k_plan *lp=NULL;
+    CHECK(!d2k_plan_load(plan,sizeof plan,&lp,err,sizeof err),"lowport TLV");
+    d2k_session_set_plan(s,lp);
+    uint64_t saved=0;
+    d2k_session_set_lowport(s,session_gate,&saved);
+    uint8_t hello[1500], pkt[1600],buf[4096];
+    size_t len=0;
+    CHECK(!d2k_quic_probe_initial("www.example.com",hello,sizeof hello,&len),"QUIC fixture");
+    size_t n=build(pkt,20,51001,hello,len);
+    d2k_nl_pkt np={.id=20,.payload=pkt,.payload_len=n};
+    d2k_key key;
+    d2k_result r;
+    CHECK(d2k_udp_path_pre(&path,20,pkt,n,0,1000,&key),"hold first packet");
+    d2k_session_packet(s,pkt,n,1000,buf,sizeof buf,&r);
+    CHECK(r.udp_hold_ready && !r.applied && saved && r.lowport_wait_gen==saved,
+          "first packet must wait for installation without applied");
+    CHECK(d2k_udp_port_defer(&path,&np,&r,d2k_session_plan_revision(s)),"defer with metadata");
+    d2k_port_wait w;
+    d2k_udp_path_expire(&path,2000,0);
+    CHECK(d2k_udp_port_resume(&path,&saved,session_gate,mock_forget,&w),"resume without traffic");
+    d2k_udp_hold_batch b;
+    CHECK(d2k_udp_path_post(&path,1,&key,&r,&b)==D2K_UDP_PATH_REPLAY && b.count==1,
+          "single replay after wait");
+    if(b.count==1) {
+        d2k_session_packet(s,b.packets[0],b.len[0],2000,buf,sizeof buf,&r);
+        CHECK(r.applied && r.lowport_port==442 && !r.n_out && r.verdict==D2K_VERDICT_ACCEPT,
+              "ready lowport forwards original exactly once");
+    }
+    done(s,h,f);
+}
+
+static void test_tuple(void) {
+    uint8_t packet[80]={0x60};
+    char tuple[160];
+    packet[5]=40;
+    packet[6]=0;
+    packet[23]=1; packet[39]=2;
+    packet[40]=43; packet[48]=60; packet[56]=17;
+    packet[64]=0x12; packet[65]=0x34; packet[66]=1; packet[67]=187;
+    d2k_nl_pkt np={.payload=packet,.payload_len=sizeof packet,.have_payload=1};
+    d2k_udp_log_tuple(&np,tuple,sizeof tuple);
+    CHECK(!strcmp(tuple,"[::1]:4660->[::2]:443/17"),"IPv6 extension tuple");
+    packet[6]=44; packet[40]=51; packet[48]=17; packet[49]=2;
+    d2k_udp_log_tuple(&np,tuple,sizeof tuple);
+    CHECK(!strcmp(tuple,"[::1]:4660->[::2]:443/17"),"first fragment and AH tuple");
+    packet[43]=8;
+    d2k_udp_log_tuple(&np,tuple,sizeof tuple);
+    CHECK(!strcmp(tuple,"[::1]->[::2]/44"),"no guessed ports on later fragments");
+    packet[6]=50;
+    d2k_udp_log_tuple(&np,tuple,sizeof tuple);
+    CHECK(!strcmp(tuple,"[::1]->[::2]/50"),"ESP has no visible ports");
+    packet[6]=17; packet[5]=1;
+    d2k_udp_log_tuple(&np,tuple,sizeof tuple);
+    CHECK(!strchr(tuple,']') || !strstr(tuple,"]:"),"no ports after declared end");
+}
+
 int main(void) {
+    test_tuple();
+    test_first_packet_lowport();
+    test_port_wait();
+    test_split_target_second();
     test_owned_deferred_tail();
     test_device_routed_flow_keeps_kernel_path();
     test_busy_resend_is_transient();

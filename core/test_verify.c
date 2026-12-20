@@ -827,6 +827,8 @@ int main(int argc,char **argv) {
     if(argc==2&&!strcmp(argv[1],"--wire-progress-only"))return fails?1:0;
     const char *html = "<head><!-- <link rel='stylesheet' href='//bad.test/a.css'> -->"
         "<script>var x=\"<link rel='stylesheet' href='//bad.test/b.css'>\";</script>"
+        "<link rel='search' href='https://assets.example/opensearch.xml'>"
+        "<script>var path='https://assets.example/templates/v1/images'</script>"
         "<LINK HREF='https://Assets.Example/a.min.css' REL='stylesheet'>"
         "<link href='//second.example/b.css?token=secret' rel='stylesheet'>"
         "<link href='//third.example/c.css' rel='stylesheet'></head><body>"

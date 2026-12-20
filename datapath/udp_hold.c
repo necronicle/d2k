@@ -103,6 +103,16 @@ int d2k_udp_hold_feed_marked(d2k_udp_hold *h, const d2k_key *key, uint32_t id,
     return 1;
 }
 
+int d2k_udp_hold_has(const d2k_udp_hold *h, const d2k_key *key, uint32_t id) {
+    if (!h || !key) return 0;
+    for (size_t i = 0; i < D2K_UDP_HOLD_SLOTS; i++) {
+        const udp_slot *s = &h->slots[i];
+        if (!s->used || !same_key(&s->b.key,key)) continue;
+        for (size_t j=0; j<s->b.count; j++) if (s->b.ids[j] == id) return 1;
+    }
+    return 0;
+}
+
 int d2k_udp_hold_take(d2k_udp_hold *h, const d2k_key *key, uint64_t now_ns,
                       d2k_udp_hold_batch *out) {
     if (!h || !key || !out) { return 0; }

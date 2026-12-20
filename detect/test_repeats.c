@@ -37,11 +37,15 @@ static int transport_setsockopt(int, int, int, const void *, socklen_t);
 #include "classify.c"
 #include "props.c"
 #undef d2k_probe_preflight
-static int gate_probe_calls;
+static int gate_probe_calls, gate_silent;
 int fake_preflight(const char *addr, const d2k_trigger *tr, const d2k_opts *opt,
                    d2k_preflight_meas *m) {
     (void)addr; (void)tr; (void)opt;
     gate_probe_calls++;
+    if(gate_silent) {
+        *m=(d2k_preflight_meas){.probes=4,.baseline_probes=2,.hello_own=1};
+        return 0;
+    }
     *m = (d2k_preflight_meas){.response_gate=1, .pieces_pass=1, .window=1, .rtt_ms=13};
     return 0;
 }
@@ -511,12 +515,13 @@ static int after_count(const char *name)
      * и раньше за них платил перебор целиком, а не один вопрос.
      * Прибавка платится один раз на коробку: её запись каталога хранит число,
      * и следующей цели той же коробки поиск не нужен вовсе. */
+    /* No speculative two-probe composite after an isolated success. */
     /* MD5_TS remains a distinct question; full ladder misses add TTL 40 and 20. */
     static const struct { const char *n; int a; } A[] = {
-        {"youtube", 14}, {"rutracker", 86}, {"flaky", 16}, {"prop-l7", 20},
-        {"none-pass", 116}, {"selftest-fail", 10}, {"selftest-late", 16},
-        {"ctl-late", 15}, {"ctl-dead", 119}, {"ctl-dead-vouched", 119},
-        {"ctl-dead-hit", 17}, {"errors", 100},
+        {"youtube", 12}, {"rutracker", 86}, {"flaky", 14}, {"prop-l7", 18},
+        {"none-pass", 116}, {"selftest-fail", 10}, {"selftest-late", 14},
+        {"ctl-late", 13}, {"ctl-dead", 119}, {"ctl-dead-vouched", 119},
+        {"ctl-dead-hit", 15}, {"errors", 100},
         /* Задача 54: молчащий контроль добавляет ОДИН вопрос — нейтральный
          * байт; подтверждённый с первого раза, он стоит один зонд. Молчание
          * адреса стоит три (единогласие) и снимает весь перебор отравлений.
@@ -587,6 +592,9 @@ static void test_equivalence(void)
         fresh_process();
         run(&SC[i], &r);
         sig(&r, s, sizeof s);
+        if (!strcmp(SC[i].name,"youtube") || !strcmp(SC[i].name,"prop-l7"))
+            CHECK(!find_obs(&r,"свойство:составной по измеренной коробке"),
+                  "composite without measured prerequisites");
         CHECK(g && strcmp(s, g->sig) == 0, "%s: исход разошёлся\n    было  %s\n    стало %s",
               SC[i].name, g ? g->sig : "?", s);
         CHECK(r.probes == after_count(SC[i].name), "%s: зондов %d, ждали %d (было %d)",
@@ -811,17 +819,17 @@ static void test_props_fields(void)
      * majority rule each earlier miss costs two probes and the finding two.
      * С 23.10.2026 добавлен вопрос о срочном байте — он третий, и каждый из
      * этих трёх ответов теперь дороже на два зонда: MD5 22, seq 24, TS 26. */
-    CHECK(r.probes == 24, "MD5: зондов %d, ждали 24", r.probes);
+    CHECK(r.probes == 22, "MD5: зондов %d, ждали 22", r.probes);
     CHECK(r.props.inspects_syn == D2K_TRI_UNSET, "SYN спросили до MD5");
     fresh_process();
     run(&seq, &r);
     CHECK(r.props.validates_seq_window == D2K_TRI_FALSE, "окно seq: проход не записан");
-    CHECK(r.probes == 26, "seq: зондов %d, ждали 26", r.probes);
+    CHECK(r.probes == 24, "seq: зондов %d, ждали 24", r.probes);
     CHECK(r.props.validates_md5 == D2K_TRI_UNSET, "MD5 записан без прохода");
     fresh_process();
     run(&ts, &r);
     CHECK(r.props.validates_timestamps == D2K_TRI_FALSE, "метка времени: проход не записан");
-    CHECK(r.probes == 28, "TS: зондов %d, ждали 28", r.probes);
+    CHECK(r.probes == 26, "TS: зондов %d, ждали 26", r.probes);
     CHECK(r.props.counts_duplicates == D2K_TRI_UNSET, "дубликаты записаны без прохода");
 }
 
@@ -935,7 +943,7 @@ static void test_selftest_cache(void)
     CHECK(g_hs_calls == 1, "первый прогон: самопроверок %d, ждали 1", g_hs_calls);
     run(find_sc("youtube"), &r);
     CHECK(g_hs_calls == 0, "второй прогон: самопроверок %d, ждали 0", g_hs_calls);
-    CHECK(r.probes == 13, "второй прогон: зондов %d, ждали 13", r.probes);
+    CHECK(r.probes == 11, "второй прогон: зондов %d, ждали 11", r.probes);
     CHECK(find_obs(&r, "raw-selftest:кэш") != NULL, "трасса не говорит, что самопроверка из кэша");
     CHECK(find_obs(&r, "raw-selftest") == NULL, "в трассе зонд самопроверки, которого не было");
     CHECK(trace_probes(&r) == r.probes, "трасса показывает %d зондов, сделано %d",
@@ -1882,6 +1890,23 @@ static void test_gate_question_not_repeated(void) {
         if (state) CHECK(!r.preflight.probes, "known answer charged new probes");
     }
     g_res = NULL; fresh_process();
+    {
+        d2k_run_cache cache={0};
+        d2k_opts opt={.run_cache=&cache,.preflight_auto=1,.timeout_ms=20,.repeats=1};
+        d2k_trigger tr; d2k_result r={0}; char err[100];
+        CHECK(!d2k_trigger_tls("gate.example",1,&tr,err,sizeof err),"gate fixture");
+        gate_silent=1;gate_probe_calls=0;
+        for(int i=0;i<3;i++) {
+            const char *addr=i==2?"198.51.100.8:443":"198.51.100.7:443";
+            memset(&r,0,sizeof r);
+            bind_run_cache(addr,&tr,&opt);
+            measure_response_gate(addr,i==2?"198.51.100.8":"198.51.100.7",&tr,&opt,&r);
+            const d2k_obs *o=find_obs(&r,"response-gate");
+            CHECK(o && o->from_known==(i==1),"gate reuse scope %d",i);
+        }
+        CHECK(gate_probe_calls==2,"gate calls=%d",gate_probe_calls);
+        gate_silent=0;d2k_run_cache_clear(&cache);
+    }
     puts("test_gate_question_not_repeated: checked");
 }
 

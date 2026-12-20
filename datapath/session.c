@@ -43,6 +43,7 @@
 #include "d2k_ipfrag.h"
 #include "d2k_crypto.h"
 #include "plan_internal.h"
+#include "peer.h"
 
 /* Сколько первых пакетов потока имеет смысл разбирать в поисках приветствия.
  * ClientHello приходит первым или почти первым; после этого разбор — чистая
@@ -83,11 +84,19 @@ struct raw_hint {
     uint8_t epoch[16];
     struct d2k_raw_base base;
 };
+struct media_peer {
+    uint8_t client[16], server[16], family;
+    uint64_t until_ns;
+};
+
 struct d2k_session {
+    struct media_peer media[16];
     struct raw_hint hints[32];
     int record_shift_enabled;
     d2k_record_gate_fn record_gate;
     void *record_gate_ctx;
+    d2k_lowport_gate_fn lowport_gate;
+    void *lowport_gate_ctx;
     int preflight_enabled, preflight_ipv6;
     d2k_provider_ips provider_ips;
     uint8_t provider_probe_hello[D2K_CAPTURE_BYTES];
@@ -738,6 +747,39 @@ static int name_same(const uint8_t *a, size_t alen, const uint8_t *b, size_t ble
     return 1;
 }
 
+/* Recent TLS signalling on this LAN client/server pair. An IP by
+   itself can also serve unrelated WebRTC traffic. */
+static int media_peer_matches(const struct media_peer *m,uint8_t family,
+                              const uint8_t *client,const uint8_t *server) {
+    size_t n=family==6?16:4;
+    return m->family==family && !memcmp(m->client,client,n) && !memcmp(m->server,server,n);
+}
+
+static void media_observe(d2k_session *s,const uint8_t *name,size_t len,uint8_t family,
+                          const uint8_t *client,const uint8_t *server,uint64_t now) {
+    static const uint8_t suffix[]=".discord.media";
+    size_t n=sizeof suffix-1;
+    if(len<=n || !name_same(name+len-n,n,suffix,n))return;
+    struct media_peer *slot=s->media;
+    for(size_t i=0;i<sizeof s->media/sizeof *s->media;i++){
+        struct media_peer *m=&s->media[i];
+        if(media_peer_matches(m,family,client,server)){slot=m;break;}
+        if(m->until_ns<slot->until_ns)slot=m;
+    }
+    slot->family=family;
+    memcpy(slot->client,client,family==6?16:4);
+    memcpy(slot->server,server,family==6?16:4);
+    slot->until_ns=now+60000000000ull;
+}
+
+static int media_recent(const d2k_session *s,uint8_t family,const uint8_t *client,
+                        const uint8_t *server,uint64_t now) {
+    for(size_t i=0;i<sizeof s->media/sizeof *s->media;i++)
+        if(now<s->media[i].until_ns && media_peer_matches(&s->media[i],family,client,server))
+            return 1;
+    return 0;
+}
+
 static int tcp_retry_ready(const d2k_session *s, const d2k_flow *fl) {
     return fl->retry_tls_len && fl->plan_done && !fl->sends_left &&
         !fl->sends_failed && !fl->damaged && !fl->rev_payload_after_hello &&
@@ -869,6 +911,33 @@ static void plan_handed_off(d2k_session *s, d2k_result *out, d2k_flow *fl, const
     fl->execution_binding = out->binding;
     memcpy(fl->execution_plan_id, out->plan_id, D2K_PLAN_ID_LEN);
     memcpy(fl->execution_trial_id, out->trial_id, D2K_TRIAL_ID_LEN);
+    fl->exec_silent = 0;
+}
+
+/* Повтор воздействия на новом Initial уже обслуженного потока. Поколение
+ * попытки новое (прежние посылки завершены), но это не новый опыт для
+ * контроллера: событие PLAN_DONE/PLAN_UNSENT/DAMAGED не повторяется, а
+ * исполнение отсчитывается молча (exec_silent). */
+static void plan_reapply_handed_off(d2k_session *s, d2k_result *out, d2k_flow *fl,
+                                    const d2k_key *k, const d2k_plan *use) {
+    out->applied = 1;
+    out->key = *k;
+    const uint8_t *id = d2k_plan_id(use);
+    if (id) { memcpy(out->plan_id, id, D2K_PLAN_ID_LEN); }
+    memcpy(out->trial_id, fl->execution_trial_id, D2K_TRIAL_ID_LEN);
+    out->binding = fl->execution_binding;
+    fl->orig_taken = (out->verdict == D2K_VERDICT_DROP);
+    fl->sends_left = (uint8_t)(out->n_out + 1);
+    fl->sends_failed = 0;
+    fl->sends_done = 0;
+    fl->udp_replan = 0;
+    if (++s->next_execution == 0) { ++s->next_execution; }
+    fl->execution_id = s->next_execution;
+    out->execution_id = fl->execution_id;
+    fl->exec_silent = 1;
+    fl->execution_binding = out->binding;
+    memcpy(fl->execution_plan_id, out->plan_id, D2K_PLAN_ID_LEN);
+    /* trial_id остаётся тем же, что был у первого полёта. */
 }
 
 /* Unknown applications have no generic success parser. These observations
@@ -1427,13 +1496,27 @@ static int late_raw_probe(d2k_session *s, const d2k_flow *fl, const d2k_packet_v
     return d2k_plantab_find_addr_probe(s->plans, &rf, now_ns, tr) != NULL;
 }
 
+static int udp_lowport_flow_of(const d2k_packet_view *ip, const uint8_t *u,
+                               d2k_ct_tuple *flow) {
+    if (!ip || !u || !flow || (ip->family != 4 && ip->family != 6)) { return -1; }
+    memset(flow, 0, sizeof *flow);
+    flow->family = ip->family;
+    flow->proto = 17;
+    size_t an = ip->family == 6 ? 16 : 4;
+    memcpy(flow->src, ip->src.bytes, an);
+    memcpy(flow->dst, ip->dst.bytes, an);
+    memcpy(flow->sport_be, u, 2);
+    memcpy(flow->dport_be, u + 2, 2);
+    return 0;
+}
+
 static void udp_execute(d2k_session *s, d2k_flow *fl, const d2k_key *keyp, const d2k_plan *use,
                         const uint8_t trial_id[D2K_TRIAL_ID_LEN], const uint8_t *pkt,
                         size_t payload_off, size_t payload_len, const d2k_packet_view *ip,
                         const uint8_t *u, uint64_t now_ns, uint8_t *buf, size_t bufcap,
                         int held_first_replay, int first_voice_request,
                         d2k_stun_request_slot *stun_request, int new_stun_request,
-                        const d2k_ct_info *forced_map, d2k_result *out) {
+                        const d2k_ct_info *forced_map, d2k_result *out, int quic_reapply) {
     const d2k_key key = *keyp;
     const size_t ihl = ip->l4;
     d2k_pkt in;
@@ -1466,14 +1549,49 @@ static void udp_execute(d2k_session *s, d2k_flow *fl, const d2k_key *keyp, const
        ту же подтверждённую запись — с той же трансляцией, что у фальшивок, —
        а копия в очереди снимается. */
     in.own_after_fakes = 1;
+    in.have_split_mid = fl->quic_split_mid_valid;
+    in.split_mid = fl->quic_split_mid;
+    in.qsplit2_ready = fl->quic_split2_ready;
 
     d2k_actions acts;
     memset(&acts, 0, sizeof acts);
     if (d2k_plan_apply(use, fl, &in, &acts) != 0) {
         out->skipped = acts.refuse_why ? acts.refuse_why : "план неприменим к этому пакету";
-        refuse_coded(s, now_ns, &key, out->skipped, D2K_REFUSE_NOT_APPLIED, use);
+        if (!quic_reapply)
+            refuse_coded(s, now_ns, &key, out->skipped, D2K_REFUSE_NOT_APPLIED, use);
         d2k_actions_free(&acts);
         return;
+    }
+
+    if (use && d2k_plan_lowport(use)) {
+        /* НИЗКИЙ ИСХОДНЫЙ ПОРТ ТОЛЬКО ЭТОМУ ПОТОКУ. Сначала выбираем
+           свободный порт ниже порта назначения (таблица помнит занятые и не
+           даст соседнему потоку тот же порт), затем точное NAT-правило ставит
+           обратную трансляцию ответов силами conntrack. Пока правило не
+           готово, план НЕ ПРИМЕНЁН: выпустить оригинал/посылки без него
+           значило бы засчитать неисполненное действие полным. */
+        d2k_ct_tuple flow;
+        if (udp_lowport_flow_of(ip, u, &flow) != 0) {
+            out->skipped = "низкий исходный порт: неверная семья потока";
+            if (!quic_reapply)
+                refuse_coded(s, now_ns, &key, out->skipped,
+                             D2K_REFUSE_CONTEXT, use);
+            d2k_actions_free(&acts);
+            return;
+        }
+        uint16_t lp = 0;
+        int ready = s->lowport_gate ?
+            s->lowport_gate(s->lowport_gate_ctx, &flow, fl->incarnation, now_ns, 0, &lp) : 0;
+        if (ready != 1 || !lp) {
+            out->skipped = ready < 0 ? "правило низкого исходного порта ещё готовится"
+                                     : "правило низкого исходного порта не установлено";
+            if (!quic_reapply)
+                refuse_coded(s, now_ns, &key, out->skipped,
+                             D2K_REFUSE_NOT_APPLIED, use);
+            d2k_actions_free(&acts);
+            return;
+        }
+        out->lowport_port = lp;
     }
 
     /* Датаграмма атомарна: у UDP нет пересборки потока. План, который режет
@@ -1494,7 +1612,7 @@ static void udp_execute(d2k_session *s, d2k_flow *fl, const d2k_key *keyp, const
     }
     if (payload_emits > 1) {
         out->skipped = "план режет датаграмму на части — для UDP это порча, не разрез";
-        refuse(s, now_ns, &key, out->skipped);
+        if (!quic_reapply) refuse(s, now_ns, &key, out->skipped);
         d2k_actions_free(&acts);
         return;
     }
@@ -1513,7 +1631,8 @@ static void udp_execute(d2k_session *s, d2k_flow *fl, const d2k_key *keyp, const
        иначе наши посылки уйдут с локальным адресом, мимо NAT. */
     if (flow_tracked(fl, &c, 17, held_first_replay || fl->fwd_pkts <= 1) != 0) {
         out->skipped = "поток не ведётся conntrack — посылки уйдут мимо NAT";
-        refuse_coded(s,now_ns,&key,out->skipped,D2K_REFUSE_CONTEXT,use);
+        if (!quic_reapply)
+            refuse_coded(s,now_ns,&key,out->skipped,D2K_REFUSE_CONTEXT,use);
         d2k_actions_free(&acts);
         return;
     }
@@ -1555,7 +1674,7 @@ static void udp_execute(d2k_session *s, d2k_flow *fl, const d2k_key *keyp, const
                кандидат сохраняется для повтора Initial: ко второму пакету
                ядро уже подтвердило кортеж. Постоянный промах на последующих
                пакетах остаётся обычным отказом ниже. */
-            if(found==-1 && (held_first_replay || fl->fwd_pkts<=1)) {
+            if(!quic_reapply && found==-1 && (held_first_replay || fl->fwd_pkts<=1)) {
                 out->skipped="ожидаю подтверждения conntrack для IP-фрагментов";
                 /* План НЕ ПРИМЕНЁН: датаграмма проходит как есть. Но она —
                    КАНДИДАТ на владение (postnat_own): демон вправе взять её,
@@ -1578,7 +1697,8 @@ static void udp_execute(d2k_session *s, d2k_flow *fl, const d2k_key *keyp, const
             /* Missing procfs is NOT evidence of no NAT. Ordinary packets
                can leave translation to the kernel; NODEFRAG packets cannot. */
             out->skipped="нет подтверждённого NAT-контекста для IP-фрагментов";
-            refuse_coded(s,now_ns,&key,out->skipped,D2K_REFUSE_CONTEXT,use);
+            if (!quic_reapply)
+                refuse_coded(s,now_ns,&key,out->skipped,D2K_REFUSE_CONTEXT,use);
             d2k_actions_free(&acts);return;
         }
         if(found==0){
@@ -1606,7 +1726,7 @@ static void udp_execute(d2k_session *s, d2k_flow *fl, const d2k_key *keyp, const
            единого слова об этом. Честный исход тот же, что там: отказ
            целиком, а не обрезанное исполнение, выданное за полное. */
         out->skipped = "план описывает больше посылок, чем вмещает буфер результата";
-        refuse(s, now_ns, &key, out->skipped);
+        if (!quic_reapply) refuse(s, now_ns, &key, out->skipped);
         d2k_actions_free(&acts);
         return;
     }
@@ -1665,7 +1785,7 @@ static void udp_execute(d2k_session *s, d2k_flow *fl, const d2k_key *keyp, const
                 fl->damaged = 1;
             }
             out->skipped = "посылка невыполнима для UDP";
-            refuse(s, now_ns, &key, out->skipped);
+            if (!quic_reapply) refuse(s, now_ns, &key, out->skipped);
             d2k_actions_free(&acts);
             return;
         }
@@ -1684,7 +1804,7 @@ static void udp_execute(d2k_session *s, d2k_flow *fl, const d2k_key *keyp, const
         out->n_out = 0;
         out->verdict = D2K_VERDICT_ACCEPT;
         out->skipped = "удержание оригинала не поддержано";
-        refuse(s, now_ns, &key, out->skipped);
+        if (!quic_reapply) refuse(s, now_ns, &key, out->skipped);
         d2k_actions_free(&acts);
         return;
     }
@@ -1693,16 +1813,20 @@ static void udp_execute(d2k_session *s, d2k_flow *fl, const d2k_key *keyp, const
                                                 : D2K_VERDICT_ACCEPT;
     fl->plan_done = 1;
     fl->guards = d2k_plan_guards(use);
-    s->applied++;
+    if (!quic_reapply) s->applied++;
     /* Ключ потока и идентификатор плана — ВЫЗЫВАЮЩЕМУ, до отправки. Без них
        отправляющий видит только байты, и отказ sendto оставался голым
        счётчиком (d2k_session.h, поля applied/key/plan_id). */
-    plan_handed_off(s, out, fl, &key, use,
-                    trial_id[0] || trial_id[1] || trial_id[2] || trial_id[3] ||
-                    trial_id[4] || trial_id[5] || trial_id[6] || trial_id[7] ||
-                    trial_id[8] || trial_id[9] || trial_id[10] || trial_id[11] ||
-                    trial_id[12] || trial_id[13] || trial_id[14] || trial_id[15]
-                    ? trial_id : NULL);
+    if (quic_reapply) {
+        plan_reapply_handed_off(s, out, fl, &key, use);
+    } else {
+        plan_handed_off(s, out, fl, &key, use,
+                        trial_id[0] || trial_id[1] || trial_id[2] || trial_id[3] ||
+                        trial_id[4] || trial_id[5] || trial_id[6] || trial_id[7] ||
+                        trial_id[8] || trial_id[9] || trial_id[10] || trial_id[11] ||
+                        trial_id[12] || trial_id[13] || trial_id[14] || trial_id[15]
+                        ? trial_id : NULL);
+    }
     if (!fl->saw_hello && !fl->saw_initial && payload_len)
         raw_proof_begin(fl, pkt + payload_off, payload_len, 0, 0);
     /* Bind only during the first observed request itself. A retransmission
@@ -1727,7 +1851,8 @@ static void udp_execute(d2k_session *s, d2k_flow *fl, const d2k_key *keyp, const
     /* Не просто «план применился», а КАКОЙ: без идентификатора контроллер не
        отличит применение своего кандидата от применения предыдущего, чьё
        событие пришло позже (d2k_ctl.h объявляет APPLIED «ключ + id плана»). */
-    d2k_journal_add_applied(s->jrn, now_ns, &key, d2k_plan_id(use), out->trial_id);
+    if (!quic_reapply)
+        d2k_journal_add_applied(s->jrn, now_ns, &key, d2k_plan_id(use), out->trial_id);
     d2k_actions_free(&acts);
 }
 
@@ -1766,6 +1891,14 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
     d2k_key key;
     int src_is_low = d2k_key_make_addr(&key, 17, &ip->src, &ip->dst, u, u + 2);
 
+    /* DHT fans out to many endpoints. A valid KRPC datagram needs no
+     * slot and does not classify the next packet on the shared socket. */
+    int peer_udp = !controller_probe && !(ip->fragment & 0x3fff) &&
+                   rd16(u + 4) == payload_len + 8;
+    if (peer_udp && bt_dht(pkt + payload_off, payload_len)) {
+        out->skipped = "BitTorrent DHT";
+        return;
+    }
     d2k_flow *fl = d2k_track_get(s->uflows, &key, now_ns);
     if (!fl) {
         /* Таблица полна — тот же честный исход, что и у TCP: обработать
@@ -1775,6 +1908,16 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
         return;
     }
     if (controller_probe) { fl->controller_probe = 1; }
+    if (peer_udp && !fl->controller_probe && !fl->saw_hello && !fl->udp_hold_active &&
+        !fl->plan_done && !fl->quic_assembly) {
+        const uint8_t *data = pkt + payload_off;
+        if (bt_utp(fl, data, payload_len, src_is_low)) {
+            out->skipped = "BitTorrent uTP";
+            return;
+        }
+        fl->bt_state = 0;
+    }
+
 
     /* Направление — из ПОРТА, а не из содержимого (ревью задачи 4, круг 3).
      *
@@ -1959,7 +2102,7 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
             fl->client_shape=reserved ? D2K_PLAN_SHAPE_RAW : D2K_PLAN_SHAPE_DNS;
             fl->init_low=src_is_low;fl->dir_known=1;
             udp_execute(s,fl,&key,dns,trial,pkt,payload_off,payload_len,ip,u,now_ns,
-                buf,bufcap,0,0,NULL,0,NULL,out);
+                buf,bufcap,0,0,NULL,0,NULL,out,0);
             return;
         }
         if (reserved) {
@@ -2024,7 +2167,19 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
        Окно поиска по-прежнему держит цену: попыток не больше
        D2K_HELLO_WINDOW на поток. */
     int discord_voice = is_discord_ip_discovery(pkt + payload_off, payload_len);
-    if (!discord_voice && !stun_request && ((fl->saw_hello && fl->plan_done && !fl->udp_replan) ||
+    /* Новый Initial того же потока после Retry/PTO: замер применяет
+       воздействие к КАЖДОМУ Initial, включая Retry, — план того же
+       поколения и той же цели применяется снова (см. qp_arm_first_send,
+       quicprobe.c). Короткие пакеты после рукопожатия сюда не попадают:
+       d2k_quic_initial_crypto_start требует Initial с кадром CRYPTO от
+       смещения 0. */
+    int quic_reapply = !discord_voice && !stun_request && fl->saw_hello &&
+        fl->plan_done && !fl->udp_replan && !fl->damaged && !fl->quic_deny &&
+        !fl->sends_left && !fl->sends_failed &&
+        (held_first_replay || fl->udp_hold_active ||
+         d2k_quic_initial_crypto_start(pkt + payload_off, payload_len));
+    if (!discord_voice && !stun_request && !quic_reapply &&
+        ((fl->saw_hello && fl->plan_done && !fl->udp_replan) ||
         fl->fwd_pkts > D2K_HELLO_WINDOW)) {
         /* Поздняя доставка (этап 17): точная проба этого потока открывает
            окно заново — ровно для него. */
@@ -2046,14 +2201,12 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
        не адрес). */
     int stun_voice = is_stun_request(pkt + payload_off, payload_len);
     int voice = discord_voice || stun_voice;
-    /* КЛАСС ГОЛОСА ДИСКОРДА — только то, что про Дискорд и доказано: IP
-       Discovery (строгая сигнатура) или STUN на медиапорт Дискорда. Прочий
-       STUN (3478 к любому адресу, TURN, WebRTC других приложений) — не голос
-       Дискорда: ярлык класса отдал бы ему чужой постоянный план и завёл бы
-       задачу @discord-voice. Его путь — адресный, по точке сервера с формой
-       голоса/STUN (задача 16), без выдуманного имени (§4, §5). */
+    /* Google STUN 19302 overlaps Discord. A port can enable silence
+       observation, but cannot confer a named plan. */
     uint16_t server_port = (uint16_t)((uint16_t)u[2] << 8 | u[3]);
-    int discord_class = discord_voice || (stun_voice && d2k_discord_media_port(server_port));
+    int media_stun = stun_voice && d2k_discord_media_port(server_port);
+    int discord_class = discord_voice || (media_stun && (fl->voice_ssrc_valid ||
+        media_recent(s,ip->family,ip->src.bytes,ip->dst.bytes,now_ns)));
     int first_voice_request=discord_voice && (!fl->voice_ssrc_valid ||
         memcmp(fl->voice_ssrc,pkt + payload_off + 4,4)!=0);
 
@@ -2067,7 +2220,7 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
     }
     if (stun_voice) {
         fl->stun_txid_valid = 1;
-        if (discord_class && new_stun_request && fl->discord_bindings < 3 &&
+        if (media_stun && new_stun_request && fl->discord_bindings < 3 &&
             ++fl->discord_bindings == 3) fl->discord_third_ns = now_ns;
     }
     if (!voice && !d2k_quic_is_initial(pkt + payload_off, payload_len)) {
@@ -2141,7 +2294,7 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
                 if (!plan_fits_transport(raw_use, 17)) { out->skipped = "план объявлен для другого транспорта"; return; }
                 if (!fl->client_shape) { fl->client_shape = D2K_PLAN_SHAPE_RAW; }
                 udp_execute(s, fl, &key, raw_use, raw_trial, pkt, payload_off, payload_len, ip, u, now_ns,
-                            buf, bufcap, held_first_replay, 0, NULL, 0, NULL, out);
+                            buf, bufcap, held_first_replay, 0, NULL, 0, NULL, out, 0);
                 return;
             }
         }
@@ -2221,19 +2374,80 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
      *
      * Гейт `!named` держит QUIC-путь нетронутым: у QUIC-потока имя есть, и он
      * снимается прежней веткой ниже. */
+    /* МЕСТНЫЙ ПОРТ — чтобы пробная запись досталась только потоку зонда и
+       никому больше (d2k_plans.h про d2k_plantab_set_name_probe). Берётся из
+       заголовка как есть, в сетевом порядке: таблица сравнивает его с тем,
+       что назвал контроллер, и переворачивать по дороге нечего.
+
+       Выбор плана до внешнего UDP hold: владельцу hold нужно знать, задан ли
+       план разрезом (qsplit), чтобы повторить ту датаграмму пачки, в кадре
+       которой лежит середина SNI. Обычный путь ниже использует тот же выбор. */
+    uint16_t sport_be;
+    memcpy(&sport_be, u + 0, 2);
+    d2k_addr_probe_flow probe_flow;
+    memset(&probe_flow, 0, sizeof probe_flow);
+    probe_flow.family = ip->family;
+    memcpy(ip->family == 6 ? probe_flow.src_ip6 : probe_flow.src_ip4,
+           ip->src.bytes, ip->family == 6 ? 16 : 4);
+    memcpy(&probe_flow.src_port_be, u + 0, 2);
+    memcpy(ip->family == 6 ? probe_flow.dst_ip6 : probe_flow.dst_ip4,
+           ip->dst.bytes, ip->family == 6 ? 16 : 4);
+    memcpy(&probe_flow.dst_port_be, u + 2, 2);
+    probe_flow.transport = 17;
+    uint8_t trial_id[D2K_TRIAL_ID_LEN] = {0};
+    const d2k_plan *use = NULL;
+    if (!voice || fl->controller_probe) {
+        use = d2k_plantab_find_addr_probe(s->plans, &probe_flow, now_ns, trial_id);
+    } else {
+        use = d2k_plantab_find_voice_probe(s->plans, &probe_flow, now_ns, trial_id, discord_class);
+    }
+    if (!use) { memset(trial_id, 0, sizeof trial_id); }
+    size_t misses_before = d2k_plantab_shape_misses(s->plans);
+    if (!use) { use = d2k_plantab_find_target_endpoint(s->plans,
+                                                 named ? (const uint8_t *)name : NULL,
+                                                 name_len, ip->dst.bytes, ip->family, now_ns,
+                                                 seen_shape, controller_probe ? sport_be : 0,
+                                                 probe_flow.dst_port_be); }
+    if (!use) {
+        use = s->plan;
+    }
+
     /* Внешний UDP hold уже сохранил эту датаграмму.  Пока ClientHello не
        собран, только накапливаем состояние; когда имя появилось, сообщаем
-       владельцу hold, чтобы он взял ПЕРВУЮ исходную датаграмму и повторил её
-       через обычный plan path. Нельзя применять воздействие к текущему
-       хвосту: это поменяло бы порядок и оставило голову без стратегии. */
+       владельцу hold, чтобы он взял нужную исходную датаграмму и повторил её
+       через обычный plan path. Для обычного плана это первая датаграмма, для
+       разреза CRYPTO — та, в кадре которой середина SNI: её координата
+       приходит из собранного ClientHello. */
     if (fl->udp_hold_active) {
         if (!named) {
             out->udp_hold_wait = 1;
             out->skipped = "QUIC ClientHello ещё не собран — датаграмма удерживается";
+        } else if (use && d2k_plan_qsplit(use) == 2 && !quic_complete) {
+            /* Имя могло найтись в ПЕРВОЙ датаграмме (SNI в начале кадра
+               CRYPTO), а разрез двумя датаграммами требует весь ClientHello:
+               без него вторая датаграмма ещё впереди. Держим пачку, пока
+               поток CRYPTO не собран целиком, а не выпускаем по имени. */
+            out->udp_hold_wait = 1;
+            out->skipped = "QUIC ClientHello ещё не собран целиком — пара датаграмм удерживается";
         } else {
+            if (use && d2k_plan_lowport(use) && s->lowport_gate &&
+                udp_lowport_flow_of(ip, u, &out->lowport_flow) == 0) {
+                uint16_t lp = 0;
+                if (s->lowport_gate(s->lowport_gate_ctx, &out->lowport_flow,
+                                    fl->incarnation, now_ns, 1, &lp) < 0)
+                    out->lowport_wait_gen = fl->incarnation;
+            }
             out->udp_hold_ready = 1;
             out->skipped = "QUIC ClientHello собран — требуется replay исходных датаграмм";
+            if (use && d2k_plan_qsplit(use) == 1) {
+                out->udp_hold_qsplit = 1;
+                out->udp_split_mid_valid = fl->quic_split_mid_valid;
+                out->udp_split_mid = fl->quic_split_mid;
+            } else if (use && d2k_plan_qsplit(use) == 2) {
+                out->udp_hold_qsplit2 = 1;
+            }
         }
+        out->key = key;
         return;
     }
 
@@ -2364,50 +2578,9 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
        миграция — задача каталога, а не мгновенного отказа здесь. Совместимы
        они по ФОРМЕ; транспорт проверяется отдельно и ниже — он объявлен в
        самом плане, и догадываться о нём не нужно (plan_fits_transport). */
-    /* МЕСТНЫЙ ПОРТ — чтобы пробная запись досталась только потоку зонда и
-       никому больше (d2k_plans.h про d2k_plantab_set_name_probe). Берётся из
-       заголовка как есть, в сетевом порядке: таблица сравнивает его с тем,
-       что назвал контроллер, и переворачивать по дороге нечего. */
-    uint16_t sport_be;
-    memcpy(&sport_be, u + 0, 2);
-    d2k_addr_probe_flow probe_flow;
-    memset(&probe_flow, 0, sizeof probe_flow);
-    probe_flow.family = ip->family;
-    memcpy(ip->family == 6 ? probe_flow.src_ip6 : probe_flow.src_ip4,
-           ip->src.bytes, ip->family == 6 ? 16 : 4);
-    memcpy(&probe_flow.src_port_be, u + 0, 2);
-    memcpy(ip->family == 6 ? probe_flow.dst_ip6 : probe_flow.dst_ip4,
-           ip->dst.bytes, ip->family == 6 ? 16 : 4);
-    memcpy(&probe_flow.dst_port_be, u + 2, 2);
-    probe_flow.transport = 17;
-    uint8_t trial_id[D2K_TRIAL_ID_LEN] = {0};
-    /* ГОЛОСОВОЙ ОПЫТ (задача 15) — только запросу голоса пользовательского
-       потока. Межсетевой экран отдаёт в очередь лишь первые пакеты потока
-       (S99d2k, connbytes 0:8), поэтому опыт ждёт СЛЕДУЮЩИЙ разговор того же
-       клиента LAN с той же точкой сервера (адрес и порт), с любым клиентским
-       портом; его первый IP Discovery / STUN-запрос и получает план, APPLIED
-       несёт trial ID. Зонд контроллера может брать только опыт своего
-       точного 5-tuple: подстановочный клиентский порт ему недоступен,
-       как и не-голосовому потоку (find_addr_probe). */
-    const d2k_plan *use = NULL;
-    if (!voice || fl->controller_probe) {
-        use = d2k_plantab_find_addr_probe(s->plans, &probe_flow, now_ns, trial_id);
-    } else {
-        use = d2k_plantab_find_voice_probe(s->plans, &probe_flow, now_ns, trial_id, discord_class);
-    }
-    if (!use) { memset(trial_id, 0, sizeof trial_id); }
-    size_t misses_before = d2k_plantab_shape_misses(s->plans);
-    if (!use) { use = d2k_plantab_find_target_endpoint(s->plans,
-                                                 named ? (const uint8_t *)name : NULL,
-                                                 name_len, ip->dst.bytes, ip->family, now_ns,
-                                                 seen_shape, controller_probe ? sport_be : 0,
-                                                 probe_flow.dst_port_be); }
     if (named && !voice) {
         snprintf(out->flow_name, sizeof out->flow_name, "%.*s", (int)name_len, name);
         out->shape_miss = d2k_plantab_shape_misses(s->plans) != misses_before;
-    }
-    if (!use) {
-        use = s->plan;
     }
     if (!plan_fits_transport(use, 17)) {
         /* План не про этот транспорт — молчать нельзя: иначе контроллер
@@ -2438,13 +2611,17 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
        обратном порядке ветка повреждения недостижима — флаг был бы
        write-only, а контроллер не получал бы о нём ни слова. */
     if (fl->plan_done && !fl->udp_replan) {
-        d2k_binding_context selected={0};
-        int changed=(stun_request || discord_voice) &&
-            d2k_plantab_binding(s->plans,use,&selected) &&
-            !d2k_binding_equal(&selected,&fl->execution_binding);
-        if(!first_voice_request && !new_stun_request && !changed) {
-            out->skipped = "план уже применён к этому потоку";
-            return;
+        int same_reapply = quic_reapply && use &&
+            memcmp(d2k_plan_id(use), fl->execution_plan_id, D2K_PLAN_ID_LEN) == 0;
+        if (!same_reapply) {
+            d2k_binding_context selected={0};
+            int changed=(stun_request || discord_voice) &&
+                d2k_plantab_binding(s->plans,use,&selected) &&
+                !d2k_binding_equal(&selected,&fl->execution_binding);
+            if(!first_voice_request && !new_stun_request && !changed) {
+                out->skipped = "план уже применён к этому потоку";
+                return;
+            }
         }
     }
     if (d2k_plan_quic_deny(use)) {
@@ -2464,7 +2641,7 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
 
     udp_execute(s, fl, &key, use, trial_id, pkt, payload_off, payload_len, ip, u, now_ns,
                 buf, bufcap, held_first_replay, first_voice_request, stun_request, new_stun_request,
-                NULL, out);
+                NULL, out, quic_reapply);
 }
 
 /* Приветствие TCP узнано: запомнить подтверждение, с которым оно ушло, и
@@ -2843,6 +3020,18 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             fl->record_fin_acked |= (uint8_t)(1u << peer);
     }
     if (fwd && fl->late_watch) { s->late_delivered++; }
+    if (!syn && !controller_probe && !fl->controller_probe && !fl->record_shift_active &&
+        !fl->late_watch && !fl->saw_hello && !fl->plan_done && !(ip.fragment & 0x3fff)) {
+        if (!fl->tcp_payload_seen && !rst && !fin &&
+            (!fl->saw_syn || (fwd && seq == fl->syn_seq + 1u)) &&
+            bt_handshake(t + doff, tcp_payload)) fl->bt_state = 1;
+        if (fl->bt_state) {
+            fl->tcp_payload_seen = 1;
+            if (rst || fin) fl->bt_state = 0;
+            out->skipped = "BitTorrent TCP";
+            return 0;
+        }
+    }
     if (total > ihl + doff) fl->tcp_payload_seen = 1;
 
     /* Снимок ДО учёта этого пакета. Сам сброс — тоже пакет с обратной
@@ -3708,6 +3897,9 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         memcpy(&sport_be, t + 0, 2);
         size_t tcp_misses_before = d2k_plantab_shape_misses(s->plans);
         memcpy(&dport_be, t + 2, 2);
+        if(!controller_probe && tls.have_sni && t[2]==1 && t[3]==187)
+            media_observe(s,pkt+payload_off+tls.sni_off,tls.sni_len,ip.family,
+                          ip.src.bytes,ip.dst.bytes,now_ns);
         if(!controller_probe && tls.have_sni && tls.sni_len<256 && seen_shape!=D2K_PLAN_SHAPE_ANY) {
             d2k_pf_scope scope={.family=ip.family,.shape=seen_shape,.server_port=dport_be,
                 .path=s->packet_path};
@@ -3972,9 +4164,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             fl->record_passed = 1;
             d2k_track_unbind_reply(fl);
             out->skipped = "TLS record reply rule is not ready";
-            /* The asynchronous install can still be pending. This attempt
-             * went out unchanged, so it cannot disqualify the plan. */
-            refuse_coded(s, now_ns, &key, out->skipped, D2K_REFUSE_CONTEXT, use);
+            refuse_coded(s, now_ns, &key, out->skipped, D2K_REFUSE_NOT_APPLIED, use);
             return 0;
         }
         out->record_generation=fl->incarnation;
@@ -4194,6 +4384,12 @@ void d2k_session_set_record_shift(d2k_session *s,int enabled) {
     if(s)s->record_shift_enabled=enabled!=0;
 }
 
+void d2k_session_set_lowport(d2k_session *s, d2k_lowport_gate_fn gate, void *ctx) {
+    if (!s) { return; }
+    s->lowport_gate = gate;
+    s->lowport_gate_ctx = ctx;
+}
+
 int d2k_session_udp_continue(d2k_session *s, uint64_t now_ns, const d2k_key *key,
         const uint8_t plan_id[D2K_PLAN_ID_LEN], const uint8_t trial_id[D2K_TRIAL_ID_LEN],
         const d2k_binding_context *binding, const uint8_t epoch[16], uint64_t incarnation,
@@ -4313,7 +4509,7 @@ int d2k_session_udp_continue(d2k_session *s, uint64_t now_ns, const d2k_key *key
        байты), НИКОГДА пост-NAT копию. */
     udp_execute(s, fl, key, use, trial_id, datagram, payload_off, payload_len, &ip, u,
                 now_ns, buf, bufcap, /*held_first_replay=*/1, first_voice_request,
-                stun_request, new_stun_request, mapping, out);
+                stun_request, new_stun_request, mapping, out, 0);
     return out->applied ? 1 : 0;
 }
 
@@ -4523,9 +4719,25 @@ int d2k_session_udp_hold_begin(d2k_session *s, const uint8_t *p, size_t n,
     /* За окном поиска сессия выходит раньше блока удержания (ни wait, ни
        ready), и датаграмма осталась бы и в ячейке, и под обычным вердиктом:
        два вердикта на один ID и повторная посылка уже ушедшего (задача 46,
-       ревью I1). fwd_pkts растёт уже после этого вызова. */
-    if (fl->plan_done || fl->damaged || fl->saw_hello || fl->routed ||
-        fl->fwd_pkts >= D2K_HELLO_WINDOW) { return 0; }
+       ревью I1). fwd_pkts растёт уже после этого вызова.
+
+       Повтор Initial после Retry/PTO УЖЕ ОБСЛУЖЕННОГО потока — это новый
+       полёт приветствия, и замер применяет воздействие к каждому Initial,
+       включая Retry (quicprobe.c, qp_arm_*). Датапат обязан повторить то же:
+       иначе воздействие есть только на первом полёте, и коробка, ждущая
+       приманку перед каждым Initial, обрывает рукопожатие. План при этом тот
+       же самый (проверяется в handle_udp до исполнения). */
+    int first_hold = !fl->plan_done && !fl->saw_hello;
+    int reapply_hold = fl->plan_done && fl->saw_hello && !fl->damaged &&
+        !fl->routed && !fl->quic_deny && !fl->udp_replan &&
+        !fl->sends_left && !fl->sends_failed &&
+        (fl->udp_hold_active ||
+         d2k_quic_initial_crypto_start(p + ihl + 8, total - ihl - 8));
+    if (first_hold) {
+        if (fl->fwd_pkts >= D2K_HELLO_WINDOW) { return 0; }
+    } else if (!reapply_hold) {
+        return 0;
+    }
     fl->udp_hold_active = 1;
     if (key_out) { *key_out = key; }
     return 1;
@@ -4569,6 +4781,12 @@ void d2k_session_udp_hold_replay(d2k_session *s, const d2k_key *key) {
         fl->udp_hold_active = 0;
         fl->udp_hold_replay_first = 1;
     }
+}
+
+void d2k_session_udp_qsplit2_ready(d2k_session *s, const d2k_key *key, int ready) {
+    if (!s || !key) { return; }
+    d2k_flow *fl = d2k_track_find(s->uflows, key);
+    if (fl) { fl->quic_split2_ready = ready ? 1 : 0; }
 }
 
 void d2k_session_note_unassembled(d2k_session *s, const uint8_t *p, size_t n,
@@ -5035,7 +5253,7 @@ static void sweep_udp_one(void *ctx, d2k_flow *f) {
         }
         /* ICE can replace all eight IDs before the first timeout. This
            signal concerns the silent flow only, never an evicted request. */
-        if (f->discord_bindings == 3 && f->saw_hello && f->client_shape == D2K_PLAN_SHAPE_VOICE &&
+        if (f->discord_bindings == 3 && f->client_shape == D2K_PLAN_SHAPE_VOICE &&
             !f->rev_pkts && !(f->ct_known && f->ct_reply) && c->now_ns >= f->discord_third_ns &&
             c->now_ns - f->discord_third_ns >= silence_deadline(f)) {
             f->silence_told=1;
@@ -5562,6 +5780,10 @@ void d2k_session_sent(d2k_session *s, uint64_t at_ns, const d2k_key *k,
     fl->sends_left--;
     if (fl->sends_done < 0xFF) { fl->sends_done++; }
     if (fl->sends_left == 0 && !fl->sends_failed) {
+        if (fl->exec_silent) {
+            fl->exec_silent = 0;
+            return;
+        }
         if(fl->stream_plan_stage==1) {
             fl->stream_plan_stage=2;
             return;
@@ -5612,9 +5834,10 @@ int d2k_session_exec_failed(d2k_session *s, uint64_t at_ns, const d2k_key *k,
         fl->record_passed = 1;
         d2k_track_unbind_reply(fl);
     }
+    int silent = fl->exec_silent;
     /* Запись об отказе — ОДНА на попытку. «Ошибка посылки, затем ошибка
        вердикта» это один несостоявшийся опыт, а не два. */
-    if (!fl->sends_failed) {
+    if (!fl->sends_failed && !silent) {
         d2k_session_unsent(s, at_ns, k, plan_id, code, execution);
     }
     /* UDP: ОРИГИНАЛ ПОТЕРЯН — НЕ ПОТОК ИСПОРЧЕН (задача 42).
@@ -5626,6 +5849,10 @@ int d2k_session_exec_failed(d2k_session *s, uint64_t at_ns, const d2k_key *k,
        относится: тогда гонки не было, и оригинал уходит ядром как обычно. */
     if (k->proto == 17 && !payload_on_wire) {
         int lost = orig_spent ? fl->orig_taken : fl->sends_done > 0;
+        if (silent) {
+            fl->exec_silent = 0;
+            return (orig_spent && fl->orig_taken) ? 0 : 1;
+        }
         if (lost) { fl->udp_replan = 1; }
         return (orig_spent && fl->orig_taken) ? 0 : 1;
     }
@@ -5644,13 +5871,14 @@ int d2k_session_exec_failed(d2k_session *s, uint64_t at_ns, const d2k_key *k,
         /* СООБЩАЕМ В МОМЕНТ УСТАНОВЛЕНИЯ, а не при следующем пакете:
            испорченный поток вполне может замолчать, и тогда факта не будет
            вовсе. Один раз на попытку — события лосси по контракту. */
-        if (!fl->damaged_told) {
+        if (!fl->damaged_told && !silent) {
             fl->damaged_told = 1;
             d2k_journal_add_fate_bound(s->jrn, at_ns, k, D2K_JRN_PLAN_DAMAGED,
                                  D2K_REFUSE_DAMAGED,
                                  plan_id ? plan_id : fl->execution_plan_id,
                                  fl->execution_trial_id, fl->execution_id, &fl->execution_binding);
         }
+        if (silent) { fl->exec_silent = 0; }
         return 0;
     }
     return 1;
@@ -5686,6 +5914,15 @@ void d2k_session_unsent(d2k_session *s, uint64_t at_ns, const d2k_key *k,
     /* Устаревший отказ не относится к новой попытке с тем же ключом. */
     d2k_flow *fl = d2k_track_find(table_of(s, k), k);
     if (fl && execution != 0 && fl->execution_id == execution) {
+        if (fl->exec_silent) {
+            /* Повтор воздействия на новом Initial — не новый опыт: сбой
+               посылки не объявляется контроллеру и не запрещает следующую
+               попытку повтора. */
+            fl->exec_silent = 0;
+            fl->sends_left = 0;
+            fl->sends_failed = 0;
+            return;
+        }
         d2k_journal_add_fate_bound(s->jrn, at_ns, k, D2K_JRN_PLAN_UNSENT, code,
                              plan_id ? plan_id : fl->execution_plan_id,
                              fl->execution_trial_id, fl->execution_id, &fl->execution_binding);

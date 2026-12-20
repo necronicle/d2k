@@ -129,6 +129,7 @@ static uint32_t fixture_missing(const d2k_tls *t){(void)t;return 0;}
 #define d2k_tls_version fixture_version
 #define d2k_tls_rx_wire_bytes fixture_wire
 #define d2k_tls_rx_record_missing fixture_missing
+#define d2k_tls_rx_alert(t) ((uint8_t)0)
 #include "appget.c"
 #include "form_verify.c"
 

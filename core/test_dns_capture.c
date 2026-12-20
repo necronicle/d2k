@@ -101,6 +101,24 @@ static void exercise_timeout(void) {
     uint8_t p[40]={0x45,0,0,40,0,0,0,0,64,6};
     memcpy(p+12,a.client,4);memcpy(p+16,a.addresses[0],4);
     put16(p+20,50123);put16(p+22,443);put32(p+24,91);p[32]=0x50;p[33]=2;
+    /* One successful TCP connection must not hide a different unanswered
+       opening to the same IPv4, including reuse of the client port. */
+    for(int reuse=0;reuse<2;reuse++) {
+        memset(&t,0,sizeof t);
+        dns_syn_answer(&t,&a,1000);
+        uint8_t q[40],r[40];memcpy(q,p,40);memcpy(r,p,40);
+        memcpy(r+12,p+16,4);memcpy(r+16,p+12,4);
+        put16(r+20,443);put16(r+22,50123);r[33]=0x12;put32(r+28,92);
+        assert(!dns_syn_packet(&t,p,40,0,1010));
+        assert(!dns_syn_packet(&t,r,40,1,1100));
+        if(!reuse)put16(q+20,50124);
+        put32(q+24,12345);
+        assert(!dns_syn_packet(&t,q,40,0,2000));
+        assert(!dns_syn_packet(&t,q,40,0,3000));
+        assert(!dns_syn_packet(&t,r,40,1,3100));
+        assert(dns_syn_packet(&t,q,40,0,4000));
+        assert(!dns_syn_packet(&t,q,40,0,5000));
+    }
     for(int mode=0;mode<12;mode++) {
         memset(&t,0,sizeof t);
         dns_syn_answer(&t,&a,1000);

@@ -3036,6 +3036,92 @@ static void test_dns_flow(int permanent) {
     d2k_nat_hook = saved_nat;
 }
 
+static int peer_packet(d2k_session *s, unsigned proto, int reverse, unsigned port, const uint8_t *p,
+                       size_t n, uint64_t tick) {
+    uint8_t pkt[2048], buf[8192];
+    d2k_result r;
+    size_t len = build_pkt(pkt, (uint16_t)port, 0x18, p, n);
+    wr32(pkt + 24, 1001);
+    if (proto == 17) {
+        memmove(pkt + 28, pkt + 40, n);
+        len -= 12;
+        pkt[9] = 17;
+        wr16(pkt + 2, (uint16_t)len);
+        wr16(pkt + 24, (uint16_t)(n + 8));
+        wr16(pkt + 26, 0);
+    }
+    if (reverse) {
+        for (int i = 0; i < 4; i++) {
+            uint8_t b = pkt[12 + i];
+            pkt[12 + i] = pkt[16 + i];
+            pkt[16 + i] = b;
+        }
+        wr16(pkt + 20, 443);
+        wr16(pkt + 22, (uint16_t)port);
+    }
+    d2k_session_packet(s, pkt, len, tick, buf, sizeof buf, &r);
+    if (!r.skipped || strncmp(r.skipped, "BitTorrent ", 11))
+        return 0;
+    CHECK(!r.applied && !r.n_out && r.verdict == D2K_VERDICT_ACCEPT, "peer altered");
+    return 1;
+}
+
+static void test_bittorrent(void) {
+    d2k_session *s = d2k_session_new(32, 32);
+    uint8_t tcp[68] = "\x13"
+                      "BitTorrent protocol",
+            pkt[160], buf[8192], hello[512];
+    d2k_result r;
+    size_t n = build_pkt(pkt, 40001, 2, NULL, 0);
+    d2k_session_packet(s, pkt, n, 1, buf, sizeof buf, &r);
+    CHECK(peer_packet(s, 6, 0, 40001, tcp, 68, 2), "BT handshake");
+    CHECK(peer_packet(s, 6, 1, 40001, tcp + 40, 20, 3), "BT reply");
+    CHECK(!peer_packet(s, 6, 0, 40002, tcp, 19, 4), "short prefix");
+    CHECK(!peer_packet(s, 6, 0, 40003, tcp + 1, 60, 5), "near match");
+    wr32(pkt + 24, 4000);
+    d2k_session_packet(s, pkt, n, 6, buf, sizeof buf, &r);
+    CHECK(!peer_packet(s, 6, 0, 40001, hello, build_hello(hello), 7), "new SYN treated as BT");
+    uint8_t syn[20] = {0x41, 0, 0xff, 0xff}, ack[20] = {0x21, 0, 0xff, 0xff};
+    wr16(syn + 16, 0x29b2);
+    wr16(ack + 18, 0x29b2);
+    CHECK(!peer_packet(s, 17, 1, 40004, ack, 20, 8), "unsolicited state");
+    CHECK(peer_packet(s, 17, 0, 40005, syn, 20, 9), "uTP SYN");
+    CHECK(!peer_packet(s, 17, 1, 40005, ack, 19, 10), "short ACK");
+    CHECK(peer_packet(s, 17, 0, 40006, syn, 20, 11), "uTP SYN on new flow");
+    CHECK(peer_packet(s, 17, 1, 40006, ack, 20, 12), "uTP peer reply");
+    uint8_t data[24] = {1};
+    CHECK(peer_packet(s, 17, 0, 40006, data, sizeof data, 13), "uTP wrapped ID");
+    CHECK(!peer_packet(s, 17, 0, 40007, data, sizeof data, 14), "uTP other port");
+    data[3] = 3;
+    CHECK(!peer_packet(s, 17, 0, 40006, data, sizeof data, 15), "wrong uTP ID");
+    const uint8_t ping[] = "d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe";
+    size_t before = d2k_session_flows(s);
+    CHECK(peer_packet(s, 17, 0, 40008, ping, sizeof ping - 1, 16), "DHT ping");
+    CHECK(d2k_session_flows(s) == before, "DHT consumes flow slots");
+    const uint8_t reply[] = "d1:rd2:id20:abcdefghij0123456789e1:t2:aa1:y1:re";
+    CHECK(peer_packet(s, 17, 1, 40008, reply, sizeof reply - 1, 16), "DHT reply");
+    CHECK(!peer_packet(s, 17, 0, 40008, ping, sizeof ping - 2, 17), "bad DHT");
+    CHECK(!peer_packet(s, 17, 0, 40008, data, sizeof data, 18), "shared UDP socket");
+    CHECK(peer_packet(s, 17, 0, 40009, syn, 20, 19), "uTP second SYN");
+    ack[19]++;
+    CHECK(!peer_packet(s, 17, 1, 40009, ack, 20, 20), "unrelated ACK");
+    CHECK(!peer_packet(s, 17, 0, 40009, data, sizeof data, 21), "unconfirmed uTP");
+    n = build_pkt(pkt, 40010, 0x18, tcp, 68);
+    uint8_t v6[160] = {0x60};
+    wr16(v6 + 4, (uint16_t)(n - 20));
+    v6[6] = 6;
+    v6[7] = 64;
+    v6[8] = v6[24] = 0x20;
+    v6[23] = 1;
+    v6[39] = 2;
+    memcpy(v6 + 40, pkt + 20, n - 20);
+    d2k_session_packet(s, v6, n + 20, 22, buf, sizeof buf, &r);
+    CHECK(r.skipped && !strcmp(r.skipped, "BitTorrent TCP"), "IPv6 peer");
+    d2k_session_packet_probe(s, pkt, n, 23, buf, sizeof buf, &r);
+    CHECK(!r.skipped || strcmp(r.skipped, "BitTorrent TCP"), "controller probe excluded");
+    d2k_session_free(s);
+}
+
 int main(void) {
     test_record_endpoint_hold();
     test_record_guard_diagnostics();
@@ -3044,6 +3130,7 @@ int main(void) {
     /* First, as test_nat_stub.h requires: the host conntrack table (Linux,
        Docker) must not decide whether the measured trial executes. */
     D2K_TEST_NAT_NO_TABLE();
+    test_bittorrent();
     test_dns_flow(0);
     test_dns_flow(1);
     test_late_stream_plan();

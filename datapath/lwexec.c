@@ -54,6 +54,7 @@ static void *worker(void *arg) {
 
         memset(out, 0, sizeof *out);
         out->op = r.op; out->orphan = r.orphan; out->slot = r.slot; out->gen = r.gen; out->t = r.t;
+        out->port = r.port;
         out->rc = -1;
         ex->run(ex->ctx, &r, out);          /* может ждать: ядро, iptables -w */
 

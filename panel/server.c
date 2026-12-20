@@ -155,13 +155,25 @@ static int write_file_body(int fd, int in, size_t len, long long deadline) {
     return 0;
 }
 
-/* A response has either memory parts or a regular file opened by static_file.
-   The length of a file comes from fstat on that same descriptor. */
+struct export_log {
+    FILE *file;
+    size_t length;
+    char heading[128];
+};
+
+static int stream_export_log(int fd,struct export_log *log,long long deadline);
+
+/* All lengths are measured on the open descriptors used to stream the body. */
 static int send_response(int fd, int code, const char *reason, const char *type,
                          const char *extra, const response_part *parts, size_t count,
-                         int in, size_t file_len) {
+                         int in, size_t file_len, struct export_log *logs, size_t log_count) {
     size_t len = file_len;
     for (size_t i = 0; i < count; i++) { len += parts[i].len; }
+    for (size_t i=0;i<log_count;i++) {
+        size_t heading=strlen(logs[i].heading);
+        if (heading>SIZE_MAX-len || logs[i].length>SIZE_MAX-len-heading) return -1;
+        len+=heading+logs[i].length;
+    }
     char hdr[1024];
     int n = snprintf(hdr, sizeof hdr,
         "HTTP/1.1 %d %s\r\n"
@@ -183,6 +195,7 @@ static int send_response(int fd, int code, const char *reason, const char *type,
         rc = write_all(fd, parts[i].data, parts[i].len, deadline);
     }
     if (rc == 0 && in >= 0) { rc = write_file_body(fd, in, file_len, deadline); }
+    for (size_t i=0;!rc && i<log_count;i++) rc=stream_export_log(fd,&logs[i],deadline);
     int saved_errno = errno;
     int restored = fcntl(fd, F_SETFL, flags);
     if (rc != 0) { errno = saved_errno; return rc; }
@@ -192,7 +205,7 @@ static int send_response(int fd, int code, const char *reason, const char *type,
 static int response_ex(int fd, int code, const char *reason, const char *type,
                        const char *extra, const char *body, size_t len) {
     const response_part part = { body, len };
-    return send_response(fd, code, reason, type, extra, &part, 1, -1, 0);
+    return send_response(fd, code, reason, type, extra, &part, 1, -1, 0, NULL, 0);
 }
 
 static int response(int fd, int code, const char *reason, const char *type,
@@ -813,7 +826,7 @@ static int api_status(int fd, const d2k_panel_config *cfg, const char *query) {
             { b.p, prefix_len }, { live, knowledge_len }, { b.p + prefix_len, b.len - prefix_len }
         };
         int rc = b.failed ? -1 : send_response(fd, 200, "OK", "application/json; charset=utf-8",
-                                                NULL, parts, 3, -1, 0);
+                                                NULL, parts, 3, -1, 0, NULL, 0);
         free(live);
         return rc;
     }
@@ -870,7 +883,7 @@ static int static_file(int fd, const d2k_panel_config *cfg, const char *req,
         close(in);
         return response_ex(fd, 304, "Not Modified", type, extra, NULL, 0);
     }
-    int rc = send_response(fd, 200, "OK", type, extra, NULL, 0, in, (size_t)st.st_size);
+    int rc = send_response(fd, 200, "OK", type, extra, NULL, 0, in, (size_t)st.st_size, NULL, 0);
     int saved_errno = errno;
     close(in);
     errno = saved_errno;
@@ -1149,47 +1162,91 @@ static void diagnostic_instagram_dns(panel_buf *b,const d2k_panel_config *cfg) {
 
 #define DIAG_DOWNLOAD_EXTRA (8192+2*D2K_LIFE_LIMIT)
 
-/* Older opt-in reports include browsing identifiers and free-form classifier
- * messages. Strip those values from the attachment, including old snapshots
- * left on disk across an update. The local history viewer reads report.json. */
-static int scrub_download_events(char *body,size_t len) {
-    const char *array;
-    size_t size;
-    json_reader root={.p=body,.end=body+len};
-    if (!json_member(root,"events",&array,&size)) return 0;
-    json_reader r={.p=array,.end=array+size};
-    if (*r.p++!='[') return -1;
-    json_ws(&r);
-    while (r.p<r.end && *r.p!=']') {
-        json_reader event=r;
-        if (*r.p!='{' || json_value(&r)) return -1;
-        event.end=r.p;
-        static const char *const private_fields[]={
-            "target","ip","reason","outcome_reason","plan_id","box_id"
-        };
-        for (size_t i=0;i<sizeof private_fields/sizeof private_fields[0];i++) {
-            const char *value;
-            size_t n;
-            if (!json_member(event,private_fields[i],&value,&n)) continue;
-            if (*value!='"' || n<2) return -1;
-            char *dest=body+(value-(const char *)body);
-            dest[1]='"';
-            memset(dest+2,' ',n-2);
+/* Keep the file list local to the panel. No paths come from HTTP. */
+static void open_export_log(struct export_log *log,int dir,const char *name) {
+    int in=dir<0 ? -1 : openat(dir,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+    struct stat st;
+    if(in>=0) {
+        if(!fstat(in,&st) && S_ISREG(st.st_mode) && st.st_uid==geteuid() &&
+           st.st_nlink==1 && st.st_size>=0 && (uintmax_t)st.st_size<=SIZE_MAX) {
+            log->file=fdopen(in,"r");
+            if(log->file) log->length=(size_t)st.st_size;
         }
-        json_ws(&r);
-        if (r.p<r.end && *r.p==',') { r.p++; json_ws(&r); }
+        if(!log->file) close(in);
+    }
+    snprintf(log->heading,sizeof log->heading,"\n\n===== %s =====\n%s",name,
+             log->file ? "" : "[unavailable]\n");
+}
+
+/* Mask whole lines, preserving Content-Length. Never emit a fragment of an
+ * oversized line before knowing whether it contains a credential. */
+static void mask_log_line(char *line,size_t n) {
+    static const char *const markers[]={
+        "token", "password", "passwd", "secret", "authorization",
+        "cookie:", "private_key", "api_key", "apikey", "bearer ", "://", "key=", "key:", "pwd="
+    };
+    char lower[4097];
+    int hide=memchr(line,0,n)!=NULL;
+    for(size_t i=0;i<n;i++) {
+        unsigned char c=(unsigned char)line[i];
+        lower[i]=(char)(c>='A' && c<='Z' ? c+32 : c);
+    }
+    lower[n]=0;
+    for(size_t i=0;!hide && i<sizeof markers/sizeof markers[0];i++)
+        hide=strstr(lower,markers[i])!=NULL;
+    if(hide) memset(line,'*',n);
+}
+
+static int stream_export_log(int fd,struct export_log *log,long long deadline) {
+    if(write_all(fd,log->heading,strlen(log->heading),deadline)) return -1;
+    char buf[4096];
+    size_t used=0,left=log->length;
+    int oversized=0;
+    while(left) {
+        size_t want=sizeof buf-used;
+        if(want>left) want=left;
+        if(fread(buf+used,1,want,log->file)!=want) return -1;
+        used+=want;
+        left-=want;
+        size_t pos=0;
+        while(pos<used) {
+            char *nl=memchr(buf+pos,'\n',used-pos);
+            if(!nl && left && pos) break;
+            size_t n=nl ? (size_t)(nl-(buf+pos)) : used-pos;
+            if(oversized || (!nl && left)) memset(buf+pos,'*',n);
+            else mask_log_line(buf+pos,n);
+            oversized=!nl && left;
+            pos+=n+(nl!=NULL);
+        }
+        if(write_all(fd,buf,pos,deadline)) return -1;
+        used-=pos;
+        memmove(buf,buf+pos,used);
     }
     return 0;
 }
 
-static int download_diagnostics(int fd,const d2k_panel_config *cfg,char *body,size_t len) {
-    if (!cfg || !json_valid_object(body,body+len) || scrub_download_events(body,len))
-        return diagnostic_response(fd,500,"Internal Server Error","text/plain","",0);
-    while (len && body[len-1]!='}') len--;
-    size_t end=len-1;
-    while (end && strchr(" \r\n\t",body[end-1])) end--;
-    panel_buf b={.p=body,.len=len-1,.cap=len+DIAG_DOWNLOAD_EXTRA};
-    buf_puts(&b,body[end-1]=='{' ? "" : ",");
+static int api_diagnostics(int fd,const d2k_panel_config *cfg,const char *req,
+                           const char *method,const char *action) {
+    if(strcmp(method,"POST"))
+        return diagnostic_response(fd,405,"Method Not Allowed","text/plain","",0);
+    if(!cfg || !cfg->control_enabled || !d2k_panel_same_origin(cfg,req))
+        return diagnostic_response(fd,403,"Forbidden","text/plain","",0);
+    if(strcmp(action,"download"))
+        return diagnostic_response(fd,400,"Bad Request","text/plain","",0);
+
+    static const char *const names[]={
+        "telegram.log","service.log","d2kc.log","d2kd.log","panel.log",
+        "update.log","d2khttp.log","instagram-dns.log","instagram-dns-scheduler.log",
+        "shadow.log","shadow-daemon.log","shadow-why.jsonl"
+    };
+    enum { count=sizeof names/sizeof names[0] };
+    struct export_log logs[count]={0};
+    panel_buf b={.p=malloc(DIAG_DOWNLOAD_EXTRA),.cap=DIAG_DOWNLOAD_EXTRA};
+    if(!b.p) return diagnostic_response(fd,503,"Service Unavailable","text/plain","",0);
+    int dir=open(cfg->log_dir ? cfg->log_dir : "/opt/d2k/log",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    for(size_t i=0;i<count;i++) open_export_log(&logs[i],dir,names[i]);
+    if(dir>=0) close(dir);
+    buf_puts(&b,"{");
     buf_printf(&b,"\"router_at_download\":{\"epoch\":%lld,\"engine_running\":%s,\"controller_running\":%s,"
                "\"queue_id\":%d,\"nfqueue\":",(long long)time(NULL),
                engine_pid_running(cfg,NULL)?"true":"false",controller_pid_running(cfg)?"true":"false",cfg->queue_num);
@@ -1204,13 +1261,13 @@ static int download_diagnostics(int fd,const d2k_panel_config *cfg,char *body,si
     buf_printf(&b,",\"telegram_running\":%s,\"telegram_state\":",running?"true":"false");
     buf_json_string(&b,state);
     buf_puts(&b,",\"telegram_recent_events\":");
-    FILE *log=fopen("/opt/d2k/log/telegram.log","r");
+    FILE *log=logs[0].file;
     diagnostic_tunnel_events(&b,log);
-    if(log)fclose(log);
+    if(log)rewind(log);
     buf_puts(&b,",\"engine_recovery_events\":");
-    log=fopen("/opt/d2k/log/service.log","r");
+    log=logs[1].file;
     diagnostic_service_events(&b,log);
-    if(log)fclose(log);
+    if(log)rewind(log);
     struct stat live;
     buf_puts(&b,",\"live_snapshot\":");
     if(cfg->live_path && !stat(cfg->live_path,&live) && S_ISREG(live.st_mode))
@@ -1218,61 +1275,14 @@ static int download_diagnostics(int fd,const d2k_panel_config *cfg,char *body,si
                    (long long)difftime(time(NULL),live.st_mtime),(long long)live.st_mtime,(long long)live.st_size);
     else buf_puts(&b,"null");
     buf_puts(&b,"}}");
-    if(b.failed)return diagnostic_response(fd,500,"Internal Server Error","text/plain","",0);
-    return response_ex(fd,200,"OK","application/json; charset=utf-8",
-        "Cache-Control: no-store\r\nContent-Disposition: attachment; filename=\"d2k-diagnostics.json\"\r\n",body,b.len);
-}
-
-static int empty_download(int fd,const d2k_panel_config *cfg,const char *json) {
-    size_t len=strlen(json);
-    char *body=malloc(len+DIAG_DOWNLOAD_EXTRA);
-    if (!body) return diagnostic_response(fd,503,"Service Unavailable","text/plain","",0);
-    memcpy(body,json,len+1);
-    int rc=download_diagnostics(fd,cfg,body,len);
-    free(body);
+    response_part snapshot={b.p,b.len};
+    int rc=b.failed ? diagnostic_response(fd,500,"Internal Server Error","text/plain","",0)
+        : send_response(fd,200,"OK","text/plain; charset=utf-8",
+            "Cache-Control: no-store\r\nContent-Disposition: attachment; filename=\"d2k-logs.txt\"\r\n",
+            &snapshot,1,-1,0,logs,count);
+    for(size_t i=0;i<count;i++) if(logs[i].file) fclose(logs[i].file);
+    free(b.p);
     return rc;
-}
-
-static int api_diagnostics(int fd,const d2k_panel_config *cfg,const char *req,
-                           const char *method,const char *action) {
-    const char *dir=cfg&&cfg->diagnostics_dir?cfg->diagnostics_dir:D2K_DIAG_DIR;
-    if(!strcmp(method,"POST")) {
-        if(!cfg||!cfg->control_enabled||!d2k_panel_same_origin(cfg, req))
-            return diagnostic_response(fd,403,"Forbidden","application/json","{\"error\":\"same-origin control required\"}",sizeof "{\"error\":\"same-origin control required\"}"-1);
-        if(strcmp(action,"enable")&&strcmp(action,"disable"))
-            return diagnostic_response(fd,400,"Bad Request","application/json","{}",2);
-        if(d2k_diag_toggle(dir,!strcmp(action,"enable")))
-            return diagnostic_response(fd,500,"Internal Server Error","application/json","{\"error\":\"diagnostic toggle failed\"}",sizeof "{\"error\":\"diagnostic toggle failed\"}"-1);
-        const char *body=d2k_diag_enabled(dir)?"{\"enabled\":true}":"{\"enabled\":false}";
-        return diagnostic_response(fd,200,"OK","application/json",body,strlen(body));
-    }
-    if(strcmp(method,"GET"))return diagnostic_response(fd,405,"Method Not Allowed","text/plain","",0);
-    if(!d2k_diag_enabled(dir)) {
-        if(!strcmp(action,"download"))return empty_download(fd,cfg,"{\"enabled\":false}");
-        return diagnostic_response(fd,200,"OK","application/json","{\"enabled\":false}",17);
-    }
-    if(!strcmp(action,"status"))return diagnostic_response(fd,200,"OK","application/json","{\"enabled\":true}",16);
-    char path[512];struct stat st;
-    if(d2k_diag_path(path,sizeof path,dir,"report.json"))return diagnostic_response(fd,500,"Internal Server Error","text/plain","",0);
-    int in=open(path,O_RDONLY|O_NOFOLLOW);
-    if(in<0){
-        if(errno==ENOENT && !strcmp(action,"download")){
-            return empty_download(fd,cfg,"{\"enabled\":true,\"pending\":true,\"events\":[],\"samples\":[]}");
-        }
-        return diagnostic_response(fd,503,"Service Unavailable","application/json","{\"enabled\":true,\"pending\":true}",31);
-    }
-    if(fstat(in,&st)||!S_ISREG(st.st_mode)||st.st_size<0||(uint64_t)st.st_size>D2K_DIAG_REPORT_MAX) {
-        close(in);return diagnostic_response(fd,500,"Internal Server Error","text/plain","",0);
-    }
-    size_t len=(size_t)st.st_size,off=0;char *body=malloc(len+(!strcmp(action,"download") ? DIAG_DOWNLOAD_EXTRA : 1));
-    if(!body){close(in);return diagnostic_response(fd,503,"Service Unavailable","text/plain","",0);}
-    while(off<len){ssize_t n=read(in,body+off,len-off);if(n<0&&errno==EINTR)continue;if(n<=0)break;off+=(size_t)n;}
-    close(in);
-    int rc;
-    if(off!=len)rc=diagnostic_response(fd,503,"Service Unavailable","text/plain","",0);
-    else if(!strcmp(action,"download"))rc=download_diagnostics(fd,cfg,body,len);
-    else rc=diagnostic_response(fd,200,"OK","application/json; charset=utf-8",body,len);
-    free(body);return rc;
 }
 
 /* The proxy owns authentication. Require every matching upstream
