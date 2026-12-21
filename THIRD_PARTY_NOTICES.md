@@ -1,9 +1,17 @@
 # Third-party notices
 
-## D2K source
+## D2K — Dynamic2Keenetic
 
-The D2K C source is copyright 2026 Necronicle and is distributed under the
-MIT license below.
+Copyright (c) 2026 Necronicle. [Original project](https://github.com/necronicle/d2k).
+
+New D2K material and modifications from the licensing transition are covered
+by [D2K-PL-1.0](LICENSE) ([English translation](licenses/D2K-PL-1.0.en.txt)).
+The following MIT notice applies to previously MIT-licensed material only.
+The upstream baseline immediately before the transition is
+[f0c91ff3](https://github.com/necronicle/d2k/tree/f0c91ff3c7e4d6b9d624148a6b7fc13db23116b8).
+Third-party terms below are unchanged.
+
+## Earlier D2K material under MIT
 
 MIT License
 
@@ -62,12 +70,28 @@ disabling certificate-chain or hostname verification.
 
 ## Telegram configuration discovery
 
-The MTProto authentication, encryption, TCP discovery and DC configuration
-parser in `telegram/src/mtproto_*` and `telegram/src/dc_map.c` were adapted from
-`https://github.com/t0fox/d2o`, revision
-`f7636f01f69861701b7f5a7412de967a77e5650f`, files at the same paths.
-The upstream README at `6899df95fd9a3a2228c5b88ad71eb936f3effb8b` identifies the
-project license as MIT.
+D2K (Dynamic2Keenetic) uses the following adapted files for Telegram
+configuration discovery in the VPS collector. Source and destination paths
+are identical. Original project [D2O](https://github.com/t0fox/d2o), revision
+`f7636f01f69861701b7f5a7412de967a77e5650f`.
+
+- `telegram/include/tg_dc_map.h`
+- `telegram/include/tg_mtproto.h`
+- `telegram/include/tg_mtproto_auth.h`
+- `telegram/include/tg_mtproto_discovery.h`
+- `telegram/src/dc_map.c`
+- `telegram/src/mtproto_auth.c`
+- `telegram/src/mtproto_auth_keys.inc`
+- `telegram/src/mtproto_config.c`
+- `telegram/src/mtproto_crypto.c`
+- `telegram/src/mtproto_encrypted.c`
+- `telegram/src/mtproto_probe.c`
+
+D2K integrated these files in `f046bda3028d981a2efef086fa47a3f7d4b3ab6b`.
+The upstream README at `6899df95fd9a3a2228c5b88ad71eb936f3effb8b` lists MIT.
+The attribution below identifies the upstream contributors. It was added
+by D2K, not copied from an upstream file header. D2K-PL-1.0 applies only
+to new D2K contributions, without changing upstream rights.
 
 MIT License
 

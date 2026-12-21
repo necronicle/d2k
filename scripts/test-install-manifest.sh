@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
-# Source: https://github.com/necronicle/d2k
-# When copying or porting substantial portions of this code,
-# retain the copyright notice and the full MIT license text.
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+# D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
+# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # shellcheck disable=SC2013  # word lists (names, faces), not lines
 # Static check that the install chain carries every file the service needs:
@@ -120,9 +120,11 @@ else
         fail "package-release.sh cannot package $worst_arch"
     mkdir "$stage/tree" || fail "no room to unpack"
     tar -xzf "$stage/out/d2k-$worst_arch.tar.gz" -C "$stage/tree" || fail "release archive does not unpack"
-    for notice in LICENSE LICENSE-BINARY.md THIRD_PARTY_NOTICES.md licenses/Apache-2.0.txt; do
+    for notice in LICENSE LICENSE-BINARY.md THIRD_PARTY_NOTICES.md licenses/D2K-PL-1.0.en.txt licenses/Apache-2.0.txt licenses/zlib.txt; do
         cmp -s "$ROOT/$notice" "$stage/tree/$notice" || fail "release archive is missing or changes $notice"
     done
+    grep -Fxq 'https://github.com/necronicle/d2k/tree/d2k-manifest-test' "$stage/tree/SOURCE.txt" ||
+        fail "release archive lacks its versioned source link"
     tree_kb=$(du -sk "$stage/tree" | awk '{ print $1 }')
     gz_kb=$(du -k "$stage/out/d2k-$worst_arch.tar.gz" | awk '{ print $1 }')
     # Два пика: архив рядом с распакованным деревом, затем дерево рядом с

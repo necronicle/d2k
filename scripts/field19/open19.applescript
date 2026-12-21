@@ -1,9 +1,9 @@
 (*
   SPDX-FileCopyrightText: 2026 Necronicle
   SPDX-License-Identifier: MIT
-  Source: https://github.com/necronicle/d2k
-  When copying or porting substantial portions of this code,
-  retain the copyright notice and the full MIT license text.
+  D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
+  MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+  See LICENSE and THIRD_PARTY_NOTICES.md.
 *)
 
 set urls to {"https://rutracker.org/", "https://fost.club/", "https://nnmclub.to/", "http://www.fast-torrent.ru/", "https://lostfilm.tv/", "https://kinozal.me/", "https://bible-center.ru/", "https://ru.numista.com/", "https://rua.gr/", "https://enimerosi.com/", "https://romfea.gr/", "https://katzauction.com/", "https://spzh.eu/ru/", "https://flibusta.is/", "https://web.facebook.com/", "https://adguard.com/", "https://mailsuite.com/", "https://cloudflare.com/", "https://speed.cloudflare.com/"}

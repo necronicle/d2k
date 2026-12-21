@@ -1,6 +1,9 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
 # SPDX-License-Identifier: MIT
+# D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
+# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# See LICENSE and THIRD_PARTY_NOTICES.md.
 # Pilot: d2k-dns-lease.sh BRIDGE ROUTER POLICY PORT
 # POLICY is default, all, only:0xHEX or except:0xHEX. An unresolved policy disables the pilot.
 # A single timed destination entry enables DNS for the selected bridge.

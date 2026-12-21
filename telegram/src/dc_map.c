@@ -1,7 +1,8 @@
-/* SPDX-FileCopyrightText: 2026 D2O contributors
+/*
  * SPDX-License-Identifier: MIT
- * Source: https://github.com/t0fox/d2o (f7636f01f69861701b7f5a7412de967a77e5650f)
- * Keep the MIT notice in THIRD_PARTY_NOTICES.md when redistributing. */
+ * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
+ * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * Adapted from D2O. See LICENSE and THIRD_PARTY_NOTICES.md. */
 #define _POSIX_C_SOURCE 200809L
 #include "tg_dc_map.h"
 

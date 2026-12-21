@@ -1,7 +1,9 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
 # SPDX-License-Identifier: MIT
-# Source: https://github.com/necronicle/d2k
+# D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
+# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# See LICENSE and THIRD_PARTY_NOTICES.md.
 # Offline workflow regression checks. No arguments.
 set -eu
 cd "$(dirname "$0")/../.github/workflows"

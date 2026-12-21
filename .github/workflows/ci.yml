@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
-# Source: https://github.com/necronicle/d2k
-# When copying or porting substantial portions of this code,
-# retain the copyright notice and the full MIT license text.
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+# D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
+# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# See LICENSE and THIRD_PARTY_NOTICES.md.
 
 name: CI
 
@@ -58,6 +58,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # Compare source with the last MIT revision.
+      - name: Verify D2K license headers and upstream notices
+        run: python3 scripts/check-license.py
       - name: Install shellcheck
         run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
       # One list for CI and scripts/check.sh, kept in scripts/lint-shell.sh.

@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
 # SPDX-License-Identifier: MIT
-# Source: https://github.com/necronicle/d2k
-# When copying or porting substantial portions of this code,
-# retain the copyright notice and the full MIT license text.
+# D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
+# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # Resolve Instagram/fbcdn A records through d2k's own C resolver
 # on the VPS (d2k-enroll POST /resolve) and reconcile IPv4 pins during a full refresh.

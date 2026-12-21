@@ -1,4 +1,9 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Necronicle
+# SPDX-License-Identifier: MIT
+# D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
+# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# See LICENSE and THIRD_PARTY_NOTICES.md.
 # ОКНО WARP НА МАКЕ С ГАРАНТИРОВАННЫМ ВЫКЛЮЧЕНИЕМ (12.12.2026, доработано 14.12.2026).
 #
 # Зачем. WARP на Маке поднимает полный туннель. Если провайдер его режет,

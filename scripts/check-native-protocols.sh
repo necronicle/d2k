@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
 # SPDX-License-Identifier: MIT
-# Source: https://github.com/necronicle/d2k
-# When copying or porting substantial portions of this code,
-# retain the copyright notice and the full MIT license text.
+# D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
+# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # Independent TLS 1.2/1.3 and HTTP/3 application proof over native IPv6.
 # Docker only; never contacts the router or a public application endpoint.

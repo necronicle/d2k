@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
 # SPDX-License-Identifier: MIT
-# Source: https://github.com/necronicle/d2k
-# When copying or porting substantial portions of this code,
-# retain the copyright notice and the full MIT license text.
+# D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
+# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # Read `ip -4 -o addr show scope global` and print one safe LAN bind address.
 # Prefer Keenetic's primary LAN bridge; otherwise use the first RFC1918 address.

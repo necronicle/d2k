@@ -1,5 +1,8 @@
-/* SPDX-License-Identifier: MIT
- * Copyright (c) 2026 Necronicle */
+/* SPDX-FileCopyrightText: 2026 Necronicle
+ * SPDX-License-Identifier: MIT
+ * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
+ * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * See LICENSE and THIRD_PARTY_NOTICES.md. */
 #include "tg_general_map.h"
 #include <stdio.h>
 #include <time.h>

@@ -1,7 +1,8 @@
 /* SPDX-FileCopyrightText: 2026 Necronicle
  * SPDX-License-Identifier: MIT
- * Source: https://github.com/necronicle/d2k
- * Retain the copyright notice and MIT license when adapting this code. */
+ * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
+ * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * See LICENSE and THIRD_PARTY_NOTICES.md. */
 static void media_tls(d2k_session *s, const char *name, uint8_t client, uint8_t server, uint64_t now) {
     uint8_t pkt[256]={0x45},buf[2048];
     uint8_t *h=pkt+40;

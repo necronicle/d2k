@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
-# Source: https://github.com/necronicle/d2k
-# When copying or porting substantial portions of this code,
-# retain the copyright notice and the full MIT license text.
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+# D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
+# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # Упаковка выпуска для d2k-update.sh: на каждую арку архив d2k-<арка>.tar.gz с
 # тем, что берёт установщик (scripts/install.sh, D2K_LOCAL), и latest.json с
@@ -44,11 +44,13 @@ for arch in $ARCHES; do
     mkdir -p "$tree/internal/web"
     cp -R "$ROOT/internal/web/assets" "$tree/internal/web/assets"
     cp "$ROOT/LICENSE" "$ROOT/LICENSE-BINARY.md" "$ROOT/THIRD_PARTY_NOTICES.md" "$tree/"
+    printf '%s\n' "$RELEASE_ID" "https://github.com/necronicle/d2k/tree/$RELEASE_ID" > "$tree/SOURCE.txt"
     mkdir -p "$tree/licenses"
+    cp "$ROOT/licenses/D2K-PL-1.0.en.txt" "$tree/licenses/"
     cp "$ROOT/licenses/Apache-2.0.txt" "$tree/licenses/"
     cp "$ROOT/licenses/zlib.txt" "$tree/licenses/zlib.txt"
     tar -czf "$OUT/d2k-$arch.tar.gz" -C "$tree" builds scripts files internal core \
-        LICENSE LICENSE-BINARY.md THIRD_PARTY_NOTICES.md licenses
+        LICENSE LICENSE-BINARY.md THIRD_PARTY_NOTICES.md SOURCE.txt licenses
     sum=$(sha "$OUT/d2k-$arch.tar.gz")
     assets="$assets${assets:+,}\"$arch\":{\"sha256\":\"$sum\"}"
 done
