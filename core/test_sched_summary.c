@@ -1527,6 +1527,39 @@ static void measurement_timeout_does_not_cooldown(void) {
     }
 }
 
+/* #75: the full direct check of a late reset returned a short challenge.
+   A later confirmed retransmission must still reach the scheduler. */
+static void short_probe_then_late_repeat(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    task *t=fixture(s);
+    d2k_sched_set_say(s,collect,NULL);
+    t->state=T_ASKING; t->res_ready=1;
+    t->trigger_code=D2K_SUSPECT_RST_AFTER_APP;
+    t->res.verdict=D2K_V_INCONCLUSIVE;
+    t->vol.verdict=D2K_VOL_SHORT; t->vol.rx_short=1;
+    t->vol.rx_short_bytes=5000; t->vol.rx_short_status=403;
+    (void)d2k_sched_tick(s,900);
+    CHECK(t->state==T_RESTING);
+    d2k_ev ev={.kind=D2K_EV_SUSPECT,.family=4,.transport=6,
+               .low_port=51001,.high_port=443,.client_side=1,
+               .code=D2K_SUSPECT_LATE_SILENCE};
+    strcpy(ev.name,"summary.example");
+    inet_pton(AF_INET,"127.0.0.1",ev.high_ip);
+    CHECK(cooldown_blocks(s,ev.name,6,4,ev.code,&ev,NULL));
+    ev.num=1;
+    CHECK(!cooldown_blocks(s,ev.name,6,4,ev.code,&ev,NULL));
+    s->pending_flow_cut_kb=16;
+    captured_worker=NULL;capture_spawn=1;
+    (void)on_suspect_as(s,&ev,ev.name,0);
+    capture_spawn=0;
+    t=task_of(s,ev.name,6,4);
+    CHECK(t && t->state!=T_RESTING && t->trigger_code==ev.code && t->flow_cut_kb==16);
+    if(t && captured_worker) t->th_live=0; /* no real thread in this fixture */
+    captured_worker=NULL;
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
 /* A short refusal on the probe cannot decide the client's transfer.
    Carry the measured cut through the worker boundary and into planning. */
 static void client_cut_after_clear_handshake(int volume_only, int short_bytes, int direct_status,
@@ -1562,12 +1595,22 @@ static void client_cut_after_clear_handshake(int volume_only, int short_bytes, i
     t->ver.level=D2K_VER_APPLICATION; t->ver.name_ok=1; t->ver.negotiated_tls=1;
     t->ver.status=status;
     t->ver.body_complete=complete;
-    t->ver.body_bytes=111;
+    t->ver.body_bytes=short_bytes;
     verify_confirm(s,t,900);
     CHECK(!cat.n_boxes && !s->confirms && strstr(rows,"outcome=inconclusive"));
     CHECK(cooldown_blocks(s,"summary.example",6,4,D2K_SUSPECT_TCP_STALL,NULL,NULL)==defer);
     CHECK(cooldown_blocks(s,"summary.example",6,4,D2K_SUSPECT_RST_AFTER_APP,NULL,NULL)==defer);
     CHECK(!cooldown_blocks(s,"summary.example",6,4,D2K_SUSPECT_RST,NULL,NULL));
+    /* A confirmed retransmission after the initial window is fresh evidence,
+       but the same one repeated after another short denial is not. */
+    d2k_ev late={.code=D2K_SUSPECT_LATE_SILENCE,.family=4,.transport=6,.num=2};
+    CHECK(!cooldown_blocks(s,"summary.example",6,4,late.code,&late,NULL));
+    if(defer) {
+        target_cooldown *cd=cooldown_find(s,"summary.example",6,4);
+        CHECK(cd!=NULL);
+        if(cd) cd->signal_code=late.code;
+        CHECK(cooldown_blocks(s,"summary.example",6,4,late.code,&late,NULL));
+    }
     CHECK(!cooldown_blocks(s,"summary.example",6,6,D2K_SUSPECT_TCP_STALL,NULL,NULL));
     s->now_ms+=SCHED_INCOMPLETE_BACKOFF_MS;
     CHECK(!cooldown_blocks(s,"summary.example",6,4,D2K_SUSPECT_TCP_STALL,NULL,NULL));
@@ -2103,9 +2146,12 @@ int main(void) {
     CHECK(!name_hard_excluded("okko.tv.example"));
     CHECK(!name_hard_excluded("okko.tvx"));
     challenge_client_trial();
+    short_probe_then_late_repeat();
     client_cut_after_clear_handshake(0, 1861, 403, 503, 1, 0);
     client_cut_after_clear_handshake(0, 13, 200, 403, 1, 0);
     client_cut_after_clear_handshake(1, 450, 403, 403, 0, 0);
+    client_cut_after_clear_handshake(0, 9, 404, 404, 1, 1);
+    client_cut_after_clear_handshake(0, 9, 404, 403, 1, 0);
     client_cut_after_clear_handshake(0, 111, 403, 403, 1, 1);
     client_cut_after_clear_handshake(1, 111, 403, 403, 1, 1);
     synthesis_worker_measures_identity();

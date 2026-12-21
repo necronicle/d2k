@@ -206,6 +206,34 @@ table d2k | grep -qF 'ct original packets 6-18446744073709551615 tcp flags & rst
 S99_SNIPPET='fw_up' s99 "$TMP/nftonly"
 ok "PORTS and CONNBYTES from the config are converted to nft ranges"
 
+# #75. A late observation is opt-out on nft in apply only.
+! table d2k | grep -q '0x40000000' || fail "late delivery active in observe"
+S99_SNIPPET='MODE=apply; fw_up && fw_installed' s99 "$TMP/nftonly" || fail "late auto"
+r=$(table d2k)
+for direction in original reply; do
+    port=dport; [ "$direction" = original ] || port=sport
+    want "meta l4proto tcp ct direction $direction th $port { 0-65535 } ct mark & 0x40000000 != 0 queue num 2000 bypass"
+    want "meta l4proto udp ct direction $direction ct mark & 0x40000000 != 0 queue num 2000 bypass"
+done
+# shellcheck disable=SC2016
+args=$(S99_SNIPPET='MODE=apply; watch_validate || exit 1; spawn_daemon() { echo "$*"; return 1; }; spawn_datapath || :' s99 "$TMP/nftonly")
+case " $args " in
+    *" --late-rules "*) fail "nft requested iptables fallback" ;;
+    *" --late-watch-mark 0x40000000 "*) ;;
+    *) fail "missing nft mark on daemon command" ;;
+esac
+sed 's/0x40000000/0x40000001/g' "$TMP/nft/inet_d2k" > "$TMP/bad"
+mv "$TMP/bad" "$TMP/nft/inet_d2k"
+if S99_SNIPPET='MODE=apply; fw_installed' s99 "$TMP/nftonly"; then fail "altered late delivery accepted"; fi
+S99_SNIPPET='MODE=apply; LATE_WATCH=1; fw_up && fw_installed' s99 "$TMP/nftonly" || fail "explicit late"
+if S99_SNIPPET='MODE=apply; TCP_WATCH=1; watch_validate' s99 "$TMP/nftonly"; then fail "nft TCP_WATCH"; fi
+for cfg in 'LATE_WATCH=0' 'MARK=0x40000001'; do
+    S99_SNIPPET="MODE=apply; $cfg; fw_up && fw_installed" s99 "$TMP/nftonly" || fail "$cfg"
+    ! table d2k | grep -q 'ct mark & 0x40000000' || fail "late rule with $cfg"
+done
+S99_SNIPPET='fw_up' s99 "$TMP/nftonly" || fail "restore observe"
+ok "nft late delivery respects mode and mark ownership"
+
 # --- replace atomically, keep the RST sets ----------------------------------
 printf '\t# live probe element\n' >> "$TMP/nft/inet_d2k_rst"
 : > "$TMP/nft/calls"

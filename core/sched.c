@@ -3415,6 +3415,11 @@ static int cooldown_blocks(d2k_sched *s, const char *name, uint8_t transport,
         !is_late_volume_suspicion(signal_code)) {
         return 0;
     }
+    /* #75: a token-matched retransmission seen on the wire adds evidence
+       that a late close or the initial stall counters did not provide. */
+    if (c->late_rst_only && !c->challenge && event && event->num &&
+        signal_code == D2K_SUSPECT_LATE_SILENCE && c->signal_code != signal_code)
+        return 0;
     /* A changed symptom after a direct CLEAR is fresh evidence. Do not let a
        stale negative suppress it. A bot challenge is different: stay quiet
        for this exact origin even if the datapath reports another symptom. */
@@ -13342,6 +13347,15 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         return 0;
     }
     task *t = task_of(s, name, ev->transport, ev->family);
+    /* #75: don't let the resting slot swallow a fresh retransmission
+       admitted by cooldown_blocks. Keep all active or deferred work. */
+    if (t && t->state == T_RESTING && !t->deferred && ev->transport == 6 &&
+        ev->code == D2K_SUSPECT_LATE_SILENCE && ev->num &&
+        is_late_volume_suspicion(t->trigger_code) && t->trigger_code != ev->code &&
+        t->vol.rx_short && !t->vol.rx_cut) {
+        task_reset(s,t);
+        t = NULL;
+    }
     int ordinary_tcp_rst = ev->transport == 6 && ev->code == D2K_SUSPECT_RST;
     const int late_app_rst = is_late_volume_suspicion(ev->code);
     if (t && t->state == T_VOICE_TRIAL && voice_trial_owned(t) &&
@@ -14829,15 +14843,16 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
         say(s,"по %s: зонд получил HTTP %d, восстановление прерванной загрузки не проверено",
             t->name,t->ver.status);
         search_report(s,t,now_ms,"inconclusive","none","проверка получила страницу ошибки вместо ресурса");
-        /* #78: the same short denial before and during the trial tells
+        /* #75/#78: the same short denial before and during the trial tells
            us nothing about the client download. Only defer late signals. */
-        if (t->vol.rx_from_client && t->vol.rx_short && t->vol.rx_short_status==403 &&
-            t->ver.status==403 && t->ver.body_complete &&
+        if (t->vol.rx_from_client && t->vol.rx_short &&
+            (t->vol.rx_short_status==403 || t->vol.rx_short_status==404) &&
+            t->ver.status==t->vol.rx_short_status && t->ver.body_complete &&
             t->ver.body_bytes < (uint64_t)D2K_VOL_MIN_KB * 1024 &&
             is_late_volume_suspicion(t->trigger_code)) {
             cooldown_record(s,t,3);
-            say(s,"по %s оба запроса зонда получили короткий HTTP 403, повторный замер позднего обрыва отложен на %lld мин",
-                t->name,(long long)(SCHED_INCOMPLETE_BACKOFF_MS / 60000));
+            say(s,"по %s оба запроса зонда получили короткий HTTP %d, повторный замер позднего обрыва отложен на %lld мин",
+                t->name,t->ver.status,(long long)(SCHED_INCOMPLETE_BACKOFF_MS / 60000));
         }
         trial_retire(s,t);task_done(s,t);return;
     }
@@ -18773,7 +18788,10 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                                   : t->vol.rx_unmeasured
                                       ? "прикладная проверка не получила полного HTTP-ответа"
                                       : "замер не подтвердил блокировку: подбор не открыт");
-                    cooldown_record(s, t, 2);
+                    int short_late = t->transport == 6 && !encrypted_dns_task(t) &&
+                        is_late_volume_suspicion(t->trigger_code) && t->vol.rx_short &&
+                        !t->vol.rx_cut && r.verdict == D2K_V_INCONCLUSIVE;
+                    cooldown_record(s, t, short_late ? 3 : 2);
                     say(s, "по %s результат неубедителен — повторный замер отложен на %lld мин",
                         t->name, (long long)(SCHED_INCOMPLETE_BACKOFF_MS / 60000));
                 }

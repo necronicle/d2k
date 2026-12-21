@@ -623,13 +623,11 @@ LATE_WATCH_WHY=
 watch_auto_resolve() {
     if [ "${LATE_WATCH:-0}" = auto ]; then
         LATE_WATCH=0
-        if [ "$FW_BACKEND" != iptables ]; then
-            LATE_WATCH_WHY="правила поздней доставки есть только для iptables"
-        elif [ "$MODE" != apply ]; then
+        if [ "$MODE" != apply ]; then
             LATE_WATCH_WHY="режим $MODE"
         elif [ "$(( (MARK | PROBE_MARK | MEASURE_MARK | HTTPUP_MARK) & 0x60000000 ))" != 0 ]; then
             LATE_WATCH_WHY="служебные биты 0x60000000 заняты метками службы"
-        elif ! iptables -m connmark --help >/dev/null 2>&1; then
+        elif [ "$FW_BACKEND" = iptables ] && ! iptables -m connmark --help >/dev/null 2>&1; then
             LATE_WATCH_WHY="нет расширения xt_connmark"
         else
             LATE_WATCH=1
@@ -656,8 +654,9 @@ watch_validate() {
     case "${TCP_WATCH:-0}" in 0) [ "${LATE_WATCH:-0}" = 1 ] || return 0 ;; 1) ;; *) say "TCP_WATCH должен быть 0 или 1"; return 1 ;; esac
     # Оба наблюдения делят служебные биты 0x60000000 (connmark 0x40000000,
     # nfmark 0x20000000): проверка меток общая.
-    [ "$FW_BACKEND" = iptables ] && [ "$MODE" = apply ] || {
-        say "TCP_WATCH/LATE_WATCH пока требуют iptables и MODE=apply"; return 1;
+    [ "$MODE" = apply ] || { say "TCP_WATCH/LATE_WATCH требуют MODE=apply"; return 1; }
+    [ "$FW_BACKEND" = iptables ] || [ "${TCP_WATCH:-0}" = 0 ] || {
+        say "TCP_WATCH требует iptables"; return 1;
     }
     for wm in "$MARK" "$PROBE_MARK" "$MEASURE_MARK" "$HTTPUP_MARK"; do
         [ "$((wm & 0x60000000))" = 0 ] || {
@@ -1619,6 +1618,15 @@ nft_ruleset() (
     voice=$(nft_list "$VOICE_PORTS")
     voicewin=$(nft_count "$VOICE_CONNBYTES")
     q="queue num $QUEUE_NUM bypass"
+    # The daemon marks only the observed conntrack entry. Never copy the
+    # bit to a packet mark or set it on every new connection.
+    lw_out='' lw_in=''
+    if [ "${LATE_WATCH:-0}" = 1 ]; then
+        lw_out="meta l4proto tcp ct direction original th dport { $ports } ct mark & 0x40000000 != 0 $q
+                meta l4proto udp ct direction original ct mark & 0x40000000 != 0 $q"
+        lw_in="meta l4proto tcp ct direction reply th sport { $ports } ct mark & 0x40000000 != 0 $q
+               meta l4proto udp ct direction reply ct mark & 0x40000000 != 0 $q"
+    fi
     pf_clear='' pf_out='' pf_in='' pf_nat=''
     pf_family='meta nfproto ipv4 '
     [ "${D2K_PREFLIGHT_V6:-0}" != 1 ] || pf_family=''
@@ -1673,6 +1681,7 @@ table inet $NFT_TABLE {
 		meta mark != $PROBE_MARK meta l4proto { tcp, udp } th dport { $dns } return
 		ct status dnat return
 		$gate_out
+		$lw_out
 $( [ "${D2K_PREFLIGHT:-0}" != 1 ] || printf '        %smeta l4proto tcp ct direction original ct mark & %s != 0 %s\n' "$pf_family" "$PF_CONN_BIT" "$q" )
 		meta l4proto tcp ct direction original th dport { $ports } ct original packets $win $q
 		meta l4proto tcp ct direction original th dport { $ports } ct original packets $late tcp flags & rst == rst $q
@@ -1694,6 +1703,7 @@ $( [ "${D2K_PREFLIGHT:-0}" != 1 ] || printf '        %smeta l4proto tcp ct direc
 		meta l4proto { tcp, udp } th sport { $dns } return
 		ct status dnat return
 		$gate_in
+		$lw_in
 $( [ "${D2K_PREFLIGHT:-0}" != 1 ] || printf '        %smeta l4proto tcp ct direction reply ct mark & %s != 0 %s\n' "$pf_family" "$PF_CONN_BIT" "$q" )
 		meta l4proto tcp ct direction reply th sport { $ports } ct reply packets $late tcp flags & rst == rst $q
 		meta l4proto tcp ct direction reply th sport { $ports } ct reply packets $late tcp flags & fin == fin $q
@@ -1774,6 +1784,23 @@ fw_nft_installed() (
         pf_want=$(nft_ruleset | nft_preflight_contract) || return 1
         pf_got=$(printf '%s\n' "$listed" | nft_preflight_contract) || return 1
         [ "$pf_got" = "$pf_want" ] || return 1
+    fi
+    if [ "${LATE_WATCH:-0}" = 1 ]; then
+        # nft may render "meta l4proto tcp th dport" as "tcp dport".
+        printf '%s\n' "$listed" | awk '
+            $1 == "chain" { chain = $2; next }
+            $1 == "}" { chain = ""; next }
+            /ct mark & 0x40000000 != (0|0x0+) / && /queue/ && /bypass/ {
+                if (chain=="out" && /ct direction original/) {
+                    if (/tcp / && /dport/) ot++
+                    if (/udp /) ou++
+                }
+                if (chain=="in_rules" && /ct direction reply/) {
+                    if (/tcp / && /sport/) it++
+                    if (/udp /) iu++
+                }
+            }
+            END { exit !(ot==1 && ou==1 && it==1 && iu==1) }' || return 1
     fi
     # nft печатает правило по-своему («queue flags bypass to 2000»), поэтому
     # сверяется число правил очереди с bypass и своим номером очереди.
@@ -2877,7 +2904,12 @@ spawn_datapath() {
     [ "${D2K_PREFLIGHT:-0}" != 1 ] || set -- "$@" --preflight --provider-ips "$RUNTIME_DIR/provider-ips"
     [ "${D2K_PREFLIGHT_V6:-0}" != 1 ] || set -- "$@" --preflight-ipv6
     [ "${TCP_WATCH:-0}" != 1 ] || set -- "$@" --watch-release-bit 0x20000000
-    [ "${LATE_WATCH:-0}" != 1 ] || set -- "$@" --late-watch-mark 0x40000000 --late-rules
+    if [ "${LATE_WATCH:-0}" = 1 ]; then
+        set -- "$@" --late-watch-mark 0x40000000
+        # The exact-rule fallback invokes iptables. On nft a failed mask
+        # check must leave the conntrack entry untouched.
+        [ "$FW_BACKEND" != iptables ] || set -- "$@" --late-rules
+    fi
     # shellcheck disable=SC2046  # ключ и значение — два слова нарочно
     set -- "$@" $(policy_args)
     [ "${EXP_CONTROL:-0}" != 1 ] || set -- "$@" --exp-control "$EXP_SOCK"
