@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -559,6 +559,10 @@ void d2k_ctlsrv_command(void *vctx, uint16_t type, const uint8_t *b, size_t len)
     }
     case D2K_CMD_SET_PREFLIGHT_LEASE:
     case D2K_CMD_DEL_PREFLIGHT_LEASE: {
+        /* The v34 lease scope/format already carries client, server, name,
+         * port, TLS shape and an exact expiry. A preflight program uses its
+         * path and requires the preflight flag; an ordinary TLS plan carries
+         * path zero and is a bounded download trial for that client only. */
         d2k_pf_scope scope={0};uint16_t name_len=0;uint32_t lease_ms=0;const uint8_t *id=NULL;
         if(len>=D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN) {
             scope.family=b[0];memcpy(scope.client,b+1,16);memcpy(scope.server,b+17,16);
@@ -571,18 +575,36 @@ void d2k_ctlsrv_command(void *vctx, uint16_t type, const uint8_t *b, size_t len)
             }
         }
         int set=type==D2K_CMD_SET_PREFLIGHT_LEASE;
-        if(!id||(set&&(!lease_ms||lease_ms>D2K_PREFLIGHT_LEASE_MAX_MS||
-            len<=D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN+name_len+16))||
-            (!set&&(len!=D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN+name_len+16))||
-            !canonical_address(scope.family,scope.client)||!canonical_address(scope.family,scope.server) ||
-            (scope.shape!=D2K_PLAN_SHAPE_MODERN&&scope.shape!=D2K_PLAN_SHAPE_LEGACY)) {
+        if(!id || !canonical_address(scope.family,scope.client) ||
+           !canonical_address(scope.family,scope.server) ||
+           (set && (!lease_ms || lease_ms>D2K_PREFLIGHT_LEASE_MAX_MS ||
+                    len<=D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN+name_len+16)) ||
+           (!set && len!=D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN+name_len+16)) {
             ack(cx,type,0,D2K_ACK_BAD_ARGS);return;
         }
         memcpy(cx->area_id,id,16);
-        if(!set) {(void)d2k_session_del_preflight_lease(cx->sess,&scope,id);ack(cx,type,1,D2K_ACK_OK);return;}
+        if(!set) {
+            if(scope.path) (void)d2k_session_del_preflight_lease(cx->sess,&scope,id);
+            else d2k_rx_trial_del(tab,&scope,id);
+            ack(cx,type,1,D2K_ACK_OK);return;
+        }
         if(cx->now_ns>UINT64_MAX-(uint64_t)lease_ms*1000000) {ack(cx,type,0,D2K_ACK_BAD_ARGS);return;}
         d2k_plan *plan=NULL;char err[200];size_t off=D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN+name_len+16;
         if(d2k_plan_load(b+off,len-off,&plan,err,sizeof err)) {ack(cx,type,0,D2K_ACK_BAD_PLAN);return;}
+        if(!plan->preflight) {
+            if(scope.path || (scope.shape!=D2K_PLAN_SHAPE_MODERN &&
+                              scope.shape!=D2K_PLAN_SHAPE_ECH_TCP) ||
+               lease_ms>D2K_RX_LEASE_MAX_MS) {
+                d2k_plan_free(plan);ack(cx,type,0,D2K_ACK_BAD_ARGS);return;
+            }
+            int rc=d2k_rx_trial_set(tab,&scope,cx->now_ns,cx->now_ns+(uint64_t)lease_ms*1000000,id,plan);
+            if(!rc)d2k_plantab_binding(tab,plan,&cx->installed_binding);
+            ack(cx,type,!rc,rc==-1?D2K_ACK_NO_ROOM:rc?D2K_ACK_BAD_ARGS:D2K_ACK_OK);
+            return;
+        }
+        if(scope.shape!=D2K_PLAN_SHAPE_MODERN && scope.shape!=D2K_PLAN_SHAPE_LEGACY) {
+            d2k_plan_free(plan);ack(cx,type,0,D2K_ACK_BAD_ARGS);return;
+        }
         int rc=d2k_session_set_preflight_lease(cx->sess,&scope,cx->now_ns,
             cx->now_ns+(uint64_t)lease_ms*1000000,id,plan);
         if(!rc) {

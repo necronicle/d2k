@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -40,5 +40,16 @@ int main(void) {
     if(d2k_session_find_preflight_lease(cx.sess,&scope,100))FAIL();
     d2k_ctlsrv_command(&cx,D2K_CMD_SET_PREFLIGHT_LEASE,command,n-1);
     if(!cx.bad_cmds)FAIL();
+    const uint8_t tls[]={'D','2','K','P',0,1,0,1,0,0,0,2,0,2,0,2,6,1,1,3,0,1,0};
+    scope.path=command[37]=0;
+    scope.shape=command[33]=D2K_PLAN_SHAPE_ECH_TCP;
+    n=46+name_len+16;
+    memcpy(command+n,tls,sizeof tls);
+    d2k_ctlsrv_command(&cx,D2K_CMD_SET_PREFLIGHT_LEASE,command,n+sizeof tls);
+    if(!cx.installed_binding.temporary || cx.installed_binding.kind!=D2K_BIND_NAME ||
+       !d2k_rx_trial_find(d2k_session_plans(cx.sess),&scope,123,(uint8_t[16]){1},1,100))FAIL();
+    memset(command+40,0,4);
+    d2k_ctlsrv_command(&cx,D2K_CMD_DEL_PREFLIGHT_LEASE,command,n);
+    if(d2k_rx_trial_find(d2k_session_plans(cx.sess),&scope,123,(uint8_t[16]){1},1,101))FAIL();
     d2k_session_free(cx.sess);puts("preflight lease control: all checks passed");return 0;
 }

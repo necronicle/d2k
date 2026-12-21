@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -319,6 +319,8 @@ static inline int d2k_ctl_binding_read(d2k_binding_context *b,const uint8_t *p,s
 #define D2K_CMD_SET_PREFLIGHT_TRIAL 0x009E /* endpoint key, verifier source port, plan, request ID */
 #define D2K_CMD_SET_PREFLIGHT_LEASE 0x00A1 /* scoped client/server/name/path/form + expiry + lease ID + Plan */
 #define D2K_CMD_DEL_PREFLIGHT_LEASE 0x00A2 /* scope + lease ID; wrong/absent ID is a no-op */
+/* Local bound for an ordinary TLS plan carrying the lease scope below. */
+#define D2K_RX_LEASE_MAX_MS 120000u
 #define D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN 46u /* family/client/server/shape/path/port/lease-ms/name-len */
 #define D2K_PREFLIGHT_LEASE_MAX_MS 86400000u /* local resource bound, not a network fact */
 #define D2K_CMD_SET_DNS_ENDPOINT 0x009D /* endpoint key(20), measured length u16 BE, Plan, request ID(16) */

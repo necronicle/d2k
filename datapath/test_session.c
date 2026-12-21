@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -5183,7 +5183,7 @@ int main(void) {
                    for the bounded owning assembly (never guess MODERN). */
                 /* Issue #2: scenario 9 has an ECH/GREASE hello but only a
                    learned MODERN suffix, including segmented ClientHello. */
-                for (int scenario = 0; scenario < 12; scenario++) {
+                for (int scenario = 0; scenario < 13; scenario++) {
                     uint8_t late[2048];
                     memcpy(late, whole, whole_len);
                     size_t late_len = whole_len;
@@ -5216,10 +5216,15 @@ int main(void) {
                     uint16_t port = (uint16_t)(47540 + scenario);
                     d2k_plan *vp = NULL;
                     if (scenario != 3) {
-                        CHECK(d2k_plan_load(scenario >= 10 ? plan_bytes : strict_plan,
-                                            scenario >= 10 ? sizeof plan_bytes : sizeof strict_plan, &vp,
+                        CHECK(d2k_plan_load(scenario == 10 || scenario == 11 ? plan_bytes : strict_plan,
+                                            scenario == 10 || scenario == 11 ? sizeof plan_bytes : sizeof strict_plan, &vp,
                                             err, sizeof err) == 0, "late version plan parse");
-                        if (scenario >= 10) {
+                        if (scenario == 12) {
+                            d2k_pf_scope scope={.family=4,.client={192,168,1,67},.server={1,2,3,4},
+                                .name="hetzner.com",.server_port=htons16(443),.shape=D2K_PLAN_SHAPE_ECH_TCP};
+                            CHECK(!d2k_rx_trial_set(d2k_session_plans(v),&scope,0,100,
+                                  (uint8_t[16]){75},vp),"rx fragmented trial install");
+                        } else if (scenario >= 10) {
                             CHECK(d2k_plantab_set_name_bound(d2k_session_plans(v), name,
                                 sizeof name - 1, 1, vp,D2K_PLAN_SHAPE_MODERN,4)==0,
                                 "strict plain TLS bound install");
@@ -5257,7 +5262,18 @@ int main(void) {
                             hold_release, v, &vb) == 2 && vb.count == 2,
                             "late version assembly lost original IDs");
                         d2k_session_packet(v, vb.packet, vb.len, 4, buf, sizeof buf, &r);
-                        CHECK(r.applied == (scenario == 0 || scenario == 4 || (scenario >= 6 && scenario < 10) || scenario == 11), "late version/ECH applied wrong TLS plan");
+                        CHECK(r.applied == (scenario == 0 || scenario == 4 || (scenario >= 6 && scenario < 10) || scenario >= 11), "late version/ECH applied wrong TLS plan");
+                        if(scenario==12)CHECK(r.trial_id[0]==75,"rx fragmented trial receipt");
+                        if(scenario==12) {
+                            uint8_t fresh[2400];
+                            size_t fresh_len=build_pkt(fresh,port,0x02,NULL,0);
+                            wr32(fresh+24,8000);
+                            d2k_session_packet(v,fresh,fresh_len,5,buf,sizeof buf,&r);
+                            fresh_len=build_pkt(fresh,port,0x18,late,late_len);
+                            wr32(fresh+24,8001);
+                            d2k_session_packet(v,fresh,fresh_len,6,buf,sizeof buf,&r);
+                            CHECK(!r.applied,"RX trial outlives first connection on same client port");
+                        }
                         CHECK(scenario != 0 || r.verdict == D2K_VERDICT_DROP,
                               "assembled modern hello sent unchanged");
                         CHECK(scenario != 1 || r.verdict == D2K_VERDICT_ACCEPT,

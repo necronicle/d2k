@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -88,7 +88,20 @@ typedef struct {
  * присваивание entry в entry, тот же типизированный объект с обеих сторон, а
  * не наложение структуры на чужую память (см. d2k_track.h про то, где такое
  * наложение запрещено и почему). */
+#include "d2k_preflight_lease.h"
+#include <arpa/inet.h>
+typedef struct rx_entry {
+    struct rx_entry *next;
+    d2k_pf_scope scope;
+    d2k_plan *plan;
+    uint64_t until;
+    uint64_t incarnation;
+    uint8_t flow_epoch[16];
+    uint16_t sport;
+} rx_entry;
+
 struct d2k_plantab {
+    rx_entry *rx;
     uint64_t revision;
     uint64_t next_binding;
     uint8_t epoch[16];
@@ -145,10 +158,19 @@ d2k_plantab *d2k_plantab_new(size_t cap) {
     return t;
 }
 
+static void rx_remove(d2k_plantab *t,rx_entry **slot) {
+    rx_entry *e=*slot;
+    *slot=e->next;
+    d2k_plan_free(e->plan);
+    free(e);
+    t->revision++;
+}
+
 void d2k_plantab_free(d2k_plantab *t) {
     if (!t) {
         return;
     }
+    while(t->rx)rx_remove(t,&t->rx);
     /* Полная вместимость, а не used: свободный хвост v[used..cap) всегда
        занулён (см. инвариант выше), и d2k_plan_free(NULL) там — безопасный
        no-op. Так безопаснее пережить нарушение инварианта, если оно всё же
@@ -286,6 +308,95 @@ static int area_bypassed(const d2k_plantab *t, const uint8_t *name, size_t len,
             name_eq(e->name, e->len, name, len)) return 1;
     }
     return 0;
+}
+
+static int rx_same(const d2k_pf_scope *a,const d2k_pf_scope *b) {
+    return a->family==b->family && a->server_port==b->server_port && a->shape==b->shape &&
+        a->path==b->path && !memcmp(a->client,b->client,16) && !memcmp(a->server,b->server,16) &&
+        name_eq((const uint8_t *)a->name,strlen(a->name),(const uint8_t *)b->name,strlen(b->name));
+}
+
+int d2k_rx_trial_set(d2k_plantab *t,const d2k_pf_scope *s,uint64_t now,uint64_t until,
+                     const uint8_t id[16],d2k_plan *p) {
+    const uint8_t zero[16]={0};
+    size_t n=0;
+    if(!t || !s || !p || p->preflight || p->transport!=6 || p->proto!=1 ||
+       !id || !memcmp(id,zero,16) || until<=now || s->path || !s->server_port ||
+       (s->family!=4 && s->family!=6) || !memcmp(s->client,zero,s->family==4?4:16) ||
+       !memcmp(s->server,zero,s->family==4?4:16) ||
+       (s->shape!=D2K_PLAN_SHAPE_MODERN && s->shape!=D2K_PLAN_SHAPE_ECH_TCP) ||
+       !memchr(s->name,0,sizeof s->name) ||
+       !area_name_valid((const uint8_t *)s->name,strlen(s->name)))goto bad;
+    for(rx_entry **slot=&t->rx;*slot;) {
+        if((*slot)->until<=now){rx_remove(t,slot);continue;}
+        if(rx_same(&(*slot)->scope,s))goto bad;
+        n++;
+        slot=&(*slot)->next;
+    }
+    bind_context(t,p,D2K_BIND_NAME,s->family,s->shape,1);
+    d2k_binding_context ctx;
+    if(!d2k_plantab_binding(t,p,&ctx))goto bad;
+    rx_entry *e=n<t->cap?calloc(1,sizeof *e):NULL;
+    if(!e){d2k_plan_free(p);return -1;}
+    p->binding_exact_shape=1;
+    memcpy(p->binding_trial_id,id,16);
+    *e=(rx_entry){.scope=*s,.plan=p,.until=until,.next=t->rx};
+    t->rx=e;
+    t->revision++;
+    return 0;
+bad:
+    d2k_plan_free(p);
+    return -2;
+}
+
+void d2k_rx_trial_del(d2k_plantab *t,const d2k_pf_scope *s,const uint8_t id[16]) {
+    if(!t || !s || !id)return;
+    for(rx_entry **slot=&t->rx;*slot;slot=&(*slot)->next)
+        if(rx_same(&(*slot)->scope,s) && !memcmp((*slot)->plan->binding_trial_id,id,16)) {
+            rx_remove(t,slot);
+            return;
+        }
+}
+
+/* A reused TCP tuple is a different trial consumer, even before expiry. */
+static int rx_flow_matches(const rx_entry *e,uint16_t sport,const uint8_t epoch[16],uint64_t incarnation) {
+    if(!sport || !incarnation || !epoch || !memcmp(epoch,(uint8_t[16]){0},16))return 0;
+    return !e->sport || (e->sport==sport && e->incarnation==incarnation &&
+                         !memcmp(e->flow_epoch,epoch,16));
+}
+
+/* The next connection's SYN must precede expiry. Full SNI, TLS form
+ * and current time are rechecked on the assembled record before use. */
+int d2k_rx_trial_collect(const d2k_plantab *t,uint8_t family,const uint8_t *client,const uint8_t *server,
+                         uint16_t sport,uint16_t dport,const uint8_t *name,size_t len,
+                         const uint8_t epoch[16],uint64_t incarnation,uint64_t syn_ns) {
+    for(const rx_entry *e=t?t->rx:NULL;e;e=e->next) {
+        const d2k_pf_scope *s=&e->scope;
+        if(e->until>syn_ns && rx_flow_matches(e,sport,epoch,incarnation) && s->family==family &&
+           s->server_port==dport && !memcmp(s->client,client,family==4?4:16) &&
+           !memcmp(s->server,server,family==4?4:16) &&
+           (!name || name_eq(name,len,(const uint8_t *)s->name,strlen(s->name))))return 1;
+    }
+    return 0;
+}
+
+const d2k_plan *d2k_rx_trial_find(d2k_plantab *t,const d2k_pf_scope *s,uint16_t sport,
+                                  const uint8_t epoch[16],uint64_t incarnation,uint64_t now) {
+    if(!t || !s || !sport)return NULL;
+    for(rx_entry **slot=&t->rx;*slot;) {
+        rx_entry *e=*slot;
+        if(e->until<=now){rx_remove(t,slot);continue;}
+        if(rx_same(&e->scope,s) && rx_flow_matches(e,sport,epoch,incarnation) &&
+           !area_bypassed(t,(const uint8_t *)s->name,strlen(s->name),s->shape,s->family) &&
+           !area_bypassed(t,(const uint8_t *)s->name,strlen(s->name),D2K_PLAN_SHAPE_MODERN,s->family)) {
+            e->sport=sport;
+            e->incarnation=incarnation;
+            memcpy(e->flow_epoch,epoch,16);
+            return e->plan;
+        }
+        slot=&e->next;
+    }
+    return NULL;
 }
 
 static const area_entry *area_match(const d2k_plantab *t, const uint8_t *name,
@@ -1139,6 +1250,7 @@ static void probe_drop(d2k_plantab *t, probe_entry *e) {
 
 void d2k_plantab_clear_probes(d2k_plantab *t) {
     if (!t) return;
+    while(t->rx)rx_remove(t,&t->rx);
     for (size_t i = 0; i < t->used;) {
         /* Опыты контроллера и запрет QUIC (задача 50, раунд 4): ни то, ни
            другое не знание каталога; без контроллера снимать их некому. */
@@ -1693,6 +1805,9 @@ const d2k_plan *d2k_plantab_find_by_binding(const d2k_plantab *t,
                                             uint64_t now_ns) {
     if (!t || !d2k_binding_known(b)) { return NULL; }
     d2k_binding_context c;
+    for(const rx_entry *e=t->rx;e;e=e->next)
+        if(e->until>now_ns && d2k_plantab_binding(t,e->plan,&c) &&
+           d2k_binding_equal(&c,b))return e->plan;
     for (size_t i = 0; i < t->used; i++) {
         if (t->v[i].plan && d2k_plantab_binding(t, t->v[i].plan, &c) &&
             d2k_binding_equal(&c, b)) { return t->v[i].plan; }

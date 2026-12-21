@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -1295,6 +1295,7 @@ typedef struct {
     uint8_t    blind_shape;
     uint8_t    blind_bind_tries;
     uint8_t    challenge_wait;
+    uint8_t    rx_client_wait;
     uint8_t    challenge_token[D2K_TRIAL_ID_LEN];
     d2k_binding_context challenge_binding;
     int64_t    blind_until_ms;
@@ -6251,7 +6252,31 @@ static void raw_synth_trial_forget(d2k_sched *s, task *t) {
     memset(t->raw_synth_token, 0, sizeof t->raw_synth_token);
 }
 
+static int rx_client_scope(const task *t,d2k_pf_scope *scope) {
+    const d2k_flowkey *k=&t->trigger_flow;
+    if(k->family!=t->family || (k->family!=4 && k->family!=6) || k->transport!=6 ||
+       !k->a_port || !k->b_port || !t->port || !*t->name || strlen(t->name)>253 ||
+       (t->trigger_shape!=D2K_SHAPE_MODERN && t->trigger_shape!=D2K_LINK_SHAPE_ECH_TCP))return 0;
+    *scope=(d2k_pf_scope){.family=t->family,.server_port=htons(t->port),.shape=t->trigger_shape};
+    if(inet_pton(t->family==6?AF_INET6:AF_INET,t->ip,scope->server)!=1)return 0;
+    int a=k->a_port==t->port && !memcmp(k->a_ip,scope->server,16);
+    int b=k->b_port==t->port && !memcmp(k->b_ip,scope->server,16);
+    if(a==b)return 0;
+    memcpy(scope->client,a?k->b_ip:k->a_ip,16);
+    strcpy(scope->name,t->name);
+    return memcmp(scope->client,(const uint8_t[16]){0},16)!=0;
+}
+
 static void challenge_release(d2k_sched *s, task *t) {
+    if(t->rx_client_wait) {
+        d2k_pf_scope scope;
+        char err[160]={0};
+        if(rx_client_scope(t,&scope) &&
+           d2k_link_del_preflight_lease(s->link_fd,&scope,t->challenge_token,err,sizeof err))
+            say(s,"по %s не удалось снять пробу загрузки, действует срок датапата",t->name);
+        t->rx_client_wait=0;
+        return;
+    }
     if (!t->challenge_wait || !d2k_binding_known(&t->challenge_binding)) return;
     char err[160]={0};
     if (d2k_link_del_name_bound(s->link_fd,t->name,6,&t->challenge_binding,err,sizeof err))
@@ -9399,7 +9424,7 @@ static int preflight_lease_event(d2k_sched *s,const d2k_ev *ev) {
         }
         return 1;
     }
-    return 1;
+    return 0;
 }
 
 /* Сколько команд за одну порцию. Восемь, а не одна: круг цикла стоит
@@ -11022,6 +11047,52 @@ static void blind_bind_drop(d2k_sched *s, task *t) {
         }
         return;
     }
+}
+
+static int verify_flow_applied(const task *t);
+
+static int verify_challenge_response(const task *t) {
+    return t->ver.level == D2K_VER_CHALLENGE ||
+           (t->ver.cloudflare_challenge && t->ver.level != D2K_VER_DENIED && !t->ver.unsupported);
+}
+
+/* #75. Only a real download can cross this threshold. Never promote this
+ * trial on EXCHANGE, even when the client receives a full TLS record. */
+static int rx_client_trial(d2k_sched *s,task *t,int64_t now_ms) {
+    d2k_pf_scope scope;
+    if(!s->cat || t->transport!=6 || t->by_addr || t->ech_offer || encrypted_dns_task(t) ||
+       !t->vol.rx_cut || !t->vol.rx_from_client || !t->vol.rx_short || t->vol.rx_direct_complete ||
+       t->flow_cut_kb<D2K_VOL_MIN_KB || !is_late_volume_suspicion(t->trigger_code) ||
+       t->trigger_planned!=D2K_LINK_PLANNED_NO || t->vol.rx_short_status!=t->ver.status ||
+       !t->trial_installed || t->trial_shape!=D2K_SHAPE_MODERN || t->unsent_code || t->exec_nak ||
+       !t->next_plan || t->next_plan>t->n_known || t->next_plan>t->n_plans ||
+       !t->ver.local_port || t->ver.unsupported || t->ver.peer_auth_failed || t->ver.name_ok!=1 ||
+       t->ver.negotiated_tls!=0x0304 || !t->ver.body_complete ||
+       t->ver.body_bytes>=(uint64_t)D2K_VOL_MIN_KB*1024 ||
+       t->ver.http_outcome==D2K_HTTP_BLOCKED || t->ver.http_outcome==D2K_HTTP_LEGAL_DENIAL ||
+       t->ver.status<400 || t->ver.status>599 ||
+       !(t->state==T_VERIFY_WAIT ? t->ver_ok : verify_flow_applied(t)) ||
+       binding_for(s,t->name,6,t->family) || !rx_client_scope(t,&scope))return 0;
+
+    char wire[sizeof t->plans[0]],hex[2*D2K_PLAN_TLV_MAX+1],err[160]={0};
+    uint8_t wid[D2K_PLAN_ID_LEN];
+    strcpy(wire,t->plans[t->next_plan-1]);
+    plan_ident(wire,t->blind_plan_id,sizeof t->blind_plan_id,wid);
+    if(preflight_text(wire) || (!client_offers_ts(t) && strstr(wire," tcpts")) ||
+       (s->send_cap && plan_text_max_emit(wire)>s->send_cap) ||
+       stamp_plan_id(wire,wid) || d2k_plan_text_to_hex(wire,hex,sizeof hex,err,sizeof err) ||
+       fresh_trial_id(t->challenge_token) ||
+       d2k_link_set_preflight_lease(s->link_fd,&scope,SCHED_BLIND_CLIENT_WAIT_MS,hex,t->challenge_token,err,sizeof err))
+        return 0;
+    trial_retire(s,t);
+    ver_close(t);
+    t->rx_client_wait=1;
+    t->blind_shape=scope.shape;
+    t->blind_until_ms=now_ms+SCHED_BLIND_CLIENT_WAIT_MS;
+    t->state=T_CLIENT_WAIT;
+    say(s,"по %s после HTTP %d пробую %s на одном повторном соединении клиента, порог %d КБ",
+        t->name,t->ver.status,t->blind_plan_id,t->flow_cut_kb);
+    return 1;
 }
 
 /* #36. An interactive response belongs to the browser. Keep the verified
@@ -14926,6 +14997,10 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
        t->ver.status>=400 && t->ver.status<600) {
         say(s,"по %s: зонд получил HTTP %d, восстановление прерванной загрузки не проверено",
             t->name,t->ver.status);
+        if(rx_client_trial(s,t,now_ms)) {
+            cooldown_record(s,t,3);
+            return;
+        }
         search_report(s,t,now_ms,"inconclusive","none","проверка получила страницу ошибки вместо ресурса");
         /* #75/#78: the same short denial before and during the trial tells
            us nothing about the client download. Only defer late signals. */
@@ -15685,6 +15760,21 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev);
 static void on_applied(d2k_sched *s, const d2k_ev *ev) {
     for (size_t i = 0; i < s->task_count; i++) {
         task *t = s->tasks[i];
+        if(t->rx_client_wait && ev->execution_id && ev->transport==6 && ev->family==t->family &&
+           s->now_ms<t->blind_until_ms && blind_plan_is_ours(t,ev) &&
+           !memcmp(ev->trial_id,t->challenge_token,D2K_TRIAL_ID_LEN) &&
+           d2k_binding_equal(&ev->execution_binding,&t->challenge_binding)) {
+            d2k_pf_scope scope;
+            if(!rx_client_scope(t,&scope))continue;
+            int low=ev->low_port==t->port && !memcmp(ev->low_ip,scope.server,16) &&
+                    !memcmp(ev->high_ip,scope.client,16);
+            int high=ev->high_port==t->port && !memcmp(ev->high_ip,scope.server,16) &&
+                     !memcmp(ev->low_ip,scope.client,16);
+            if(low || high)
+                say(s,"по %s пробный план %s применён на порту клиента %u, загрузка ещё не подтверждена",
+                    t->name,t->blind_plan_id,(unsigned)(low?ev->high_port:ev->low_port));
+            continue;
+        }
         if (t->state == T_RAW_TRIAL) {
             /* Опыт применился к повтору ИМЕННО этого клиентского потока и
                ИМЕННО нашим планом — дальше ждём ответа сервера на него. */
@@ -16246,7 +16336,7 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
         const char *nm = seen ? seen->name : NULL;
         for (size_t i = 0; i < s->task_count; i++) {
             task *t = s->tasks[i];
-            if (t->state != T_CLIENT_WAIT) continue;
+            if (t->state != T_CLIENT_WAIT || t->rx_client_wait) continue;
             if ((ev->family ? ev->family : 4) != t->family) continue;
             if (!blind_plan_is_ours(t, ev)) continue;
             if (ev_matches_flow(ev, &t->ver_flow)) continue; /* это наш зонд */
@@ -16782,10 +16872,12 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
     (void)d2k_stun_trial_reap(ev);
     for (size_t i = 0; i < s->task_count; i++) {
         task *t=s->tasks[i];
-        if (t->challenge_wait && ev->kind==D2K_EV_ACK && ev->code==D2K_CMD_SET_NAME_BOUND &&
+        if (ev->kind==D2K_EV_ACK &&
+            ((t->challenge_wait && ev->code==D2K_CMD_SET_NAME_BOUND) ||
+             (t->rx_client_wait && ev->code==D2K_CMD_SET_PREFLIGHT_LEASE)) &&
             !memcmp(ev->trial_id,t->challenge_token,D2K_TRIAL_ID_LEN)) {
             const d2k_binding_context *b=&ev->execution_binding;
-            if (((ev->num>>8)&255u)==1 && d2k_binding_known(b) && !b->temporary &&
+            if (((ev->num>>8)&255u)==1 && d2k_binding_known(b) && b->temporary==t->rx_client_wait &&
                 b->kind==D2K_BIND_NAME && b->family==t->family && b->shape==t->blind_shape)
                 t->challenge_binding=*b;
             else {
@@ -19121,10 +19213,14 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
             t->ver_flow.transport = t->transport;
             /* The worker and the datapath use independent descriptors.
                Give a pending APPLIED one bounded delivery interval before
-               repeating an otherwise unobserved transport failure. */
+               retrying a transport failure or retiring a short challenge response. */
             if(t->transport==6 && t->trial_installed && !verify_flow_applied(t) &&
                !t->exec_nak && !t->unsent_code && t->ver.local_port &&
-               t->ver.level==D2K_VER_TRANSPORT && !t->ver.local_limit &&
+               (t->ver.level==D2K_VER_TRANSPORT ||
+                (t->vol.rx_from_client && t->vol.rx_short && t->next_plan && t->next_plan<=t->n_known &&
+                 t->vol.rx_cut && t->vol.rx_short_status==t->ver.status &&
+                 t->ver.status>=400 && t->ver.status<=599 && verify_challenge_response(t))) &&
+               !t->ver.local_limit &&
                !t->ver.local_refusal && !encrypted_dns_task(t) &&
                t->ver_bare_retries<SCHED_BARE_RETRIES && s->dropped_seen==t->ver_dropped0) {
                 if(!t->receipt_due_ms)t->receipt_due_ms=now_ms+SCHED_TRIAL_SETTLE_MS;
@@ -19223,14 +19319,13 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                 moved++;
                 continue;
             }
-            if (t->ver.level == D2K_VER_CHALLENGE ||
-                (t->ver.cloudflare_challenge && t->ver.level != D2K_VER_DENIED && !t->ver.unsupported)) {
+            if (verify_challenge_response(t)) {
                 say(s,"по %s %s (%s), перебор остановлен, активные проверки приостановлены на %lld мин",
                     t->name,t->ver.cloudflare_challenge ? "Cloudflare challenge" : "антибот-ответ",
                     t->ver.reason,(long long)(SCHED_CHALLENGE_BACKOFF_MS/60000));
                 cooldown_record(s,t,1);
                 ver_close(t);
-                if (!challenge_wait(s,t,now_ms)) {
+                if (!(t->vol.rx_cut ? rx_client_trial(s,t,now_ms) : challenge_wait(s,t,now_ms))) {
                     search_report(s,t,now_ms,"inconclusive",NULL,
                                   "антибот-ответ, доступность страницы не проверена");
                     task_fail(s,t,now_ms);
@@ -19630,6 +19725,12 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                (полный замер донора). Это «не подтвердилось клиентом», а не
                «зонд опроверг»: собственного ответа у зонда не было вовсе. */
             if (now_ms >= t->blind_until_ms) {
+                if (t->rx_client_wait) {
+                    search_report(s,t,now_ms,"inconclusive",NULL,"окно загрузки истекло, полнота ответа неизвестна");
+                    task_done(s,t);
+                    moved++;
+                    continue;
+                }
                 if (t->challenge_wait) {
                     search_report(s,t,now_ms,"inconclusive",NULL,
                                   "после проверки Cloudflare ответа на клиентском потоке нет");

@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -504,7 +504,51 @@ static void test_record_endpoint_stream_candidate(void) {
     d2k_plantab_free(t);
 }
 
+#include "d2k_preflight_lease.h"
+#include <arpa/inet.h>
+static void rx_trial(void) {
+    const uint8_t epoch[16]={3};
+    d2k_plantab *t=d2k_plantab_new(1);
+    d2k_pf_scope a={.family=4,.client={10,1},.server={10,2},.server_port=htons(443),
+                    .shape=D2K_PLAN_SHAPE_ECH_TCP,.name="cdn.example"};
+    uint8_t id[16]={1},other[16]={2};
+    d2k_plan *p=mktcp();
+    CHECK(!d2k_rx_trial_set(t,&a,1,10,id,p),"rx install");
+    CHECK(d2k_rx_trial_set(t,&a,1,10,other,mktcp())<0,"rx cannot replace");
+    for(int i=0;i<5;i++) {
+        d2k_pf_scope b=a;
+        if(!i)b.client[1]++;
+        if(i==1)b.server[1]++;
+        if(i==2)b.name[0]='a';
+        if(i==3)b.shape=1;
+        if(i==4)b.server_port=htons(444);
+        CHECK(!d2k_rx_trial_find(t,&b,20,epoch,1,2),"rx isolation");
+    }
+    d2k_rx_trial_del(t,&a,other);
+    CHECK(!d2k_rx_trial_find(t,&a,21,epoch,0,3),"rx missing incarnation");
+    CHECK(!d2k_rx_trial_find(t,&a,21,(uint8_t[16]){0},1,3),"rx missing epoch");
+    CHECK(d2k_rx_trial_find(t,&a,21,epoch,1,3)==p,"rx owner");
+    CHECK(d2k_rx_trial_find(t,&a,21,epoch,1,4)==p,"rx retransmission");
+    CHECK(!d2k_rx_trial_find(t,&a,21,epoch,2,4),"rx new incarnation");
+    CHECK(!d2k_rx_trial_find(t,&a,21,(uint8_t[16]){4},1,4),"rx new epoch");
+    CHECK(d2k_rx_trial_collect(t,4,a.client,a.server,21,a.server_port,NULL,0,epoch,1,4),"rx collect owner");
+    CHECK(!d2k_rx_trial_collect(t,4,a.client,a.server,21,a.server_port,NULL,0,epoch,2,4),"rx collect new flow");
+    CHECK(!d2k_rx_trial_find(t,&a,22,epoch,1,4),"rx one flow");
+    d2k_binding_context ctx;
+    CHECK(d2k_plantab_binding(t,p,&ctx)&&ctx.temporary,"rx temporary");
+    CHECK(d2k_plantab_find_by_binding(t,&ctx,5)==p,"rx flow");
+    CHECK(!d2k_plantab_find_by_binding(t,&ctx,10)&&!d2k_rx_trial_find(t,&a,21,epoch,1,10),"rx expiry");
+    CHECK(!d2k_rx_trial_set(t,&a,11,20,id,mktcp()),"rx reuse");
+    d2k_rx_trial_del(t,&a,id);
+    CHECK(!d2k_rx_trial_find(t,&a,21,epoch,1,12),"rx delete");
+    CHECK(!d2k_rx_trial_set(t,&a,13,20,id,mktcp()),"rx reinstall");
+    d2k_plantab_clear_probes(t);
+    CHECK(!d2k_rx_trial_find(t,&a,21,epoch,1,14),"rx disconnect");
+    d2k_plantab_free(t);
+}
+
 int main(void) {
+    rx_trial();
     test_record_endpoint_stream_candidate();
     test_endpoint_trial_cleanup();
     test_endpoint_trial_verifier_port();

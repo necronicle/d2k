@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -19,6 +19,17 @@ typedef struct {
     uint32_t path;
     char name[256];
 } d2k_pf_scope;
+
+/* TLS download trials reuse the scope encoding only. No SYN changes. */
+int d2k_rx_trial_set(d2k_plantab *,const d2k_pf_scope *,uint64_t now,uint64_t until,
+                     const uint8_t id[16],d2k_plan *); /* consumes plan */
+void d2k_rx_trial_del(d2k_plantab *,const d2k_pf_scope *,const uint8_t id[16]);
+int d2k_rx_trial_collect(const d2k_plantab *,uint8_t family,const uint8_t *client,const uint8_t *server,
+                         uint16_t sport,uint16_t dport,const uint8_t *name,size_t len,
+                         const uint8_t epoch[16],uint64_t incarnation,uint64_t syn_ns);
+const d2k_plan *d2k_rx_trial_find(d2k_plantab *,const d2k_pf_scope *,uint16_t sport_be,
+                                  const uint8_t epoch[16],uint64_t incarnation,uint64_t now);
+
 typedef struct {uint64_t generation;uint8_t epoch[16];} d2k_pf_lease_identity;
 typedef struct {
     d2k_pf_scope scope;

@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -1618,6 +1618,108 @@ static void client_cut_after_clear_handshake(int volume_only, int short_bytes, i
     d2k_catalog_free(&cat);
 }
 
+/* #75: same small refusal before and after an applied, known plan.
+ * No observation from a real browser yet. */
+static void short_cdn_reply(void) {
+    enum { SHORT_403, SHORT_404, UNKNOWN_PLAN, NON_CLIENT, PARTIAL_BODY,
+           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503, CASES };
+    for (int mode=0; mode<CASES; ++mode) {
+        const int challenge=mode==SHORT_403 || mode==LATE_503 || mode==TIMEOUT_503;
+        const int delayed=mode==LATE_404 || mode==LATE_503 || mode==TIMEOUT_503;
+        int fd[2]; if (socketpair(AF_UNIX,SOCK_STREAM,0,fd)) { CHECK(0); return; }
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+        d2k_sched_set_say(s,collect,NULL);
+        task *t=fixture(s);
+        strcpy(t->ip,"192.0.2.8");
+        t->state=T_VERIFY; t->res_ready=t->trial_installed=1;
+        t->trigger_code=D2K_SUSPECT_RST_AFTER_APP;
+        t->trigger_planned=D2K_LINK_PLANNED_NO;
+        t->trigger_shape=D2K_LINK_SHAPE_ECH_TCP;
+        t->trial_shape=D2K_SHAPE_MODERN;
+        t->trigger_flow=(d2k_flowkey){.family=4,.transport=6,.a_port=64690,.b_port=443};
+        inet_pton(AF_INET,"100.64.0.2",t->trigger_flow.a_ip);
+        inet_pton(AF_INET,t->ip,t->trigger_flow.b_ip);
+        t->n_plans=t->next_plan=1;
+        t->n_known=mode!=UNKNOWN_PLAN;
+        strcpy(t->plans[0],"d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\nsplit payload_start +1\norder forward\n");
+        t->vol.rx_cut=t->vol.rx_short=1;
+        t->vol.rx_from_client=mode!=NON_CLIENT;
+        t->vol.rx_at_kb=t->flow_cut_kb=mode?16:15;
+        t->vol.rx_short_status=mode==SHORT_403?403:(challenge?503:404);
+        t->vol.rx_short_bytes=mode?9:5000;
+        t->ver.level=challenge?D2K_VER_CHALLENGE:D2K_VER_APPLICATION;
+        t->ver.cloudflare_challenge=challenge;
+        t->ver.status=t->vol.rx_short_status;
+        t->ver.body_complete=mode!=PARTIAL_BODY;
+        t->ver.body_bytes=t->vol.rx_short_bytes;
+        t->ver.name_ok=1;t->ver.negotiated_tls=0x0304;
+        t->ver.local_port=55001;t->ver_seen=mode!=MISSING_RECEIPT;
+        t->ver_early[0]=(d2k_flowkey){.family=4,.transport=6,.a_port=55001,.b_port=443};
+        inet_pton(AF_INET,t->ip,t->ver_early[0].b_ip);
+        if(mode==PLANNED_TRIGGER)t->trigger_planned=D2K_LINK_PLANNED_YES;
+        if(mode==MISSING_RECEIPT || mode==LATE_404)t->receipt_due_ms=899;
+        if(delayed) {
+            t->ver_seen=0;
+            t->trial_ack_id[0]=1;
+            t->ver_plan_id[0]=2;
+        }
+        d2k_sched_tick(s,900);
+        if(delayed && challenge) {
+            CHECK(t->state==T_VERIFY && t->receipt_due_ms>900);
+            if(mode==TIMEOUT_503) {
+                d2k_sched_tick(s,t->receipt_due_ms+1);
+                CHECK(t->state==T_RESTING && !t->rx_client_wait && strstr(rows,"outcome=inconclusive"));
+            }
+        }
+        if(mode==LATE_404 || mode==LATE_503) {
+            if(mode==LATE_404)CHECK(t->state==T_VERIFY_WAIT);
+            d2k_ev late={.kind=D2K_EV_APPLIED,.family=4,.transport=6,.low_port=55001,
+                         .high_port=443,.trial_id={1},.plan_id={2},.execution_id=1};
+            inet_pton(AF_INET,t->ip,late.high_ip);
+            d2k_sched_event(s,&late);
+            if(mode==LATE_404)CHECK(t->ver_ok);
+            d2k_sched_tick(s,901);
+        }
+        CHECK((t->state==T_CLIENT_WAIT)==(mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 || mode==LATE_503));
+        if(t->state==T_CLIENT_WAIT) {
+            CHECK(t->rx_client_wait && !t->challenge_wait);
+            d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_PREFLIGHT_LEASE,.num=256};
+            ack.execution_binding=(d2k_binding_context){.kind=D2K_BIND_NAME,.family=4,
+                .shape=D2K_LINK_SHAPE_ECH_TCP,.generation=8,.temporary=1,.epoch={1}};
+            memcpy(ack.trial_id,t->challenge_token,16);
+            d2k_sched_event(s,&ack);
+            CHECK(t->challenge_binding.generation==8);
+            d2k_ev ev={.family=4,.transport=6,.low_port=55111,.high_port=443,
+                       .planned=D2K_LINK_PLANNED_YES,.seen_types=8,.execution_id=9,
+                       .execution_binding=ack.execution_binding};
+            memcpy(ev.low_ip,t->trigger_flow.a_ip,16);
+            memcpy(ev.high_ip,t->trigger_flow.b_ip,16);
+            memcpy(ev.plan_id,t->blind_plan_id,strlen(t->blind_plan_id));
+            memcpy(ev.trial_id,ack.trial_id,16);
+            strcpy(ev.name,t->name);
+            remember(s,&ev);
+            ev.kind=D2K_EV_APPLIED;
+            ev.trial_id[0]^=1;
+            d2k_sched_event(s,&ev);
+            CHECK(!strstr(rows,"порту клиента 55111"));
+            ev.trial_id[0]^=1;
+            d2k_sched_event(s,&ev);
+            CHECK(strstr(rows,"порту клиента 55111"));
+            ev.kind=D2K_EV_EXCHANGE;
+            on_exchange(s,&ev);
+            CHECK(t->state==T_CLIENT_WAIT && !s->confirms);
+            if(mode) {
+                ack.num=0;
+                d2k_sched_event(s,&ack);
+            } else d2k_sched_tick(s,t->blind_until_ms+1);
+            CHECK(t->state==T_FREE && strstr(rows,"outcome=inconclusive"));
+        }
+        CHECK(!cat.n_boxes && !s->confirms);
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+    }
+}
+
 /* #36: a verified TLS path can deliver an interactive challenge to the
    browser. The probe alone must never create a successful binding. */
 static void challenge_client_trial(void) {
@@ -2145,6 +2247,7 @@ int main(void) {
     CHECK(!name_hard_excluded("notokko.tv"));
     CHECK(!name_hard_excluded("okko.tv.example"));
     CHECK(!name_hard_excluded("okko.tvx"));
+    short_cdn_reply();
     challenge_client_trial();
     short_probe_then_late_repeat();
     client_cut_after_clear_handshake(0, 1861, 403, 503, 1, 0);

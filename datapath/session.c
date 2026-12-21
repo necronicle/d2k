@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -3914,6 +3914,16 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
                                      tls.have_sni ? tls.sni_len : 0,
                                      ip.dst.bytes, ip.family, now_ns, seen_shape,
                                      controller_probe ? sport_be : 0, dport_be);
+        if(!use && fl && !controller_probe && tls.have_sni && tls.sni_len && tls.sni_len<=253 &&
+           (seen_shape==D2K_PLAN_SHAPE_ECH_TCP ||
+            (seen_shape==D2K_PLAN_SHAPE_MODERN && !tls.exts_truncated)) &&
+           !memchr(pkt+payload_off+tls.sni_off,0,tls.sni_len)) {
+            d2k_pf_scope scope={.family=ip.family,.shape=seen_shape,.server_port=dport_be};
+            memcpy(scope.client,ip.src.bytes,ip.family==6?16:4);
+            memcpy(scope.server,ip.dst.bytes,ip.family==6?16:4);
+            memcpy(scope.name,pkt+payload_off+tls.sni_off,tls.sni_len);
+            use=d2k_rx_trial_find(s->plans,&scope,sport_be,fl->flow_epoch,fl->incarnation,now_ns);
+        }
         /* Имя и отказ по форме — в результат, для журнала решений (24.10.2026).
            Та же пара, что на UDP выше: по ней видно, видел ли датапат этот
            поток и почему не применил план. */
@@ -4965,6 +4975,10 @@ int d2k_session_hold_candidate(d2k_session *s, const uint8_t *p, size_t n) {
     }
     int candidate = d2k_plan_stream_input(s->plan) ||
         d2k_plan_record_boundary(s->plan,NULL) ||
+        (!fl->controller_probe && d2k_rx_trial_collect(s->plans,v.dst.family,
+            p+(v.dst.family==4?12:8),v.dst.bytes,
+            v.sport_be,v.dport_be,tls.have_sni?p+v.header+tls.sni_off:NULL,tls.sni_len,
+            fl->flow_epoch,fl->incarnation,fl->last_ns)) ||
         d2k_plantab_stream_candidate_endpoint(s->plans,
             tls.have_sni ? p + v.header + tls.sni_off : NULL,
             tls.have_sni ? tls.sni_len : 0, v.dst.bytes,
