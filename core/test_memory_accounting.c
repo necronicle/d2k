@@ -6,19 +6,26 @@
  * retain the copyright notice and the full MIT license text.
  */
 
-/* Real scheduler lifecycle; no network. OS failures are injected after a
- * real join, so the legacy ignored-error path cannot strand a test worker. */
+/* Real scheduler lifecycle; no network. Inject both a post-join error and a
+ * failed join before the worker has even read its argument. */
 #define _DARWIN_C_SOURCE
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <pthread.h>
 #include <stdlib.h>
 
+static unsigned char *dirty_byte;
 static int refuse_allocation;
 static void *test_calloc(size_t count, size_t size) {
     return refuse_allocation ? NULL : calloc(count, size);
 }
 #include <sys/mman.h>
+#include <errno.h>
+static int refuse_mapping;
+static void *test_mmap(void *address, size_t size, int prot, int flags, int fd, off_t offset) {
+    if (refuse_mapping) { errno=ENOMEM; return MAP_FAILED; }
+    return mmap(address,size,prot,flags,fd,offset);
+}
 int accounting_join(pthread_t, void **);
 int accounting_create(pthread_t *,const pthread_attr_t *,void *(*)(void *),void *);
 int accounting_madvise(void *,size_t,int);
@@ -26,8 +33,10 @@ int accounting_madvise(void *,size_t,int);
 #define pthread_create accounting_create
 #define pthread_join accounting_join
 #define madvise accounting_madvise
+#define mmap test_mmap
 #define calloc test_calloc
 #include "sched.c"
+#undef mmap
 #undef calloc
 #include "test_task_slots.h"
 #undef pthread_create
@@ -52,14 +61,30 @@ int accounting_create(pthread_t *th,const pthread_attr_t *attr,void *(*entry)(vo
     return pthread_create(th,attr,held_worker,arg);
 }
 int accounting_join(pthread_t th, void **value) {
+    if (join_error == EBUSY) {
+        pthread_mutex_lock(&arg_mu);
+        release_arg=1;
+        pthread_cond_signal(&arg_cv);
+        pthread_mutex_unlock(&arg_mu);
+        return EBUSY;
+    }
     int rc=pthread_join(th,value);
     return rc ? rc : join_error;
 }
 int accounting_madvise(void *addr,size_t bytes,int advice) {
     assert(addr && bytes && advice==MADV_DONTNEED);
     assert((uintptr_t)addr%(size_t)sysconf(_SC_PAGESIZE)==0);
+    if (dirty_byte) {
+        assert(dirty_byte >= (unsigned char *)addr && dirty_byte < (unsigned char *)addr + bytes);
+        assert(*dirty_byte == 0x5a); /* no eager clear before discard */
+    }
     if(page_error){errno=page_error;return -1;}
+#ifdef __linux__
+    return madvise(addr,bytes,advice);
+#else
+    memset(addr,0,bytes); /* emulate Linux private anonymous discard */
     return 0;
+#endif
 }
 static d2k_stun_probe_res no_network(const d2k_stun_probe_opt *opt) {
     (void)opt; d2k_stun_probe_res r={0};return r;
@@ -69,10 +94,38 @@ static d2k_diag_counts counts(d2k_sched *s) {
     d2k_diag_counts c={0};d2k_sched_diagnostic_counts(s,&c);return c;
 }
 int main(void) {
-    d2k_catalog cat={0};d2k_sched *s=d2k_sched_new(&cat,-1,0);assert(s);
+    d2k_catalog cat={0};
+    refuse_mapping=1;
+    assert(!d2k_sched_new(&cat,-1,0) && errno==ENOMEM);
+    refuse_mapping=0;
+    d2k_sched *s=d2k_sched_new(&cat,-1,0);assert(s);
     assert(sizeof s->tasks <= SCHED_MAX_TASKS * sizeof(void *));
     assert(s->task_count == 0 && measure_slots(s) == SCHED_MEASURE_SLOTS);
+    /* Keep the complete EXCHANGE identity and skip unrelated SHAPE data. */
+    d2k_ev exchange={0}, replay;
+    saved_exchange saved;
+    memset(&exchange,0xa5,offsetof(d2k_ev,shape));
+    exchange.kind=D2K_EV_EXCHANGE;
+    exchange.server_hello=1;
+    save_exchange(&saved,&exchange);
+    memset(&replay,0x5a,sizeof replay);
+    restore_exchange(&replay,&saved);
+    assert(!memcmp(&exchange,&replay,sizeof replay));
+    assert(sizeof *s < 2*1024*1024);
+    assert(sizeof(task_slot) < 180*1024);
+    char overlong[sizeof s->shadow.path + 1];
+    memset(overlong,'x',sizeof overlong-1); overlong[sizeof overlong-1]=0;
+    for (int i=0; i<3; i++) {
+        assert(!d2k_sched_set_shadow(s,"/nonexistent/scheduler-test"));
+        shadow_flow_state *previous=s->shadow_flows;
+        assert(d2k_sched_set_shadow(s,overlong)==-1 && errno==ENAMETOOLONG);
+        assert(previous && previous==s->shadow_flows);
+        assert(!d2k_sched_set_shadow(s,NULL) && !s->shadow_flows);
+    }
     refuse_allocation = 1;
+    errno=0;
+    assert(d2k_sched_set_shadow(s,"unused") == -1 && errno==ENOMEM && !s->shadow_flows);
+    assert(!d2k_sched_set_shadow(s,NULL));
     for (size_t i = 0; i < SCHED_MAX_TASKS; i++) {
         task *t = task_free_slot(s);
         assert(t && s->task_count == i + 1);
@@ -141,7 +194,25 @@ int main(void) {
     assert(after.memory.workers_started==after.memory.workers_joined+1);
     /* The pre-existing behavior clears th_live even on join failure. */
     assert(!test_task_at(s, 0)->th_live);
+    hold_arg=1;release_arg=0;
+    task *held_task=test_task_at(s,0);
+    assert(!start_worker(s,held_task,JOB_STUN));
+    pthread_t pending=held_task->th;
+    join_error=EBUSY;join_worker(held_task);join_error=0;
+    assert(counts(s).memory.worker_args_live==0);
+    assert(!pthread_join(pending,NULL));
+    hold_arg=0;
+    /* Reset must not repopulate cold buffers just to mark descriptors idle. */
+    assert(offsetof(task,prop_fd)<4096 && offsetof(task,prop_q)<4096 &&
+           offsetof(task,probe_fd)<4096 && offsetof(task,c_fd)<4096 &&
+           offsetof(task,ver)+offsetof(d2k_ver_result,fd)<4096);
+    task_slot *first=(task_slot *)test_task_at(s,0);
+    dirty_byte=&first->worker.trig[0];
+    *dirty_byte=0x5a;
+    test_task_at(s,1)->port=8080;
     before=counts(s); task_reset(s,test_task_at(s, 0)); after=counts(s);
+    assert(!*dirty_byte && test_task_at(s,1)->port==8080);
+    *dirty_byte=0x5a;
     assert(after.memory.task_madvise_calls==before.memory.task_madvise_calls+1);
     assert(after.memory.task_madvise_successes==before.memory.task_madvise_successes+1);
     assert(after.memory.task_madvise_requested_bytes>before.memory.task_madvise_requested_bytes);
@@ -151,6 +222,8 @@ int main(void) {
     assert(after.memory.task_madvise_successes==before.memory.task_madvise_successes);
     assert(after.memory.task_madvise_requested_bytes>before.memory.task_madvise_requested_bytes);
     assert(after.memory.task_madvise_last_errno==ENOMEM);
+    assert(!*dirty_byte && test_task_at(s,1)->port==8080);
+    dirty_byte=NULL;
     page_error=0;
     /* Loader allocation is geometric; logical count alone undercounts it.
        Duplicate keys deliberately keep the original local-cap growth policy. */

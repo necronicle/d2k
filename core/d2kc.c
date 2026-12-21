@@ -1140,7 +1140,7 @@ int main(int argc, char **argv) {
     d2k_sched_set_plain_trial(s,d2k_plain_dns_prepare,d2k_plain_dns_run_trial);
 #endif
     if(d2k_sched_set_shadow(s,shadow_queue)) {
-        fprintf(stderr,"d2kc: путь очереди тени слишком длинный\n");
+        fprintf(stderr,"d2kc: не удалось включить очередь тени: %s\n",strerror(errno));
         d2k_sched_free(s);d2k_link_close(fd);d2k_catalog_free(&cat);return 2;
     }
     d2k_sched_set_measure_mark(s, have_measure_mark ? measure_mark : mark);

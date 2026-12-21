@@ -65,6 +65,7 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <errno.h>
+#include <stddef.h>
 #include <ctype.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -836,6 +837,22 @@ typedef enum { JOB_NONE = 0, JOB_CLASSIFY, JOB_CONTACT, JOB_VERIFY, JOB_VOICE, J
 
 static int is_voice_class(const char *name, uint8_t transport);
 
+/* EXCHANGE never carries a SHAPE payload (see link.c). Retain all
+ * metadata, including execution binding, rather than five empty 12 KiB
+ * buffers per task. Reconstruct the ordinary event for the same handler. */
+typedef struct {
+    unsigned char header[offsetof(d2k_ev, shape)];
+} saved_exchange;
+
+static void save_exchange(saved_exchange *dst, const d2k_ev *ev) {
+    memcpy(dst->header, ev, sizeof dst->header);
+}
+
+static void restore_exchange(d2k_ev *ev, const saved_exchange *src) {
+    memset(ev, 0, sizeof *ev);
+    memcpy(ev, src->header, sizeof src->header);
+}
+
 typedef struct {
     task_state state;
     char       name[256];
@@ -843,6 +860,16 @@ typedef struct {
     uint8_t    family;
     char       ip[INET6_ADDRSTRLEN];
     uint16_t   port;
+    /* Keep reset writes on the first page, away from optional payloads. */
+    /* СОКЕТ ЗОНДА, ЗАНЯТЫЙ ЗАРАНЕЕ. Пробный план ставится только для его
+       местного порта, поэтому порт обязан быть известен ДО подключения:
+       после connect ставить поздно. Минус один — порт занять не удалось, и
+       тогда план ставится по-старому, всем (об этом говорится вслух). */
+    int        probe_fd;
+    int        prop_q;          /* какой вопрос задаём, -1 — не спрашиваем */
+    int        prop_fd;         /* сокет обращения, держится до конца ожидания */
+    int        c_fd;
+    d2k_ver_result ver;
     char       family_ipv4[4][INET_ADDRSTRLEN];
     uint8_t    family_ipv4_count,family_ipv4_next;
 
@@ -941,9 +968,7 @@ typedef struct {
 
     /* Приветствия. trigger — снятое датапатом, если уже поймано; иначе
        профиль холодного старта. control — приманка ДРУГИМ именем (§7). */
-    uint8_t    trig[SCHED_TRIG_MAX];
     size_t     trig_len;
-    uint8_t    ctrl[2048];
     size_t     ctrl_len;
     int        shape_armed;
     uint8_t    shape_request_id[16];
@@ -984,7 +1009,6 @@ typedef struct {
        2 тишина (вердикт address подтверждён без триггеров), 0 не задавался. */
     int        addr_recheck;
     int        addr_ack;
-    uint8_t    snap[SCHED_TRIG_MAX];
     size_t     snap_len;
     /* То же для QUIC: целый Initial клиента ЭТОЙ цели, пойманный во время
        поиска, хранится у задачи — общую ячейку quic_shape к перемеру может
@@ -993,7 +1017,6 @@ typedef struct {
     uint64_t   snap_seq;
 
     /* Кандидаты, собранные d2k_compose по вердикту. */
-    char       plans[SCHED_MAX_PLANS][4096];
     char       plan_boxes[SCHED_MAX_PLANS][40]; /* candidate source, not established identity */
     size_t     n_plans;
     size_t     next_plan;
@@ -1010,7 +1033,6 @@ typedef struct {
        ver_ok — применение сошлось с потоком зонда. Ноль здесь означает «не
        измерено», а не «плана не было» (§2.4): событие могло потеряться
        (d2k_ctl.h), и это проверяется отдельно по ver_dropped0. */
-    d2k_ver_result ver;
     uint8_t    ver_plan_id[D2K_PLAN_ID_LEN];
     d2k_flowkey ver_flow;
     /* Bounded early-event cache: IP addresses are part of the proof, not
@@ -1113,7 +1135,6 @@ typedef struct {
        проходящим бюджет, а если такого нет — подтверждается лучший частичный
        (больше пакетов до обрыва, затем успехи плана) с отметкой «оборван». */
     int        partial_valid, partial_finishing;
-    char       partial_text[4096]; /* как plans[] */
     char       partial_box[40];
     unsigned   partial_pk;
     int        partial_succ;
@@ -1188,21 +1209,14 @@ typedef struct {
     /* Отказ исполнителя, пришедший, когда зонд уже в сети (T_VERIFY):
        0x100|код; разбирается по возвращении потока раньше любого вердикта. */
     unsigned   exec_nak;
-    /* СОКЕТ ЗОНДА, ЗАНЯТЫЙ ЗАРАНЕЕ. Пробный план ставится только для его
-       местного порта, поэтому порт обязан быть известен ДО подключения:
-       после connect ставить поздно. Минус один — порт занять не удалось, и
-       тогда план ставится по-старому, всем (об этом говорится вслух). */
-    int        probe_fd;
     uint16_t   probe_sport_be;
 
     /* Вопросы о свойствах коробки (§2.4, d2k_compose.h). Задаются ТОЛЬКО на
        вердикт «решает содержимое»: разрез такую коробку не берёт, берёт её
        отравление буфера пересборки, а чем именно — это и есть вопросы. */
-    int        prop_q;          /* какой вопрос задаём, -1 — не спрашиваем */
     d2k_props  props;           /* накопленный вектор: не измерено / да / нет */
     int        props_asked;     /* хоть один вопрос задан — нужно снять план */
     d2k_flowkey prop_flow;      /* чей обмен ждём */
-    int        prop_fd;         /* сокет обращения, держится до конца ожидания */
     /* СОКЕТ ДИАГНОСТИЧЕСКОГО ВОПРОСА, ЗАНЯТЫЙ ЗАРАНЕЕ, и его местный порт.
        Вопрос ставит план ровно так же, как испытание кандидата, и точно так
        же обязан действовать ТОЛЬКО на свой поток: до этого он вставал по
@@ -1230,15 +1244,14 @@ typedef struct {
        «нет» о свойстве коробки из-за местного порядка событий (§7). Копятся
        только обмены по местному порту вопроса; полная сверка с prop_flow —
        при переходе в T_PROPS_WAIT, один раз. */
-    d2k_ev     prop_early_x[4];
     size_t     prop_early_x_seen;
     int        prop_reply_seen;
-    d2k_ev     prop_reply;
     int64_t    prop_until_ms;   /* потолок текущего шага */
 
     /* Рабочий поток оракула. */
     pthread_t  th;
     int        th_live;
+    int        worker_exited, join_waiting; /* protected by worker_owner->mu */
     struct d2k_sched *worker_owner;
     /* request/waiting under owner->mu; parked and timestamp belong to loop. */
     int quic_yield_request, quic_yield_waiting, quic_parked;
@@ -1479,14 +1492,24 @@ typedef struct {
     /* Подобранное плечо QUIC и признак того, что подбор состоялся. Отдельно
        от вердикта: «плечо не найдено» и «вердикта нет» — разные утверждения,
        и складывать их в одно поле значило бы потерять различие. */
-    d2k_quic_arm arm;
     int        arm_ready;
 
     /* Итог JOB_CONTACT. */
     uint8_t    c_ip[16];
     uint16_t   c_port;
-    int        c_fd;
     int        c_ok;
+
+    /* Demand-paged tail. Counters, flags and descriptors above must not
+     * fault in payload pages. These buffers can overlap in lifetime (e.g.
+     * a new snapshot arrives while the current plan is still in flight). */
+    uint8_t    trig[SCHED_TRIG_MAX];
+    uint8_t    ctrl[2048];
+    uint8_t    snap[SCHED_TRIG_MAX];
+    char       plans[SCHED_MAX_PLANS][4096];
+    char       partial_text[4096]; /* как plans[] */
+    saved_exchange prop_early_x[4];
+    saved_exchange prop_reply;
+    d2k_quic_arm arm;
 } task;
 
 /* АРГУМЕНТ РАБОЧЕГО ПОТОКА — ПОСТОЯННЫЙ СЛОТ ЗАДАЧИ, НЕ ВЫДЕЛЕНИЕ.
@@ -1502,12 +1525,12 @@ typedef struct {
    владение переходит рабочему потоку вместе со слотом. */
 typedef struct {
     d2k_sched *s; task *t; int use_fd;
-    uint8_t trig[SCHED_TRIG_MAX], ctrl[2048];
     size_t trig_len, ctrl_len;
     uint8_t client_opts[40]; size_t client_opts_len; int client_opts_known;
     int trig_snapped; /* вход снят с провода: приманка строится клоном */
     int split_unfit; /* решено главным потоком (quic_split_unfit) */
     unsigned budget; /* бюджет потока испытания (JOB_VERIFY), 0 — без проверки */
+    uint8_t ctrl[2048], trig[SCHED_TRIG_MAX];
 } worker_arg;
 
 /* Both addresses must stay stable while the worker runs. */
@@ -1939,8 +1962,8 @@ struct d2k_sched {
     int64_t      stun_cleanup_ms;
     int          stun_cleanup_seen;
 
-    task_slot task_storage[SCHED_MAX_TASKS];
-    shadow_flow_state shadow_storage[SCHED_SEEN];
+    unsigned char *task_storage;
+    size_t task_stride;
     task        *tasks[SCHED_MAX_TASKS];
     size_t       task_count; /* Allocated slots, including reusable idle slots. */
     shadow_flow_state *shadow_flows;
@@ -2507,14 +2530,19 @@ int d2k_sched_set_synthesis_only(d2k_sched *s,int enabled) {
 }
 static void shadow_forget(d2k_sched *,shadow_flow_state *);
 int d2k_sched_set_shadow(d2k_sched *s,const char *path) {
-    if(!s || (path && strlen(path)>=sizeof s->shadow.path))return -1;
+    if(!s || (path && strlen(path)>=sizeof s->shadow.path)) {
+        if (s) errno = ENAMETOOLONG;
+        return -1;
+    }
     if(path && *path && !s->shadow_flows) {
-        s->shadow_flows=s->shadow_storage;
+        s->shadow_flows=calloc(SCHED_SEEN, sizeof *s->shadow_flows);
+        if (!s->shadow_flows) { errno = ENOMEM; return -1; }
     }
     for(size_t i=0;i<s->shadow_count;i++)shadow_forget(s,&s->shadow_flows[i]);
     s->shadow_count=0;
     s->shadow_next=0;
     if(!path || !*path) {
+        free(s->shadow_flows);
         s->shadow_flows=NULL;
     }
     s->shadow_recent.count=0;
@@ -3694,9 +3722,43 @@ static task *task_of(d2k_sched *s, const char *name, uint8_t transport, uint8_t 
     return NULL;
 }
 
+/* The controller must still admit all 64 tasks when later allocations
+ * fail. Reserve addresses once, without committing every page up front.
+ * Each slot owns whole pages, including its worker argument. */
+#if (defined(__linux__) || defined(D2K_TEST_PAGE_RELEASE)) && defined(MAP_ANONYMOUS) && defined(MADV_DONTNEED)
+#define D2K_TASK_PAGES 1
+#endif
+static int task_pool_init(d2k_sched *s) {
+#ifdef D2K_TASK_PAGES
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || (size_t)page > SIZE_MAX / SCHED_MAX_TASKS - sizeof(task_slot)) {
+        errno = EINVAL;
+        return -1;
+    }
+    s->task_stride = (sizeof(task_slot) + page - 1) / page * page;
+    void *pool = mmap(NULL, s->task_stride * SCHED_MAX_TASKS,
+                      PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pool == MAP_FAILED) return -1;
+    s->task_storage = pool;
+#else
+    s->task_stride = sizeof(task_slot);
+    s->task_storage = calloc(SCHED_MAX_TASKS, s->task_stride);
+    if (!s->task_storage) return -1;
+#endif
+    return 0;
+}
+
+static void task_pool_destroy(d2k_sched *s) {
+#ifdef D2K_TASK_PAGES
+    if (s->task_storage) munmap(s->task_storage, s->task_stride * SCHED_MAX_TASKS);
+#else
+    free(s->task_storage);
+#endif
+}
+
 static task *task_append_slot(d2k_sched *s) {
     if (s->task_count == SCHED_MAX_TASKS) return NULL;
-    task_slot *slot = &s->task_storage[s->task_count];
+    task_slot *slot = (task_slot *)(s->task_storage + s->task_stride * s->task_count);
     s->tasks[s->task_count++] = &slot->value;
     return &slot->value;
 }
@@ -5634,6 +5696,20 @@ static void known_snapshot(d2k_sched *s, task *t) {
     }
 }
 
+/* A failed join does not certify that the slot is free. Publish the
+ * last access separately so even that path cannot recycle a live argument. */
+static void *worker_entry(void *arg) {
+    worker_arg *a = arg;
+    d2k_sched *s = a->s;
+    task *t = a->t;
+    void *result = worker_run(arg);
+    pthread_mutex_lock(&s->mu);
+    t->worker_exited = 1;
+    if (t->join_waiting) pthread_cond_broadcast(&s->question_cv);
+    pthread_mutex_unlock(&s->mu);
+    return result;
+}
+
 static void join_worker(task *t);
 
 static int start_worker(d2k_sched *s, task *t, task_job job) {
@@ -5679,6 +5755,7 @@ static int start_worker(d2k_sched *s, task *t, task_job job) {
     }
     t->job = job;
     t->worker_owner=s;
+    t->worker_exited=0;
     t->quic_yield_request=t->quic_yield_waiting=t->quic_parked=0;
     t->res_ready = 0;
     /* Новый поток — новый вопрос; зонды прежних прогонов (база задачи 32,
@@ -5701,7 +5778,7 @@ static int start_worker(d2k_sched *s, task *t, task_job job) {
     int have_attr = pthread_attr_init(&attr) == 0;
     int sized = have_attr && pthread_attr_setstacksize(&attr, (size_t)1u << 20) == 0;
     int created = (!d2k_sched_spawn_hook || d2k_sched_spawn_hook() == 0) &&
-                  pthread_create(&t->th, sized ? &attr : NULL, worker_run, a) == 0;
+                  pthread_create(&t->th, sized ? &attr : NULL, worker_entry, a) == 0;
     if (have_attr) { pthread_attr_destroy(&attr); }
     if (!created) {
         if (a->use_fd >= 0) { close(a->use_fd); }
@@ -5729,8 +5806,14 @@ static void finish_worker(task *t, int cancel) {
         }
         int joined = pthread_join(t->th, NULL);
         if(s) {
-            if(joined) s->memory.worker_join_errors++;
-            else s->memory.workers_joined++;
+            if (joined) {
+                s->memory.worker_join_errors++;
+                pthread_mutex_lock(&s->mu);
+                t->join_waiting = 1;
+                while (!t->worker_exited) pthread_cond_wait(&s->question_cv, &s->mu);
+                t->join_waiting = 0;
+                pthread_mutex_unlock(&s->mu);
+            } else s->memory.workers_joined++;
         }
         t->th_live = 0;
         t->quic_parked=t->quic_yield_request=0;
@@ -6194,28 +6277,17 @@ static void task_reset(d2k_sched *s, task *t) {
     if(t->synthesis_release)t->synthesis_release(t->synthesis_context);
     d2k_verification_free(t->synthesis_owner);
     d2k_run_cache_clear(&t->run_cache);
-    memset(t, 0, sizeof *t);
-#if (defined(__linux__) || defined(D2K_TEST_PAGE_RELEASE)) && defined(MADV_DONTNEED)
-    /* ЯЧЕЙКА ОТДАЁТ ПАМЯТЬ (задача 60). memset выше касается всех ~114 КиБ
-       ячейки, и каждая хоть раз занятая ячейка оставалась в RSS навсегда —
-       до 7,3 МиБ на 64 ячейки: ровно «растёт до перезапуска» (жалоба
-       14.10.2026, Netis N6: d2kc 10,6 → 29,1 МБ за 1 д 9 ч). Целые страницы
-       внутри ячейки возвращаются ядру; частная анонимная память при следующем
-       касании приходит нулями — то же, что записал memset. */
-    {
-        uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
-        uintptr_t a = ((uintptr_t)t + pg - 1) & ~(pg - 1);
-        uintptr_t b = ((uintptr_t)t + sizeof *t) & ~(pg - 1);
-        if (pg && b > a) {
-            size_t bytes = (size_t)(b - a);
-            s->memory.task_madvise_calls++;
-            s->memory.task_madvise_requested_bytes += bytes;
-            int rc = madvise((void *)a, bytes, MADV_DONTNEED);
-            s->memory.task_madvise_last_errno = rc == 0 ? 0 : (uint64_t)errno;
-            if (rc == 0) s->memory.task_madvise_successes++;
-        }
-    }
+    /* Worker has finished before slot reuse. Linux supplies fresh zero
+     * pages on demand. Do not dirty the whole slot before discarding it. */
+#ifdef D2K_TASK_PAGES
+    s->memory.task_madvise_calls++;
+    s->memory.task_madvise_requested_bytes += s->task_stride;
+    int rc = madvise(t, s->task_stride, MADV_DONTNEED);
+    s->memory.task_madvise_last_errno = rc == 0 ? 0 : (uint64_t)errno;
+    if (rc == 0) s->memory.task_madvise_successes++;
+    else
 #endif
+        memset((task_slot *)t, 0, sizeof(task_slot));
     t->prop_fd = -1;
     t->prop_q = -1;
     t->probe_fd = -1;   /* та же ловушка нуля, что у prop_fd */
@@ -8719,6 +8791,16 @@ d2k_sched *d2k_sched_new(d2k_catalog *cat, int link_fd, uint32_t mark) {
         pthread_mutex_destroy(&s->mu);close(s->wake[0]);close(s->wake[1]);
         free(s);errno=cond_error;return NULL;
     }
+    if (task_pool_init(s) != 0) {
+        int saved = errno;
+        pthread_cond_destroy(&s->question_cv);
+        pthread_mutex_destroy(&s->mu);
+        close(s->wake[0]);
+        close(s->wake[1]);
+        free(s);
+        errno = saved;
+        return NULL;
+    }
     return s;
 }
 
@@ -9163,6 +9245,8 @@ void d2k_sched_free(d2k_sched *s) {
     if (s->wake[0] >= 0) { close(s->wake[0]); }
     if (s->wake[1] >= 0) { close(s->wake[1]); }
     for(size_t i=0;i<s->shadow_count;i++)shadow_forget(s,&s->shadow_flows[i]);
+    free(s->shadow_flows);
+    task_pool_destroy(s);
     free(s->areas);
     free(s);
 }
@@ -15707,7 +15791,8 @@ static void on_applied(d2k_sched *s, const d2k_ev *ev) {
             if (memcmp(ev->plan_id, t->prop_plan_id, D2K_PLAN_ID_LEN) != 0) { continue; }
             t->prop_applied = 1;
             if (t->prop_reply_seen) {
-                d2k_ev reply = t->prop_reply;
+                d2k_ev reply;
+                restore_exchange(&reply, &t->prop_reply);
                 t->prop_reply_seen = 0;
                 on_exchange(s, &reply);
             }
@@ -16257,7 +16342,7 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
             /* Ключа потока вопроса ещё нет, но местный порт вопроса занят
                заранее и известен. Копим; полная сверка — при переходе. */
             if (t->prop_early_x_seen < sizeof t->prop_early_x / sizeof t->prop_early_x[0]) {
-                t->prop_early_x[t->prop_early_x_seen++] = *ev;
+                save_exchange(&t->prop_early_x[t->prop_early_x_seen++], ev);
             }
             return;
         }
@@ -16279,7 +16364,7 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
         if (!t->prop_applied) {
             /* Ответ может опередить завершение последней отложенной посылки.
                Нужны ОБА факта; отсутствие второго сейчас — не отказ. */
-            t->prop_reply = *ev;
+            save_exchange(&t->prop_reply, ev);
             t->prop_reply_seen = 1;
             say(s, "по %s вопрос %d: ответ замечен — жду подтверждения полного исполнения",
                 t->name, t->prop_q + 1);
@@ -18968,8 +19053,8 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     d2k_ev early;
                     int have_early = 0;
                     for (size_t k = 0; k < t->prop_early_x_seen && !have_early; k++) {
-                        if (ev_matches_flow(&t->prop_early_x[k], &t->prop_flow)) {
-                            early = t->prop_early_x[k];
+                        restore_exchange(&early, &t->prop_early_x[k]);
+                        if (ev_matches_flow(&early, &t->prop_flow)) {
                             have_early = 1;
                         }
                     }
