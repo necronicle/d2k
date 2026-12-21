@@ -10832,14 +10832,14 @@ static void plan_news_tick(d2k_sched *s, int64_t now_ms) {
         if (!c->used || !c->exhausted || c->challenge || c->retry_base_clear) { continue; }
         if (c->transport != 6 || !c->ip[0]) { continue; }
         if (c->plan_gen == s->plan_gen) { continue; }
-        /* У цели УЖЕ есть подтверждённая привязка — датапат её прикрывает, и
-           доказывать нечего. Проверка нужна той, у которой решения нет. */
-        {
-            const d2k_cat_binding *bd = binding_for(s, c->name, c->transport, c->family);
-            if (bd && bd->enabled && bd->level >= 3 && !bd->recheck_since) {
-                c->plan_gen = s->plan_gen;
-                continue;
-            }
+        /* #78: this background job tests a blocked handshake. A short
+           reply during a download trial is not evidence for that job. */
+        if (c->late_rst_only) { continue; }
+        /* #79: only a binding covering the observed TLS form can make
+           this check redundant. Another form keeps its own binding. */
+        if (binding_covering(s, c->name, c->transport, c->family, c->trigger_shape)) {
+            c->plan_gen = s->plan_gen;
+            continue;
         }
         /* Остывание кончилось — цель давно никому не нужна: следующий запрос
            сам заведёт поиск, и проверять её наперёд не за чем. */

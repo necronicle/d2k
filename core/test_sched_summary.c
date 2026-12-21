@@ -1618,11 +1618,56 @@ static void client_cut_after_clear_handshake(int volume_only, int short_bytes, i
     d2k_catalog_free(&cat);
 }
 
+/* #78: a new handshake cannot measure an interrupted download.
+ * #79: coverage is per TLS form, even for the same name and family. */
+static void plan_news_scope(void) {
+    enum { LATE_ONLY, HAVE_LEGACY, HAVE_MODERN, COVERED };
+    for(int mode=LATE_ONLY;mode<=COVERED;mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        int late=mode==LATE_ONLY;
+        uint8_t shape=mode==HAVE_MODERN?D2K_SHAPE_LEGACY:D2K_SHAPE_MODERN;
+        t->trigger_shape=shape;
+        t->trigger_code=late?D2K_SUSPECT_FIN_RETRY:D2K_SUSPECT_RST;
+        cooldown_record(s,t,late?3:2);
+        target_cooldown *c=cooldown_find(s,t->name,6,4);
+        int64_t until=c->until_ms;
+        t->state=T_RESTING;
+        const char *text="d2k-plan 1 5\nproto tcp tls\nsplit payload_start +1\norder forward\n";
+        CHECK(!bind_confirmed(&cat,"new-box","new-plan",text,"tls","donor.example","name",6,4,
+            shape,0,D2K_VERBY_PROBE,0,1,NULL,NULL,NULL));
+        if(!late) {
+            uint8_t existing=mode==HAVE_LEGACY?D2K_SHAPE_LEGACY:D2K_SHAPE_MODERN;
+            CHECK(!bind_confirmed(&cat,"old-box","old-plan",text,"tls",t->name,"name",6,4,
+                existing,0,D2K_VERBY_PROBE,0,1,NULL,NULL,NULL));
+        }
+        d2k_sched_tcp_fn saved=d2k_sched_tcp_base_hook;
+        d2k_sched_tcp_base_hook=d2k_sched_tcp_hook;
+        capture_spawn=1;s->plan_news=1;s->plan_gen=1;
+        plan_news_tick(s,1000);
+        capture_spawn=0;d2k_sched_tcp_base_hook=saved;
+        t=task_of(s,"summary.example",6,4);
+        if(late) {
+            CHECK(!t || t->state!=T_ASKING);
+            CHECK(!cooldown_blocks(s,"summary.example",6,4,D2K_SUSPECT_RST,NULL,NULL));
+        } else {
+            const d2k_cat_binding *old=binding_for(s,"summary.example",6,4);
+            CHECK(old && old->enabled && !old->recheck_since && !strcmp(old->plan_id,"old-plan"));
+            if(mode==COVERED)CHECK(!t || t->state!=T_ASKING);
+            else CHECK(t && t->state==T_ASKING && t->trigger_shape==shape && t->plan_retry);
+        }
+        CHECK(c->until_ms==until);
+        if(t)t->th_live=0;
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
 /* #75: same small refusal before and after an applied, known plan.
  * No observation from a real browser yet. */
 static void short_cdn_reply(void) {
     enum { SHORT_403, SHORT_404, UNKNOWN_PLAN, NON_CLIENT, PARTIAL_BODY,
-           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503, CASES };
+           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503, XBOX_403, CASES };
     for (int mode=0; mode<CASES; ++mode) {
         const int challenge=mode==SHORT_403 || mode==LATE_503 || mode==TIMEOUT_503;
         const int delayed=mode==LATE_404 || mode==LATE_503 || mode==TIMEOUT_503;
@@ -1657,6 +1702,17 @@ static void short_cdn_reply(void) {
         t->ver.local_port=55001;t->ver_seen=mode!=MISSING_RECEIPT;
         t->ver_early[0]=(d2k_flowkey){.family=4,.transport=6,.a_port=55001,.b_port=443};
         inet_pton(AF_INET,t->ip,t->ver_early[0].b_ip);
+        /* #78: the second saved plan received a complete, non-challenge
+           403 after the client's FIN retry at 23 KiB. */
+        if(mode==XBOX_403) {
+            t->trigger_code=D2K_SUSPECT_FIN_RETRY;
+            t->trigger_shape=D2K_SHAPE_MODERN;
+            t->vol.rx_at_kb=t->flow_cut_kb=23;
+            t->vol.rx_short_status=t->ver.status=403;
+            t->vol.rx_short_bytes=t->ver.body_bytes=111;
+            t->n_plans=7;t->next_plan=t->n_known=2;
+            strcpy(t->plans[1],t->plans[0]);
+        }
         if(mode==PLANNED_TRIGGER)t->trigger_planned=D2K_LINK_PLANNED_YES;
         if(mode==MISSING_RECEIPT || mode==LATE_404)t->receipt_due_ms=899;
         if(delayed) {
@@ -1681,12 +1737,12 @@ static void short_cdn_reply(void) {
             if(mode==LATE_404)CHECK(t->ver_ok);
             d2k_sched_tick(s,901);
         }
-        CHECK((t->state==T_CLIENT_WAIT)==(mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 || mode==LATE_503));
+        CHECK((t->state==T_CLIENT_WAIT)==(mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 || mode==LATE_503 || mode==XBOX_403));
         if(t->state==T_CLIENT_WAIT) {
             CHECK(t->rx_client_wait && !t->challenge_wait);
             d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_PREFLIGHT_LEASE,.num=256};
             ack.execution_binding=(d2k_binding_context){.kind=D2K_BIND_NAME,.family=4,
-                .shape=D2K_LINK_SHAPE_ECH_TCP,.generation=8,.temporary=1,.epoch={1}};
+                .shape=t->trigger_shape,.generation=8,.temporary=1,.epoch={1}};
             memcpy(ack.trial_id,t->challenge_token,16);
             d2k_sched_event(s,&ack);
             CHECK(t->challenge_binding.generation==8);
@@ -2247,6 +2303,7 @@ int main(void) {
     CHECK(!name_hard_excluded("notokko.tv"));
     CHECK(!name_hard_excluded("okko.tv.example"));
     CHECK(!name_hard_excluded("okko.tvx"));
+    plan_news_scope();
     short_cdn_reply();
     challenge_client_trial();
     short_probe_then_late_repeat();
