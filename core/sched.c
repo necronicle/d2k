@@ -1296,6 +1296,8 @@ typedef struct {
     uint8_t    blind_bind_tries;
     uint8_t    challenge_wait;
     uint8_t    rx_client_wait;
+    uint8_t    rx_client_applied;
+    uint8_t    rx_endpoint_changed;
     uint8_t    challenge_token[D2K_TRIAL_ID_LEN];
     d2k_binding_context challenge_binding;
     int64_t    blind_until_ms;
@@ -2145,27 +2147,12 @@ struct d2k_sched {
     char         quic_shape_name[2][256];
     quic_endpoint quic_shape_endpoint[2];
     uint64_t     quic_shape_seq[2];
-    /* ВХОД ЧУЖОГО UDP — БАЙТЫ КЛИЕНТА КАК ЕСТЬ (12.12.2026).
-     *
-     * У потока, чей протокол движок не знает (поле: рукопожатие WireGuard,
-     * так работает клиент WARP), снимок QUIC не снимается: разбор Initial
-     * отвергает чужие байты первым шагом, и до сих пор такой поток уходил в
-     * QUIC-лестницу со СВОИМ Initial — то есть мерил не то, что шлёт клиент.
-     * Здесь лежит датаграмма клиента целиком (первая на поток, по семейству),
-     * и вопрос задаётся именно ею. Имя — адрес цели: у безымянного трафика
-     * другого имени нет и выдумывать его нельзя. */
-    uint8_t      udp_foreign[2][SCHED_TRIG_MAX];
-    size_t       udp_foreign_len[2];
-    char         udp_foreign_name[2][256];
-    /* ОТЛОЖЕННЫЙ ВОПРОС К ЧУЖОМУ UDP (12.12.2026). Событие снимка приходит
-       РАНЬШЕ, чем заводится задача, и повторно входить в разбор событий из
-       него нельзя (рекурсия по той же таблице). Поэтому адрес потока
-       откладывается и превращается в задачу на ближайшем тике. */
+    /* #76: each pending question owns the datagram for its exact tuple. */
     struct {
-        int      used;
-        uint8_t  family;
-        uint16_t low_port, high_port;
-        uint8_t  low_ip[16], high_ip[16];
+        d2k_flowkey flow;
+        uint8_t client_side;
+        size_t len;
+        uint8_t bytes[SCHED_TRIG_MAX];
     } udp_ask[4];
     /* ПОСЛЕДНЯЯ СНЯТАЯ ФОРМА TCP — С ИМЕНЕМ, ЧЬЯ ОНА.
      *
@@ -3918,18 +3905,6 @@ static int fill_hellos(d2k_sched *s, task *t) {
                 t->trig_len=t->snap_len;
                 t->snap_len=0;
                 t->trig_snapped=1;
-            } else if (t->by_addr && s->udp_foreign_len[t->family == 6] > 0 &&
-                (!s->udp_foreign_name[t->family == 6][0] ||
-                 !strcmp(s->udp_foreign_name[t->family == 6], t->name))) {
-                /* БАЙТЫ КЛИЕНТА У АДРЕСНОЙ ЦЕЛИ (12.12.2026). Свой Initial
-                   здесь был бы подменой вопроса: клиент спрашивает одно, мы
-                   спрашивали бы другое. Гадать имя тоже нельзя — его нет. */
-                memcpy(t->trig, s->udp_foreign[t->family == 6],
-                       s->udp_foreign_len[t->family == 6]);
-                t->trig_len = s->udp_foreign_len[t->family == 6];
-                t->trig_snapped = 1;
-                say(s, "по %s (UDP) мерю байтами клиента (%zu байт): своего протокола "
-                       "движок не знает, подменять вопрос нечем", t->name, t->trig_len);
             } else if (t->by_addr) {
                 /* Точный донорский режим для буквального IP: crypto/tls
                    создаёт новый ClientHello без SNI. Чужой снимок/его имя
@@ -4663,6 +4638,11 @@ static int udp_input_is_quic(const uint8_t *p, size_t n) {
     return h.long_hdr && h.version != 0;
 }
 
+static int foreign_udp_question(const task *t) {
+    return addr_udp(t) && !t->raw && !t->stun_target && t->trig_len &&
+           !udp_input_is_quic(t->trig,t->trig_len);
+}
+
 /* Многодатаграммная пачка QUIC клиента (постквантовый ClientHello):
    проверка плана идёт повтором его же байтов, рукопожатие — ServerHello.
    Только там, где собственный зонд уже упёрся в обрыв рукопожатия: на
@@ -5327,12 +5307,11 @@ static void *worker_run(void *vp) {
         pthread_mutex_lock(&s->mu);
         memset(&t->res, 0, sizeof t->res);
         if (rr.status == D2K_UDPREPLAY_ANSWERED) {
-            t->res.verdict = D2K_V_CLEAR;
+            /* #76: a reply to one datagram cannot validate the game session. */
+            t->res.verdict = D2K_V_INCONCLUSIVE;
             snprintf(t->res.reason, sizeof t->res.reason,
-                     "чужой UDP: конец отвечает на байты клиента (ответ %zu байт); "
-                     "обходить нечего", rr.reply_len);
-            say(s, "по %s (UDP) ответ есть: %zu байт, обходить нечего",
-                t->name, rr.reply_len);
+                     "UDP: ответ на повтор %zu байт, продолжение потока не проверено",rr.reply_len);
+            say(s, "по %s:%u %s",t->ip,(unsigned)t->port,t->res.reason);
         } else if (rr.status == D2K_UDPREPLAY_SILENT) {
             t->res.verdict = D2K_V_INCONCLUSIVE;
             snprintf(t->res.reason, sizeof t->res.reason,
@@ -10723,7 +10702,7 @@ static int start_search(d2k_sched *s, task *t) {
         return 0;
     }
     say(s, "по %s (%s) начинаю поиск: %s:%u, приветствие %zu байт%s",
-        t->name, t->transport == 17 ? "QUIC" : "TCP", t->ip, (unsigned)t->port,
+        t->name, foreign_udp_question(t) ? "UDP" : t->transport == 17 ? "QUIC" : "TCP", t->ip, (unsigned)t->port,
         t->trig_len, t->shape_armed ? ", снимок заказан" : "");
     if (t->own_first == 1)
         say(s, "по %s сначала базовый вопрос донора: если рукопожатие режется, "
@@ -12149,6 +12128,7 @@ static int launch_task(d2k_sched *s, task *t) {
         return t->state == T_STUN_MEASURE;
     }
     if (addr_udp(t)) {
+        if (foreign_udp_question(t)) return start_search(s,t);
         quic_addr_start(s, t);
         return t->state != T_FREE && t->state != T_RESTING;
     }
@@ -12989,6 +12969,14 @@ static void raw_measure_result(d2k_sched *s,const d2k_ev *ev) {
         t->raw_measure_report=*r;
         raw_measure_watch_done(s,t,r->code==D2K_RM_SERVER_PRESENT?1:r->code==D2K_RM_REPEAT_SILENT?0:-1);
         if(r->code==D2K_RM_REPEAT_SILENT) {t->state=T_RAW_MEASURED;t->raw_until_ms=0;return;}
+        if(t->transport==17) {
+            const char *why=r->code==D2K_RM_SERVER_PRESENT
+                ? "ответ сервера есть, подключение приложения не подтверждено"
+                : "наблюдение не подтвердило причину остановки";
+            say(s,"по %s:%u наблюдение UDP завершено: пакетов сервера %u, точных повторов %u, %s",
+                t->ip,(unsigned)t->port,(unsigned)r->server_packets,(unsigned)r->exact_repeats,why);
+            search_report(s,t,s->now_ms,"inconclusive","none",why);
+        }
         if(r->code==D2K_RM_UNINFORMATIVE && r->request.tuple.proto==17 &&
            r->exact_repeats && !(r->flags & D2K_RM_PRIOR_REPLY))
             unknown_note(s,"addr",t->ip,t->transport,t->family,t->port,"reply-unknown",
@@ -13291,6 +13279,26 @@ static int name_hard_excluded(const char *name) {
 }
 
 
+/* #78: a second measured stall can supersede one unused client window.
+ * Never carry a lease, a plan or a measurement across CDN addresses. */
+static int rx_endpoint_change(d2k_sched *s,const task *t,const d2k_ev *ev) {
+    if(!t || t->state!=T_CLIENT_WAIT || !t->rx_client_wait || t->rx_client_applied ||
+       t->rx_endpoint_changed || s->now_ms>=t->blind_until_ms ||
+       !d2k_binding_known(&t->challenge_binding) || ev->transport!=6 ||
+       ev->code!=D2K_SUSPECT_TCP_STALL || !ev->num || ev->planned!=D2K_LINK_PLANNED_NO ||
+       ev->client_shape!=t->trigger_shape || ev->family!=t->family ||
+       (ev->client_side!=D2K_CLIENT_SIDE_LOW && ev->client_side!=D2K_CLIENT_SIDE_HIGH) ||
+       binding_for(s,t->name,6,t->family))return 0;
+    d2k_pf_scope scope;
+    if(!rx_client_scope(t,&scope))return 0;
+    int low=server_is_low(ev);
+    size_t len=t->family==4?4:16;
+    return (low?ev->low_port:ev->high_port)==t->port &&
+           !memcmp(low?ev->high_ip:ev->low_ip,scope.client,len) &&
+           memcmp(low?ev->low_ip:ev->high_ip,scope.server,len) &&
+           tcp_stall_in_name_band(s,t->name,ev);
+}
+
 static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int noname) {
     if (local_measurement_target(ev)) return 0;
     /* Имя копируется СРАЗУ, а не держится указателем в кольцо имён: и потому
@@ -13380,6 +13388,15 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     int by_addr = name[0] == '\0' &&
                   (ev->transport == 17 || (ev->transport == 6 && noname));
     int stun_target = by_addr && ev->client_shape == D2K_LINK_SHAPE_VOICE;
+    int udp_slot=-1;
+    if (by_addr && ev->transport==17 && !stun_target) {
+        for (int k=0;k<4;k++) {
+            if (s->udp_ask[k].len && ev_matches_flow(ev,&s->udp_ask[k].flow)) {
+                udp_slot=k;
+                break;
+            }
+        }
+    }
     if (stun_target && ev->client_side != D2K_CLIENT_SIDE_LOW &&
         ev->client_side != D2K_CLIENT_SIDE_HIGH) {
         say(s, "STUN: направление потока не наблюдалось — адрес цели не угадываю, замер не запускаю");
@@ -13396,11 +13413,11 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
            («искать не по чему»), и обход QUIC не заводился вовсе. */
         uint16_t sport = 0;
         server_of(ev, name, sizeof name, &sport);
-        if (stun_target) {
+        if (stun_target || udp_slot>=0) {
             char endpoint[INET6_ADDRSTRLEN];
             snprintf(endpoint, sizeof endpoint, "%s", name);
             /* Internal task key only: never sent as a DNS name or SNI. */
-            snprintf(name, sizeof name, "stun/[%s]:%u", endpoint, (unsigned)sport);
+            snprintf(name, sizeof name, "%s/[%s]:%u", stun_target?"stun":"udp",endpoint,(unsigned)sport);
         }
         /* Дальше — общий жизненный цикл. Ранний return при найденной
            адресной задаче терял и молчание опыта, и деградацию WATCHING. */
@@ -13476,7 +13493,20 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
             "— сброс на другом соединении не блок", name);
         return 0;
     }
-    if (cooldown_blocks(s, name, ev->transport, ev->family, ev->code, ev, &cooldown_left_ms)) {
+    int endpoint_changed=0;
+    int blocked=cooldown_blocks(s,name,ev->transport,ev->family,ev->code,ev,&cooldown_left_ms);
+    if (blocked && ev->transport==6 && ev->code==D2K_SUSPECT_TCP_STALL) {
+        target_cooldown *previous=cooldown_find(s,name,ev->transport,ev->family);
+        task *waiting=task_of(s,name,ev->transport,ev->family);
+        if(previous && previous->late_rst_only && !previous->challenge &&
+           rx_endpoint_change(s,waiting,ev)) {
+            search_report(s,waiting,s->now_ms,"inconclusive",NULL,
+                          "на другом адресе обнаружена остановка, применение плана на прежнем адресе не подтверждено");
+            task_done(s,waiting);
+            endpoint_changed=1;
+        }
+    }
+    if (blocked && !endpoint_changed) {
         controller_rst_log(s, ev, 0, "cooldown", -1);
         target_cooldown *cool = cooldown_find(s, name, ev->transport, ev->family);
         const char *reason = cool && cool->denied ? "юридического отказа сервиса" :
@@ -13489,7 +13519,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         char quiet_key[300];
         snprintf(quiet_key, sizeof quiet_key, "rest %u %s %s", ev->transport, name, reason);
         say_quiet(s, quiet_key, "по %s (%s) замер отложен после %s ещё примерно %lld мин",
-            name, stun_target ? "STUN" : ev->transport == 17 ? "QUIC" : "TCP", reason,
+            name, stun_target ? "STUN" : udp_slot>=0 ? "UDP" : ev->transport == 17 ? "QUIC" : "TCP", reason,
             (long long)((cooldown_left_ms + 59999) / 60000));
         return 0;
     }
@@ -13767,6 +13797,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     t->transport = ev->transport;
     t->family = ev->family ? ev->family : 4;
     t->by_addr = by_addr;
+    t->rx_endpoint_changed=endpoint_changed;
     t->stun_target = stun_target;
     t->trigger_code = ev->code;
     t->trigger_planned = ev->planned;
@@ -13812,6 +13843,13 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     }
     proof_drop(s, t->name, t->transport, t->family);
     server_of(ev, t->ip, sizeof t->ip, &t->port);
+    if (udp_slot>=0) {
+        t->trig_len=s->udp_ask[udp_slot].len;
+        memcpy(t->trig,s->udp_ask[udp_slot].bytes,t->trig_len);
+        t->trig_snapped=1;
+        say(s,"по %s:%u (UDP) мерю байтами клиента (%zu байт)",
+            t->ip,(unsigned)t->port,t->trig_len);
+    }
     unsigned client_port = t->port == ev->low_port ? ev->high_port : ev->low_port;
     say(s, "по %s источник нового замера: сервер %s, порт %u, %s, порт клиента %u, подозрение %u, исполнение плана %u, форма %u, IPv%u",
         t->name, t->ip, (unsigned)t->port, t->transport == 17 ? "UDP" : "TCP",
@@ -14233,34 +14271,24 @@ static void on_shape(d2k_sched *s, const d2k_ev *ev) {
        TLS: разбор TLS на нём возвращает отказ, и снимок молча пропадал. */
     char name[256];
     if (ev->transport == 17 && !udp_input_is_quic(ev->shape, ev->shape_len)) {
-        /* ЧУЖОЙ ПРОТОКОЛ: снимка QUIC тут нет и быть не может, но байты
-           клиента — есть, и вопрос задаётся ими. Класть их в слот QUIC
-           нельзя (тот слот читают QUIC-задачи), поэтому свой. */
-        int f = ev->family == 6;
-        if (ev->shape_len > 0 && ev->shape_len <= sizeof s->udp_foreign[f]) {
-            memcpy(s->udp_foreign[f], ev->shape, ev->shape_len);
-            s->udp_foreign_len[f] = ev->shape_len;
-            snprintf(s->udp_foreign_name[f], sizeof s->udp_foreign_name[f], "%s", ev->name);
-            say(s, "снят вход чужого UDP: %zu байт клиента%s — этому потоку будет задан "
-                   "вопрос его байтами", ev->shape_len,
-                ev->name[0] ? "" : " (без имени, по адресу)");
-            /* Вопрос задаётся НЕ по догадке о молчании, а потому что байты
-               клиента у нас в руках. Заводим задачу на ближайшем тике. */
-            for (int k = 0; k < 4; k++) {
-                if (s->udp_ask[k].used && s->udp_ask[k].family == ev->family &&
-                    s->udp_ask[k].low_port == ev->low_port &&
-                    s->udp_ask[k].high_port == ev->high_port &&
-                    !memcmp(s->udp_ask[k].low_ip, ev->low_ip, 16)) { break; }
-                if (!s->udp_ask[k].used) {
-                    s->udp_ask[k].used = 1;
-                    s->udp_ask[k].family = ev->family;
-                    s->udp_ask[k].low_port = ev->low_port;
-                    s->udp_ask[k].high_port = ev->high_port;
-                    memcpy(s->udp_ask[k].low_ip, ev->low_ip, 16);
-                    memcpy(s->udp_ask[k].high_ip, ev->high_ip, 16);
-                    break;
-                }
+        for(size_t k=0;k<4;k++) {
+            if(s->udp_ask[k].len) {
+                if(ev_matches_flow(ev,&s->udp_ask[k].flow))return;
+                continue;
             }
+            d2k_flowkey *flow=&s->udp_ask[k].flow;
+            flow->family=ev->family;
+            flow->transport=ev->transport;
+            flow->a_port=ev->low_port;
+            flow->b_port=ev->high_port;
+            memcpy(flow->a_ip,ev->low_ip,16);
+            memcpy(flow->b_ip,ev->high_ip,16);
+            s->udp_ask[k].client_side=ev->client_side;
+            s->udp_ask[k].len=ev->shape_len;
+            memcpy(s->udp_ask[k].bytes,ev->shape,ev->shape_len);
+            say(s,"снят вход чужого UDP: %zu байт клиента для %s:%u",
+                ev->shape_len,endpoint.ip,(unsigned)endpoint.port);
+            break;
         }
         return;
     }
@@ -14917,8 +14945,8 @@ static void search_report_plan(d2k_sched *s, task *t, int64_t now_ms,
     const char *proto = t->stun_target ? "stun" : t->transport == 6 ? "tcp" :
         !strcmp(outcome, "stun-confirmed") ? "stun" :
         !strcmp(outcome, "discovery-confirmed") ? "discovery" :
-        is_voice_class(t->name, t->transport) || t->trigger_shape == D2K_LINK_SHAPE_VOICE
-            ? "udp" : "quic";
+        t->raw || foreign_udp_question(t) || is_voice_class(t->name, t->transport) ||
+        t->trigger_shape == D2K_LINK_SHAPE_VOICE ? "udp" : "quic";
     if (s->diagnostic) {
         /* Result fields are published by workers under the same mutex. */
         char reason[D2K_REASON_MAX];
@@ -15770,9 +15798,11 @@ static void on_applied(d2k_sched *s, const d2k_ev *ev) {
                     !memcmp(ev->high_ip,scope.client,16);
             int high=ev->high_port==t->port && !memcmp(ev->high_ip,scope.server,16) &&
                      !memcmp(ev->low_ip,scope.client,16);
-            if(low || high)
+            if(low || high) {
+                t->rx_client_applied=1;
                 say(s,"по %s пробный план %s применён на порту клиента %u, загрузка ещё не подтверждена",
                     t->name,t->blind_plan_id,(unsigned)(low?ev->high_port:ev->low_port));
+            }
             continue;
         }
         if (t->state == T_RAW_TRIAL) {
@@ -17876,19 +17906,15 @@ static int synthesis_resume(d2k_sched *s,task *t)
 static int udp_ask_drain(d2k_sched *s) {
     int started = 0;
     for (int k = 0; k < 4; k++) {
-        if (!s->udp_ask[k].used) { continue; }
-        d2k_ev su;
-        memset(&su, 0, sizeof su);
-        su.kind = D2K_EV_SUSPECT;
-        su.transport = 17;
-        su.code = D2K_SUSPECT_SILENT;
-        su.family = s->udp_ask[k].family;
-        su.low_port = s->udp_ask[k].low_port;
-        su.high_port = s->udp_ask[k].high_port;
-        memcpy(su.low_ip, s->udp_ask[k].low_ip, 16);
-        memcpy(su.high_ip, s->udp_ask[k].high_ip, 16);
-        s->udp_ask[k].used = 0;
+        if (!s->udp_ask[k].len) continue;
+        const d2k_flowkey *flow=&s->udp_ask[k].flow;
+        d2k_ev su={.kind=D2K_EV_SUSPECT,.transport=17,.code=D2K_SUSPECT_SILENT,
+                   .family=flow->family,.client_side=s->udp_ask[k].client_side,
+                   .low_port=flow->a_port,.high_port=flow->b_port};
+        memcpy(su.low_ip,flow->a_ip,16);
+        memcpy(su.high_ip,flow->b_ip,16);
         on_suspect_as(s, &su, NULL, 1);
+        s->udp_ask[k].len=0;
         started++;
     }
     return started;
@@ -18256,6 +18282,9 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                 }
             }
             if(now_ms>=t->raw_until_ms) {
+                if(t->transport==17)
+                    say(s,"по %s:%u наблюдение UDP завершено без результата за отведённое время",
+                        t->ip,(unsigned)t->port);
                 unknown_note(s,"addr",t->ip,t->transport,t->family,t->port,"measurement-timeout","подтверждение или результат наблюдения не получен; причина молчания неизвестна");
                 raw_measure_cancel(s,t);raw_measure_watch_done(s,t,-1);task_done(s,t);moved++;
             }
@@ -18959,7 +18988,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     int cut_by_deadline = !strncmp(r.reason, "срок замера истёк",
                                                    strlen("срок замера истёк"));
                     search_report(s, t, now_ms, "inconclusive", "none",
-                                  (client_stall || encrypted_dns_task(t) || cut_by_deadline ||
+                                  (client_stall || foreign_udp_question(t) || encrypted_dns_task(t) || cut_by_deadline ||
                                    (t->transport == 17 && t->arm.handshake_stall_seen)) && r.reason[0]
                                       ? r.reason
                                   : t->vol.rx_unmeasured

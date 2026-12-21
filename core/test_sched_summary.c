@@ -1618,6 +1618,93 @@ static void client_cut_after_clear_handshake(int volume_only, int short_bytes, i
     d2k_catalog_free(&cat);
 }
 
+/* Two different server datagrams may arrive before the same scheduler tick. */
+static void queued_udp_endpoints(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    d2k_ev e={.kind=D2K_EV_SHAPE,.transport=17,.family=4,.client_side=D2K_CLIENT_SIDE_LOW,
+              .low_port=52827,.high_port=7784,.shape_len=29,.shape={1}};
+    inet_pton(AF_INET,"100.64.0.2",e.low_ip);
+    inet_pton(AF_INET,"192.0.2.8",e.high_ip);
+    on_shape(s,&e);
+    e.shape[0]=2;
+    inet_pton(AF_INET,"192.0.2.9",e.high_ip);
+    on_shape(s,&e);
+    e.high_port=7796;e.shape[0]=3;
+    on_shape(s,&e);
+    capture_spawn=1;
+    CHECK(udp_ask_drain(s)==3);
+    capture_spawn=0;
+    task *a=NULL,*b=NULL,*c=NULL;
+    for(size_t i=0;i<s->task_count;i++) {
+        task *t=s->tasks[i];
+        if(t->state==T_FREE)continue;
+        if(!strcmp(t->ip,"192.0.2.8"))a=t;
+        else if(t->port==7784)b=t;
+        else if(t->port==7796)c=t;
+    }
+    CHECK(c && c->trig_len==29 && c->trig[0]==3);
+    if(c)c->th_live=0;
+    CHECK(a && a->trig_len==29 && a->trig[0]==1);
+    CHECK(b && b->trig_len==29 && b->trig[0]==2);
+    if(a)a->th_live=0;
+    if(b)b->th_live=0;
+    captured_worker=NULL;
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+static void game_flow_report(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    d2k_sched_set_say(s,collect,NULL);
+    task *t=fixture(s);
+    strcpy(t->ip,"192.0.2.8");t->transport=17;t->port=7784;
+    t->state=T_RAW_MEASURE_OBSERVE;t->raw=1;t->report_id=0;
+    t->raw_measure_request=(struct d2k_rawmeasure_request){
+        .tuple={.family=4,.proto=17,.src={100,64,0,2},.dst={192,0,2,8},
+                .sport_be={206,91},.dport_be={30,104}},
+        .generation=1,.epoch={1},.token={2},.seconds=120};
+    d2k_ev ev={.kind=D2K_EV_RAW_MEASURE};
+    ev.raw_measure.request=t->raw_measure_request;
+    ev.raw_measure.code=D2K_RM_SERVER_PRESENT;
+    ev.raw_measure.server_packets=3;
+    raw_measure_result(s,&ev);
+    CHECK(t->state==T_FREE && !s->confirms);
+    CHECK(strstr(rows,"192.0.2.8:7784") && strstr(rows,"подключение приложения не подтверждено"));
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+static d2k_udpreplay_res game_reply(const d2k_udpreplay_opt *o) {
+    CHECK(o->port==7784 && o->len==29);
+    return (d2k_udpreplay_res){.status=D2K_UDPREPLAY_ANSWERED,.reply_len=29,.attempted=1,.answered=1};
+}
+
+static void unknown_udp_endpoint(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    d2k_sched_set_say(s,collect,NULL);
+    task *t=fixture(s);
+    strcpy(t->name,"udp/[192.0.2.8]:7784");strcpy(t->ip,"192.0.2.8");
+    t->transport=17;t->port=7784;t->by_addr=1;
+    t->state=T_ASKING;t->trigger_code=D2K_SUSPECT_SILENT;
+    t->trig_len=29;t->trig[0]=1;
+    worker_arg a={.s=s,.t=t,.use_fd=-1,.trig_len=29,.trig={1}};
+    d2k_sched_udpreplay_hook=game_reply;
+    worker_run(&a);
+    d2k_sched_udpreplay_hook=d2k_udpreplay;
+    CHECK(t->res_ready && t->res.verdict==D2K_V_INCONCLUSIVE);
+    d2k_sched_tick(s,900);
+    CHECK(strstr(rows,"protocol=udp ") && strstr(rows,"outcome=inconclusive"));
+    CHECK(!strstr(rows,"probe-direct") && !cat.n_boxes);
+    d2k_ev ev={.family=4,.transport=17,.low_port=52827,.high_port=7784,
+               .client_side=D2K_CLIENT_SIDE_LOW,.code=D2K_SUSPECT_SILENT};
+    inet_pton(AF_INET,"192.0.2.8",ev.high_ip);
+    CHECK(cooldown_blocks(s,"udp/[192.0.2.8]:7784",17,4,ev.code,&ev,NULL));
+    ev.high_port=7796;
+    CHECK(!cooldown_blocks(s,"udp/[192.0.2.8]:7796",17,4,ev.code,&ev,NULL));
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
 /* #78: a new handshake cannot measure an interrupted download.
  * #79: coverage is per TLS form, even for the same name and family. */
 static void plan_news_scope(void) {
@@ -1667,7 +1754,7 @@ static void plan_news_scope(void) {
  * No observation from a real browser yet. */
 static void short_cdn_reply(void) {
     enum { SHORT_403, SHORT_404, UNKNOWN_PLAN, NON_CLIENT, PARTIAL_BODY,
-           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503, XBOX_403, CASES };
+           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503, XBOX_403, CDN_MOVE, CASES };
     for (int mode=0; mode<CASES; ++mode) {
         const int challenge=mode==SHORT_403 || mode==LATE_503 || mode==TIMEOUT_503;
         const int delayed=mode==LATE_404 || mode==LATE_503 || mode==TIMEOUT_503;
@@ -1704,7 +1791,7 @@ static void short_cdn_reply(void) {
         inet_pton(AF_INET,t->ip,t->ver_early[0].b_ip);
         /* #78: the second saved plan received a complete, non-challenge
            403 after the client's FIN retry at 23 KiB. */
-        if(mode==XBOX_403) {
+        if(mode==XBOX_403 || mode==CDN_MOVE) {
             t->trigger_code=D2K_SUSPECT_FIN_RETRY;
             t->trigger_shape=D2K_SHAPE_MODERN;
             t->vol.rx_at_kb=t->flow_cut_kb=23;
@@ -1737,7 +1824,7 @@ static void short_cdn_reply(void) {
             if(mode==LATE_404)CHECK(t->ver_ok);
             d2k_sched_tick(s,901);
         }
-        CHECK((t->state==T_CLIENT_WAIT)==(mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 || mode==LATE_503 || mode==XBOX_403));
+        CHECK((t->state==T_CLIENT_WAIT)==(mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 || mode==LATE_503 || mode==XBOX_403 || mode==CDN_MOVE));
         if(t->state==T_CLIENT_WAIT) {
             CHECK(t->rx_client_wait && !t->challenge_wait);
             d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_PREFLIGHT_LEASE,.num=256};
@@ -1746,6 +1833,46 @@ static void short_cdn_reply(void) {
             memcpy(ack.trial_id,t->challenge_token,16);
             d2k_sched_event(s,&ack);
             CHECK(t->challenge_binding.generation==8);
+            if(mode==CDN_MOVE) {
+                d2k_ev move={.kind=D2K_EV_SUSPECT,.family=4,.transport=6,.low_port=58187,.high_port=443,
+                             .client_side=D2K_CLIENT_SIDE_LOW,.client_shape=D2K_SHAPE_MODERN,
+                             .planned=D2K_LINK_PLANNED_NO,.code=D2K_SUSPECT_TCP_STALL,.num=25};
+                strcpy(move.name,t->name);
+                inet_pton(AF_INET,"192.0.2.9",move.high_ip);
+                inet_pton(AF_INET,"100.64.0.3",move.low_ip);
+                on_suspect_as(s,&move,move.name,0);
+                CHECK(t->rx_client_wait);
+                memcpy(move.low_ip,t->trigger_flow.a_ip,16);
+                CHECK(rx_endpoint_change(s,t,&move));
+                t->rx_endpoint_changed=1;
+                CHECK(!rx_endpoint_change(s,t,&move));
+                t->rx_endpoint_changed=0;
+                t->rx_client_applied=1;
+                CHECK(!rx_endpoint_change(s,t,&move));
+                t->rx_client_applied=0;
+                move.high_port=8443;
+                CHECK(!rx_endpoint_change(s,t,&move));
+                move.high_port=443;
+                move.client_shape=D2K_SHAPE_LEGACY;
+                CHECK(!rx_endpoint_change(s,t,&move));
+                move.client_shape=D2K_SHAPE_MODERN;
+                move.planned=D2K_LINK_PLANNED_YES;
+                CHECK(!rx_endpoint_change(s,t,&move));
+                move.planned=D2K_LINK_PLANNED_NO;
+                s->pending_flow_cut_kb=24;
+                captured_worker=NULL;capture_spawn=1;
+                on_suspect_as(s,&move,move.name,0);
+                capture_spawn=0;
+                t=task_of(s,move.name,6,4);
+                CHECK(t && !t->rx_client_wait && t->rx_endpoint_changed &&
+                      !strcmp(t->ip,"192.0.2.9") && t->flow_cut_kb==24);
+                CHECK(strstr(rows,"outcome=inconclusive") && !s->confirms);
+                if(t && captured_worker)t->th_live=0;
+                captured_worker=NULL;
+                d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+                continue;
+            }
+
             d2k_ev ev={.family=4,.transport=6,.low_port=55111,.high_port=443,
                        .planned=D2K_LINK_PLANNED_YES,.seen_types=8,.execution_id=9,
                        .execution_binding=ack.execution_binding};
@@ -1761,7 +1888,7 @@ static void short_cdn_reply(void) {
             CHECK(!strstr(rows,"порту клиента 55111"));
             ev.trial_id[0]^=1;
             d2k_sched_event(s,&ev);
-            CHECK(strstr(rows,"порту клиента 55111"));
+            CHECK(strstr(rows,"порту клиента 55111") && t->rx_client_applied);
             ev.kind=D2K_EV_EXCHANGE;
             on_exchange(s,&ev);
             CHECK(t->state==T_CLIENT_WAIT && !s->confirms);
@@ -2303,6 +2430,9 @@ int main(void) {
     CHECK(!name_hard_excluded("notokko.tv"));
     CHECK(!name_hard_excluded("okko.tv.example"));
     CHECK(!name_hard_excluded("okko.tvx"));
+    queued_udp_endpoints();
+    game_flow_report();
+    unknown_udp_endpoint();
     plan_news_scope();
     short_cdn_reply();
     challenge_client_trial();
