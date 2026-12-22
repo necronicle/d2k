@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -32,7 +32,7 @@ SH_PID=$RUN/shadow.pid; CT_PID=$RUN/controller.pid; DP_PID=$RUN/datapath.pid; HL
 SHADOWBIN=/bin/sh; SHADOW_QUEUE=$RUNTIME_DIR/shadow.queue; EXP_SOCK=$RUN/exp.sock
 BIN=/bin/sh; SOCK=$RUN/control.sock; LIVE=$RUNTIME_DIR/live.json
 MEASURE_MARK=0x2f; PROBE_MARK=0x2e; SERVICE_LOG=$LOG/service.log
-ENGINE_WANT=$RUN/want; MODE=apply
+ENGINE_WANT=$RUN/want; MODE=apply; ENGINE_ACTION=start
 running() { [ -f "$1" ]; }
 spawn_daemon() { printf '%s\\n' "$*" >> "$T/calls"; while [ "$#" -gt 0 ]; do [ "$1" != -p ] || { shift; : > "$1"; }; shift; done; }
 wait_running() { running "$1"; }; pid_stamp() { :; }; prepare_runtime() { :; }
@@ -59,6 +59,7 @@ DNS_SCHED_PID=$RUN/dns.pid; UPD_PID=$RUN/update.pid; PN_PID=$RUN/panel.pid; LM_P
 SHADOW=0; NEWCHAIN=0; SYNTHESIS_ONLY=0; EXP_CONTROL=1
 [ -z "$(ls -A "$STATE_DIR")" ]
 start
+grep -q '^startup-ready action=start ' "$SERVICE_LOG" || die "missing startup readiness log"
 [ -f "$CT_PID" ] && [ -f "$DP_PID" ] && [ -f "$ENGINE_WANT" ] || die "start with empty state failed"
 stop
 [ ! -f "$CT_PID" ] && [ ! -f "$DP_PID" ] && [ ! -f "$ENGINE_WANT" ] || die "stop with empty state failed"
