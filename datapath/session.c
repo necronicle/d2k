@@ -773,10 +773,15 @@ static void media_observe(d2k_session *s,const uint8_t *name,size_t len,uint8_t 
 }
 
 static int media_recent(const d2k_session *s,uint8_t family,const uint8_t *client,
-                        const uint8_t *server,uint64_t now) {
-    for(size_t i=0;i<sizeof s->media/sizeof *s->media;i++)
-        if(now<s->media[i].until_ns && media_peer_matches(&s->media[i],family,client,server))
-            return 1;
+                        const uint8_t *server,uint16_t port,uint64_t now) {
+    /* GoofCord can signal and send ICE to different servers. Keep the
+       exact pair requirement on the shared Google STUN port. */
+    size_t n=family==6?16:4;
+    for(size_t i=0;i<sizeof s->media/sizeof *s->media;i++) {
+        const struct media_peer *m=&s->media[i];
+        if(now>=m->until_ns || m->family!=family || memcmp(m->client,client,n))continue;
+        if(port!=19302 || !memcmp(m->server,server,n))return 1;
+    }
     return 0;
 }
 
@@ -2206,7 +2211,7 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
     uint16_t server_port = (uint16_t)((uint16_t)u[2] << 8 | u[3]);
     int media_stun = stun_voice && d2k_discord_media_port(server_port);
     int discord_class = discord_voice || (media_stun && (fl->voice_ssrc_valid ||
-        media_recent(s,ip->family,ip->src.bytes,ip->dst.bytes,now_ns)));
+        media_recent(s,ip->family,ip->src.bytes,ip->dst.bytes,server_port,now_ns)));
     int first_voice_request=discord_voice && (!fl->voice_ssrc_valid ||
         memcmp(fl->voice_ssrc,pkt + payload_off + 4,4)!=0);
 
