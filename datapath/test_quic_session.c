@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -2261,6 +2261,9 @@ static void test_quic_replies_outside_queue(void) {
             CHECK(d2k_session_suspects(s) == 0, "QUIC reply window: replies are still progressing");
             ct_write(port, 14, 14, 1);
             d2k_session_sweep(s, 5 * S);
+            CHECK(!d2k_session_suspects(s), "one client burst after a reply");
+            ct_write(port, 15, 14, 1);
+            d2k_session_sweep(s, 6 * S);
             CHECK(d2k_session_suspects(s) == 1 && last_suspect_code(s) == D2K_SUSPECT_QUIC_STALL,
                   "QUIC reply window: later stall was lost");
         } else {
@@ -2827,6 +2830,9 @@ static void test_quic_post_handshake_stall(void) {
             d2k_session_packet(s, pkt, n, 4 * S + j, buf, sizeof buf, &result);
         ct_write(50409, 5, 3, 1);
         d2k_session_sweep(s, 5 * S);
+        CHECK(!d2k_session_suspects(s), "one visible client burst after idle");
+        ct_write(50409, 6, 3, 1);
+        d2k_session_sweep(s, 6 * S);
         CHECK(last_suspect_code(s) == D2K_SUSPECT_QUIC_STALL,
               "QUIC: visible retries classified as Initial silence");
     }
@@ -2862,9 +2868,56 @@ static void test_quic_post_handshake_stall(void) {
     CHECK(!d2k_session_suspects(s), "QUIC: idle counters were counted as a retry");
     ct_write(50407, 125, 140, 1);
     d2k_session_sweep(s, 7 * S);
+    CHECK(!d2k_session_suspects(s), "QUIC: resumed client inherited pre-idle burst");
+    ct_write(50407, 127, 140, 1);
+    d2k_session_sweep(s, 8 * S);
     CHECK(last_suspect_code(s) == D2K_SUSPECT_QUIC_STALL,
           "QUIC: resumed client retries after silence were missed");
     d2k_session_free(s);
+
+    /* After idle the first growth is not a retry, even when three packets
+       were sampled. A reply clears the pending interval, including its count. */
+    s = stall_flow(50412, 8);
+    ct_write(50412, 20, 40, 1);
+    d2k_session_sweep(s, 2 * S);
+    ct_write(50412, 23, 40, 1);
+    d2k_session_sweep(s, 11 * S);
+    CHECK(!d2k_session_suspects(s), "QUIC: first burst after idle started a search");
+    ct_write(50412, 24, 42, 1);
+    d2k_session_sweep(s, 12 * S);
+    ct_write(50412, 25, 42, 1);
+    d2k_session_sweep(s, 13 * S);
+    CHECK(!d2k_session_suspects(s), "QUIC: response did not clear burst");
+    ct_write(50412, 26, 42, 1);
+    d2k_session_sweep(s, 14 * S);
+    ct_write(50412, 27, 42, 1);
+    d2k_session_sweep(s, 22 * S);
+    CHECK(!d2k_session_suspects(s), "QUIC: old pair plus one packet after eight seconds");
+    ct_write(50412, 29, 42, 1);
+    d2k_session_sweep(s, 22 * S + S / 2);
+    CHECK(!d2k_session_suspects(s), "QUIC: counted prior idle as reply time");
+    ct_write(50412, 30, 42, 1);
+    d2k_session_sweep(s, 23 * S);
+    CHECK(last_suspect_code(s) == D2K_SUSPECT_QUIC_STALL, "QUIC: sustained retry missed");
+    d2k_session_free(s);
+
+    /* A gap in accounting or a counter reset breaks the evidence chain. */
+    for (int reset = 0; reset < 2; reset++) {
+        s = stall_flow(50413, 8);
+        ct_write(50413, 20, 40, 1);
+        d2k_session_sweep(s, 2 * S);
+        ct_write(50413, 22, 40, 1);
+        d2k_session_sweep(s, 3 * S);
+        ct_write(50413, 10, 40, reset);
+        d2k_session_sweep(s, 4 * S);
+        ct_write(50413, reset ? 13 : 23, 40, 1);
+        d2k_session_sweep(s, 5 * S);
+        CHECK(!d2k_session_suspects(s), "QUIC: joined retries across an accounting gap");
+        ct_write(50413, reset ? 14 : 25, 40, 1);
+        d2k_session_sweep(s, 6 * S);
+        CHECK(last_suspect_code(s) == D2K_SUSPECT_QUIC_STALL, "QUIC: detection did not resume");
+        d2k_session_free(s);
+    }
 
     /* Один наблюдаемый поток — один запрос на обход, не чтение таблицы. */
     s = stall_flow(50406, 8);
@@ -2886,7 +2939,7 @@ static void test_quic_post_handshake_stall(void) {
  * (RFC 9002 §6.2), поэтому обратный счётчик conntrack РАСТЁТ, и ct_flow на
  * каждом его сдвиге обнуляет свой таймер и свою отметку прямого счётчика.
  *
- * ЧТО СЕГОДНЯШНЕМУ ct_flow НУЖНО ДЛЯ ПОДОЗРЕНИЯ: чтобы в ОДНОМ промежутке
+ * Исходное правило на 12.10.2026 (до разделения серий): чтобы в ОДНОМ промежутке
  * между полётами сервера уместились сразу две вещи — целый PTO
  * (max(3·RTT, 1 с)) и не меньше ТРЁХ пакетов клиента. Промер по сетке
  * «период повторов сервера × постоянная скорость клиента» (стенд этого файла,

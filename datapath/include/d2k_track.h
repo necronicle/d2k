@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -437,13 +437,14 @@ struct d2k_flow {
     uint64_t pending_fin_ns;
     /* QUIC ПОСЛЕ РУКОПОЖАТИЯ (задача 50, раунд 2): счётчики conntrack, которые
        видит d2k_session_sweep. quic_rtt_ns — от первого Initial до первого
-       ответа; ct_reply_ns — когда обратный счётчик последний раз сдвинулся,
-       ct_orig_mark — прямой счётчик в тот момент. */
+       ответа. ct_orig_mark — база счётчика клиента, ct_reply_ns — начало
+       ожидания ответа (у QUIC с первой отправки в текущей серии). */
     uint64_t quic_rtt_ns;
     uint64_t ct_reply;
     uint64_t ct_reply_ns;
     uint64_t ct_orig_mark;
     uint64_t quic_prev_orig; /* last sampled client counter, including before PTO */
+    uint64_t quic_last_growth_ns; /* last client activity in this unanswered run */
     uint8_t  ct_known;
     uint8_t  quic_short_reply; /* short header после первого ответа */
     /* TCP ВСТАЛ НА БЮДЖЕТЕ (задача 56): пакеты С ДАННЫМИ, которые видела

@@ -5317,13 +5317,9 @@ static void sweep_udp_one(void *ctx, d2k_flow *f) {
  *   - сервер ответил за окном очереди либо после первого ответа виден
  *     короткий заголовок QUIC и счётчики покрывают видимые пакеты;
  *     один ответ на Initial остаётся у sweep_udp_one;
- *   - обратный счётчик стоит не меньше PTO (RFC 9002 §6.2: первый PTO = 3R,
- *     пол секунда как у окна повтора FIN — шаг обхода тоже секунда);
- *   - за это время клиент послал не меньше ТРЁХ пакетов. Без ответа законно
- *     остаются два: последний ACK на последние данные сервера (ACK без
- *     запроса подтверждения ответа не требует) и CONNECTION_CLOSE (RFC 9000
- *     §10.2: на него не отвечают). Третий — повтор в тишину: живой сервер на
- *     пакет, требующий подтверждения, ответил бы за RTT + max_ack_delay.
+ *   - не менее трёх клиентских пакетов без ответа за несколько обходов.
+ *     С первой замеченной отправки до новой активности прошёл хотя бы
+ *     один расчётный PTO. Conntrack не различает ACK и повторы данных.
  * Это подозрение, не диагноз: контроллер обязан воспроизвести остановку
  * своим запросом HTTP/3, прежде чем что-то подбирать. */
 static int quic_watch(const d2k_flow *f) {
@@ -5485,11 +5481,15 @@ static void ct_flow(void *ctx, d2k_flow *f) {
     flow_tuple(f, &t);
     d2k_ct_info ci;
     memset(&ci, 0, sizeof ci);
-    if (c->s->ct_query(c->s->ct_query_ctx, &t, &ci) != 0) { return; }
+    if (c->s->ct_query(c->s->ct_query_ctx, &t, &ci) != 0) {
+        f->quic_last_growth_ns = 0;
+        return;
+    }
     uint64_t orig = ci.orig_pkts, reply = ci.reply_pkts;
     uint64_t previous = f->quic_prev_orig;
     f->quic_prev_orig = orig;
     if (!f->ct_known || reply != f->ct_reply || orig < previous) {
+        f->quic_last_growth_ns = 0;
         f->ct_known = 1;
         f->ct_reply = reply;
         f->ct_reply_ns = c->now_ns;
@@ -5503,16 +5503,23 @@ static void ct_flow(void *ctx, d2k_flow *f) {
         f->last_ns = c->now_ns;
         return;
     }
-    /* A final burst followed by idle counters is not persistent retrying.
-       Only evaluate a stall on new client traffic. Keep the reply baseline
-       so a later retry on this flow is still observed. */
-    if (orig == previous || !quic_ct_progress(f) || orig < f->ct_orig_mark ||
-        orig - f->ct_orig_mark < 3) {
+    if (!quic_ct_progress(f)) {
+        f->quic_last_growth_ns = 0;
         return;
     }
+    if (orig == previous) return;
     uint64_t pto = 3 * f->quic_rtt_ns;
     if (pto < NS_PER_S) { pto = NS_PER_S; }
-    if (c->now_ns < f->ct_reply_ns || c->now_ns - f->ct_reply_ns < pto) { return; }
+    /* Allow one doubled retry interval plus the sampling period. A new
+       burst after idle gets its own response window, even if it is large. */
+    uint64_t last = f->quic_last_growth_ns;
+    f->quic_last_growth_ns = c->now_ns;
+    if (!last || c->now_ns < last || c->now_ns - last > 2 * pto + NS_PER_S) {
+        f->ct_orig_mark = previous;
+        f->ct_reply_ns = c->now_ns;
+        return;
+    }
+    if (orig - f->ct_orig_mark < 3 || c->now_ns - f->ct_reply_ns < pto) return;
     c->told++;
     suspect(c->s, c->now_ns, &f->key, f, D2K_SUSPECT_QUIC_STALL, NULL);
 }
