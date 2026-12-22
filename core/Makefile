@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
 # MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -2050,7 +2050,7 @@ check: test-provider-ips
 .PHONY: test-dns-capture
 test-dns-capture: test_dns_capture
 	./test_dns_capture
-d2kc d2kc-dns-pilot test_dns_capture: include/d2k_dns_syn.h
+d2kc d2kc-dns-pilot test_dns_capture: include/d2k_dns_syn.h syn_retry.h ct_proc.h
 test_dns_capture: test_dns_capture.c dns_capture.c include/d2k_dns_capture.h
 	$(CC) $(CFLAGS) -o $@ test_dns_capture.c dns_capture.c
 check: test-dns-capture

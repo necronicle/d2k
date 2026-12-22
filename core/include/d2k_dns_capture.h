@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -24,6 +24,14 @@ typedef struct {
 } d2k_dns_answer;
 typedef void (*d2k_dns_capture_answer_fn)(void *,const d2k_dns_answer *);
 struct d2k_dns_capture;
+typedef struct {
+    uint8_t client[4],server[4];
+    uint16_t sport;
+    uint32_t seq;
+    int64_t expires_ms;
+} d2k_syn_attempt;
+typedef void (*d2k_syn_timeout_fn)(void *,const d2k_syn_attempt *);
+void d2k_dns_capture_on_timeout(struct d2k_dns_capture *,d2k_syn_timeout_fn,void *);
 typedef void (*d2k_dns_failure_fn)(void *,const char *,const char *,uint16_t);
 int d2k_dns_capture_syn(struct d2k_dns_capture *,const char *,d2k_dns_failure_fn,void *);
 /* Observe complete DNS questions addressed to a local resolver on a LAN bridge. */

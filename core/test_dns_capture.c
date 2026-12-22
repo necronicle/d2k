@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -196,7 +196,79 @@ static void test_chat(void){
     for(int i=0;i<3;i++)dns_retry_packet(&t,p,sizeof p,mac,28000+1000*i,stalled,&hits);
     assert(hits==3);
 }
+static void save_timeout(void *ctx,const d2k_syn_attempt *a) {
+    d2k_syn_attempt *out=ctx;
+    assert(!out->sport);
+    *out=*a;
+}
+
+static void exercise_open_retry(void) {
+    d2k_dns_answer a={.family=4,.type=1,.ttl=30,.count=1,.client={192,168,1,67},
+        .addresses={{34,50,152,96}},.question="voice.example"};
+    for(int mode=0;mode<6;mode++) {
+        d2k_syn_attempt hit={0};
+        struct dns_syn_table t={.on_timeout=save_timeout,.timeout_ctx=&hit};
+        dns_syn_answer(&t,&a,1000);
+        uint8_t p[64]={0x45,0,0,64,0,0,0,0,64,6};
+        memcpy(p+12,a.client,4);memcpy(p+16,a.addresses[0],4);
+        put16(p+20,50720);put16(p+22,443);put32(p+24,3527852661u);p[32]=0xb0;p[33]=2;
+        dns_syn_packet(&t,p,sizeof p,0,1010);
+        dns_syn_packet(&t,p,sizeof p,0,2010);
+        assert(!hit.sport);
+        if(mode==1)put16(p+20,50782);
+        if(mode==2)put32(p+24,99);
+        if(mode==3){
+            uint8_t r[40]={0x45,0,0,40,0,0,0,0,64,6};
+            memcpy(r+12,p+16,4);memcpy(r+16,p+12,4);
+            put16(r+20,443);put16(r+22,50720);put32(r+28,3527852662u);
+            r[32]=0x50;r[33]=0x12;
+            dns_syn_packet(&t,r,sizeof r,1,2050);
+        }
+        if(mode==4)p[32]=0x50; /* SYN with payload */
+        if(mode==5){strcpy(a.question,"other.example");dns_syn_answer(&t,&a,2100);}
+        dns_syn_packet(&t,p,sizeof p,0,4010);
+        dns_syn_packet(&t,p,sizeof p,0,5010);
+        if(mode)assert(!hit.sport);
+        else {
+            assert(hit.sport==50720 && hit.seq==3527852661u);
+            assert(!memcmp(hit.client,a.client,4) && !memcmp(hit.server,a.addresses[0],4));
+            assert(hit.expires_ms>4010 && hit.expires_ms<=31000);
+        }
+    }
+}
+
+#include "syn_retry.h"
+static void exercise_retry_guard(void) {
+    const char *line="ipv4 2 tcp 6 114 SYN_SENT src=192.168.1.67 dst=34.50.152.96 sport=50720 dport=443 packets=3 bytes=180 [UNREPLIED] src=34.50.152.96 dst=192.0.2.1 sport=443 dport=50721 packets=0 bytes=0 ";
+    d2k_syn_attempt a={.client={192,168,1,67},.server={34,50,152,96},.sport=50720};
+    ct_proc_row r;
+    assert(retry_unanswered(line,&a,&r));
+    a.sport++;
+    assert(!retry_unanswered(line,&a,&r));
+    a.sport--;
+    char buf[256];
+    strcpy(buf,line);
+    strstr(buf,"packets=3")[8]='2';
+    assert(!retry_unanswered(buf,&a,&r));
+    strcpy(buf,line);
+    strstr(buf,"packets=0")[8]='1';
+    assert(!retry_unanswered(buf,&a,&r));
+    strcpy(buf,line);
+    strstr(buf,"SYN_SENT")[0]='X';
+    assert(!retry_unanswered(buf,&a,&r));
+    assert(retry_unanswered(line,&a,&r));
+    struct sockaddr_in local={.sin_port=htons(50721)};
+    memcpy(&local.sin_addr,r.side[1].dst,4);
+    assert(!retry_other_port(&r,&local));
+    local.sin_port=htons(50782);
+    assert(retry_other_port(&r,&local));
+    local.sin_addr.s_addr=0;
+    assert(!retry_other_port(&r,&local));
+}
+
 int main(void) {
+    exercise_retry_guard();
+    exercise_open_retry();
     test_chat();
     exercise_whatsapp_shared();
     exercise_timeout();

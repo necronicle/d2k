@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -40,6 +40,8 @@ struct dns_syn_table {
     struct dns_client clients[32];
     struct dns_retry recent[64];
     unsigned next_client,next;
+    d2k_syn_timeout_fn on_timeout;
+    void *timeout_ctx;
 };
 
 static inline struct dns_client *dns_client_get(struct dns_syn_table *t,int family,
@@ -239,6 +241,15 @@ static inline const char *dns_syn_packet(struct dns_syn_table *t,const uint8_t *
         e->last=now;
         if(++e->attempts>=3&&now-e->first>=1500) {
             e->attempts=0;e->quiet=now+30000;
+            const char *names[4];
+            if(t->on_timeout && dns_syn_names(t,p,now,names)==1) {
+                d2k_syn_attempt a={.sport=(uint16_t)(port[0]*256u+port[1]),
+                                   .expires_ms=e->until};
+                memcpy(a.client,e->client,4);
+                memcpy(a.server,e->ip,4);
+                for(unsigned i=0;i<4;i++)a.seq=(a.seq<<8)|e->seq[i];
+                t->on_timeout(t->timeout_ctx,&a);
+            }
             return e->name;
         }
     }

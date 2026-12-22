@@ -457,6 +457,10 @@ static int64_t now_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
+#if defined(__linux__) && defined(D2K_DNS_PILOT) && defined(D2K_TRUSTED_DOH)
+#define D2K_RETRY_RUNTIME
+#include "syn_retry.h"
+#endif
 static char meta_names[D2K_META_RECENT_NAMES][D2K_META_NAME_MAX+1];
 static unsigned meta_app_seen;
 static int meta_dirty=1;
@@ -1379,9 +1383,16 @@ int main(int argc, char **argv) {
             d2k_dns_runtime_close(dns_pilot);dns_pilot=NULL;
             d2k_dns_worker_close(pilot_pid);pilot_pid=0;
         } else {
-            if(bridge && !d2k_dns_capture_syn(dns_capture,bridge,d2k_dns_pending_failed,
-                                              d2k_dns_runtime_queue(dns_pilot)))
-                fprintf(stderr,"d2kc: DNS SYN observation unavailable\n");
+            int watching=bridge && d2k_dns_capture_syn(dns_capture,bridge,d2k_dns_pending_failed,
+                                                        d2k_dns_runtime_queue(dns_pilot));
+            if(bridge && !watching)fprintf(stderr,"d2kc: DNS SYN observation unavailable\n");
+#ifdef D2K_RETRY_RUNTIME
+            if(watching && !strcmp(bridge,"br0") && getenv("D2K_SYN_RETRY") &&
+               !strcmp(getenv("D2K_SYN_RETRY"),"1") && dns_capture) {
+                d2k_dns_capture_on_timeout(dns_capture,retry_timeout,NULL);
+                fprintf(stderr,"d2kc: syn-retry enabled br0 TCP/443\n");
+            }
+#endif
             const char *migration=getenv("D2K_DNS_MIGRATE");
             if(bridge && migration && !d2k_dns_runtime_migrate(dns_pilot,migration))
                 fprintf(stderr,"d2kc: DNS migration unavailable, retry on start\n");
@@ -1667,6 +1678,9 @@ int main(int argc, char **argv) {
     }
 
 #ifdef D2K_DNS_PILOT
+#ifdef D2K_RETRY_RUNTIME
+    retry_stop();
+#endif
     d2k_sched_on_address_failure(s,NULL,NULL);
     d2k_dns_runtime_close(dns_pilot);
     d2k_dns_worker_close(pilot_pid);

@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
 # MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -2693,6 +2693,9 @@ spawn_daemon() (
     if [ "${D2K_CACHE_START:-}" = 1 ] && [ "${MODE:-}" = apply ] &&
        [ -x "$RELEASE/d2k-dns-cache.sh" ] && command -v ndmc >/dev/null &&
        { [ -z "${KEENETIC_POLICY:-}" ] || [ "${KEENETIC_POLICY_EXCLUDE:-0}" = 1 ]; }; then
+        if [ "${FW_BACKEND:-}" = iptables ] && [ -x /opt/sbin/iptables ] && module_present xt_time; then
+            export D2K_SYN_RETRY=1
+        fi
         exec "$RELEASE/d2k-dns-cache.sh" start-stop-daemon "$@"
     fi
     exec start-stop-daemon "$@"
@@ -2733,7 +2736,11 @@ module_present() {
 }
 load_modules() {
     kver=$(uname -r 2>/dev/null)
-    for m in $D2K_MODULES; do
+    retry_module=
+    if [ "${MODE:-}" = apply ] && [ "${FW_BACKEND:-}" = iptables ] && command -v ndmc >/dev/null; then
+        retry_module=xt_time
+    fi
+    for m in $D2K_MODULES $retry_module; do
         module_present "$m" && continue
         modprobe "$m" 2>/dev/null && module_present "$m" && continue
         ko=

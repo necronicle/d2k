@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -383,3 +383,14 @@ void d2k_dns_capture_drain_full(struct d2k_dns_capture *c,int64_t now,d2k_dns_ca
     d2k_dns_capture_answer_fn a,void *ctx) {(void)c;(void)now;(void)f;(void)a;(void)ctx;}
 void d2k_dns_capture_free(struct d2k_dns_capture *c) {(void)c;}
 #endif
+
+void d2k_dns_capture_on_timeout(struct d2k_dns_capture *c,d2k_syn_timeout_fn fn,void *ctx) {
+#ifdef __linux__
+    if(c && c->syn) {
+        c->syn->on_timeout=fn;
+        c->syn->timeout_ctx=ctx;
+    }
+#else
+    (void)c;(void)fn;(void)ctx;
+#endif
+}
