@@ -9436,6 +9436,16 @@ int d2k_sched_sync(d2k_sched *s) {
     return 0;
 }
 
+int d2k_sched_sync_wait_ms(const d2k_sched *s, int64_t now_ms) {
+    if (!d2k_sched_sync_pending(s)) return -1;
+    /* A new pass can still have ordinary bindings to send before it
+       reaches the outstanding area command. Only sleep at that barrier. */
+    if (s->sync_active && s->area_command && s->sync_box >= s->cat->n_boxes &&
+        now_ms < s->area_deadline_ms)
+        return (int)(s->area_deadline_ms - now_ms);
+    return 0;
+}
+
 int d2k_sched_sync_pending(const d2k_sched *s) {
     return (s && (s->sync_active || s->sync_pending)) ? 1 : 0;
 }

@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -1434,11 +1434,8 @@ int main(int argc, char **argv) {
         int queue_wait = d2k_sched_queue_wait_ms(s,t);
         int64_t queue_due = queue_wait < 0 ? -1 : t + queue_wait;
         if (queue_wait >= 0 && queue_wait < wait) wait = queue_wait;
-        if (d2k_sched_sync_pending(s)) {
-            /* Пока проход по каталогу не закончен, круг цикла не ждёт: каждая
-               порция обязана идти сразу за чтением событий. */
-            wait = 0;
-        }
+        int sync_wait = d2k_sched_sync_wait_ms(s, t);
+        if (sync_wait >= 0 && sync_wait < wait) wait = sync_wait;
         /* СВОЯ ДОЛЯ ЯДРА. Свой расход читаем у ядра, а не оцениваем: если за
            окно съели больше квоты, добавляем паузу к ожиданию событий. Очередь
            и работа не режутся — замедляется только темп, с которым движок

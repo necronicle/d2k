@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -3650,6 +3650,10 @@ int main(int argc, char **argv) {
         CHECK(sent_command_count(D2K_CMD_SET_SUFFIX, NULL, 0) == 1, "restart sync installs learned suffix");
         CHECK(g && sent_has(g->plan_id), "suffix carries its own nonzero Plan ID");
         CHECK(d2k_sched_sync_pending(s), "suffix write waits for ACK");
+        CHECK(d2k_sched_sync_wait_ms(s,g_now_ms)==5000 &&
+              d2k_sched_sync_wait_ms(s,g_now_ms+4999)==1 &&
+              d2k_sched_sync_wait_ms(s,g_now_ms+5000)==0,
+              "pending area ACK lets poll sleep until retry deadline");
         d2k_ev stale = {0}; stale.kind=D2K_EV_ACK; stale.code=D2K_CMD_SET_SUFFIX;
         stale.num=1u<<8; area_ack_id(&stale);
         skip_ahead(s, 6000); sync_out(s);
@@ -3675,7 +3679,10 @@ int main(int argc, char **argv) {
         CHECK(d2k_sched_sync_pending(s), "late ACK cannot confirm a newer area command");
         d2k_ev ack = {0}; ack.kind = D2K_EV_ACK; ack.code = D2K_CMD_SET_SUFFIX; ack.num = 1u << 8;
         area_ack_id(&ack);
-        d2k_sched_event(s, &ack); sync_out(s);
+        d2k_sched_event(s, &ack);
+        CHECK(d2k_sched_sync_wait_ms(s,g_now_ms)==0, "ACK immediately resumes catalog sync");
+        sync_out(s);
+        CHECK(d2k_sched_sync_wait_ms(s,g_now_ms)==-1, "completed sync has no poll deadline");
         CHECK(!d2k_sched_sync_pending(s), "positive suffix ACK completes sync");
         h = ev_hello(6, 40308, "rr-fresh.googlevideo.com");
         d2k_sched_event(s, &h);

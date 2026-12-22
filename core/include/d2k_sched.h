@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -534,9 +534,10 @@ typedef int (*d2k_sched_peers_fn)(const d2k_ct_tuple *self, unsigned *flows, uns
                                   unsigned *answered);
 void d2k_sched_set_ct_peers(d2k_sched *s, d2k_sched_peers_fn fn);
 
-/* Идёт ли проход по каталогу прямо сейчас. Цикл по этому признаку не засыпает:
- * порция обязана идти сразу за чтением событий, иначе смысл порций теряется. */
+/* Незавершённый проход включает ожидание подтверждения от датапата. */
 int d2k_sched_sync_pending(const d2k_sched *s);
+/* До следующего шага каталога, мс. 0 — готов, -1 — прохода нет. */
+int d2k_sched_sync_wait_ms(const d2k_sched *s, int64_t now_ms);
 /* Next admission or execution receipt deadline in ms, or -1 if none. */
 int d2k_sched_queue_wait_ms(d2k_sched *s, int64_t now_ms);
 
