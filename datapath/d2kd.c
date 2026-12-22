@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -797,7 +797,8 @@ static int resend_originals(hold_context *c, const d2k_hold_batch *b) {
     return failed;
 }
 
-static void release_original(void *ctx, uint32_t id, const uint8_t *p, size_t n) {
+static void release_original(void *ctx, uint32_t id, const uint8_t *p, size_t n,
+                             const d2k_hold_exit *info) {
     hold_context *c = ctx;
     /* A released segment is never marked (holds refuse marked packets), and
        the mark of whatever packet is being processed must not reach it, nor
@@ -811,7 +812,7 @@ static void release_original(void *ctx, uint32_t id, const uint8_t *p, size_t n)
     if (d2k_session_udp_hold_begin(c->sess, p, n, now_ns(), &udp_key)) {
         d2k_session_udp_hold_end(c->sess, &udp_key);
     }
-    d2k_session_note_unassembled(c->sess, p, n, now_ns());
+    d2k_session_note_unassembled(c->sess, p, n, now_ns(), info);
     d2k_session_observe_tcp(c->sess, p, n, now_ns());
     d2k_session_set_route_mark(c->sess, keep_mark);
     if (hold_owns(c, p, n)) {

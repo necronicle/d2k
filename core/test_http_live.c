@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -407,11 +407,12 @@ static int split_released;
 static uint32_t split_released_id;
 static uint8_t split_released_bytes[4096];
 static size_t split_released_len;
-static void split_release(void *ctx,uint32_t id,const uint8_t *pkt,size_t n) {
+static void split_release(void *ctx,uint32_t id,const uint8_t *pkt,size_t n,
+                          const d2k_hold_exit *info) {
     split_released++;split_released_id=id;split_released_len=n;
     if(n<=sizeof split_released_bytes)memcpy(split_released_bytes,pkt,n);
     if(ctx) {
-        d2k_session_note_unassembled(ctx,pkt,n,1400000000);
+        d2k_session_note_unassembled(ctx,pkt,n,1400000000,info);
         d2k_session_observe_tcp(ctx,pkt,n,1400000000);
     }
 }

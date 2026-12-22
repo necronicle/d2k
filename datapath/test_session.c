@@ -29,7 +29,9 @@
 
 static int fails;
 static size_t hold_released;
-static void hold_release(void *ctx, uint32_t id, const uint8_t *p, size_t n) {
+static void hold_release(void *ctx, uint32_t id, const uint8_t *p, size_t n,
+                         const d2k_hold_exit *info) {
+    (void)info;
     (void)id;
     hold_released++;
     d2k_session_observe_tcp(ctx, p, n, 20);
@@ -2858,7 +2860,7 @@ static void test_composed_stream_plan(void) {
             uint32_t anchor=0;
             CHECK(d2k_session_stream_anchor(s,pkt,pn,&anchor) && anchor==start+offset,"composed: late assembly anchor");
             CHECK(d2k_session_hold_candidate(s,pkt,pn)==D2K_HOLD_EXACT(6),"composed: exact tail ownership");
-            if(variant==4)d2k_session_note_unassembled(s,pkt,pn,25);
+            if(variant==4)d2k_session_note_unassembled(s,pkt,pn,25,NULL);
         }
         pn=build_pkt(pkt,47791,0x18,data,sizeof data);wr32(pkt+24,start+offset);
         d2k_session_packet(s,pkt,pn,30,buf,sizeof buf,&r);
@@ -3121,6 +3123,50 @@ static void test_bittorrent(void) {
     d2k_session_packet_probe(s, pkt, n, 23, buf, sizeof buf, &r);
     CHECK(!r.skipped || strcmp(r.skipped, "BitTorrent TCP"), "controller probe excluded");
     d2k_session_free(s);
+}
+
+/* Capture can finish without ownership of the packets. Only the complete
+ * hello decides the shape reported on a later suspicion in that case. */
+static void check_passive_shape(const uint8_t *hello, size_t len, int expected) {
+    const size_t cuts[] = {1, 8, 42, 60, 1388};
+    for (int family = 4; family <= 6; family += 2) {
+        for (size_t i = 0; i < sizeof cuts / sizeof cuts[0]; ++i) {
+            d2k_session *session = d2k_session_new(32, 32);
+            CHECK(session != NULL, "passive shape session");
+            if (!session) return;
+            uint8_t pkt[2200], output[8192];
+            d2k_hold_info info;
+            size_t offset = 0;
+            do {
+                size_t end = !offset ? cuts[i] : offset < 1100 ? 1100 : len;
+                size_t n = build_pkt(pkt, 47811, 0x18, hello + offset, end - offset);
+                wr32(pkt + 24, (uint32_t)(1001 + offset));
+                if (family == 6) {
+                    memmove(pkt + 40, pkt + 20, n - 20);
+                    memset(pkt, 0, 40);
+                    pkt[0] = 0x60; wr16(pkt + 4, (uint16_t)(n - 20));
+                    pkt[6] = 6; pkt[7] = 64;
+                    pkt[8] = pkt[24] = 0x20; pkt[9] = pkt[25] = 1;
+                    pkt[23] = 1; pkt[39] = 2;
+                    n += 20;
+                }
+                d2k_result r;
+                CHECK(!d2k_session_hold_candidate(session, pkt, n), "held without SYN");
+                d2k_session_packet(session, pkt, n, 1 + offset, output, sizeof output, &r);
+                CHECK(!r.applied && r.verdict == D2K_VERDICT_ACCEPT, "passive replay");
+                offset = end;
+                if (offset == len) {
+                    CHECK(d2k_hold_parse(pkt, n, &info) &&
+                          d2k_session_client_shape(session, &info.key) == expected,
+                          "full ClientHello retained a tentative RAW or LEGACY shape");
+                }
+            } while (offset < len);
+            size_t got = 0;
+            const uint8_t *snapshot = d2k_session_shape_family(session, 6, family, &got);
+            CHECK(snapshot && got == len && !memcmp(snapshot, hello, len), "passive TLS capture");
+            d2k_session_free(session);
+        }
+    }
 }
 
 int main(void) {
@@ -5209,6 +5255,9 @@ int main(void) {
                             wr16(late + 3, (uint16_t)(((unsigned)late[3] << 8 | late[4]) + sizeof ech));
                         }
                     }
+                    if (scenario == 6 || scenario == 7 || scenario == 9)
+                        check_passive_shape(late, late_len, scenario == 7 ? D2K_PLAN_SHAPE_LEGACY :
+                            scenario == 9 ? D2K_PLAN_SHAPE_ECH_TCP : D2K_PLAN_SHAPE_MODERN);
                     d2k_session *v = d2k_session_new(64, 64);
                     d2k_hold *vh = d2k_hold_new();
                     CHECK(v && vh, "late TLS version fixture allocation");

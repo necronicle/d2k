@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -25,6 +25,7 @@
 #include <stdint.h>
 
 #include "d2k_journal.h"
+#include "d2k_hold.h"
 #include "d2k_plan.h"
 #include "d2k_plans.h"
 #include "d2k_track.h"
@@ -243,7 +244,7 @@ void d2k_session_trace_nfq_rst(d2k_session *s, const d2k_nl_pkt *np, uint64_t no
  * Не чаще одного раза на поток: отпускается несколько пакетов, а событие про
  * них одно. */
 void d2k_session_note_unassembled(d2k_session *s, const uint8_t *p, size_t n,
-                                  uint64_t now_ns);
+                                  uint64_t now_ns, const d2k_hold_exit *info);
 
 /* НАЧАЛО ПОТОКА, КОТОРОМУ ПРИНАДЛЕЖИТ ЭТОТ ПАКЕТ (номер сразу за SYN).
  *

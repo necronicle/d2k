@@ -1295,6 +1295,7 @@ static void test_quic_multi_reapply_retry(void) {
     CHECK(d2k_session_udp_hold_begin(s, pkt, n, 1000, &key) == 1, "multi2: hold began");
     d2k_session_packet(s, pkt, n, 1000, buf, sizeof buf, &r);
     CHECK(r.udp_hold_wait && !r.applied, "multi2: head held until name");
+    CHECK(!count_journal_kind(s, D2K_JRN_SHAPE), "multi2: partial flight published");
     n = build_udp_pkt(pkt, 51921, 443, d2, l2);
     CHECK(d2k_session_udp_hold_begin(s, pkt, n, 1050, NULL) == 1, "multi2: tail held");
     d2k_session_packet(s, pkt, n, 1050, buf, sizeof buf, &r);
@@ -1303,6 +1304,14 @@ static void test_quic_multi_reapply_retry(void) {
     n = build_udp_pkt(pkt, 51921, 443, d1, l1);
     d2k_session_packet(s, pkt, n, 1100, buf, sizeof buf, &r);
     CHECK(r.applied && r.n_out == 3, "multi2: first flight applied");
+    /* No ARM_SHAPE yet. Another name may replace last_hello before a stall. */
+    size_t flight_len=0;
+    const uint8_t *flight=d2k_session_shape_event(s,&key,1100,&flight_len);
+    d2k_qsnap snap;
+    CHECK(flight && d2k_qsnap_parse(flight,flight_len,&snap)==0 && snap.n==2 &&
+          snap.len[0]==l1 && snap.len[1]==l2 && !memcmp(snap.dg[0],d1,l1) &&
+          !memcmp(snap.dg[1],d2,l2), "multi2: planned flight lost before stall");
+    CHECK(!d2k_session_shape_event(s,&key,1101,&flight_len), "multi2: wrong event time");
     uint64_t first_exec = r.execution_id;
     for (size_t i = 0; i <= r.n_out; i++) d2k_session_sent(s, 1200 + i, &r.key, first_exec);
     CHECK(d2k_session_done(s) == 1, "multi2: done once");
@@ -1337,6 +1346,7 @@ static void test_quic_multi_reapply_retry(void) {
     }
     CHECK(d2k_session_done(s) == 1 && d2k_session_applied(s) == 1,
           "multi2: reapply on Retry flight is silent");
+    CHECK(count_journal_kind(s, D2K_JRN_SHAPE) == 1, "multi2: repeated snapshot on Retry");
     d2k_session_free(s);
 }
 

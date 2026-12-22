@@ -2538,7 +2538,7 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
            клиента, пропускает заготовку — и поиск кончался ложным
            «напрямую проходит». Такую пачку контроллер получает сразу, не
            дожидаясь заказа, пока следующее соединение её не перекрыло. */
-        int ech = 0;
+        int ech = 0, planned_multi = 0;
         if (pack_len) {
             d2k_qsnap pk;
             static uint8_t rec[5 + D2K_SHAPE_MAX];
@@ -2552,13 +2552,18 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
                 memset(&ti, 0, sizeof ti);
                 (void)d2k_tls_parse(rec, chl + 5, &ti);
                 ech = ti.is_client_hello && ti.ech_offer;
+                /* A stall may arrive long after another connection replaced
+                   last_hello. Preserve the complete flight in the controller's
+                   endpoint cache. This event is not proof of plan execution. */
+                planned_multi = pk.n > 1 && ti.is_client_hello && use &&
+                                plan_fits_transport(use, 17);
             }
         }
         int requested = s->shape_armed[k] &&
             (s->shape_name_len[k] == 0 ||
              name_same((const uint8_t *)name, name_len,
                        s->shape_name[k], s->shape_name_len[k]));
-        if ((requested || ech) && snap_len <= sizeof s->shape[k]) {
+        if ((requested || ech || planned_multi) && snap_len <= sizeof s->shape[k]) {
             memcpy(s->shape[k], snap, snap_len);
             s->shape_len[k] = snap_len;
             s->shape_key[k]=key;s->shape_at[k]=now_ns;
@@ -3680,16 +3685,23 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
                 complete.have_hello_middle && !complete.exts_truncated) {
                 size_t k = shape_slot(6, key.family);
                 s->captured_hellos++;
-                /* Форма головы при оборванном блоке расширений — догадка
-                   быстрого пути (MODERN). Целое приветствие с ECH — факт:
-                   Chrome переставляет расширения, и ECH уезжает во второй
-                   сегмент (поле 17.10.2026). Подозрение несёт форму потока. */
-                if (fl->client_shape == D2K_PLAN_SHAPE_ANY)
-                    fl->client_shape = complete.is_tls13 ?
-                        (complete.ech_offer ? D2K_PLAN_SHAPE_ECH_TCP : D2K_PLAN_SHAPE_MODERN) :
-                        D2K_PLAN_SHAPE_LEGACY;
-                else if (complete.ech_offer && fl->client_shape == D2K_PLAN_SHAPE_MODERN)
-                    fl->client_shape = D2K_PLAN_SHAPE_ECH_TCP;
+                /* До заголовка handshake возможен RAW, до длины расширений
+                   — ложный LEGACY. Уточняем форму для следующих наблюдений,
+                   не переисполняя план на уже пропущенных сегментах. */
+                uint8_t previous_shape = fl->client_shape;
+                fl->client_shape = complete.is_tls13 ?
+                    (complete.ech_offer ? D2K_PLAN_SHAPE_ECH_TCP : D2K_PLAN_SHAPE_MODERN) :
+                    D2K_PLAN_SHAPE_LEGACY;
+                if (!fl->controller_probe && previous_shape != fl->client_shape &&
+                    (previous_shape == D2K_PLAN_SHAPE_RAW || previous_shape == D2K_PLAN_SHAPE_LEGACY)) {
+                    fprintf(stderr, "d2kd: сборка TLS IPv%u порт клиента %u форма %u -> %u "
+                            "всего=%zu SYN=%u stream_attempted=%u отпущено=%u малое_окно=%u\n",
+                            (unsigned)ip.family, (unsigned)rd16(t), (unsigned)previous_shape,
+                            (unsigned)fl->client_shape, hello_len, (unsigned)fl->saw_syn,
+                            (unsigned)fl->stream_attempted, (unsigned)fl->noted_unassembled,
+                            (unsigned)(fl->tcp_initial_server_window_known &&
+                                       hello_len > fl->tcp_initial_server_window));
+                }
                 if (!fl->controller_probe) {
                     memcpy(s->last_hello[k], hello, hello_len);
                     s->last_hello_len[k] = hello_len;
@@ -4800,7 +4812,7 @@ void d2k_session_udp_qsplit2_ready(d2k_session *s, const d2k_key *key, int ready
 }
 
 void d2k_session_note_unassembled(d2k_session *s, const uint8_t *p, size_t n,
-                                  uint64_t now_ns) {
+                                  uint64_t now_ns, const d2k_hold_exit *info) {
     d2k_hold_info v;
     if (!s || !d2k_hold_parse(p, n, &v)) { return; }
     d2k_flow *fl = d2k_track_find(s->flows, &v.key);
@@ -4830,12 +4842,24 @@ void d2k_session_note_unassembled(d2k_session *s, const uint8_t *p, size_t n,
        копию, и локальный буфер там повис бы. А числа нужны: они отличают
        «пришёл один кусок, остаток не дошёл» от «куски пришли, не собрались».
        Объявленная длина записи против пришедшей и есть этот ответ. */
-    if (v.payload >= 5) {
-        unsigned declared = 5u + (unsigned)rd16(p + v.header + 3);
-        fprintf(stderr, "d2kd: составное приветствие отпущено без сборки: "
-                        "объявлено %u байт записи, в этом куске %zu\n",
-                declared, v.payload);
+    char record[96];
+    int anchored = fl->saw_syn && !fl->adopted;
+    int64_t offset = anchored ? (int64_t)(uint32_t)(v.seq - fl->syn_seq - 1u) : -1;
+    int tls_prefix = v.payload >= 5 && p[v.header] == 0x16 && p[v.header+1] == 3;
+    if (offset == 0 && tls_prefix) {
+        snprintf(record, sizeof record, "объявлено %u байт записи",
+                 5u + (unsigned)rd16(p + v.header + 3));
+    } else {
+        strcpy(record, "длина записи неизвестна");
     }
+    fprintf(stderr, "d2kd: сегмент отпущен без сборки, %s, в этом куске %zu, "
+                    "IPv%u порт источника %u reason=%s packets=%zu wait_us=%llu "
+                    "SYN=%d offset=%lld tls_prefix=%d ms=%llu\n",
+            record, v.payload, (unsigned)v.dst.family, (unsigned)rd16(tcp),
+            info ? info->reason : "unknown", info ? info->packets : (size_t)0,
+            (unsigned long long)(info ? info->waited_ns / 1000 : 0),
+            anchored, (long long)offset, tls_prefix,
+            (unsigned long long)(now_ns / 1000000));
     refuse(s, now_ns, &v.key,
            "составное приветствие не собралось — план не применён к его пакетам");
 }

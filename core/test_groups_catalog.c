@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -314,9 +314,44 @@ static void availability_tests(const char *path,const d2k_group_key *key) {
     unlink(other);
 }
 
+static void restore_quic_votes(const char *path) {
+    d2k_group_state *g=calloc(1,sizeof *g);
+    CHECK(g!=NULL);
+    if(!g)return;
+    d2k_cat_binding binds[3]={0};
+    d2k_cat_plan plan={0};
+    strcpy(plan.id,"plan-test"); strcpy(plan.proto,"quic");
+    plan.enabled=1; plan.text="opaque-test-plan";
+    d2k_cat_box box={0};
+    strcpy(box.id,"box-test"); box.binds=binds; box.n_binds=3;
+    box.plans=&plan; box.n_plans=1;
+    d2k_catalog src={0};src.groups=g;src.boxes=&box;src.n_boxes=1;
+    d2k_group_key key={17,4,3,"/",""};
+    for(int i=0;i<3;i++){
+        d2k_group_observation o=vote("v%d.example.com",i,D2K_GROUP_BLOCKED_CONFIRMED,100+i,&key);
+        CHECK(d2k_group_learn(g,&o)==1);
+        d2k_cat_binding *b=&binds[i];
+        strcpy(b->kind,"name"); strcpy(b->target,o.name); strcpy(b->plan_id,o.plan_id);
+        b->transport=17;b->family=4;b->shape=3;b->enabled=1;b->level=3;
+        b->confirmed=o.at;b->verified_by=D2K_VERBY_PROBE;
+    }
+    for(int weak=0;weak<=1;weak++){
+        char err[256]; d2k_catalog dst={0};
+        if(weak)binds[2].verified_by=D2K_VERBY_REPLAY_HANDSHAKE;
+        CHECK(!d2k_catalog_save(&src,path,err,sizeof err));
+        CHECK(!d2k_catalog_load(path,&dst,err,sizeof err));
+        CHECK(dst.n_boxes==1 && dst.boxes[0].n_binds==3 &&
+              dst.groups && dst.groups->n_observations==3);
+        CHECK(dst.groups && !!d2k_group_match(dst.groups,"new.example.com",&key,&match)==!weak);
+        d2k_catalog_free(&dst);
+    }
+    free(g);
+}
+
 int main(void) {
     char path[]="/tmp/d2k-groups-catalog-XXXXXX",err[256];
     int fd=mkstemp(path); CHECK(fd>=0); if(fd<0) return 1; close(fd);
+    restore_quic_votes(path);
     d2k_catalog a={0},b={0};
     a.groups=calloc(1,sizeof *a.groups);
     CHECK(a.groups!=NULL); if(!a.groups) { unlink(path); return 1; }

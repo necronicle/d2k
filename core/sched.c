@@ -267,6 +267,15 @@ static int measure_start_gap_ms(const d2k_sched *s);
 /* Сколько выведенных планов держит задача. Это же потолок, который
    d2k_compose получает под свои плечи. */
 #define SCHED_MAX_PLANS 8
+#define SCHED_HISTORY 128
+typedef struct {
+    uint64_t host,ip,path,plan,box,group;
+    int64_t at;
+    int volume;
+    uint16_t port;
+    uint8_t family,shape,ech,win,trial[D2K_TRIAL_ID_LEN];
+} rank_sample;
+
 /* Своих подтверждённых планов до полного замера пробуются ВСЕ подходящие
    (задача 49: потолок «три» из задачи 32 ничем не измерен, а свой план — одна
    проверка за секунды против ~100 зондов полного замера). В очередь задачи
@@ -1017,6 +1026,8 @@ typedef struct {
     uint64_t   snap_seq;
 
     /* Кандидаты, собранные d2k_compose по вердикту. */
+    rank_sample pending_rank[SCHED_MAX_PLANS];
+    size_t n_pending_rank;
     char       plan_boxes[SCHED_MAX_PLANS][40]; /* candidate source, not established identity */
     size_t     n_plans;
     size_t     next_plan;
@@ -1923,6 +1934,8 @@ typedef struct {
 } quic_endpoint;
 
 struct d2k_sched {
+    rank_sample history[SCHED_HISTORY];
+    size_t history_next,history_count;
     dns_address_name dns_names[SCHED_SEEN];
     family_dns_client family_clients[64];
     family_dns_a family_a[64];
@@ -3792,6 +3805,19 @@ static uint8_t tcp_hello_kind(const uint8_t *b, size_t n) {
                                                 : (uint8_t)d2k_hello_shape(b, n);
 }
 
+/* RAW has no negotiated shape to compare. A snapshot from another
+ * connection to the same name cannot identify the original client.
+ * Both keys are stored in event low/high order. */
+static int raw_snapshot_fits(const task *t, const d2k_flowkey *flow) {
+    if (t->transport != 6 || t->trigger_shape != D2K_LINK_SHAPE_RAW) return 1;
+    const d2k_flowkey *src = &t->trigger_flow;
+    if (!flow || !src->a_port || !src->b_port || src->transport != 6 ||
+        flow->transport != 6 || src->family != flow->family) return 0;
+    size_t n = src->family == 6 ? 16 : 4;
+    return src->a_port == flow->a_port && src->b_port == flow->b_port &&
+           !memcmp(src->a_ip, flow->a_ip, n) && !memcmp(src->b_ip, flow->b_ip, n);
+}
+
 static int hello_fits_client(const task *t, const uint8_t *b, size_t n) {
     if (t->transport != 6) return 1;
     uint8_t want = t->trigger_shape;
@@ -3992,7 +4018,7 @@ static int fill_hellos(d2k_sched *s, task *t) {
         }
         return 0;
     }
-    if (t->trig_len == 0) {
+    if (t->trig_len == 0 && raw_snapshot_fits(t, NULL)) {
         for (size_t k = 0; k < 8; k++) {
             if (s->ech_inputs[k].len && s->ech_inputs[k].family == t->family &&
                 s->ech_inputs[k].observed_ms + 600000 >= s->now_ms &&
@@ -4010,6 +4036,7 @@ static int fill_hellos(d2k_sched *s, task *t) {
     if (t->trig_len == 0 && s->tcp_shape_len[t->family == 6] > 0 &&
         strcmp(s->tcp_shape_name[t->family == 6], t->name) == 0 &&
         s->tcp_shape_len[t->family == 6] <= sizeof t->trig &&
+        raw_snapshot_fits(t, &s->tcp_shape_flow[t->family == 6]) &&
         hello_fits_client(t, s->tcp_shape[t->family == 6], s->tcp_shape_len[t->family == 6])) {
         /* Снимок ЭТОЙ цели пришёл раньше подозрения. Берём его: это настоящие
            байты клиента, а профиль холодного старта — заведомо не они. */
@@ -7518,7 +7545,9 @@ static int same_wire_program(const char *a, const char *b) {
     return equal;
 }
 
+static void rank_batch(d2k_sched *,task *,size_t,const int *);
 static size_t known_plans(d2k_sched *s, task *t) {
+    int tier[SCHED_MAX_PLANS];
     t->fb_queue = 0;
     if (t->fp.n_sig == 0) { return 0; }
     /* Ambiguity yields candidates, not the identity of the first catalog
@@ -7569,8 +7598,9 @@ static size_t known_plans(d2k_sched *s, task *t) {
         snprintf(t->plan_boxes[took], sizeof t->plan_boxes[took], "%s", owner->id);
         uint32_t h = fnv1a(best->text);
         tried_add(t, h);
-        took++;
+        tier[took++]=best_agree;
     }
+    rank_batch(s,t,took,tier);
     return took;
 }
 
@@ -8033,12 +8063,34 @@ static size_t own_first_plans(d2k_sched *s, task *t, int fill) {
     size_t room = SCHED_OWN_SEEN_MAX - t->n_own_seen;
     if (n > room) { n = room; t->own_seen_full = 1; }
     if (!fill) return n;
+    /* If all finalists come from the other TLS version, use an exact
+       application proof only to break a cold tie before rank_batch.
+       No binding, counters or success claims cross TLS versions. */
+    if (n > 1 && tiers[0] == 1 && !first[0] && cross && !t->ech_offer &&
+        !encrypted_dns_task(t) && t->trigger_shape == want) {
+        const d2k_cat_binding *hint = bound_binding(s,t->name,6,t->family,cross);
+        if (hint && hint->level >= 3 && !hint->ech_origin[0] &&
+            hint->verified_by == D2K_VERBY_PROBE && hint->budget == D2K_CAT_BUDGET_PASSED) {
+            for (size_t k = 1; k < n; k++) {
+                if (strcmp(pick[k]->id,hint->plan_id)) continue;
+                const d2k_cat_plan *p = pick[k];
+                const d2k_cat_box *b = owner[k];
+                memmove(pick+1,pick,k*sizeof *pick);
+                memmove(owner+1,owner,k*sizeof *owner);
+                pick[0] = p;
+                owner[0] = b;
+                break;
+            }
+        }
+    }
     t->fb_queue = 0;
     for (size_t k = 0; k < n; k++) {
         snprintf(t->plans[k], sizeof t->plans[k], "%s", pick[k]->text);
         snprintf(t->plan_boxes[k], sizeof t->plan_boxes[k], "%s", owner[k]->id);
         t->own_seen[t->n_own_seen++] = fnv1a(pick[k]->text);
     }
+    for(size_t k=0;k<n;k++) tiers[k]+=2*first[k];
+    rank_batch(s,t,n,tiers);
     t->own_probed = 0;
     return n;
 }
@@ -12047,6 +12099,121 @@ static const char *group_path(uint8_t transport, const char *path) {
     return transport == 17 || !path || !path[0] ? "/" : path;
 }
 
+/* История влияет только на порядок готовой порции. Хеши здесь подсказки,
+   доказательство принадлежности потока проверено верификатором выше по вызову. */
+static const d2k_domain_group *rank_group(const d2k_sched *s,const task *t,d2k_domain_group *out) {
+    d2k_group_key key;
+    if(!s->cat || !s->cat->groups || t->ech_offer ||
+       d2k_group_key_make(&key,t->transport,t->family,probe_shape(t),
+                          group_path(t->transport,t->measure_path),"")) return NULL;
+    return d2k_group_match(s->cat->groups,t->name,&key,out);
+}
+
+static int rank_eligible(const task *t) {
+    return !t->by_addr && !t->quic_ech && !encrypted_dns_task(t) && !t->ech_origin[0] &&
+           (t->transport==6 || t->transport==17) && t->name[0] && t->port;
+}
+
+static rank_sample rank_context(const task *t) {
+    return (rank_sample){.host=fnv1a(t->name),.ip=fnv1a(t->ip),
+        .path=fnv1a(group_path(t->transport,t->measure_path)),.port=t->port,
+        .volume=vol_cut_measured(t)?(1+volume_bucket(vol_cut_kb(t)))*(t->vol.rx_cut?-1:1):0,
+        .family=t->family,.shape=probe_shape(t),.ech=t->ech_offer!=0};
+}
+
+static int rank_same(const rank_sample *a,const rank_sample *b) {
+    return a->shape==b->shape && a->family==b->family && a->ech==b->ech &&
+           a->port==b->port && a->path==b->path && a->volume==b->volume;
+}
+
+static void rank_push(d2k_sched *s,rank_sample sample) {
+    s->history[s->history_next++]=sample;
+    if(s->history_next==SCHED_HISTORY) s->history_next=0;
+    if(s->history_count<SCHED_HISTORY) s->history_count++;
+}
+
+/* Один вызов на выходе из проверки. Неуспех учитывается лишь в паре
+   с другим, полностью подтверждённым планом той же задачи и цели. */
+static void rank_result(d2k_sched *s,task *t,int success,int applied,int64_t now) {
+    static const uint8_t empty[D2K_TRIAL_ID_LEN]={0};
+    if(!applied || !t->trial_installed || !t->verify_ack_seen || t->exec_nak ||
+       !t->next_plan || t->next_plan>t->n_plans || t->next_plan>SCHED_MAX_PLANS ||
+       !rank_eligible(t) || t->trial_shape!=probe_shape(t) ||
+       !memcmp(t->trial_ack_id,empty,sizeof empty) ||
+       s->dropped_seen!=t->ver_dropped0 || t->partial_finishing ||
+       t->ver.local_limit || t->ver.local_refusal || t->ver.unsupported ||
+       t->ver.peer_auth_failed || t->ver.handshake_proof || t->ver.replay_proof ||
+       t->ver.budget==D2K_BUDGET_CUT || t->ver.cloudflare_challenge) return;
+    if(success ? (t->ver.level!=D2K_VER_APPLICATION ||
+                  (!t->ver.body_complete && t->ver.budget!=D2K_BUDGET_PASSED))
+               : (t->ver.level!=D2K_VER_TRANSPORT || t->ver.rx_tls_alert)) return;
+    rank_sample r=rank_context(t);
+    r.plan=fnv1a(t->plans[t->next_plan-1]);
+    r.box=fnv1a(t->plan_boxes[t->next_plan-1]);
+    r.at=now;
+    memcpy(r.trial,t->trial_ack_id,sizeof r.trial);
+    for(size_t i=0;i<s->history_count;i++)
+        if(!memcmp(r.trial,s->history[i].trial,sizeof r.trial)) return;
+    for(size_t i=0;i<t->n_pending_rank;i++)
+        if(!memcmp(r.trial,t->pending_rank[i].trial,sizeof r.trial)) return;
+    if(!success) {
+        if(t->n_pending_rank<SCHED_MAX_PLANS) t->pending_rank[t->n_pending_rank++]=r;
+        return;
+    }
+    d2k_domain_group group;
+    const d2k_domain_group *g=rank_group(s,t,&group);
+    r.group=g?fnv1a(g->suffix):0;
+    for(size_t i=0;i<t->n_pending_rank;i++) {
+        rank_sample f=t->pending_rank[i];
+        if(f.plan==r.plan || f.host!=r.host || f.ip!=r.ip || !rank_same(&f,&r)) continue;
+        f.group=r.group;
+        rank_push(s,f);
+    }
+    t->n_pending_rank=0;
+    r.win=1;
+    rank_push(s,r);
+}
+
+static void rank_batch(d2k_sched *s,task *t,size_t n,const int *tier) {
+    if(n<2 || !rank_eligible(t)) return;
+    d2k_domain_group group;
+    const d2k_domain_group *g=rank_group(s,t,&group);
+    if(!g && !s->history_count) return;
+    rank_sample ctx=rank_context(t);
+    uint64_t family=g?fnv1a(g->suffix):0;
+    double score[SCHED_MAX_PLANS];
+    int inherited[SCHED_MAX_PLANS]={0};
+    for(size_t i=0;i<n;i++) {
+        uint64_t plan=fnv1a(t->plans[i]),box=fnv1a(t->plan_boxes[i]);
+        if(g) {
+            char id[40];uint8_t wire[D2K_PLAN_ID_LEN];
+            plan_ident(t->plans[i],id,sizeof id,wire);
+            inherited[i]=!strcmp(id,g->plan_id);
+        }
+        double wins=1,total=2;
+        for(size_t j=0;j<s->history_count;j++) {
+            const rank_sample *r=&s->history[j];
+            if(r->plan!=plan || !rank_same(r,&ctx) || r->at>s->now_ms) continue;
+            double w=r->host==ctx.host?8:family && family==r->group?4:
+                     t->plan_boxes[i][0] && r->box==box?2:1;
+            w/=8.0*(1.0+(s->now_ms-r->at)/86400000.0);
+            wins+=w*r->win;
+            total+=w;
+        }
+        score[i]=wins/total;
+        /* Равенство сохраняет прежнее упорядочение и владельца плана. */
+        for(size_t j=i;j && tier[j]==tier[j-1];j--) {
+            if(inherited[j]<inherited[j-1] ||
+               (inherited[j]==inherited[j-1] && score[j]<=score[j-1])) break;
+            double d=score[j];score[j]=score[j-1];score[j-1]=d;
+            int h=inherited[j];inherited[j]=inherited[j-1];inherited[j-1]=h;
+            char tmp[sizeof t->plans[0]];
+            strcpy(tmp,t->plans[j]);strcpy(t->plans[j],t->plans[j-1]);strcpy(t->plans[j-1],tmp);
+            strcpy(tmp,t->plan_boxes[j]);strcpy(t->plan_boxes[j],t->plan_boxes[j-1]);strcpy(t->plan_boxes[j-1],tmp);
+        }
+    }
+}
+
 static int family_recovery_start(d2k_sched *s, task *t) {
     if(t->family_fast || t->trigger_planned!=D2K_LINK_PLANNED_YES ||
        t->rx_volume_only || t->ech_offer || !installed_family_ready(s,t,0,1)) return 0;
@@ -12064,10 +12231,11 @@ static int family_recovery_start(d2k_sched *s, task *t) {
     /* Verify the inherited plan once, then distinct OWN confirmed siblings.
        No speculative candidate reaches user traffic; install_next reserves
        an exact trial port and normal verifier/APPLIED gates remain in force. */
+    int tier[SCHED_MAX_PLANS]={0};
     for(int pass=0;pass<2;pass++) {
         for(size_t i=0;i<s->cat->groups->n_observations;i++) {
             const d2k_group_observation *o=&d2k_group_rows(s->cat->groups)[i];
-            if(!(o->evidence&D2K_GROUP_BLOCKED_CONFIRMED) ||
+            if(o->handshake_only || !(o->evidence&D2K_GROUP_BLOCKED_CONFIRMED) ||
                (o->evidence&(D2K_GROUP_DIRECT_CLEAR|D2K_GROUP_PLAN_FAILED)) ||
                !d2k_group_key_same(&key,&o->key) || !d2k_domain_member(o->name,g->suffix) ||
                (pass==0)!=(!strcmp(o->plan_id,g->plan_id))) continue;
@@ -12106,12 +12274,13 @@ static int family_recovery_start(d2k_sched *s, task *t) {
                 if(duplicate || t->n_plans>=sizeof t->plans/sizeof t->plans[0]) break;
                 snprintf(t->plans[t->n_plans],sizeof t->plans[0],"%s",p->text);
                 snprintf(t->plan_boxes[t->n_plans],sizeof t->plan_boxes[0],"%s",box->id);
-                t->n_plans++;
+                tier[t->n_plans++]=pass;
                 break;
             }
         }
     }
     if(!t->n_plans) return 0;
+    rank_batch(s,t,t->n_plans,tier);
     t->family_fast=1; t->n_known=t->n_plans; t->researched=1;
     t->asked_shape=t->trigger_shape; t->state=T_PLANNING;
     say(s,"по %s отказ семейного обхода: сначала проверяю %zu собственных планов семейства, без нового исследования",
@@ -14510,6 +14679,9 @@ static void on_shape(d2k_sched *s, const d2k_ev *ev) {
         if (t->state == T_ASKING && t->transport == 6 && ev->transport == 6 &&
             strcmp(t->name, name) == 0) {
             if (!t->trig_snapped && !t->reasked && ev->shape_len <= sizeof t->snap &&
+                (t->trigger_shape != D2K_LINK_SHAPE_RAW ||
+                 (t->trigger_flow.a_port && t->trigger_flow.b_port &&
+                  ev_matches_flow(ev, &t->trigger_flow))) &&
                 hello_fits_client(t, ev->shape, ev->shape_len)) {
                 /* The worker owns an immutable cold-start profile copy. Ask
                    it to stop at its next bounded probe boundary; T_ASKING's
@@ -15332,7 +15504,12 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     /* Блок доказан полным замером ИЛИ базовым вопросом донора перед своими
        планами (0/3 — рукопожатие режется): оба — опыт для семейства. Без
        второго семейства не учились бы на основном пути (поле 03.10). */
-    if (t->group_block_proven || (t->own_first == 2 && t->res.base_blocked))
+    /* Успешный повтор Initial подтверждает только этот путь до ServerHello.
+       Для переноса QUIC на соседние имена нужен прикладной ответ зонда. */
+    int family_proof = t->transport != 17 ||
+        (!quic_ech_bind && !t->ver.replay_proof && !t->ver.handshake_proof &&
+         t->ver.level == D2K_VER_APPLICATION);
+    if (family_proof && (t->group_block_proven || (t->own_first == 2 && t->res.base_blocked)))
         group_record(s, t, D2K_GROUP_BLOCKED_CONFIRMED, plan_id, rec_shape, now_ms);
     /* Подтверждение повтором (свидетеля нет) не стирает известного раньше
        свидетеля привязки: его HTTPS RR перепроверяется при каждом поиске. */
@@ -15590,6 +15767,7 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
        каталога ниже). Пробная запись порта зонда своё отслужила и снимается
        точно (задача 20): прежде trial_installed просто обнулялся, и запись
        по уже свободному порту стояла до LRU, вытесняя подтверждённое. */
+    rank_result(s,t,1,t->ver_ok,now_ms);
     search_report_plan(s, t, now_ms,
                   t->partial_finishing || t->ver.budget == D2K_BUDGET_CUT
                       ? "probe-partial" : "probe-confirmed", transferred ? "own-plan" : NULL,
@@ -15656,7 +15834,8 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
        заготовкой при настоящих байтах на руках. */
     if (!transferred && !t->trig_snapped && t->transport == 6 &&
         s->tcp_shape_len[t->family == 6] > 0 &&
-        strcmp(s->tcp_shape_name[t->family == 6], t->name) == 0) {
+        strcmp(s->tcp_shape_name[t->family == 6], t->name) == 0 &&
+        raw_snapshot_fits(t, &s->tcp_shape_flow[t->family == 6])) {
         remeasure_snapped(s, t, s->tcp_shape[t->family == 6], s->tcp_shape_len[t->family == 6]);
     }
 }
@@ -17253,7 +17432,8 @@ static void own_first_continue(d2k_sched *s, task *t) {
     memset(&t->res, 0, sizeof t->res);
     int f = t->family == 6;
     if (t->transport == 6 && !t->trig_snapped && !t->reasked && s->tcp_shape_len[f] > 0 &&
-        s->tcp_shape_len[f] <= sizeof t->trig && !strcmp(s->tcp_shape_name[f], t->name)) {
+        s->tcp_shape_len[f] <= sizeof t->trig && !strcmp(s->tcp_shape_name[f], t->name) &&
+        raw_snapshot_fits(t, &s->tcp_shape_flow[f])) {
         memcpy(t->trig, s->tcp_shape[f], s->tcp_shape_len[f]);
         t->trig_len = s->tcp_shape_len[f];
         t->trig_snapped = 1;
@@ -18713,6 +18893,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                 (t->transport == 6 && !t->reasked && s->tcp_shape_len[t->family == 6] > 0 &&
                 strcmp(s->tcp_shape_name[t->family == 6], t->name) == 0 &&
                 s->tcp_shape_len[t->family == 6] <= sizeof t->trig &&
+                raw_snapshot_fits(t, &s->tcp_shape_flow[t->family == 6]) &&
                 hello_fits_client(t, s->tcp_shape[t->family == 6], s->tcp_shape_len[t->family == 6]) &&
                 (!t->trig_snapped ||
                  (!t->ech_grease &&
@@ -19658,6 +19839,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                            длиннее предела, нет памяти) — не поведение линии и не
                            улика против плана семьи (задача 44, поле 03.10.2026:
                            web.whatsapp.com). */
+                        rank_result(s,t,0,touched,now_ms);
                         if(t->family_fast==1 && touched && !t->ver.local_limit &&
                            s->dropped_seen==t->ver_dropped0 &&
                            t->ver.level>=D2K_VER_TRANSPORT) {

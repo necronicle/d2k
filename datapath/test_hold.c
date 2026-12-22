@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -13,9 +13,12 @@ static int fails;
 #define CHECK(x) do { if (!(x)) { printf("hold:%d: %s\n", __LINE__, #x); fails++; } } while (0)
 static uint32_t released[256];
 static size_t nreleased;
-static void release(void *ctx, uint32_t id, const uint8_t *p, size_t n) {
-    (void)ctx;
-    CHECK(n >= 40 && n <= D2K_HOLD_PACKET && p[0] == 0x45);
+static d2k_hold_exit exits[256];
+static void release(void *ctx, uint32_t id, const uint8_t *p, size_t n,
+                    const d2k_hold_exit *info) {
+    if (id < 256 && info) exits[id] = *info;
+    uint8_t expected = ctx ? *(const uint8_t *)ctx : 0x45;
+    CHECK(n >= 40 && n <= D2K_HOLD_PACKET && p[0] == expected);
     CHECK(nreleased < 256);
     if (nreleased < 256) { released[nreleased++] = id; }
 }
@@ -53,7 +56,45 @@ static void exact_request(void) {
     CHECK(!batch.count && nreleased==3);
     d2k_hold_flush(h,6,1,1,release,NULL);d2k_hold_free(h);nreleased=0;
 }
+/* Keenetic, 22.12: a single IPv6 segment covered bytes [82,1510).
+ * Distinguish a late first segment from one missing at the deadline. */
+static void ipv6_segment_gap(void) {
+    d2k_hold *h=d2k_hold_new();
+    CHECK(h!=NULL);
+    if (!h) return;
+    d2k_hold_batch batch;
+    uint8_t hello[1510]={22,3,1,0,0,1};
+    w16(hello+3,sizeof hello-5);
+    w16(hello+7,sizeof hello-9);
+    uint8_t ipv6=0x60, p[1500]={0x60};
+    p[6]=6; p[7]=64; p[8]=p[24]=0x20; p[23]=1; p[39]=2;
+    w16(p+40,59189); w16(p+42,443); p[52]=0x50; p[53]=0x18;
+    for (int missing=0;missing<2;missing++) {
+        uint64_t start=1000+missing*D2K_HOLD_WAIT_NS;
+        w16(p+4,20+1428); w32(p+44,1001+82);
+        memcpy(p+60,hello+82,1428);
+        CHECK(d2k_hold_feed(h,201,p,60+1428,start,1,D2K_HOLD_TLS,1001,1,
+                            release,&ipv6,&batch)==1);
+        if (missing) {
+            d2k_hold_flush(h,start+100324000,1,0,release,&ipv6);
+            CHECK(nreleased==1 && released[0]==201 && exits[201].packets==1 &&
+                  exits[201].waited_ns==100324000 && exits[201].reason &&
+                  !strcmp(exits[201].reason,"timeout"));
+        } else {
+            w16(p+4,20+82); w32(p+44,1001);
+            memcpy(p+60,hello,82);
+            CHECK(d2k_hold_feed(h,202,p,60+82,start+1,1,0,1001,1,
+                                release,&ipv6,&batch)==2);
+            CHECK(!nreleased && batch.count==2 && batch.len==60+sizeof hello &&
+                  !memcmp(batch.packet+60,hello,sizeof hello));
+        }
+    }
+    d2k_hold_free(h);
+    nreleased=0;
+}
+
 int main(void) {
+    ipv6_segment_gap();
     exact_request();
     {
         uint8_t pkt6[64] = {0x60};
@@ -145,6 +186,16 @@ int main(void) {
     CHECK(d2k_hold_feed(h,60,p,n,41,2,1, 0, 0,release,NULL,&batch)==0);
     d2k_hold_flush(h,42,2,1,release,NULL);
     CHECK(nreleased==32 && d2k_hold_next(h)==0);
+    CHECK(exits[7].reason && !strcmp(exits[7].reason,"timeout") &&
+          exits[7].waited_ns==D2K_HOLD_WAIT_NS && exits[7].packets==1);
+    CHECK(exits[8].reason && !strcmp(exits[8].reason,"revision") && exits[8].waited_ns==1);
+    CHECK(exits[9].reason && !strcmp(exits[9].reason,"tcp-control"));
+    CHECK(exits[11].reason && !strcmp(exits[11].reason,"capture") && exits[11].packets==2);
+    CHECK(exits[13].reason && !strcmp(exits[13].reason,"ack") && exits[13].packets==2);
+    CHECK(exits[14].reason && !strcmp(exits[14].reason,"ack"));
+    CHECK(exits[28].reason && !strcmp(exits[28].reason,"capacity") &&
+          exits[28].packets==D2K_HOLD_IDS+1);
+    CHECK(exits[40].reason && !strcmp(exits[40].reason,"flush"));
     d2k_hold_stats stats; d2k_hold_get_stats(h,&stats);
     CHECK(stats.pending==0 && stats.ready==2 && stats.full==2 && stats.timed_out==1);
     /* ПРИЧИНА ОТПУСКАНИЯ НАЗЫВАЕТСЯ, А НЕ УГАДЫВАЕТСЯ. Общее «отпущено» не

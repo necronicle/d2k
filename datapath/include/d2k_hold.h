@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -50,7 +50,14 @@ typedef struct {
     const uint8_t *orig[D2K_HOLD_IDS];
     size_t orig_len[D2K_HOLD_IDS];
 } d2k_hold_batch;
-typedef void (*d2k_hold_release)(void *ctx, uint32_t id, const uint8_t *p, size_t n);
+/* Diagnostic snapshot of the released group, valid during the callback only. */
+typedef struct {
+    const char *reason;
+    uint64_t waited_ns;
+    size_t packets;
+} d2k_hold_exit;
+typedef void (*d2k_hold_release)(void *ctx, uint32_t id, const uint8_t *p, size_t n,
+                                 const d2k_hold_exit *info);
 typedef struct d2k_hold d2k_hold;
 d2k_hold *d2k_hold_new(void);
 void d2k_hold_free(d2k_hold *h); /* flush ALL first */

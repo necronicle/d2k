@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -62,6 +62,7 @@
 #include <time.h>
 
 #include "d2k_catalog.h"
+#include "d2k_domain.h"
 
 /* Пишет причину отказа в err, если есть куда. err[0]!=0 после этого
  * вызова гарантированно — "не разобралось" без объяснения нечитаемо (см.
@@ -1395,6 +1396,31 @@ static int map_whole_file(const char *path, const char **map_out, size_t *len_ou
     return 0;
 }
 
+/* Older catalogs also voted for QUIC families on a replayed ServerHello.
+ * Match the original confirmation, not a later recheck of the same plan.
+ * Keep exact bindings, observation history and negative evidence intact. */
+static int handshake_only_vote(const d2k_catalog *cat, const d2k_group_observation *o) {
+    if (o->key.transport != 17 || !(o->evidence & D2K_GROUP_BLOCKED_CONFIRMED)) return 0;
+    char name[256];
+    if (d2k_domain_normalize(o->name, name)) return 0;
+    int weak = 0;
+    for (size_t i = 0; i < cat->n_boxes; ++i) {
+        const d2k_cat_box *box = &cat->boxes[i];
+        for (size_t j = 0; j < box->n_binds; ++j) {
+            const d2k_cat_binding *b = &box->binds[j];
+            char target[256];
+            if (b->confirmed != o->at || b->transport != 17 || b->family != o->key.family ||
+                b->shape != o->key.shape || strcmp(b->kind, "name") ||
+                strcmp(b->plan_id, o->plan_id) || d2k_domain_normalize(b->target, target) ||
+                strcmp(name, target)) continue;
+            if (b->verified_by == D2K_VERBY_PROBE) return 0;
+            if (b->verified_by == D2K_VERBY_REPLAY_HANDSHAKE ||
+                b->verified_by == D2K_VERBY_PROBE_HANDSHAKE) weak = 1;
+        }
+    }
+    return weak;
+}
+
 int d2k_catalog_load(const char *path, d2k_catalog *out, char *err, size_t errcap) {
     if (err && errcap) err[0] = '\0';
     memset(out, 0, sizeof *out);
@@ -1411,6 +1437,9 @@ int d2k_catalog_load(const char *path, d2k_catalog *out, char *err, size_t errca
     if(rc==0 && out->groups) {
         out->groups->plan_available=domain_group_available;
         out->groups->plan_available_ctx=out;
+        d2k_group_observation *rows=d2k_group_rows(out->groups);
+        for (size_t i=0; i<out->groups->n_observations; ++i)
+            rows[i].handshake_only=handshake_only_vote(out, &rows[i]);
     }
     if(rc==0 && out->groups && d2k_group_restore(out->groups)) {
         set_err(err,errcap,"invalid domain learning observations"); rc=-1;

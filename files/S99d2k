@@ -1041,6 +1041,25 @@ preflight_validate() {
     fi
 }
 
+# ACCEPT из NFQUEUE завершает проход по mangle. Сохраняем штатную
+# коррекцию MSS до очереди, иначе клиент за PPPoE получает MSS от LAN.
+# Не переступаем через чужие переходы, фильтры и правила смены метки.
+fw_forward_pos() {
+    local rules
+    rules=$("$1" -t mangle -S FORWARD) || return 1
+    printf '%s\n' "$rules" | awk '
+        /^-A FORWARD / {
+            n++
+            if (/ --comment "?d2k-ppe"? -j PPE$/) next
+            if (/^-A FORWARD (-[io] [^ ]+ )?-p tcp (-m tcp )?--tcp-flags (SYN,RST|RST,SYN) SYN -j TCPMSS --clamp-mss-to-pmtu$/) {
+                last=n
+                next
+            }
+            exit
+        }
+        END { print last+1 }'
+}
+
 fw_family_up() (
     fw_tool=$1
     loopback=127.0.0.0/8
@@ -1270,7 +1289,8 @@ fw_family_up() (
         -j MASQUERADE || say "не поставить MASQUERADE для своих посылок — QUIC за роутером не пойдёт"
 
     "$fw_tool" -t mangle -I POSTROUTING -j "$CHAIN_OUT" || return 1
-    "$fw_tool" -t mangle -I FORWARD     -j "$CHAIN_IN"  || return 1
+    forward_pos=$(fw_forward_pos "$fw_tool") || return 1
+    "$fw_tool" -t mangle -I FORWARD "$forward_pos" -j "$CHAIN_IN" || return 1
     "$fw_tool" -t mangle -I INPUT       -j "$CHAIN_IN"  || return 1
     "$fw_tool" -t mangle -I INPUT -p udp --dport 53 ! -s "$loopback" \
         -j "$CHAIN_DNS_FAMILY" || return 1
@@ -3444,10 +3464,11 @@ status() {
 
 # Attach only complete chains. Include both DNS hooks in the same commit.
 fw_attach_family() {
-    local attempt=0 listed
+    local attempt=0 listed forward_pos
     while :; do
+        forward_pos=$(fw_forward_pos "$1") || return 1
         if printf '%s\n' '*mangle' "-I POSTROUTING 1 -j $CHAIN_OUT" \
-        "-I FORWARD 1 -j $CHAIN_IN" "-I INPUT 1 -j $CHAIN_IN" \
+        "-I FORWARD $forward_pos -j $CHAIN_IN" "-I INPUT 1 -j $CHAIN_IN" \
         "-I INPUT 1 -p udp --dport 53 ! -s $2 -j $CHAIN_DNS_FAMILY" \
         "-I OUTPUT 1 -p udp --sport 53 ! -d $2 -j $CHAIN_DNS_FAMILY" COMMIT |
         "$1-restore" --noflush; then return 0; fi

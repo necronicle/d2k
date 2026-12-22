@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -49,14 +49,18 @@ int d2k_hold_parse(const uint8_t *p, size_t n, d2k_hold_info *v) {
 }
 d2k_hold *d2k_hold_new(void) { return calloc(1, sizeof(d2k_hold)); }
 void d2k_hold_free(d2k_hold *h) { free(h); }
-static void release_slot(d2k_hold *h, held *s, d2k_hold_release release, void *ctx) {
+static d2k_hold_exit release_slot(d2k_hold *h, held *s, d2k_hold_release release, void *ctx,
+                                   uint64_t now, const char *reason, size_t extra) {
+    uint64_t start = s->deadline - D2K_HOLD_WAIT_NS;
+    d2k_hold_exit info = {reason, now >= start ? now - start : 0, s->count + extra};
     for (size_t j = 0; j < s->count; j++) {
-        release(ctx, s->ids[j], s->packets[j], s->len[j]);
+        release(ctx, s->ids[j], s->packets[j], s->len[j], &info);
         h->stats.released++;
     }
     d2k_capture_forget(&h->capture, &s->head.key);
     h->stats.pending -= s->count;
     s->count = 0;
+    return info;
 }
 void d2k_hold_flush(d2k_hold *h, uint64_t now, uint64_t revision, int all,
                     d2k_hold_release release, void *ctx) {
@@ -75,7 +79,8 @@ void d2k_hold_flush(d2k_hold *h, uint64_t now, uint64_t revision, int all,
                    неразличимы (поле 17.09, зонд подтверждения). */
                 h->stats.timed_out_pkts += s->count;
             }
-            release_slot(h, s, release, ctx);
+            release_slot(h, s, release, ctx, now,
+                     all ? "flush" : now >= s->deadline ? "timeout" : "revision", 0);
         }
     }
 }
@@ -126,7 +131,8 @@ int d2k_hold_feed(d2k_hold *h, uint32_t id, const uint8_t *p, size_t n,
     }
     if (s && ((v.flags & 7) || (v.src_low != s->head.src_low && v.payload))) {
         if (v.src_low != s->head.src_low) { h->stats.sided++; }
-        release_slot(h, s, release, ctx);
+        release_slot(h, s, release, ctx, now,
+                     (v.flags & 7) ? "tcp-control" : "peer-data", 0);
         return 0;
     }
     if (!v.payload || (s && v.src_low != s->head.src_low)) {
@@ -154,8 +160,11 @@ int d2k_hold_feed(d2k_hold *h, uint32_t id, const uint8_t *p, size_t n,
         (v.flags & ~0x18) || !(v.flags&0x10) || v.ack != s->head.ack) {
         if (s->count == D2K_HOLD_IDS) { h->stats.full++; }
         h->stats.mismatched++;
-        release_slot(h, s, release, ctx);
-        release(ctx, id, p, v.total);
+        const char *why = s->count == D2K_HOLD_IDS ? "capacity" :
+                          v.total > D2K_HOLD_PACKET ? "oversize" :
+                          (v.flags & ~0x18) || !(v.flags & 0x10) ? "flags" : "ack";
+        d2k_hold_exit info = release_slot(h, s, release, ctx, now, why, 1);
+        release(ctx, id, p, v.total, &info);
         h->stats.released++;
         return 1;
     }
@@ -178,7 +187,7 @@ int d2k_hold_feed(d2k_hold *h, uint32_t id, const uint8_t *p, size_t n,
     else rc=d2k_capture_feed(&h->capture,&v.key,s->deadline,now,v.seq,
             anchor,have_anchor,p+v.header,v.payload,&hello,&hello_len,&hello_seq);
     if (rc < 0) {
-        release_slot(h, s, release, ctx);
+        release_slot(h, s, release, ctx, now, "capture", 0);
         return 1;
     }
     if (!rc) { return 1; }
@@ -200,7 +209,7 @@ int d2k_hold_feed(d2k_hold *h, uint32_t id, const uint8_t *p, size_t n,
         /* Головы среди удержанных нет — собирать пакет не из чего. Отпускаем
            как есть: выдумать заголовок нельзя, а взять чужой — та самая
            ошибка, ради которой этот поиск и написан. */
-        release_slot(h, s, release, ctx);
+        release_slot(h, s, release, ctx, now, "missing-head", 0);
         return 1;
     }
     d2k_hold_info hv;

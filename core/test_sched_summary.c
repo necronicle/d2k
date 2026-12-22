@@ -2011,6 +2011,32 @@ static void alert_ladder_cases(void) {
     }
 }
 
+/* A replay can cover its own endpoint, not all names sharing a suffix. */
+static void quic_family_evidence(void) {
+    for (int mode=0; mode<3; mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        strcpy(t->name,"video.media.example.com");
+        t->transport=17; t->state=T_VERIFY; t->group_block_proven=1;
+        t->ver_ok=1; t->next_plan=t->n_plans=1;
+        strcpy(t->plans[0],"quic-proof");
+        t->ver.level=mode==0 ? D2K_VER_APPLICATION : D2K_VER_HANDSHAKE;
+        t->ver.replay_proof=mode==1;
+        t->quic_ech=mode==1;
+        t->ver.handshake_proof=mode==2;
+        t->ver.body_complete=mode==0;
+        t->ver.status=mode==0 ? 200 : 0;
+        t->trial_installed=t->verify_ack_seen=1;
+        t->trial_ack_id[0]=1;t->trial_shape=probe_shape(t);
+        verify_confirm(s,t,1000);
+        CHECK(s->history_count==(size_t)(mode==0));
+        CHECK(cat.n_boxes==1 && cat.boxes[0].n_binds==1);
+        CHECK((cat.groups && cat.groups->n_observations) == (mode==0));
+        d2k_sched_free(s); d2k_catalog_free(&cat);
+    }
+}
+
 static void repeated_quic_case(int mode) {
     d2k_catalog cat={0};
     d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
@@ -2046,6 +2072,39 @@ static void repeated_quic_case(int mode) {
         CHECK(!strcmp(t->plans[t->next_plan],"alternative"));
     }
     d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+static void raw_snapshot_origin(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    task *t=fixture(s);
+    t->family=6;
+    t->trigger_shape=D2K_LINK_SHAPE_RAW;
+    t->trigger_flow=(d2k_flowkey){.family=6,.transport=6,.a_port=58008,.b_port=443};
+    inet_pton(AF_INET6,"2001:db8::1",t->trigger_flow.a_ip);
+    inet_pton(AF_INET6,"2001:db8::2",t->trigger_flow.b_ip);
+    t->state=T_ASKING;
+    t->job=JOB_CLASSIFY;
+    d2k_ev e={.kind=D2K_EV_SHAPE,.transport=6,.family=6,.low_port=58018,.high_port=443};
+    memcpy(e.low_ip,t->trigger_flow.a_ip,16);
+    memcpy(e.high_ip,t->trigger_flow.b_ip,16);
+    CHECK(!d2k_hello_from_profile(D2K_SHAPE_LEGACY,t->name,e.shape,sizeof e.shape,&e.shape_len));
+    on_shape(s,&e);
+    CHECK(!t->stop && !t->snap_stop && !t->snap_len);
+    CHECK(s->tcp_shape_len[1]==e.shape_len);
+    CHECK(!fill_hellos(s,t) && !t->trig_snapped);
+    t->stop=t->snap_stop=0;t->snap_len=t->trig_snapped=0;
+    e.low_port=58008;
+    CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,t->name,e.shape,sizeof e.shape,&e.shape_len));
+    on_shape(s,&e);
+    CHECK(t->snap_stop && t->stop && t->snap_len==e.shape_len);
+    CHECK(!memcmp(t->snap,e.shape,e.shape_len));
+    /* A different client cannot overwrite the pending restart. */
+    e.low_port=58018;
+    CHECK(!d2k_hello_from_profile(D2K_SHAPE_LEGACY,t->name,e.shape,sizeof e.shape,&e.shape_len));
+    on_shape(s,&e);
+    CHECK(d2k_hello_shape(t->snap,t->snap_len)==D2K_SHAPE_MODERN);
+    d2k_sched_free(s);
 }
 
 static void client_snapshot_cases(void) {
@@ -2088,6 +2147,38 @@ static void client_snapshot_cases(void) {
     CHECK(!fill_hellos(s,t));
     CHECK(t->trig_snapped && t->trig_len==e.shape_len && !memcmp(t->trig,e.shape,e.shape_len));
     d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+/* The planned connection predates the task. A different name replaces
+   the last flight before the first connection reports a stall. */
+static void quic_delayed_stall(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    d2k_ev e={.kind=D2K_EV_SHAPE,.transport=17,.family=4,.low_port=443,.high_port=50125};
+    inet_pton(AF_INET,"127.0.0.1",e.low_ip);
+    uint8_t a[1500],b[1500],saved[sizeof e.shape];
+    size_t n[2]={0},len=0;
+    const uint8_t *d[2]={a,b};
+    for(int i=0;i<2;i++){
+        CHECK(!d2k_test_pq_initials(i?"other.example":"summary.example",a,n,b,n+1));
+        e.high_port=(uint16_t)(50125+i);
+        e.shape_len=d2k_qsnap_pack(d,n,2,e.shape,sizeof e.shape);
+        CHECK(e.shape_len>0);
+        if(!i){len=e.shape_len;memcpy(saved,e.shape,len);}
+        s->now_ms=900+i;
+        on_shape(s,&e);
+    }
+    CHECK(!s->measure_start_seen && !strcmp(s->quic_shape_name[0],"other.example"));
+    task *t=fixture(s);
+    s->now_ms=50900;
+    t->transport=17;
+    t->trigger_shape=D2K_LINK_SHAPE_QUIC;
+    t->trigger_code=D2K_SUSPECT_QUIC_STALL;
+    t->trigger_planned=D2K_LINK_PLANNED_YES;
+    CHECK(!fill_hellos(s,t));
+    CHECK(t->trig_snapped && t->trig_len==len && !memcmp(t->trig,saved,len));
+    d2k_sched_free(s);
+    d2k_catalog_free(&cat);
 }
 
 static void quic_cached_before_launch(void) {
@@ -2363,7 +2454,134 @@ static void split_forms(void) {
     d2k_catalog_free(&cat);
 }
 
+static void local_plan_order(void) {
+    d2k_cat_plan p[2]={{.proto="tls",.text="popular",.enabled=1},
+                       {.proto="tls",.text="sibling",.enabled=1}};
+    d2k_cat_binding b[2]={0};
+    d2k_cat_box box[2]={0};
+    d2k_catalog cat={.boxes=box,.n_boxes=2};
+    for(int i=0;i<2;i++) {
+        uint8_t wire[D2K_PLAN_ID_LEN];
+        plan_ident(p[i].text,p[i].id,sizeof p[i].id,wire);
+        b[i].enabled=1;b[i].level=3;b[i].transport=6;b[i].family=4;
+        b[i].shape=D2K_SHAPE_MODERN;b[i].successes=i?6:73;
+        strcpy(b[i].kind,"name");strcpy(b[i].target,i?"a.example.com":"other.net");
+        strcpy(b[i].plan_id,p[i].id);
+        box[i].plans=p+i;box[i].binds=b+i;box[i].n_plans=box[i].n_binds=1;
+        strcpy(box[i].id,i?"B":"A");
+    }
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    task *t=fixture(s);
+    strcpy(t->name,"new.example.com");
+    CHECK(own_first_plans(s,t,1)==2 && !strcmp(t->plans[0],"popular"));
+    /* First TLS 1.2 request. Only TLS 1.3 has a proven exact binding.
+       Its counters must not be counted as TLS 1.2 observations. */
+    CHECK(!d2k_hello_from_profile(D2K_SHAPE_LEGACY,t->name,t->trig,sizeof t->trig,&t->trig_len));
+    t->trigger_shape=D2K_SHAPE_LEGACY;
+    strcpy(b[1].target,t->name);
+    b[1].verified_by=D2K_VERBY_PROBE;
+    b[1].budget=D2K_CAT_BUDGET_PASSED;
+    t->n_own_seen=0;
+    CHECK(own_first_plans(s,t,0)==2 && t->n_own_seen==0);
+    CHECK(own_first_plans(s,t,1)==2 && !strcmp(t->plans[0],"sibling") &&
+          !strcmp(t->plan_boxes[0],"B") && !strcmp(t->plans[1],"popular"));
+    CHECK(!s->history_count && !t->probes && !t->bound_plan_id[0]);
+    t->n_own_seen=0;b[1].budget=D2K_CAT_BUDGET_CUT;
+    CHECK(own_first_plans(s,t,1)==2 && !strcmp(t->plans[0],"popular"));
+    t->n_own_seen=0;b[1].budget=D2K_CAT_BUDGET_PASSED;
+    b[0].shape=D2K_SHAPE_LEGACY;
+    CHECK(own_first_plans(s,t,1)==2 && !strcmp(t->plans[0],"popular"));
+    b[0].shape=D2K_SHAPE_MODERN;
+    t->n_own_seen=0;
+    t->trig_len=0;t->trigger_shape=0;
+    strcpy(b[1].target,"a.example.com");
+    cat.groups=calloc(1,sizeof *cat.groups);
+    for(int i=0;i<3;i++) {
+        d2k_group_observation o={0};
+        snprintf(o.name,sizeof o.name,"%c.example.com",'a'+i);
+        strcpy(o.plan_id,p[1].id);
+        CHECK(!d2k_group_key_make(&o.key,6,4,D2K_SHAPE_MODERN,"/",""));
+        o.evidence=D2K_GROUP_BLOCKED_CONFIRMED;o.at=1000+i;
+        CHECK(d2k_group_learn(cat.groups,&o)>0);
+    }
+    t->n_own_seen=0;
+    CHECK(own_first_plans(s,t,1)==2 && !strcmp(t->plans[0],"sibling") &&
+          !strcmp(t->plan_boxes[0],"B") && !strcmp(t->plan_boxes[1],"A"));
+    t->n_own_seen=0;
+    t->trigger_planned=D2K_LINK_PLANNED_YES;
+    strcpy(b[0].target,t->name);
+    CHECK(own_first_plans(s,t,1)==2 && !strcmp(t->plans[0],"popular"));
+    t->trigger_planned=0;
+    free(cat.groups);cat.groups=NULL;
+    t->n_plans=2;t->next_plan=1;t->trial_installed=t->verify_ack_seen=1;
+    t->trial_shape=probe_shape(t);t->trial_ack_id[0]=1;
+    t->ver.level=D2K_VER_TRANSPORT;
+    rank_result(s,t,0,0,900);
+    t->ver.local_limit=1;rank_result(s,t,0,1,900);t->ver.local_limit=0;
+    t->ver_dropped0++;rank_result(s,t,0,1,900);t->ver_dropped0--;
+    CHECK(!t->n_pending_rank && !s->history_count);
+    rank_result(s,t,0,1,900);
+    rank_result(s,t,0,1,900);
+    CHECK(t->n_pending_rank==1 && !s->history_count);
+    t->next_plan=2;t->trial_ack_id[0]=2;t->ver.level=D2K_VER_APPLICATION;
+    rank_result(s,t,1,1,900);
+    t->ver.body_complete=1;
+    rank_result(s,t,1,0,900);
+    CHECK(!s->history_count);
+    rank_result(s,t,1,1,900);
+    rank_result(s,t,1,1,900);
+    CHECK(s->history_count==2 && !s->history[0].win && s->history[1].win);
+    t->n_own_seen=0;
+    CHECK(own_first_plans(s,t,1)==2 && !strcmp(t->plans[0],"sibling"));
+    t->fp.n_sig=1;
+    strcpy(t->fp.sig[0].kind,"silent");
+    box[0].fp=box[1].fp=t->fp;
+    CHECK(known_plans(s,t)==2 && !strcmp(t->plans[0],"sibling") &&
+          !strcmp(t->plan_boxes[0],"B"));
+    t->n_tried=0;
+    box[1].fp.method++;
+    CHECK(known_plans(s,t)==1 && !strcmp(t->plans[0],"popular"));
+    CHECK(!t->probes && t->next_plan==2);
+    int same[2]={0,0},different[2]={1,0};
+    strcpy(t->plans[0],"popular");strcpy(t->plans[1],"sibling");
+    strcpy(t->plan_boxes[0],"A");strcpy(t->plan_boxes[1],"B");
+    rank_batch(s,t,2,different);
+    CHECK(!strcmp(t->plans[0],"popular"));
+    t->family=6;rank_batch(s,t,2,same);t->family=4;
+    t->transport=17;rank_batch(s,t,2,same);t->transport=6;
+    t->ech_offer=1;rank_batch(s,t,2,same);t->ech_offer=0;
+    t->port++;rank_batch(s,t,2,same);t->port--;
+    t->vol.rx_cut=1;t->vol.rx_at_kb=16;
+    rank_batch(s,t,2,same);
+    t->vol.rx_cut=0;
+    rank_sample legacy=rank_context(t);
+    legacy.shape=D2K_SHAPE_LEGACY;
+    CHECK(!rank_same(&legacy,&s->history[0]));
+    CHECK(!strcmp(t->plans[0],"popular"));
+    t->next_plan=1;
+    for(int i=3;i<=6;i++) {
+        t->trial_ack_id[0]=i;
+        rank_result(s,t,1,1,900);
+    }
+    rank_batch(s,t,2,same);
+    CHECK(!strcmp(t->plans[0],"popular"));
+    s->now_ms+=30LL*86400000;
+    t->next_plan=2;t->trial_ack_id[0]=7;
+    rank_result(s,t,1,1,s->now_ms);
+    rank_batch(s,t,2,same);
+    CHECK(!strcmp(t->plans[0],"sibling"));
+    size_t before=s->history_count;
+    t->ver.level=D2K_VER_TRANSPORT;t->trial_ack_id[0]=8;
+    rank_result(s,t,0,1,s->now_ms);
+    t->ver.level=D2K_VER_APPLICATION;t->trial_ack_id[0]=9;
+    strcpy(t->ip,"192.0.2.11");t->next_plan=1;
+    rank_result(s,t,1,1,s->now_ms);
+    CHECK(s->history_count==before+1 && !t->n_pending_rank);
+    d2k_sched_free(s);
+}
+
 int main(void) {
+    local_plan_order();
     split_forms();
     late_quic_plan();
     bound_h3_stall();
@@ -2382,9 +2600,12 @@ int main(void) {
         CHECK(!server_is_low(&e) && !local_measurement_target(&e));
     }
     survey_resume_cases();
+    quic_family_evidence();
     for(int mode=0;mode<4;mode++)repeated_quic_case(mode);
     alert_ladder_cases();
+    raw_snapshot_origin();
     client_snapshot_cases();
+    quic_delayed_stall();
     quic_cached_before_launch();
     quic_silent_verification();
     late_execution_case(0);late_execution_case(1);

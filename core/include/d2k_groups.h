@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -28,6 +28,7 @@ enum {
 typedef struct {
     char name[256], plan_id[40];
     d2k_group_key key;
+    uint8_t handshake_only; /* Derived on load, never written to the catalog. */
     unsigned evidence;
     int64_t at;
 } d2k_group_observation;

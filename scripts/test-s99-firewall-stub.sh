@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
 # MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -146,8 +146,16 @@ S99_SNIPPET='
 ' s99 || fail "integer-only sleep must preserve the three-second startup budget"
 ok "BusyBox integer-only sleep preserves the elapsed startup budget"
 
+# On PPPoE an NFQUEUE verdict skips later rules in the mangle table.
+mss_rule() {
+    tool=$1; action=$2; shift 2
+    FW_STATE="$TMP/fw" "$TMP/bin/$tool" -t mangle "$action" FORWARD "$@" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+}
+mss_rule ip6tables -A
 # Task7: produce real rule output, then run packet fixtures through both backends.
 S99_SNIPPET='D2K_PREFLIGHT=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0; fw_up && fw_installed; nft_ruleset > "$RUN/nft.rules"' s99 >/dev/null 2>&1 || fail "preflight rules install"
+sed -n '2p' "$TMP/fw/ip6tables/mangle/FORWARD" | grep -qxF -- '-j D2K_IN' || fail "IPv6 SYN-ACK bypasses TCPMSS"
+mss_rule ip6tables -D
 cp "$TMP/run/nft.rules" "$TMP/fw/nft.rules"
 python3 "$ROOT/scripts/test-preflight-firewall.py" "$TMP/fw" || fail "preflight packet contracts"
 # WAN DHCP renewal on Keenetic: NDM has already removed every IPv4
@@ -182,8 +190,8 @@ while read -r op chain pos jump target; do
         "$tool" -t mangle -I "$chain" 1 -p $target
         continue
     fi
-    [ "$op" = -I ] && [ "$pos" = 1 ] && [ "$jump" = -j ]
-    "$tool" -t mangle -I "$chain" 1 -j "$target"
+    [ "$op" = -I ] && [ "$jump" = -j ]
+    "$tool" -t mangle -I "$chain" "$pos" -j "$target"
 done
 exit 1
 RESTORE
@@ -199,6 +207,8 @@ for cycle in 1 2; do
     mv "$TMP/fw/iptables/mangle" "$TMP/reset-$cycle"
     [ "$cycle" != 1 ] || : > "$TMP/fw/attach-fail-once"
     if [ "$cycle" = 2 ]; then
+        mss_rule iptables -A -i ppp0
+        mss_rule iptables -A -o ppp0
         # The datapath may already have recreated its dynamic chains.
         FW_STATE="$TMP/fw" "$TMP/bin/iptables" -t mangle -N D2K_LATE_OUT
         FW_STATE="$TMP/fw" "$TMP/bin/iptables" -t mangle -A D2K_LATE_OUT -j RETURN
@@ -220,6 +230,9 @@ for cycle in 1 2; do
         reapply auto && wait "$peer" && fw_installed' s99 > "$TMP/renew.log" 2>&1 ||
         { cat "$TMP/renew.log"; fail "DHCP renewal restarted healthy processes or lost rules"; }
     if [ "$cycle" = 2 ]; then
+        sed -n '3p' "$TMP/fw/iptables/mangle/FORWARD" | grep -qxF -- '-j D2K_IN' || fail "recovery bypasses TCPMSS"
+        mss_rule iptables -D -i ppp0
+        mss_rule iptables -D -o ppp0
         grep -qxF -- '-j RETURN' "$TMP/fw/iptables/mangle/D2K_LATE_OUT" || fail "lost live late rules"
     fi
     [ -s "$TMP/fw/batch-iptables" ] || fail "static rules were not restored in one batch"

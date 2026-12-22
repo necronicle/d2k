@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -11,6 +11,7 @@
 #include "d2k_quic_arms.h"
 #include "d2k_quichello.h"
 #include "d2k_quic.h"
+static int silent_after_control;
 static int calls, fails, lose_base_mark, junk16_asks, all_pass;
 static int base_pass_short; /* прямой Initial отвечает 2/3 (поле 24.10.2026, katzauction.com) */
 static int fragment_calls, arm_second_stalls;
@@ -25,6 +26,10 @@ static size_t resolve(const char *sni,char out[][D2K_QUIC_ADDR_LEN],size_t cap) 
 }
 static d2k_tally answer(int n,int *sent) {
     d2k_tally t={0}; t.marked=1; if(sent)*sent=n;
+    if(silent_after_control) {
+        if(calls++==0) t.pass=n; else t.fail=n;
+        return t;
+    }
     if(lose_base_mark && calls==0)t.marked=0;
     if(base_pass_short && calls==1){ calls++; t.pass=n-1; t.fail=1; return t; } /* второй опрос — прямой Initial (первый — контроль) */
     if(calls++==1 && !all_pass) t.fail=n; else t.pass=n;
@@ -70,6 +75,7 @@ static d2k_tally fragment(const char *ip,uint16_t port,int shape,d2k_hello h,uin
     CHECK(d2k_quic_sni(h.bytes,h.len,sni,sizeof sni)==0);
     CHECK(!strcmp(sni,fragment_calls%2==0?"z0123456789.example.com":"target.example"));
     fragment_calls++;
+    if(silent_after_control) return answer(n,sent);
     d2k_tally t={0};t.pass=n;t.marked=1;*sent=n;return t;
 }
 /* Задача 40: вопросы стратегии (остаточное разрешение, разрез CRYPTO) идут
@@ -592,6 +598,27 @@ int main(void) {
     CHECK(strategy_calls==2 && data_calls==1 && fragment_calls==2 && first_prefix==0);
     CHECK(r.qprops.junk_ahead==D2K_PROP_NO && r.qprops.split_crypto==D2K_PROP_NO);
     CHECK(r.qtrace[0].sent==0 && r.qtrace[1].sent==0);
+    /* A valid baseline leaves only the residual control, arm trials and
+       unanswered properties. A silent target must not restart the baseline. */
+    d2k_base_seed silent_seed={.valid=1,.repeats=D2K_QUIC_REPEATS,
+        .ctl_pass=D2K_QUIC_REPEATS,.ctl_marked=1,.direct_asked=1,
+        .direct_marked=1,.fail=D2K_QUIC_REPEATS};
+    memset(&arm,0,sizeof arm);
+    silent_after_control=1;
+    fragment_calls=calls=strategy_calls=length_calls=data_calls=0;
+    strategy_mode='N'; length_pass=0;
+    r=d2k_quic_run_seeded("127.0.0.1",443,"target.example",
+        (d2k_hello){tb,tn,NULL,0,0,0},(d2k_hello){cb,cn,NULL,0,0,0},0,&arm,&silent_seed);
+    silent_after_control=0;
+    int arm_sent=0, questions_sent=0;
+    for(size_t i=0;i<arm.n_trace;i++) arm_sent+=arm.trace[i].sent;
+    for(size_t i=0;i<D2K_QTRACE_MAX;i++) questions_sent+=r.qtrace[i].sent;
+    CHECK(questions_sent==D2K_QUIC_REPEATS); /* low source port */
+    CHECK(r.probes==D2K_QUIC_REPEATS+arm_sent+questions_sent);
+    CHECK(r.probes==(calls+strategy_calls+length_calls)*D2K_QUIC_REPEATS);
+    CHECK(arm.kind==D2K_QA_NOT_FOUND && !data_calls);
+    CHECK(strategy_calls==2 && length_calls==1);
+    CHECK(!r.qtrace[0].sent && !r.qtrace[1].sent && !r.qtrace[5].sent);
     strategy_mode='U';
     memset(&arm,0,sizeof arm);
     calls=0;first_prefix=0;lose_base_mark=1;

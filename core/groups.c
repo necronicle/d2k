@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -160,7 +160,7 @@ static unsigned votes(const d2k_group_state *s,const char *suffix,
         if(!d2k_group_key_same(&o->key,&seed->key) || !member(o->name,suffix)) continue;
         if((o->evidence&D2K_GROUP_DIRECT_CLEAR) &&
            !(o->evidence&D2K_GROUP_ADMITTED_EXCEPTION)) return 0;
-        if((o->evidence&D2K_GROUP_BLOCKED_CONFIRMED) && strcmp(o->name,suffix) &&
+        if(!o->handshake_only && (o->evidence&D2K_GROUP_BLOCKED_CONFIRMED) && strcmp(o->name,suffix) &&
            !strcmp(o->plan_id,seed->plan_id)) {
             if(o->evidence&(D2K_GROUP_PLAN_FAILED|D2K_GROUP_DIRECT_CLEAR)) { stale++; continue; }
             live++; if(o->at>*latest) *latest=o->at;
