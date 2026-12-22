@@ -267,14 +267,38 @@ export D2K_FW
 # повторяется без ключа. Кто уже передал -w сам (d2k-ppe-deoffload.sh), второго
 # не получает.
 xt_wait() {
+    local xt_tool xt_rc xt_try=0 xt_wait_flag=-w
     xt_tool=$1; shift
     [ "${1:-}" != -w ] || shift
-    command "$xt_tool" -w "$@"
-    xt_rc=$?
-    if [ "$xt_rc" = 2 ]; then
-        command "$xt_tool" "$@"
-        xt_rc=$?
-    fi
+    while :; do
+        if command "$xt_tool" $xt_wait_flag "$@"; then return 0; else xt_rc=$?; fi
+        if [ "$xt_rc" = 2 ] && [ -n "$xt_wait_flag" ]; then
+            xt_wait_flag=
+            continue
+        fi
+        [ "${FW_STARTUP:-0}" = 1 ] && [ "${1:-}" = -t ] || break
+        case "${3:-}" in -N|-A|-I) ;; *) break ;; esac
+        svc_log "fw-install action=$ENGINE_ACTION tool=$xt_tool rc=$xt_rc attempt=$((xt_try+1)) $*" >/dev/null || :
+        # Retry resource contention only. Never replay a possibly committed
+        # append/insert unless the exact rule is confirmed absent.
+        [ "$xt_rc" = 4 ] && [ "$xt_try" -lt 2 ] || break
+        xt_try=$((xt_try+1))
+        wait_tenth
+        if [ "$3" != -N ]; then
+            if (
+                table=$2 chain=$4 op=$3
+                shift 4
+                if [ "$op" = -I ]; then
+                    case "${1:-}" in ''|*[!0-9]*) ;; *) shift ;; esac
+                fi
+                command "$xt_tool" $xt_wait_flag -t "$table" -C "$chain" "$@"
+            ) >/dev/null 2>&1; then
+                break
+            else
+                [ "$?" = 1 ] || break
+            fi
+        fi
+    done
     if [ "$xt_rc" != 0 ] && [ "${FW_DIAG:-0}" = 1 ] && [ "${3:-}" = -C ]; then
         svc_log "fw-check tool=$xt_tool rc=$xt_rc $*" >/dev/null || :
         case "$*" in
@@ -2788,25 +2812,48 @@ startup_failed() {
         *) return 0 ;;
     esac
     [ "$delay" -le "$RECOVER_MAX_S" ] || delay=$RECOVER_MAX_S
-    # Sleep outside the service lock. exec preserves the child's PID, so a
-    # cancelled or superseded timer cannot resurrect the service.
-    (
-        exec 3>&- 4>&- 5>&-
-        trap '' HUP
-        sleep "$delay" && exec /bin/sh "$0" start-retry
-    ) </dev/null >/dev/null 2>&1 &
-    printf '%s %s\n' "$!" "$delay" > "$RUNTIME_DIR/start.retry" ||
+    # A detached worker may get a different PID. Use a fresh ticket for
+    # each schedule, checked under the service lock after the sleep.
+    local ticket token timer_shell
+    ticket=$(mktemp "$RUNTIME_DIR/start.retry.XXXXXX") || die "не создать билет повтора"
+    token=${ticket##*/}
+    if ! printf '%s %s\n' "$token" "$delay" > "$ticket" ||
+       ! mv -f "$ticket" "$RUNTIME_DIR/start.retry"; then
+        rm -f "$ticket"
         die "не удалось запланировать повтор запуска"
-    svc_log "повтор запуска службы через $delay с" >&2
+    fi
+    # A unique, absent pidfile prevents matching unrelated /bin/sh processes.
+    # Keenetic /bin/sh can drop positional arguments after -c. Use the
+    # Entware shell directly and pass the script and token as environment.
+    timer_shell=$(command -v sh) || timer_shell=/bin/sh
+    # shellcheck disable=SC2016
+    if ! D2K_TIMER_INIT="$0" D2K_TIMER_DELAY="$delay" D2K_TIMER_TOKEN="$token" \
+        spawn_daemon -S -b -p "$ticket" -x "$timer_shell" -- -c '
+            sleep "$D2K_TIMER_DELAY" && exec /bin/sh "$D2K_TIMER_INIT" start-retry "$D2K_TIMER_TOKEN"
+        '; then
+        svc_log "startup-retry fallback ticket=$token" >&2
+        (
+            exec 3>&- 4>&- 5>&-
+            trap '' HUP
+            sleep "$delay" && exec /bin/sh "$0" start-retry "$token"
+        ) </dev/null >/dev/null 2>&1 &
+    fi
+    svc_log "повтор запуска службы через $delay с ticket=$token" >&2
 }
 
 retry_start() {
     local owner START_DELAY
-    [ -r "$RUNTIME_DIR/start.retry" ] || return 0
-    read -r owner START_DELAY < "$RUNTIME_DIR/start.retry" || return 0
-    [ "$owner" = "$$" ] || return 0
+    if ! read -r owner START_DELAY 2>/dev/null < "$RUNTIME_DIR/start.retry" ||
+       [ "$owner" != "${1:-}" ]; then
+        svc_log "startup-retry cancelled service_pid=$$" >/dev/null || :
+        return 0
+    fi
+    svc_log "startup-retry fired ticket=$owner delay=$START_DELAY service_pid=$$" >/dev/null || :
     rm -f "$RUNTIME_DIR/start.retry"
-    [ "$MODE" != off ] || return 0
+    if [ "$MODE" = off ]; then
+        svc_log "startup-retry disabled service_pid=$$" >/dev/null || :
+        return 0
+    fi
     start
 }
 
@@ -2868,7 +2915,9 @@ start_engine() {
         *) startup_failed datapath-ready; die "очередь $QUEUE_NUM или управляющий сокет не готовы — правила не ставлю" ;;
     esac
 
+    local FW_STARTUP=1
     fw_up || { startup_failed firewall; die "не поставить правила"; }
+    FW_STARTUP=0
     rm -f "$RUN/fw-ipv4-rebuilding"
     rmdir "$RUNTIME_DIR/d2kd.health.fw4" 2>/dev/null || :
     rm -f "$FW_V6_REBUILDING"
@@ -3191,10 +3240,12 @@ start() {
     # Стенд службы собирает урезанный скрипт, где этой функции может не быть:
     # подметание — улучшение, а не условие старта.
     command -v sweep_synthesis_temps >/dev/null 2>&1 && sweep_synthesis_temps
+    svc_log "startup-begin action=$ENGINE_ACTION service_pid=$$" >/dev/null || :
     start_engine || return $?
     rm -f "$RUNTIME_DIR/start.retry"
     telegram_start || say "Telegram tunnel не поднят; D2K продолжает работу независимо"
     start_panel
+    svc_log "startup-ready action=$ENGINE_ACTION service_pid=$$ queue=$QUEUE_NUM dp_pid=$(cat "$DP_PID" 2>/dev/null) ct_pid=$(cat "$CT_PID" 2>/dev/null)" >/dev/null || :
     if [ -x "$UPDATER" ] && ! running "$UPD_PID"; then
         spawn_daemon -S -b -m -p "$UPD_PID" -x "$UPDATER" -- run \
             || say "ночная проверка обновлений не запустилась — обновление кнопкой в панели"
@@ -3783,7 +3834,7 @@ clear_found() {
 case "$1" in
     openwrt-policies) openwrt_policies ;;
     start)   locked; start ;;
-    start-retry) locked; retry_start ;;
+    start-retry) locked; retry_start "${2:-}" ;;
     recover) engine_lock 0 || exit 0; recover ;;
     heal) locked; if running "$DP_PID"; then fw_installed || reapply; ppe_ensure; dns_family_sync; fi
           telegram_reapply ;;

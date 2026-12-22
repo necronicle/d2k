@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
 # MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -18,7 +18,7 @@ echo 'tick() { if command -v usleep >/dev/null; then usleep 50000; else command 
 . "$T/tick"
 init=$T/init
 s99=$ROOT/files/S99d2k
-awk '/^(start_engine|start|startup_failed|retry_start|engine_unwant|engine_lock|locked|dir_lock_acquire|dir_lock_release|svc_log|die|die_with_log)\(\) / {show=1}
+awk '/^(xt_wait|start_engine|start|startup_failed|retry_start|engine_unwant|engine_lock|locked|dir_lock_acquire|dir_lock_release|svc_log|die|die_with_log)\(\) / {show=1}
      show {print} /^}/ {show=0}' "$s99" > "$init"
 {
 cat <<'STUB'
@@ -46,20 +46,46 @@ running() { test -f "$1"; }
 engine_stop() { [ ! -f "$T/cleanup-fail" ] || return 1; rm -f "$DP_PID" "$CT_PID"; }
 spawn_datapath() {
     echo dp >> "$T/calls"
-    touch "$DP_PID"
+    echo 1443 > "$DP_PID"
     if [ -f "$T/slow" ]; then bound=1443; return 2; fi
     return 0
 }
-fw_up() { test ! -f "$T/fw-fail"; }
-spawn_controller() { touch "$CT_PID"; [ ! -f "$T/ct-fail" ] || return 2; }
+fw_up() {
+    [ ! -f "$T/fw-fail" ] || return 1
+    xt_wait iptables -t mangle -A D2K_IN -j RETURN
+}
+spawn_daemon() {
+    [ -f "$T/fallback" ] && return 1
+    [ "$7" = -- ] && [ "$8" = -c ] || exit 94
+    "$6" -c '. "$T/sleep"
+    '"$9" </dev/null >/dev/null 2>&1 &
+}
+spawn_controller() { echo 1554 > "$CT_PID"; [ ! -f "$T/ct-fail" ] || return 2; }
 telegram_start() { echo tg >> "$T/calls"; }
 start_panel() { echo panel >> "$T/calls"; }
+STUB
+mkdir "$T/bin"
+export PATH="$T/bin:$PATH"
+cat > "$T/bin/iptables" <<'SH'
+#!/bin/sh
+case "$*" in *" -C "*) test -e "$T/committed"; exit $? ;; esac
+echo "$*" >> "$T/xt"
+if [ -f "$T/busy" ]; then
+    n=$(cat "$T/busy")
+    if [ "$n" -gt 0 ]; then echo "$((n-1))" > "$T/busy"; exit 4; fi
+fi
+exit 0
+SH
+cat > "$T/sleep" <<'SH'
+. "$T/tick"
 sleep() {
     echo "$1" >> "$T/delays"
     while [ -d "$T" ] && ! test -f "$T/go.$1"; do tick; done
     test -d "$T"
 }
-STUB
+SH
+chmod +x "$T/bin/"*
+printf '%s\n' ". \"$T/sleep\"" >> "$init"
 sed -n '/^case "\$1" in/,$p' "$s99"
 cat <<'AFTER'
 rc=$?
@@ -75,6 +101,29 @@ wait_for() {
     done
 }
 echo apply > "$T/mode"
+echo 2 > "$T/busy"
+sh "$init" start 2>"$T/error" || fail 'temporary xtables failure restarted datapath'
+[ "$(wc -l < "$T/xt")" -eq 3 ] && [ "$(grep -c '^dp$' "$T/calls")" = 1 ] || fail 'wrong retry scope'
+grep -q 'fw-install.*rc=4.*D2K_IN' "$T/service.log" || fail 'missing command'
+sh "$init" engine-stop
+rm "$T/calls"
+# Refuse to append twice if a failed operation left a live rule.
+touch "$T/committed"
+echo 2 > "$T/busy"
+if sh "$init" start 2>"$T/error"; then fail 'ambiguous commit reported ready'; fi
+wait_for '^5$' "$T/delays"
+[ "$(cat "$T/busy")" = 1 ] || fail 'duplicated existing rule'
+old=$(cat "$T/start.retry")
+sh "$init" start-retry stale
+[ "$old" = "$(cat "$T/start.retry")" ] || fail 'stale worker took current ticket'
+rm "$T/busy" "$T/committed" "$T/retried"
+sh "$init" start
+[ ! -f "$T/start.retry" ] || fail 'manual start left a timer'
+touch "$T/go.5"
+wait_for dispatched "$T/retried"
+[ "$(grep -c '^dp$' "$T/calls")" = 2 ] || fail 'timer overrode manual start'
+sh "$init" engine-stop
+rm "$T/calls" "$T/go.5" "$T/delays" "$T/retried"
 touch "$T/slow"
 if sh "$init" start 2>"$T/error"; then fail 'early success'; fi
 [ ! -e "$T/dp" ] && [ ! -e "$T/ct" ] || fail 'failed start leaked a daemon'
@@ -90,11 +139,12 @@ wait_for '^20$' "$T/delays"
 rm "$T/ct-fail"
 touch "$T/go.20"
 wait_for panel "$T/calls"
+wait_for 'startup-ready action=start-retry.*dp_pid=1443 ct_pid=1554' "$T/service.log"
 [ "$(cat "$T/calls")" = "$(printf 'dp\ndp\ndp\ntg\npanel')" ] || fail 'partial or duplicate launch'
 [ -f "$T/want" ] || fail 'watchdog not armed'
 sh "$init" engine-stop
 rm "$T/go.5" "$T/go.10" "$T/go.20" "$T/delays"
-touch "$T/fw-fail"
+touch "$T/fw-fail" "$T/fallback"
 if sh "$init" start 2>"$T/error"; then fail 'firewall failure ignored'; fi
 wait_for '^5$' "$T/delays"
 sh "$init" engine-stop
@@ -102,7 +152,16 @@ rm -f "$T/fw-fail" "$T/retried"
 touch "$T/go.5"
 wait_for dispatched "$T/retried"
 [ ! -e "$T/dp" ] && [ ! -e "$T/want" ] || fail 'retry undid stop'
+rm "$T/delays" "$T/go.5" "$T/retried" "$T/fallback"
+touch "$T/fw-fail"
+if sh "$init" start 2>"$T/error"; then fail 'unexpected success'; fi
+wait_for '^5$' "$T/delays"
 echo off > "$T/mode"
+rm "$T/fw-fail"
+touch "$T/go.5"
+wait_for dispatched "$T/retried"
+grep -q 'startup-retry disabled' "$T/service.log" || fail 'off did not cancel pending worker'
+[ ! -f "$T/dp" ] || fail 'worker started engine in off mode'
 rm "$T/delays"
 if sh "$init" start; then fail 'MODE=off started service'; fi
 [ ! -e "$T/delays" ] || fail 'MODE=off queued a retry'
