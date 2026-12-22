@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -223,7 +223,7 @@ static void discord_edge_ports(void) {
     wr16(req + 20, 0x8022); /* SOFTWARE, synthetic 100-byte Binding request */
     wr16(req + 22, 76);
     memset(req + 24, 'a', 76);
-    d2k_session *s = d2k_session_new(8, 32);
+    d2k_session *s = d2k_session_new(32, 64);
     CHECK(s != NULL, "edge STUN session allocation");
     if (!s) return;
     d2k_session_set_hook(s, D2K_HOOK_POSTROUTING);
@@ -233,18 +233,26 @@ static void discord_edge_ports(void) {
           d2k_plantab_set_name_shaped(d2k_session_plans(s),
               (const uint8_t *)D2K_VOICE_CLASS, strlen(D2K_VOICE_CLASS),
               1, plan, D2K_PLAN_SHAPE_VOICE) == 0, "install Discord class plan");
-    for(int i=0;i<6;i++) {
-        g_server_port=i==0?19302:19331;
-        if(i==1)media_tls(s,"notdiscord.media",67,4,100);
-        if(i==2)media_tls(s,"a.discord.media",68,4,200);
-        if(i==3)media_tls(s,"a.discord.media",67,5,300);
-        if(i==4)media_tls(s,"a.discord.media",67,4,400);
+    static const struct { uint16_t port; int expected; } cases[] = {
+        {19302,0}, {19331,0}, {19331,0}, /* no hint, wrong suffix, other client */
+        {19328,1}, {50003,1}, {19302,0}, {3478,0}, /* different server */
+        {19302,1}, {19331,1}, /* exact match */
+        {19328,0} /* expired */
+    };
+    for(size_t i=0;i<sizeof cases/sizeof cases[0];i++) {
+        g_server_port=cases[i].port;
+        uint64_t now=1100*(i+1);
+        if(i==1)media_tls(s,"notdiscord.media",67,4,now-1);
+        if(i==2)media_tls(s,"a.discord.media",68,4,now-1);
+        if(i==3)media_tls(s,"a.discord.media",67,5,now-1);
+        if(i==7)media_tls(s,"a.discord.media",67,4,now-1);
+        if(i==9)now+=60000000000ull;
         size_t before=d2k_session_hellos(s);
         size_t n=udp_packet(pkt,0,64110+i,req,sizeof req);
         d2k_result r;
-        d2k_session_packet(s,pkt,n,i==5?180000000000ull:(uint64_t)500+i,outbuf,sizeof outbuf,&r);
-        CHECK(!!r.applied==(i==4),"STUN requires matching recent media evidence");
-        CHECK(d2k_session_hellos(s)==before+(i==4),"STUN classification leaked");
+        d2k_session_packet(s,pkt,n,now,outbuf,sizeof outbuf,&r);
+        CHECK(!!r.applied==cases[i].expected,"wrong Discord media hint decision");
+        CHECK(d2k_session_hellos(s)==before+cases[i].expected,"STUN classification leaked");
     }
     media_tls(s,"a.discord.media",67,4,181000000001ull);
     for (size_t i = 0; i < sizeof ports / sizeof ports[0]; i++) {
