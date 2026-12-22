@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
 # MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -61,6 +61,10 @@ while [ $# -gt 0 ]; do
         *) exit 2 ;;
     esac
 done
+insert_at=1
+if [ "$op" = -I ]; then
+    case "${1:-}" in ''|*[!0-9]*) ;; *) insert_at=$1; shift ;; esac
+fi
 [ $# -eq 0 ] || spec=$(printf '%s ' "$@" | sed -e 's/ $//' -e 's/"//g')
 dir=$FW_STATE/$tool/$table
 mkdir -p "$dir"
@@ -69,7 +73,10 @@ f=$dir/$chain
 case "$op" in
     -N) [ ! -e "$f" ] || exit 1; : > "$f"; : > "$f.user" ;;
     -A) [ -e "$f" ] || exit 1; printf '%s\n' "$spec" >> "$f" ;;
-    -I) [ -e "$f" ] || exit 1; { printf '%s\n' "$spec"; cat "$f"; } > "$f.new"; mv "$f.new" "$f" ;;
+    -I) [ -e "$f" ] || exit 1
+        awk -v n="$insert_at" -v r="$spec" 'NR==n {print r} {print}
+            END {if(n==NR+1) print r; else if(n<1 || n>NR+1) exit 1}' "$f" > "$f.new" || exit 1
+        mv "$f.new" "$f" ;;
     -C) [ -e "$f" ] && grep -qxF -- "$spec" "$f" ;;
     -D) [ -e "$f" ] && grep -qxF -- "$spec" "$f" || exit 1
         awk -v s="$spec" '!d && $0==s {d=1; next} {print}' "$f" > "$f.new"; mv "$f.new" "$f" ;;

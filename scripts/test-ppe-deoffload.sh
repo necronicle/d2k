@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
 # MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -68,7 +68,13 @@ _ipt() {
         -X) [ -e "$f" ] || return 1; rm -f "$f" ;;
         -C) grep -qxF -- "$rule" "$f" 2>/dev/null ;;
         -A) printf '%s\n' "$rule" >> "$f" ;;
-        -I) { printf '%s\n' "$rule"; cat "$f" 2>/dev/null; } > "$f.n"; mv "$f.n" "$f" ;;
+        -I) [ -e "$f" ] || return 1
+            # The optional insertion index is not part of the saved rule.
+            insert_at=1
+            case "${1:-}" in ''|*[!0-9]*) ;; *) insert_at=$1; shift; rule=$* ;; esac
+            awk -v n="$insert_at" -v r="$rule" 'NR==n {print r} {print}
+                END {if(n==NR+1) print r; else if(n<1 || n>NR+1) exit 1}' "$f" > "$f.n" || return 1
+            mv "$f.n" "$f" ;;
         -D) grep -qxF -- "$rule" "$f" 2>/dev/null || return 1
             awk -v r="$rule" '!d && $0 == r { d = 1; next } { print }' "$f" > "$f.n"
             mv "$f.n" "$f" ;;
