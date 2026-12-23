@@ -57,6 +57,11 @@ try {
   const bin = path.join(tmp, 'bin');
   const log = (name) => path.join(tmp, `${name}.log`);
   const src = path.join(tmp, 'source');
+  put(path.join(bin, 'sync'), sh('echo sync >> "$CALLS"; [ "${FAIL_SYNC:-}" != 1 ]'));
+  put(path.join(bin, 'cp'), sh(`"${sys}/cp" "$@" || exit 1
+case "$1:$2" in
+  */d2kpanel:*/.d2k-install.*) if [ "\${BAD_COPY:-}" = 1 ]; then printf X | dd of="$2" conv=notrunc 2>/dev/null; fi ;;
+esac`));
   put(path.join(bin, 'ip'), sh('exit 0'));
   put(path.join(bin, 'start-stop-daemon'), sh('exit 0'));
   put(path.join(bin, 'nft'), sh('exit 0'));
@@ -197,7 +202,7 @@ exit 0`));
   const read = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return ''; } };
   const reset = () => { for (const f of [calls, log('apk'), log('wget'), log('curl'), log('curl-gate'),
     log('apk-gate'), log('apk-gate-feeds')]) fs.rmSync(f, { force: true }); };
-  const run = (extra = {}) => spawnSync('/bin/sh', [path.join(tmp, 'install.sh')],
+  const run = (extra = {}, args = []) => spawnSync('/bin/sh', [path.join(tmp, 'install.sh'), ...args],
     { env: { ...env, ...extra }, encoding: 'utf8', timeout: 30000 });
   const ok = (r) => { assert.equal(r.status, 0, r.stderr || r.stdout); return r.stdout + r.stderr; };
   const d2kd = path.join(tmp, 'opt/sbin/d2kd');
@@ -238,6 +243,23 @@ exit 0`));
   assert.equal(read(calls).match(/^arch /gm).length, 2,
     'установщик из архива определяет арку сам');
   assert(read(calls).includes('service-start'), 'служба должна запуститься');
+
+  assert.match(read(calls), /^sync\nservice-start$/m);
+  reset();
+  ok(run({}, ['--no-start']));
+  assert.match(read(calls), /^sync$/m);
+  assert.doesNotMatch(read(calls), /^service-(start|status)$/m);
+  const panel = path.join(tmp, 'opt/sbin/d2kpanel');
+  const original = read(panel);
+  for (const fault of ['BAD_COPY', 'FAIL_SYNC']) {
+    reset();
+    const failed = run({ [fault]: '1' });
+    assert.notEqual(failed.status, 0, fault);
+    assert.match(failed.stderr, fault === 'BAD_COPY' ? /d2kpanel/ : /sync/);
+    assert.doesNotMatch(read(calls), /^service-start$/m);
+    assert.equal(read(panel), original);
+  }
+  reset();
 
   // The updater registered this installer PID against its verified, disposable release.
   const work = path.join(tmp, 'runtime-update');
@@ -442,6 +464,7 @@ exit 0`));
   // Older signed installers expect a caller-owned D2K_LOCAL and return their own status.
   fixture('scripts/install.sh', sh('[ -s "$D2K_LOCAL/builds/d2kd-linux-amd64" ] || exit 1\nexit 37'));
   publish();
+  assert.match(run({}, ['--no-start']).stderr, /не поддерживает --no-start/);
   assert.equal(run().status, 37, 'bootstrap must propagate an older installer failure');
   assert(!fs.readdirSync(tmp).some(n => n.startsWith('runtime-install.')), 'bootstrap must reclaim older release staging');
 

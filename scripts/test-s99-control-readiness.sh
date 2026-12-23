@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
 # MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -59,6 +59,15 @@ check_controller() (
     spawn_datapath || rc=$?
     [ "$rc" = 2 ] || fail 'datapath readiness stub must time out without a socket'
     grep -qx -- --record-shift-bit "$TMP/args" || fail 'apply datapath missing record shift'
+    grep -qx -- --udp-reverse-hook "$TMP/args" || fail 'default UDP hook missing'
+    if grep -q -- --late- "$TMP/args"; then fail 'late watch enabled while off'; fi
+    FW_BACKEND=iptables LATE_WATCH=1
+    spawn_datapath || [ "$?" = 2 ] || fail 'default late watch'
+    grep -qx -- --late-rules "$TMP/args" || fail 'default fallback missing'
+    LATE_BACKEND=rules UDP_REVERSE_HOOK=0 spawn_datapath || [ "$?" = 2 ] || fail 'diagnostic launch'
+    grep -A1 -x -- --late-backend "$TMP/args" | grep -qx rules || fail 'forced rules missing'
+    if grep -Eq -- '--udp-reverse-hook|--late-rules' "$TMP/args"; then fail 'unwanted diagnostic flags'; fi
+    LATE_WATCH=0
     spawn_controller || fail 'controller did not start in apply mode'
     grep -qx -- --synthesis-record "$TMP/args" || fail 'apply controller missing integral record synthesis'
 

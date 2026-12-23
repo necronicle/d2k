@@ -233,6 +233,9 @@ sed 's/0x40000000/0x40000001/g' "$TMP/nft/inet_d2k" > "$TMP/bad"
 mv "$TMP/bad" "$TMP/nft/inet_d2k"
 if S99_SNIPPET='MODE=apply; fw_installed' s99 "$TMP/nftonly"; then fail "altered late delivery accepted"; fi
 S99_SNIPPET='MODE=apply; LATE_WATCH=1; fw_up && fw_installed' s99 "$TMP/nftonly" || fail "explicit late"
+for setting in 'LATE_WATCH=1 LATE_BACKEND=rules' 'LATE_BACKEND=bad' 'UDP_REVERSE_HOOK=2'; do
+    if S99_SNIPPET="MODE=apply; $setting; watch_validate" s99 "$TMP/nftonly"; then fail "accepted $setting"; fi
+done
 if S99_SNIPPET='MODE=apply; TCP_WATCH=1; watch_validate' s99 "$TMP/nftonly"; then fail "nft TCP_WATCH"; fi
 for cfg in 'LATE_WATCH=0' 'MARK=0x40000001'; do
     S99_SNIPPET="MODE=apply; $cfg; fw_up && fw_installed" s99 "$TMP/nftonly" || fail "$cfg"

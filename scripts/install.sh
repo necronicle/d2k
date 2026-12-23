@@ -170,6 +170,12 @@ legacy_update_handoff() {
         NR == 4 {manual=($0 == "manual")}
         END {exit !(shell && path && install && (NR == 3 || (NR == 4 && manual)))}'
 }
+# D2K installer no-start v1
+no_start=0
+case "${1:-}" in
+    --no-start) no_start=1 ;;
+    --verified-work) [ "${2:-}" != --no-start ] || no_start=1 ;;
+esac
 # D2K verified installer workspace v1
 # exec keeps the PID across the signed bootstrap handoff. Only its own mktemp
 # workspace can be adopted; ordinary local bundles belong to their caller.
@@ -606,6 +612,13 @@ if [ "$SOURCE" = release ]; then
     # Ставит установщик ИЗ архива: на роутер попадает только подписанное, и
     # комплект раскладывает тот же код, что при ночном обновлении.
     export D2K_LOCAL="$TMP/release" D2K_RELEASE_ID="$rid" D2K_SOURCE=local
+    if [ "$no_start" = 1 ]; then
+        if ! grep -qx '# D2K installer no-start v1' "$D2K_LOCAL/scripts/install.sh" ||
+           ! grep -qx '# D2K verified installer workspace v1' "$D2K_LOCAL/scripts/install.sh"; then
+            die "выпуск $rid не поддерживает --no-start"
+        fi
+        exec sh "$D2K_LOCAL/scripts/install.sh" --verified-work --no-start
+    fi
     if grep -qx '# D2K verified installer workspace v1' "$D2K_LOCAL/scripts/install.sh"; then
         exec sh "$D2K_LOCAL/scripts/install.sh" --verified-work
     fi
@@ -789,9 +802,22 @@ fi
 # бинарника — нет: на середине копирования файл уже не тот и ещё не этот.
 mkdir -p "$DIR/state" "$DIR/run" "$DIR/log" "$DIR/panel" "$DIR/files/fake" "$SBIN" /opt/etc/init.d
 
+# Compare the entire staged file (including length) before replacing the old one.
+# Some BusyBox builds omit cmp. Never accept two empty digest results.
+copy_matches() {
+    [ -s "$2" ] || return 1
+    if command -v cmp >/dev/null 2>&1; then
+        cmp "$1" "$2" >/dev/null
+    else
+        source_hash=$(sum256 "$1") || return 1
+        [ "${#source_hash}" = 64 ] && [ "$source_hash" = "$(sum256 "$2")" ]
+    fi
+}
 install_atomic() {
+    [ ! -d "$2" ] || die "вместо файла каталог: $2"
     FILE_STAGE=$(mktemp "${2%/*}/.d2k-install.$$.XXXXXX") || die "не подготовить $2"
     cp "$1" "$FILE_STAGE" || die "не записать $2"
+    copy_matches "$1" "$FILE_STAGE" || die "копия не совпала с исходным файлом: $2"
     chmod "${3:-0755}" "$FILE_STAGE" || die "не установить права $2"
     mv -f "$FILE_STAGE" "$2" || die "не подменить $2"
     FILE_STAGE=
@@ -923,6 +949,12 @@ TMP=
 rm -f "$SBIN/d2k"
 
 # --- запуск и проверка ---------------------------------------------------
+# Flush delayed writes on flash before the daemon first touches the kernel.
+sync || die "sync завершился ошибкой, служба не запущена"
+if [ "$no_start" = 1 ]; then
+    say "комплект установлен без запуска службы. Автозапуск при загрузке роутера не заблокирован."
+    exit 0
+fi
 say "запуск"
 "$INIT" start || die "служба не запустилась"
 

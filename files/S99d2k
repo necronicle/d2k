@@ -194,6 +194,8 @@ VOICE_LATE=auto
 # без поздней доставки. Поток, уже уведённый в аппаратный ускоритель (PPE,
 # после connskip), меткой не возвращается: d2kd называет это «без пакетов».
 LATE_WATCH=auto
+LATE_BACKEND=auto
+UDP_REVERSE_HOOK=1
 # ПО УМОЛЧАНИЮ — auto (этап 33, 29.10.2026). Замер на Linux (lab-udp-raw.sh,
 # D2K_LAB_RESIDUE=1, окно 0:8 как на роутере): без поздней доставки опыт на
 # продолжении клиента для UDP без протокола подтверждается при повторах раз в
@@ -673,7 +675,13 @@ watch_auto_resolve() {
 }
 
 watch_validate() {
+    case "$UDP_REVERSE_HOOK" in 0|1) ;; *) say "UDP_REVERSE_HOOK должен быть 0 или 1"; return 1 ;; esac
+    case "$LATE_BACKEND" in auto|rules) ;; *) say "LATE_BACKEND должен быть auto или rules"; return 1 ;; esac
     watch_auto_resolve
+    if [ "$LATE_WATCH" = 1 ] && [ "$LATE_BACKEND" = rules ] && [ "$FW_BACKEND" != iptables ]; then
+        say "LATE_BACKEND=rules требует iptables"
+        return 1
+    fi
     case "${LATE_WATCH:-0}" in 0|1) ;; *) say "LATE_WATCH должен быть 0, 1 или auto"; return 1 ;; esac
     case "${TCP_WATCH:-0}" in 0) [ "${LATE_WATCH:-0}" = 1 ] || return 0 ;; 1) ;; *) say "TCP_WATCH должен быть 0 или 1"; return 1 ;; esac
     # Оба наблюдения делят служебные биты 0x60000000 (connmark 0x40000000,
@@ -2984,8 +2992,15 @@ spawn_datapath() {
         set -- "$@" --late-watch-mark 0x40000000
         # The exact-rule fallback invokes iptables. On nft a failed mask
         # check must leave the conntrack entry untouched.
-        [ "$FW_BACKEND" != iptables ] || set -- "$@" --late-rules
+        if [ "$FW_BACKEND" = iptables ]; then
+            if [ "${LATE_BACKEND:-auto}" = rules ]; then
+                set -- "$@" --late-backend rules
+            else
+                set -- "$@" --late-rules
+            fi
+        fi
     fi
+    [ "${UDP_REVERSE_HOOK:-1}" = 0 ] || set -- "$@" --udp-reverse-hook
     # shellcheck disable=SC2046  # ключ и значение — два слова нарочно
     set -- "$@" $(policy_args)
     [ "${EXP_CONTROL:-0}" != 1 ] || set -- "$@" --exp-control "$EXP_SOCK"
@@ -2993,7 +3008,7 @@ spawn_datapath() {
     rm -f "$DP_PID.start"
     spawn_daemon -S -b -m -p "$DP_PID" -x "$DPBIN" -- \
         --queue "$QUEUE_NUM" --mode "$dpmode" --mark "$MARK" \
-        --probe-mark "$PROBE_MARK" --udp-reverse-hook \
+        --probe-mark "$PROBE_MARK" \
         --flows "$FLOWS" --control "$SOCK" --stats "$legacy_stats" \
         "$@" --log "$LOG/d2kd.log" || return 1
 
@@ -3484,8 +3499,14 @@ status() {
     watch_auto_resolve
     if [ "${LATE_WATCH:-0}" = 1 ] && ! ls "$RUN"/late-watch-off.* >/dev/null 2>&1; then
         echo "  поздняя доставка опыта: включена"
+        if [ "$LATE_BACKEND" = rules ]; then
+            echo "  диагностика: только правила iptables, без пробы маски conntrack"
+        fi
     else
         echo "  поздняя доставка опыта: выключена${LATE_WATCH_WHY:+ ($LATE_WATCH_WHY)} — опыт на продолжении клиента только в окне очереди"
+    fi
+    if [ "$UDP_REVERSE_HOOK" = 0 ]; then
+        echo "  диагностика: обратное направление UDP требует наблюдения пакетов"
     fi
     if [ -f "$ENGINE_WANT" ]; then
         echo "  автовосстановление: включено — упавший демон поднимет сторож"
