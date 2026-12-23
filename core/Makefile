@@ -864,7 +864,7 @@ san-loop: hello_profiles.inc tcp1620_whitelist.inc ../datapath/ctlprobe ../datap
 		if [ "$$t" = test_shadow_parallel ]; then srcs="shadow.c shadow_queue.c domain.c $(D2KEXP_COMMON_SRC) ../model/sim.c"; fi; \
 		if [ "$$t" = test_netarm ]; then srcs="$(NETARM_SRC) tls13core.c tls12.c p256.c x25519.c crypto.c"; fi; \
 		if [ "$$t" = test_exp_local ]; then srcs="$(filter-out exp_task.c netarm.c,$(D2KEXP_COMMON_SRC))"; fi; \
-		if [ "$$t" = test_doh_contract ]; then srcs=""; fi; \
+		if [ "$$t" = test_doh_contract ] || [ "$$t" = test_ct_buffers ]; then srcs=""; fi; \
 		if [ "$$t" = test_appget ]; then srcs="../model/check.c"; fi; \
 		if [ "$$t" = test_form_verify ]; then srcs="form_verify.c"; fi; \
 		if [ "$$t" = test_d2kapplication ]; then srcs="../synthesis/verification.c ../synthesis/application_search.c ../synthesis/application_policy.c ../synthesis/application_late.c ../synthesis/token_content.c ../synthesis/lower.c ../synthesis/application_history.c plantlv.c"; fi; \
@@ -1668,6 +1668,14 @@ clean: clean-diagnostics
 clean-diagnostics:
 	$(RM) test_diagnostics
 
+.PHONY: test-ct-buffers
+check: test-ct-buffers
+test-ct-buffers: test_ct_buffers
+	./test_ct_buffers
+test_ct_buffers: test_ct_buffers.c ct_snapshot.h ct_proc.h ../datapath/include/d2k_ctq.h libd2k_udp.a
+	$(CC) $(CFLAGS) -o $@ $< $(TEST_LDFLAGS)
+TESTS += test_ct_buffers
+
 .PHONY: test-diagnostics-runtime
 check: test-diagnostics-runtime
 test-diagnostics-runtime: test_diagnostics_runtime
@@ -1687,7 +1695,7 @@ test-application-provider: test_application_provider
 	./test_application_provider --record-only
 	./test_application_provider
 clean-diagnostics-runtime:
-	$(RM) test_diagnostics_runtime
+	$(RM) test_diagnostics_runtime test_ct_buffers
 clean: clean-diagnostics-runtime
 
 # Address-only STUN transaction; no Discord or QUIC context is substituted.

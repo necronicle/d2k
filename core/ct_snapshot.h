@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -8,6 +8,9 @@
 
 #ifndef D2K_CT_SNAPSHOT_H
 #define D2K_CT_SNAPSHOT_H
+
+#include <stddef.h>
+#include <sys/mman.h>
 
 /* Private to d2kc. Only the worker touches proc. Publish even failed scans
  * so an older successful observation cannot hide an overflow or I/O error. */
@@ -24,8 +27,9 @@ typedef struct {
     int64_t started_ms;
     int complete;
     size_t count;
-    ct_entry *entries;
+    size_t page_size, previous_end, high_end;
     unsigned heads[CT_BUCKETS];  /* link = 1 + 2 * row index + direction */
+    ct_entry entries[CT_MAX_ROWS];
 } ct_snapshot;
 
 static pthread_mutex_t ct_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -54,18 +58,48 @@ static int ct_halt_requested(void) {
     return stop;
 }
 
-static void ct_snapshot_free(ct_snapshot *snap) {
-    if (snap) free(snap->entries);
-    free(snap);
+/* Reserve address space only. Never clear the untouched entries. */
+static ct_snapshot *ct_snapshot_new(void) {
+    ct_snapshot *snap = mmap(NULL, sizeof *snap, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (snap == MAP_FAILED) return NULL;
+    long page = sysconf(_SC_PAGESIZE);
+    if (page > 0) snap->page_size = (size_t)page;
+    return snap;
 }
 
-static ct_snapshot *ct_snapshot_read(void) {
-    ct_snapshot *snap = calloc(1, sizeof *snap);
-    if (!snap) return NULL;
+static void ct_snapshot_free(ct_snapshot *snap) {
+    if (snap) munmap(snap, sizeof *snap);
+}
+
+/* Keep pages needed by either of the last two fills of this buffer. This
+ * avoids discarding pages on a single dip. Failure only delays reclamation. */
+static void ct_snapshot_trim(ct_snapshot *snap) {
+    size_t page = snap->page_size;
+    if (!page) return;
+    size_t bytes = offsetof(ct_snapshot, entries) + snap->count * sizeof(ct_entry);
+    size_t end = (bytes + page - 1) / page * page;
+    size_t keep = end > snap->previous_end ? end : snap->previous_end;
+    snap->previous_end = end;
+    if (end > snap->high_end) snap->high_end = end;
+    if (keep < snap->high_end &&
+        madvise((char *)snap + keep, snap->high_end - keep, MADV_DONTNEED) == 0)
+        snap->high_end = keep;
+}
+
+static ct_snapshot *ct_snapshot_read(ct_snapshot *snap) {
+    if (!snap) {
+        snap = ct_snapshot_new();
+        if (!snap) return NULL;
+    } else {
+        memset(snap->heads, 0, sizeof snap->heads);
+        snap->count = 0;
+        snap->complete = 0;
+    }
     snap->started_ms = now_ms();
     FILE *fp = fopen("/proc/net/nf_conntrack", "r");
     if (!fp) return snap;
-    size_t capacity = 0, rows = 0, total = 0;
+    size_t rows = 0, total = 0;
     char line[2048];
     while (total < CT_MAX_BYTES) {
         if (!(rows % 64) && ct_halt_requested()) break;
@@ -80,12 +114,6 @@ static ct_snapshot *ct_snapshot_read(void) {
         if (++rows > CT_MAX_ROWS || (!strchr(line, '\n') && !feof(fp))) break;
         ct_proc_row row;
         if (!ct_proc_parse(line, &row)) continue;
-        if (snap->count == capacity) {
-            capacity = capacity ? 2 * capacity : 64;
-            ct_entry *entries = realloc(snap->entries, capacity * sizeof *entries);
-            if (!entries) break;
-            snap->entries = entries;
-        }
         size_t n = snap->count++;
         ct_entry *entry = &snap->entries[n];
         entry->row = row;
@@ -101,16 +129,17 @@ static ct_snapshot *ct_snapshot_read(void) {
 
 static void *ct_worker(void *unused) {
     (void)unused;
+    ct_snapshot *spare = NULL;
     pthread_mutex_lock(&ct_lock);
     while (!ct_stopping) {
         pthread_mutex_unlock(&ct_lock);
-        ct_snapshot *next = ct_snapshot_read();
+        ct_snapshot *next = ct_snapshot_read(spare);
+        if (next) ct_snapshot_trim(next);
         pthread_mutex_lock(&ct_lock);
-        ct_snapshot *old = ct_current;
+        /* Readers hold ct_lock until they have copied their result. Even
+         * a NULL next must invalidate the last successful observation. */
+        spare = ct_current;
         ct_current = next;
-        pthread_mutex_unlock(&ct_lock);
-        ct_snapshot_free(old);
-        pthread_mutex_lock(&ct_lock);
         int64_t refresh_at = now_ms() + CT_REFRESH_MS;
         int64_t delay;
         while (!ct_stopping && (delay = refresh_at - now_ms()) > 0) {
@@ -124,6 +153,7 @@ static void *ct_worker(void *unused) {
         }
     }
     pthread_mutex_unlock(&ct_lock);
+    ct_snapshot_free(spare);
     return NULL;
 }
 
