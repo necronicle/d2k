@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
 # MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -927,7 +927,8 @@ say "запуск"
 "$INIT" start || die "служба не запустилась"
 
 sleep 2
-if ! "$INIT" status | grep -q "датапат: работает"; then
+# Read the entire status so BusyBox ash can finish writing even with SIGPIPE ignored.
+if ! "$INIT" status | grep -F "датапат: работает" >/dev/null; then
     "$INIT" stop || true
     die "служба запустилась и умерла — смотрите $DIR/log/d2kd.log"
 fi

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
  * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -122,7 +122,13 @@ if [ "$1" = start ]; then
     [ ! -d "$w" ] || echo installer-work-at-start >> "$CALLS"
   done
 fi
-[ "$1" != status ] || echo "датапат: работает"
+if [ "$1" = status ]; then
+  trap '' PIPE
+  echo "датапат: работает"
+  # Exceed the pipe buffer so an early reader exit fails without a timing race.
+  printf '%262144s\\n' end || exit 1
+  echo status-complete >> "$CALLS"
+fi
 exit 0`));
   fixture('files/config', 'PANEL_LISTEN=192.168.1.1:8090\nTG_ENABLED=0\nTG_RELAY_URL=wss://example.test/ws\n');
   fixture('files/d2k-ppe-deoffload.sh', sh('d2k_ppe_remove() { :; }'));
@@ -200,6 +206,9 @@ exit 0`));
   // 1. Чистая 25.12 без curl и openssl: пакеты, затем подписанный выпуск.
   reset();
   const fresh = ok(run());
+  assert.equal(read(calls).split('\n').filter(line => line === 'status-complete').length, 2,
+    'both the startup check and the displayed status must consume the full output');
+  assert.doesNotMatch(fresh, /Broken pipe/i);
   assert(!read(calls).includes('installer-work-at-start'), 'signed installer must release downloaded and unpacked copies before service startup');
   assert.match(read(log('apk')), /^add kmod-nft-queue kmod-nfnetlink-queue kmod-nf-conntrack-netlink ca-bundle curl openssl-util$/m,
     'пакеты ставятся до проверки подписи: без openssl её нечем делать');
