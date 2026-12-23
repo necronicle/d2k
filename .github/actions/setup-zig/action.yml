@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
 # MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
@@ -56,16 +56,19 @@ runs:
         cd "$DEST"
         fetch() {
           local archive="zig-x86_64-linux-$1.tar.xz"
-          # A slow origin can exhaust the release job by restarting each download.
-          # Both locations serve the same archive with the pinned digest below.
-          if ! curl --fail --proto '=https' --proto-redir '=https' --location --connect-timeout 10 --max-time 60 \
-              "https://ziglang.org/download/$1/$archive" -o "zig-$1.tar.xz"; then
-            curl --fail --proto '=https' --proto-redir '=https' --location --connect-timeout 10 --max-time 180 --retry 1 \
-              "https://zig.linus.dev/zig/$archive" -o "zig-$1.tar.xz"
-          fi
-          echo "$2  zig-$1.tar.xz" | sha256sum -c -
-          tar -xJf "zig-$1.tar.xz"
-          rm -f "zig-$1.tar.xz"
+          local base file="zig-$1.tar.xz"
+          # Allow a slow or incomplete mirror to fail without unpacking its data.
+          for base in https://zig.squirl.dev https://zig.mirror.mschae23.de/zig "https://ziglang.org/download/$1" https://zig.linus.dev/zig; do
+            if curl --fail --proto '=https' --proto-redir '=https' --location --connect-timeout 10 --max-time 90 \
+                "$base/$archive" -o "$file" && echo "$2  $file" | sha256sum -c -; then
+              tar -xJf "$file"
+              rm -f "$file"
+              return 0
+            fi
+            rm -f "$file"
+          done
+          echo "No verified archive for $archive" >&2
+          return 1
         }
         fetch "$V" "$S"
         fetch "$V14" "$S14"
