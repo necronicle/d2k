@@ -1275,6 +1275,104 @@ static d2k_ver_result generic_worker_probe(int fd,const char *ip,uint16_t port,
     (void)fd;(void)ip;(void)port;(void)transport;(void)name;(void)deadline;(void)wire;(void)shape;
     generic_worker_calls++;return (d2k_ver_result){.fd=-1};
 }
+/* #86: repeat the application question in the actual classifier worker. */
+static int retry_volume_calls;
+static d2k_vol_result retry_answer;
+static d2k_vol_result retry_volume(const char *ip,uint16_t port,const char *name,
+    int plain,int legacy,size_t wire,uint32_t mark) {
+    (void)ip;(void)name;(void)legacy;(void)wire;(void)mark;
+    CHECK(!plain && port==443);
+    retry_volume_calls++;
+    return retry_answer;
+}
+static d2k_vres retry_clear(const char *ip,uint16_t port,d2k_hello a,d2k_hello b,
+    uint32_t mark,int repeats,uint32_t gap,uint32_t wait,const volatile sig_atomic_t *stop,const d2k_sched_tcp_extra *extra) {
+    (void)ip;(void)port;(void)a;(void)b;(void)mark;(void)repeats;(void)gap;(void)wait;(void)stop;(void)extra;
+    d2k_vres r={0};
+    r.verdict=D2K_V_CLEAR;r.base.valid=1;r.base.repeats=r.base.pass=3;
+    return r;
+}
+static void silent_http_log(void) {
+    for(int known=0;known<2;known++) {
+        d2k_catalog cat={0};d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        d2k_sched_set_say(s,collect,NULL);
+        task *t=fixture(s);
+        CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,t->name,t->trig,sizeof t->trig,&t->trig_len));
+        t->vol.rx_cut=t->vol.rx_wire_basis=t->vol.rx_silent_after_handshake=1;
+        if(known) { strcpy(cat.net.name,"9gag.com");cat.net.searched=1; }
+        d2k_vres r={.verdict=D2K_V_INCONCLUSIVE};
+        verdict_to_plans(s,t,&r);
+        CHECK(strstr(rows,"HTTP-ответа нет") && !strstr(rows,"около 0 КБ"));
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+static void retry_http_after_tls(void) {
+    d2k_sched_tcp_fn base=d2k_sched_tcp_base_hook;
+    d2k_sched_vol_fn volume=d2k_sched_vol_hook;
+    d2k_sched_tcp_base_hook=retry_clear;d2k_sched_vol_hook=retry_volume;
+    d2k_sched_ver_fn rx=d2k_sched_rx_ver_hook,generic=d2k_sched_ver_hook;
+    d2k_sched_rx_ver_hook=rx_worker_probe;d2k_sched_ver_hook=generic_worker_probe;
+    for(int form=0;form<3;form++) for(int mode=0;mode<7;mode++) {
+        int legacy=form==1;
+        d2k_catalog cat={0};d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        t->trigger_shape=legacy?D2K_SHAPE_LEGACY:D2K_SHAPE_MODERN;
+        t->trigger_code=D2K_SUSPECT_RST_AFTER_APP;
+        if(form==2) {
+            t->trigger_shape=D2K_LINK_SHAPE_ECH_TCP;t->ech_grease=1;
+            CHECK(!retry_offer(t->name,144,t->trig,sizeof t->trig,&t->trig_len));
+            t->trig_snapped=1;
+            strcpy(s->ech_inputs[0].name,t->name);s->ech_inputs[0].family=4;
+            s->ech_inputs[0].observed_ms=s->now_ms;
+            memcpy(s->ech_inputs[0].bytes,t->trig,t->trig_len);
+            s->ech_inputs[0].len=t->trig_len;
+        }
+        t->vol.rx_cut=t->vol.rx_wire_basis=t->vol.rx_silent_after_handshake=1;
+        retry_answer=t->vol;
+        if(mode==1)retry_answer=(d2k_vol_result){.rx_direct_complete=1};
+        if(mode==2)retry_answer=(d2k_vol_result){.rx_unmeasured=1};
+        if(mode==3)retry_answer=(d2k_vol_result){.rx_short=1,.rx_short_status=403};
+        if(mode==4)strcpy(t->measure_path,"/other");
+        if(mode==5)memset(&t->vol,0,sizeof t->vol);
+        if(mode==6)retry_answer=(d2k_vol_result){.rx_cut=1,.rx_at_kb=16};
+        cooldown_record(s,t,2);t->state=T_RESTING;
+        target_cooldown *c=cooldown_find(s,t->name,6,4);
+        int64_t until=c->until_ms;
+        d2k_cat_box *b=box_ensure(&cat,"retry-box");
+        const char *text="d2k-plan 1 5\nproto tcp tls\nsplit payload_start +1\norder forward\n";
+        CHECK(!bind_confirmed(&cat,b->id,"retry-plan",text,"tls","donor.example","name",6,4,
+            legacy?D2K_SHAPE_LEGACY:D2K_SHAPE_MODERN,0,D2K_VERBY_PROBE,0,1,NULL,NULL,NULL));
+        retry_volume_calls=0;captured_worker=NULL;capture_spawn=1;
+        s->plan_news=1;s->plan_gen++;plan_news_tick(s,1000);
+        t=task_of(s,"summary.example",6,4);
+        CHECK(t && captured_worker && t->own_first==1);
+        if(t && captured_worker) {
+            progress_sink saved=g_progress_sink;
+            worker_run(captured_worker);
+            g_progress_sink=saved;t->th_live=0;
+            d2k_sched_tick(s,1010);
+            CHECK(retry_volume_calls==(mode<4 || mode==6));
+            CHECK(c->until_ms==until && !c->n_failed_plans);
+            if(!mode) {
+                CHECK(t->state==T_PLANNING && t->own_first==2 && t->n_plans==1);
+                CHECK(t->vol.rx_silent_after_handshake && !t->vol.rx_tls_unavailable);
+                CHECK(!c->retry_base_clear);
+                /* Exercise the candidate verifier too. A handshake alone
+                   cannot verify a plan that was asked to restore HTTP. */
+                t->job=JOB_VERIFY;
+                worker_arg *a=calloc(1,sizeof *a);a->s=s;a->t=t;a->use_fd=-1;
+                memcpy(a->trig,t->trig,t->trig_len);a->trig_len=t->trig_len;
+                rx_worker_calls=generic_worker_calls=0;
+                worker_run(a);free(a);g_progress_sink=saved;
+                CHECK(rx_worker_calls==1 && !generic_worker_calls && !t->ver_ok);
+            } else CHECK(c->retry_base_clear && t->state!=T_PLANNING);
+        }
+        capture_spawn=0;d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+    d2k_sched_rx_ver_hook=rx;d2k_sched_ver_hook=generic;
+    d2k_sched_tcp_base_hook=base;d2k_sched_vol_hook=volume;
+}
+
 static void synthesis_worker_measures_identity(void) {
     d2k_sched_ver_fn rx=d2k_sched_rx_ver_hook,generic=d2k_sched_ver_hook;
     d2k_sched_rx_ver_hook=rx_worker_probe;d2k_sched_ver_hook=generic_worker_probe;
@@ -2670,6 +2768,8 @@ int main(void) {
     failed_synthesis_waits_for_new_own_plan();
     installed_family_skips_plan_news();
     ipv6_late_silence_checks_verified_ipv4();
+    silent_http_log();
+    retry_http_after_tls();
     retry_keeps_client_context(0);
     retry_keeps_client_context(1);
     failed_http_is_not_a_direct_success();

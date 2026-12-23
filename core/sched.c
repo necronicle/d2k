@@ -1328,6 +1328,7 @@ typedef struct {
        хватило — задача кончается молча, полного замера не начинает: он по
        этой цели только что был. */
     int        plan_retry;
+    uint64_t   retry_silent_path; /* #86: direct TLS succeeded but no HTTP response */
     uint32_t   own_seen[SCHED_OWN_SEEN_MAX]; /* fnv1a текстов, уже поставленных в очередь */
     size_t     n_own_seen;
     int        own_seen_full; /* своих подходящих больше, чем помнит own_seen */
@@ -1644,6 +1645,7 @@ typedef struct {
     int        challenge;
     int        denied;      /* сервис отказал по закону (451): остывание как у антибота */
     int        exhausted;
+    uint64_t   retry_silent_path;
     int        retry_base_clear; /* only suppress background checks for this observation */
     int        ech_input;
     uint8_t    trigger_shape;
@@ -3536,6 +3538,17 @@ static void raw_cooldown_key(char *out,size_t cap,const uint8_t epoch[16],uint64
 }
 static uint64_t seed_input_of(const uint8_t *, size_t, const char *, uint16_t);
 
+/* A resource hint may change while a target rests. Do not store URLs or
+   replay expired contracts. Only a fresh measurement can authorize a trial. */
+static uint64_t retry_resource(const task *t) {
+    return fnv1a(t->measure_path[0] ? t->measure_path : "/");
+}
+
+static int retry_clear_tls(const d2k_vres *r) {
+    return !r->base_blocked && r->verdict == D2K_V_CLEAR && r->base.valid &&
+           r->base.repeats > 0 && r->base.pass == r->base.repeats && !r->base.fail;
+}
+
 static void cooldown_record(d2k_sched *s, const task *t, int kind) {
     if (!s || !t || !t->name[0]) { return; }
     char raw_key[64];const char *key=t->name;
@@ -3595,6 +3608,9 @@ static void cooldown_record(d2k_sched *s, const task *t, int kind) {
         c->challenge = 0;
         c->denied = 0;
         c->exhausted = 1;
+        c->retry_silent_path = t->transport == 6 && t->port != 80 && !t->ech_offer &&
+            t->vol.rx_cut && t->vol.rx_silent_after_handshake && !t->vol.rx_from_client
+            ? retry_resource(t) : 0;
         c->ech_input = t->trig_snapped && t->transport == 6 &&
             d2k_hello_ech_offer(t->trig, t->trig_len, NULL) == 1;
         c->signal_code = t->trigger_code;
@@ -5263,6 +5279,9 @@ static void *worker_run(void *vp) {
                триггер целиком и ничего из каталога не берёт. */
             ? d2k_sched_tcp_base_hook(t->ip, t->port, trig, ctl, s->measure_mark, 0, 0, 0, &t->stop, NULL)
             : d2k_sched_quic_base_hook(t->ip, t->port, t->name, trig, ctl, s->measure_mark);
+        if (t->plan_retry && t->retry_silent_path && !t->stop && !t->ech_offer &&
+            retry_clear_tls(&base) && t->retry_silent_path == retry_resource(t))
+            worker_volume(s, t, trig);
         pthread_mutex_lock(&s->mu);
         t->res = base;
         ask_settle(t, base.probes);
@@ -8740,7 +8759,10 @@ static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
                    "с TTL по измеренному пути вместо метки (план с меткой "
                    "датапат этому клиенту не исполнит)", t->name);
         }
-        if (t->net_probing) {
+        if (t->net_probing && t->vol.rx_silent_after_handshake) {
+            say(s, "по %s TLS прошёл, HTTP-ответа нет, подбираю белое имя сети из %zu имён",
+                t->name, d2k_net_whitelist_count());
+        } else if (t->net_probing) {
             say(s, "по %s белое имя сети не известно — подбираю его из %zu имён "
                    "списка приманкой под измеренный %s около %d КБ",
                 t->name, d2k_net_whitelist_count(),
@@ -8751,7 +8773,9 @@ static void verdict_to_plans(d2k_sched *s, task *t, const d2k_vres *r) {
                     "объёмная fake-SNI/split-лестница ждёт их испытания",
                     t->name);
             }
-            say(s, "по %s %s около %d КБ: проверю короткую fake-SNI + split-лестницу "
+            if (t->vol.rx_silent_after_handshake)
+                say(s, "по %s TLS прошёл, HTTP-ответа нет, после сохранённых планов проверю короткую fake-SNI + split-лестницу", t->name);
+            else say(s, "по %s %s около %d КБ: проверю короткую fake-SNI + split-лестницу "
                    "(приманка «%s») после сохранённых планов",
                 t->name, t->vol.rx_from_client ? "остановка потока клиента" :
                          t->vol.rx_cut ? "повторяемый обрыв входящего identity-тела"
@@ -10805,7 +10829,7 @@ static int installed_family_ready(const d2k_sched *s, const task *t,
 static int plan_news_recheck(d2k_sched *s, target_cooldown *c, int64_t now_ms) {
     /* БЕЗ БАЗОВОГО ВОПРОСА ПРОВЕРКИ НЕ БЫВАЕТ. Он и есть здесь защита
        неподменяемого свойства «рабочий прямой трафик не запускает подбор»:
-       план ставится только если рукопожатие к цели по-прежнему режется. Нет
+       требуется повторный сбой рукопожатия или прежняя тишина за TLS. Нет
        крючка базы — start_search повёл бы задачу в полный замер, то есть в
        подбор без спроса; тогда проверять нечем и лучше ничего не делать. */
     if (d2k_sched_tcp_base_hook == NULL) { return 0; }
@@ -10826,6 +10850,7 @@ static int plan_news_recheck(d2k_sched *s, target_cooldown *c, int64_t now_ms) {
     t->trigger_planned = D2K_LINK_PLANNED_NO;
     t->fp.method = D2K_FP_METHOD;
     t->plan_retry = 1;
+    t->retry_silent_path = c->retry_silent_path;
     t->started_ms = now_ms;
     t->began_ms = now_ms;
     /* A confirmed, installed family already covers the next client flow.
@@ -10873,8 +10898,7 @@ static void plan_news_tick(d2k_sched *s, int64_t now_ms) {
         if (!c->used || !c->exhausted || c->challenge || c->retry_base_clear) { continue; }
         if (c->transport != 6 || !c->ip[0]) { continue; }
         if (c->plan_gen == s->plan_gen) { continue; }
-        /* #78: this background job tests a blocked handshake. A short
-           reply during a download trial is not evidence for that job. */
+        /* #78: a short reply does not prove handshake failure or HTTP silence. */
         if (c->late_rst_only) { continue; }
         /* #79: only a binding covering the observed TLS form can make
            this check redundant. Another form keeps its own binding. */
@@ -18968,28 +18992,34 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     t->seed = r.base;
                     t->seed_input = seed_input_of(t->trig, t->trig_len, t->ip, t->port);
                 }
-                /* A background retry only tests a new plan if the same handshake
-                   still fails. No trial was installed. A direct handshake does
-                   not prove the rest of the application works. */
-                if (t->plan_retry && t->transport == 6 && !r.base_blocked &&
-                    r.verdict == D2K_V_CLEAR && r.base.valid && r.base.repeats > 0 &&
-                    r.base.pass == r.base.repeats && !r.base.fail) {
+                /* A clear TLS baseline answers only a handshake failure.
+                   #86: require fresh silence on the same resource before
+                   trying any new donor. A short or uncertain reply cannot qualify. */
+                int silent_retry = t->plan_retry && t->transport == 6 &&
+                    t->retry_silent_path && retry_clear_tls(&r) && !t->stop &&
+                    t->vol_done && t->vol.rx_cut && t->vol.rx_silent_after_handshake &&
+                    t->retry_silent_path == retry_resource(t);
+                if (t->plan_retry && t->transport == 6 && retry_clear_tls(&r) && !silent_retry) {
                     target_cooldown *c = cooldown_find(s,t->name,6,t->family);
                     if (c && c->exhausted && c->port == t->port && !strcmp(c->ip,t->ip) &&
                         c->trigger_shape == t->trigger_shape && c->signal_code == t->trigger_code)
                         c->retry_base_clear = 1;
-                    say(s,"по %s при фоновой проверке прямое рукопожатие прошло, план не испытывался",t->name);
+                    if (t->retry_silent_path)
+                        say(s,"по %s при фоновой проверке тишина после TLS на прежнем ресурсе не подтверждена, план не испытывался",t->name);
+                    else
+                        say(s,"по %s при фоновой проверке прямое рукопожатие прошло, план не испытывался",t->name);
                     task_done(s,t);
                     moved++;
                     continue;
                 }
-                size_t own = r.base_blocked || quic_compare_known ? own_first_plans(s, t, 1) : 0;
+                size_t own = (r.base_blocked || quic_compare_known || silent_retry)
+                    ? own_first_plans(s, t, 1) : 0;
                 if (own > 0) {
                     t->own_first = 2;
                     t->res = r;
                     /* Прямое рукопожатие не прошло: под кандидатом тело
                        проверяется identity-путём, как после OPAQUE. */
-                    if (t->transport == 6) {
+                    if (t->transport == 6 && !silent_retry) {
                         memset(&t->vol, 0, sizeof t->vol);
                         t->vol.rx_tls_unavailable = 1;
                     }
@@ -18999,9 +19029,17 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     t->exec_refused = t->exec_probed = 0;
                     t->rx_phase = 0;
                     t->state = T_PLANNING;
-                    say(s, "по %s рукопожатие не проходит (%s) — "
+                    if (silent_retry)
+                        say(s, "по %s TLS прошёл, HTTP-ответ снова не получен, проверяю новые планы: %zu", t->name, own);
+                    else say(s, "по %s рукопожатие не проходит (%s) — "
                            "пробую свои подтверждённые планы до полного замера: %zu",
                         t->name, r.reason, own);
+                    moved++;
+                    continue;
+                }
+                if (silent_retry) {
+                    say(s, "по %s HTTP-ответ снова не получен, новых совместимых планов уже нет", t->name);
+                    task_done(s,t);
                     moved++;
                     continue;
                 }
