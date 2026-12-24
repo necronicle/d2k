@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: LicenseRef-D2K-PL-1.0
+# SPDX-License-Identifier: LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
@@ -12,13 +12,17 @@ import sys
 import tarfile
 
 BASE = "f0c91ff3c7e4d6b9d624148a6b7fc13db23116b8"
-PL = b"LicenseRef-D2K-PL-1.0"
+PREVIOUS = "a1e60f12452ab3257e28a402094d550d7cc93460"
+PL10 = b"LicenseRef-D2K-PL-1.0"
+PL11 = b"LicenseRef-D2K-PL-1.1"
 PROJECT = b"D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k"
-SCOPE = b"MIT through f0c91ff3. New D2K material only: " + PL + b"."
+SCOPE = b"MIT through f0c91ff3. New D2K material only: " + PL10 + b"."
+SCOPE11 = b"MIT through f0c91ff3. D2K changes after a1e60f12: " + PL11 + b"."
 SUFFIXES = set(".c .h .inc .cc .cpp .hpp .rs .go .sh .py .js .cjs .mjs .ts .css .html "
                ".yml .yaml .service .timer .applescript .svg".split())
 EXTERNAL = {"core/google_prefixes.inc", "core/profiles/psl_index.h", "internal/web/assets/gsap.js"}
-DOCS = {"LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/D2K-PL-1.0.en.txt"}
+DOCS = {"LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/D2K-PL-1.0.en.txt",
+        "licenses/D2K-PL-1.0.ru.txt", "licenses/D2K-PL-1.1.en.txt"}
 
 
 def source(path):
@@ -61,7 +65,7 @@ def body(data):
                 if not item.startswith((b"Source: https://github.com/", b"When copying or porting",
                                         b"retain the copyright notice", b"Retain the copyright notice",
                                         b"Keep the MIT notice", b"Copyright (c) 2026 Necronicle",
-                                        PROJECT, SCOPE, b"See LICENSE and THIRD_PARTY_NOTICES.md.",
+                                        PROJECT, SCOPE, SCOPE11, b"See LICENSE and THIRD_PARTY_NOTICES.md.",
                                         b"Adapted from D2O. See LICENSE")):
                     break
                 end += 1
@@ -71,25 +75,36 @@ def body(data):
     return data
 
 
-def check(old, current):
+def check(old, previous, current):
     notices = current.get("THIRD_PARTY_NOTICES.md", b"")
     if old["LICENSE"] not in notices or b"Copyright (c) 2026 D2O contributors" not in notices:
         yield "THIRD_PARTY_NOTICES.md: missing prior MIT notices"
-    for path in ("LICENSE", "licenses/D2K-PL-1.0.en.txt"):
-        if BASE.encode() not in current.get(path, b""):
-            yield path + ": missing transition revision"
+    for path in ("LICENSE", "licenses/D2K-PL-1.1.en.txt"):
+        text = current.get(path, b"")
+        if any(item not in text for item in (BASE.encode(), PREVIOUS.encode(), b"D2K-PL-1.1")):
+            yield path + ": missing license version or transition revision"
+    for lang, original in (("ru", "LICENSE"), ("en", "licenses/D2K-PL-1.0.en.txt")):
+        path = f"licenses/D2K-PL-1.0.{lang}.txt"
+        if current.get(path) != previous[original]:
+            yield path + ": missing or modified historical license"
     for path, data in current.items():
         if path in DOCS:
             continue
         before = old.get(path)
         head = b"\n".join(data.splitlines()[:9])
         tags = re.findall(rb"^[ /*#]*SPDX-License-Identifier: ([^\r\n]+)$", head, re.M)
-        if before is None:
-            expected = PL
-        else:
-            expected = b"MIT" if body(before) == body(data) else b"MIT AND " + PL
-            if SCOPE not in head:
+        prior = previous.get(path)
+        terms = []
+        if before is not None:
+            terms.append(b"MIT")
+            scope = SCOPE11 if prior is None or body(prior) != body(data) else SCOPE
+            if scope not in head:
                 yield path + ": missing MIT transition notice"
+        if prior is not None and (before is None or body(before) != body(prior)):
+            terms.append(PL10)
+        if prior is None or body(prior) != body(data):
+            terms.append(PL11)
+        expected = b" AND ".join(terms)
         if tags != [expected] or PROJECT not in head:
             yield path + ": expected D2K attribution and " + expected.decode()
         if before and b"D2O contributors" in before[:160]:
@@ -102,7 +117,7 @@ def check(old, current):
 if __name__ == "__main__":
     index = subprocess.check_output(["git", "write-tree"]).decode().strip()
     current = snapshot(index)
-    errors = list(check(snapshot(BASE), current))
+    errors = list(check(snapshot(BASE), snapshot(PREVIOUS), current))
     if errors:
         sys.exit("\n".join(errors))
     print(f"D2K license headers and notices OK ({len(current) - len(DOCS)} files)")

@@ -700,7 +700,9 @@ D2K вырос из «Поиска по домену» проекта z2k и р�
 D2K (Dynamic2Keenetic) — [Necronicle](https://github.com/necronicle/d2k).
 Copyright (c) 2026 Necronicle.
 
-Новые материалы и изменения распространяются по [D2K-PL-1.0](LICENSE).
+Новые материалы и изменения распространяются по [D2K-PL-1.1](LICENSE).
+Версия 1.1 уточняет условия переноса документации, тестов и переработки через ИИ.
+Для ранее опубликованных частей сохраняются условия [версии 1.0](licenses/D2K-PL-1.0.ru.txt) и MIT.
 **Коммерческое использование запрещено.** Для личной работы можно менять
 программу без публикации. При распространении производной версии нужно
 открыть соответствующие исходники, явно указать D2K и автора в README
@@ -713,4 +715,4 @@ Copyright (c) 2026 Necronicle.
 на код из [ревизии до перехода](https://github.com/necronicle/d2k/tree/f0c91ff3c7e4d6b9d624148a6b7fc13db23116b8).
 У сторонних компонентов свои лицензии.
 
-[Русский оригинал](LICENSE) · [English translation](licenses/D2K-PL-1.0.en.txt) · [Условия для сборок](LICENSE-BINARY.md) · [Уведомления об авторстве](THIRD_PARTY_NOTICES.md)
+[Русский оригинал](LICENSE) · [English translation](licenses/D2K-PL-1.1.en.txt) · [Условия для сборок](LICENSE-BINARY.md) · [Уведомления об авторстве](THIRD_PARTY_NOTICES.md)

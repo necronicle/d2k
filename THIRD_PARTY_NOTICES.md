@@ -4,8 +4,9 @@
 
 Copyright (c) 2026 Necronicle. [Original project](https://github.com/necronicle/d2k).
 
-New D2K material and modifications from the licensing transition are covered
-by [D2K-PL-1.0](LICENSE) ([English translation](licenses/D2K-PL-1.0.en.txt)).
+New D2K material and modifications after a1e60f12 are covered
+by [D2K-PL-1.1](LICENSE) ([English translation](licenses/D2K-PL-1.1.en.txt)).
+Earlier contributions under [D2K-PL-1.0](licenses/D2K-PL-1.0.ru.txt) retain those terms.
 The following MIT notice applies to previously MIT-licensed material only.
 The upstream baseline immediately before the transition is
 [f0c91ff3](https://github.com/necronicle/d2k/tree/f0c91ff3c7e4d6b9d624148a6b7fc13db23116b8).
@@ -90,7 +91,7 @@ are identical. Original project [D2O](https://github.com/t0fox/d2o), revision
 D2K integrated these files in `f046bda3028d981a2efef086fa47a3f7d4b3ab6b`.
 The upstream README at `6899df95fd9a3a2228c5b88ad71eb936f3effb8b` lists MIT.
 The attribution below identifies the upstream contributors. It was added
-by D2K, not copied from an upstream file header. D2K-PL-1.0 applies only
+by D2K, not copied from an upstream file header. The applicable version of D2K-PL applies only
 to new D2K contributions, without changing upstream rights.
 
 MIT License

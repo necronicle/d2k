@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # shellcheck disable=SC2013  # word lists (names, faces), not lines
@@ -120,7 +120,7 @@ else
         fail "package-release.sh cannot package $worst_arch"
     mkdir "$stage/tree" || fail "no room to unpack"
     tar -xzf "$stage/out/d2k-$worst_arch.tar.gz" -C "$stage/tree" || fail "release archive does not unpack"
-    for notice in LICENSE LICENSE-BINARY.md THIRD_PARTY_NOTICES.md licenses/D2K-PL-1.0.en.txt licenses/Apache-2.0.txt licenses/zlib.txt; do
+    for notice in LICENSE LICENSE-BINARY.md THIRD_PARTY_NOTICES.md licenses/D2K-PL-1.0.en.txt licenses/D2K-PL-1.0.ru.txt licenses/D2K-PL-1.1.en.txt licenses/Apache-2.0.txt licenses/zlib.txt; do
         cmp -s "$ROOT/$notice" "$stage/tree/$notice" || fail "release archive is missing or changes $notice"
     done
     grep -Fxq 'https://github.com/necronicle/d2k/tree/d2k-manifest-test' "$stage/tree/SOURCE.txt" ||

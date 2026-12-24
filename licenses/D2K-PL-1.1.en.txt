@@ -1,0 +1,166 @@
+D2K Public License, version 1.1 (D2K-PL-1.1)
+English translation. The Russian original in LICENSE controls.
+Copyright (c) 2026 Necronicle
+D2K — Dynamic2Keenetic
+https://github.com/necronicle/d2k
+
+1. Subject matter and scope
+
+The D2K rights holder acting under the name Necronicle and each other rights
+holder who expressly provides material under these terms are each the
+"Licensor" with respect to the rights they hold. "Material" means code,
+documentation and other protected elements of D2K provided under this
+license, in source or object form. "You" means the individual or legal
+entity accepting this license.
+
+Material also includes protected parts of problem statements, technical
+specifications, descriptions of design decisions, test programs, reproduction
+scenarios and examples created for D2K. Where the selection or arrangement of
+independent materials constitutes a creative work, protection extends to that
+selection or arrangement.
+
+In the original project, version 1.1 applies to new material and changes
+starting with the revision that first includes this text. The last revision
+before this transition is a1e60f12452ab3257e28a402094d550d7cc93460.
+Earlier material retains its applicable D2K-PL-1.0 terms
+(see licenses/D2K-PL-1.0.ru.txt) and MIT terms. The last revision before
+the transition from MIT to D2K-PL-1.0 was
+f0c91ff3c7e4d6b9d624148a6b7fc13db23116b8. Rights in code previously
+provided under MIT remain in effect, including when incorporated in new
+versions. Third-party components retain their respective licenses.
+See THIRD_PARTY_NOTICES.md. Any express separate permission granted by a
+rights holder for specific material remains effective.
+
+“Derivative Version” means a modified program, port or other adaptation
+incorporating the Material or a substantial protected part of it. The license
+terms also apply when protected expression is carried over through an
+intermediate description, translation, manual or automated adaptation,
+including through artificial intelligence systems. Verbatim identity of source
+code lines is not required.
+
+In assessing whether Material has been used, similarities in original wording
+of a problem, the author's presentation of a solution, creative selection or
+arrangement of test scenarios, distinctive examples, specially constructed
+inputs and descriptions of expected results may be considered together.
+Renaming, changing the programming language or project structure, or removing
+comparative tests does not by itself relieve You of the license terms for
+retained Material.
+
+Similarity of the technical problem, method of solution and behavior tested
+does not in itself establish use of the Material. The terms do not apply to
+independent implementations that do not use protected expression or to
+independent programs merely distributed alongside the Material.
+
+2. Grant of rights
+
+By exercising any right below for which the Licensor's permission is
+required and which You obtain under this license, You accept these terms.
+If You disagree, do not exercise those rights. Rights granted by law
+independently of this license are unaffected.
+
+The Licensor grants You a royalty-free, non-exclusive, worldwide license
+for the duration of the exclusive rights. For non-commercial purposes You
+may install, run, study, reproduce, modify, translate and port the Material,
+create Derivative Versions, distribute the Material and those versions,
+and make them available to the public subject to sections 3–6. Each
+recipient receives an offer on the same terms directly from the respective
+rights holders.
+
+3. Prohibition of commercial use
+
+Use for commercial advantage or monetary compensation is prohibited.
+This includes selling copies, incorporation into paid products or services,
+paid installation, configuration or support, paid access, and use to support
+the commercial activities of an organization or entrepreneur. Providing
+copies free of charge as part of a commercial offering is also prohibited.
+This license grants no commercial rights.
+
+4. Distribution and source code
+
+When providing the Material or a Derivative Version to another person,
+including publishing source or builds, comply with the following conditions.
+
+a) Preserve this license, copyright notices and applicable third-party
+licenses. Include the original Russian license and THIRD_PARTY_NOTICES.md
+in each archive. In that file, include the attribution in section 5,
+the components used, original paths and known D2K revisions. Identify
+your changes and their authors.
+
+For each use of Material, including adaptations of documentation or tests,
+identify in THIRD_PARTY_NOTICES.md the original D2K material, its revision if
+known, the corresponding component of the distributed version and the nature
+of the adaptation. Where the original publication has no repository path,
+provide an available link or another reference identifying the source. This
+requirement also applies when the original file is absent from the
+distribution but its protected content is retained in adapted form.
+
+b) At the same time, publish the complete corresponding source of the
+distributed version at a publicly accessible URL free of charge and without
+mandatory registration. Provide the URL and exact version in the documentation
+and each release. Maintain access for as long as You distribute that version.
+Source includes the preferred form for modification, changes, build scripts
+and instructions with dependency versions sufficient to build it. Private
+keys, passwords, personal data and standard system tools are not required.
+
+c) Provide the Derivative Version and your changes in it under D2K-PL-1.1
+without additional restrictions on recipients' rights. Preserve separate
+terms for previously licensed portions under section 1. Do not distribute
+if You lack the rights to comply. Changes solely for your own use without
+distribution need not be published.
+
+5. Visible attribution
+
+Use the following statement or a faithful translation preserving the
+project name, author's name and URL.
+
+"Uses work from D2K (Dynamic2Keenetic) — Necronicle.
+Copyright (c) 2026 Necronicle. https://github.com/necronicle/d2k"
+
+Place the notice prominently in the main README in a section visible
+without expanding it. If there is no README, use the documentation home
+page. If there is a user interface, also display the notice in an accessible
+About or Credits section or an equivalent location. Make the link clickable
+where the format supports hyperlinks. A license file or changelog entry
+alone is insufficient. Do not claim another's work as your own or imply
+that the original author endorses your version.
+
+6. Reciprocal rights for Necronicle in modifications
+
+By distributing a Derivative Version, You grant the original D2K rights
+holder (Necronicle) a royalty-free, non-exclusive license, effective upon
+distribution, to your protected changes and additions included in that
+specific version. This grant is worldwide for the full duration of the
+exclusive rights in the respective changes.
+
+Without separate approval Necronicle may reproduce those contributions
+in whole or in part, modify, translate, port, incorporate into D2K, build,
+distribute and make them publicly available as part of D2K in source and
+object form. You expressly authorize Necronicle to sublicense those
+contributions to D2K recipients under D2K-PL-1.1 within the scope and term
+of the rights granted. Sections 3–5 apply. Necronicle preserves attribution
+for the contributions and identifies their source.
+
+Exclusive rights remain with the authors or other rights holders. This
+section grants no rights in independent projects, third-party components
+or unpublished private changes. Termination of your rights under section 7
+does not in itself terminate the rights You have already granted.
+
+7. Breach
+
+Upon breach, your rights under this license automatically terminate to
+the extent permitted by applicable law. For a first breach, they are
+automatically reinstated upon full cure if cured before notice or within
+30 calendar days of receipt of the Licensor's first written notice.
+Otherwise reinstatement requires the Licensor's written consent.
+Termination of a party's rights does not affect compliant recipients.
+
+8. Warranties and language
+
+The Material is provided "as is", without warranties of suitability,
+absence of errors or fitness for a particular purpose. To the extent
+permitted by applicable law, the Licensor is not liable for damages arising
+from use of or inability to use the Material. Mandatory statutory warranties
+and liability remain in effect.
+
+The Russian text is the original and prevails in case of discrepancy.
+The English translation is provided for convenience.
