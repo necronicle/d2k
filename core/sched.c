@@ -1139,6 +1139,10 @@ typedef struct {
     /* План, под которым шёл поток подозрения (planned): испытывается первым
        (задача 55, §2.3); его подтверждение — «подозрение было ложным». */
     char       bound_plan_id[40];
+    /* Same task and snapshot, next trial must also prove H3 data. */
+    size_t     quic_data_slot; /* 1-based candidate awaiting its second trial */
+    char       quic_data_plan[40];
+    int        quic_data_active;
     int        bound_replay_only; /* current snapshot already proved only handshake */
     /* ЧАСТИЧНЫЙ ОБХОД (поле 04.10 12:24, updates.discord.com): кандидат с
        доказанным применением снял блок рукопожатия и ответил, но поток
@@ -4698,6 +4702,12 @@ static int quic_snap_is_multi(const uint8_t *trig, size_t trig_len) {
            d2k_qsnap_form(&q, &f) == 0 && f.n > 1;
 }
 
+static int quic_data_response(const d2k_ver_result *v) {
+    return v->level == D2K_VER_APPLICATION && v->body_complete &&
+           v->status >= 200 && v->status < 400 && !v->cloudflare_challenge &&
+           !v->local_refusal && !v->local_limit && !v->peer_auth_failed;
+}
+
 static void *worker_run(void *vp) {
     /* Квота процессора: расход считается по всему процессу, поэтому держать её
        обязан каждый поток, который работает, а не только главный круг. */
@@ -4897,7 +4907,8 @@ static void *worker_run(void *vp) {
             a_form_ok = d2k_qsnap_parse(trig.bytes, trig.len, &a_pack) == 0 &&
                         d2k_qsnap_form(&a_pack, &a_form) == 0;
         }
-        int require_full_quic = t->transport == 17 && t->arm.handshake_stall_seen;
+        int require_full_quic = t->transport == 17 &&
+            (t->arm.handshake_stall_seen || t->quic_data_active);
         int quic_deadline = require_full_quic && t->arm.handshake_deadline_ms
             ? (int)t->arm.handshake_deadline_ms : SCHED_VERIFY_STEP_MS;
         if (require_full_quic && !a_form_ok) {
@@ -4912,7 +4923,7 @@ static void *worker_run(void *vp) {
         /* The arm uses 2 × step for the handshake and 4 × step for the response. */
         d2k_verify_quic_full_response_set(require_full_quic ? 2 * quic_deadline : 0);
         int a_snap_multi = t->transport == 17 && quic_snap_is_multi(trig.bytes, trig.len);
-        if (t->transport == 17 && (t->quic_ech || a_snap_multi)) {
+        if (t->transport == 17 && (t->quic_ech || (a_snap_multi && !t->quic_data_active))) {
             /* QUIC с ECH или многодатаграммная пачка постквантового клиента:
                свой d2k_qc не повторяет его формулы, а план под него ставится
                только повтором исходных датаграмм — кандидат проверяется
@@ -5019,7 +5030,8 @@ static void *worker_run(void *vp) {
            идут с того же сокета (план поставлен под его порт) новым
            соединением каждый, без бюджета — он измерен первым зондом. Повтор
            пачки клиента (ECH) — один по природе, его не трогаем. */
-        if (require_full_quic && vr.level == D2K_VER_APPLICATION && !vr.body_complete)
+        if (require_full_quic && vr.level == D2K_VER_APPLICATION &&
+            (!vr.body_complete || (t->quic_data_active && !quic_data_response(&vr))))
             vr.level = D2K_VER_HANDSHAKE;
         if (t->transport == 17 && !t->quic_ech && vr.level >= D2K_VER_APPLICATION &&
             !vr.unsupported && !vr.local_refusal && vr.budget != D2K_BUDGET_CUT) {
@@ -5035,9 +5047,11 @@ static void *worker_run(void *vp) {
                                                    t->measure_path)
                     : verifier(fd, t->ip, t->port, 17, t->name, quic_deadline,
                                trig.len, (uint8_t)D2K_SHAPE_UNKNOWN);
-                if (require_full_quic && again.level == D2K_VER_APPLICATION && !again.body_complete)
+                if (require_full_quic && again.level == D2K_VER_APPLICATION &&
+                    (!again.body_complete || (t->quic_data_active && !quic_data_response(&again))))
                     again.level = D2K_VER_HANDSHAKE;
-                if (again.level < D2K_VER_APPLICATION) {
+                if (again.level < D2K_VER_APPLICATION ||
+                    (t->quic_data_active && !quic_data_response(&again))) {
                     char why[sizeof again.reason];
                     snprintf(why, sizeof why, "%s", again.reason);
                     /* Обрезка причины задумана: это текст диагностики. */
@@ -7258,6 +7272,19 @@ static int local_refusal_verdict(d2k_sched *s, task *t) {
     return 1;
 }
 
+/* A replay receipt is valid only for the immediately following trial
+   of this slot in the same task. Never carry it to another candidate. */
+static void quic_data_begin(task *t, const char *text) {
+    t->quic_data_active = 0;
+    if (!t->quic_data_slot) return;
+    char id[40]; uint8_t wire[D2K_PLAN_ID_LEN];
+    plan_ident(text, id, sizeof id, wire);
+    t->quic_data_active = t->transport == 17 && t->next_plan == t->quic_data_slot &&
+        !strcmp(id, t->quic_data_plan) && !t->quic_ech && t->trig_snapped &&
+        quic_snap_is_multi(t->trig, t->trig_len);
+    t->quic_data_slot = 0;
+}
+
 static int install_next(d2k_sched *s, task *t) {
     /* Счёт повторов после временного отказа — про ОДНУ гипотезу. Новый
        кандидат начинает с нуля: иначе неудачная очередь у первого забирала бы
@@ -7276,6 +7303,7 @@ static int install_next(d2k_sched *s, task *t) {
     while (t->next_plan < t->n_plans) {
         if (t->probes >= sched_probe_cap(t)) { return -1; }
         const char *text = t->plans[t->next_plan++];
+        quic_data_begin(t, text);
         /* Ступени лестницы по TX-обрыву, когда бюджет потока на этой цели
            не измерить: подтвердить их нечем — не ставим и не судим. */
         if (t->ladder_unmeasurable && ladder_candidate_at(t, t->next_plan - 1)) continue;
@@ -14375,6 +14403,8 @@ static void remeasure_snapped(d2k_sched *s, task *t, const uint8_t *bytes, size_
     t->owned_fallback = 0;
     /* Опровергнутые приёмы и вектор — прошлого поиска: перемер байтами
        снимка спрашивает коробку заново (arm_survey_resume). */
+    t->quic_data_slot = 0;
+    t->quic_data_active = 0;
     t->bound_replay_only = 0;
     t->n_arm_refuted = 0;
     memset(t->arm_refuted, 0, sizeof t->arm_refuted);
@@ -14983,7 +15013,7 @@ static void budget_cut_reject(d2k_sched *s, task *t, int64_t now_ms) {
        такой поток «лучшим частичным обходом» значит выдать отказ за успех
        (issue 32: xdaforums.com, 403 Cloudflare → probe-partial). 404 и прочие
        коды не трогаем: там цена ошибки иная, и поведение закреплено тестом. */
-    if (!encrypted_dns_task(t) && t->ver.status != 403 &&
+    if (!t->quic_data_active && !encrypted_dns_task(t) && t->ver.status != 403 &&
         (!t->partial_valid || t->ver.budget_packets > t->partial_pk ||
         (t->ver.budget_packets == t->partial_pk && succ > t->partial_succ))) {
         t->partial_valid = 1;
@@ -15297,10 +15327,22 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
                         ? own_first_plans(s, ot, 0) : (size_t)-1;
     }
     budget_uncountable_note(s, t);
+    /* A different address can update the name binding while the stalled
+       client flow is still using the old plan. Keep the event identity. */
+    int planned_quic = t->transport == 17 && t->trigger_planned == D2K_LINK_PLANNED_YES;
+    int planned_stall = planned_quic && t->trigger_code == D2K_SUSPECT_QUIC_STALL;
+    if (planned_stall && t->trigger_executed_plan[0] &&
+        !strcmp(t->trigger_executed_plan, plan_id) && strcmp(t->bound_plan_id, plan_id) &&
+        t->ver.replay_proof && t->ver.level == D2K_VER_HANDSHAKE) {
+        say(s, "по %s QUIC: %s исполнялся на остановившемся потоке, повтор рукопожатия не снимает подозрение",
+            t->name, plan_id);
+        if (t->own_first != 2) { quic_replay_inconclusive(s,t,now_ms); return; }
+        trial_retire(s,t); ver_close(t); t->state = T_PLANNING;
+        return;
+    }
     /* A second discovery of the bound text does not make replay
        capable of proving data progress after a client stall. */
-    if (t->transport == 17 && t->trigger_code == D2K_SUSPECT_QUIC_STALL &&
-        t->trigger_planned == D2K_LINK_PLANNED_YES && t->own_first != 2 &&
+    if (planned_stall && t->own_first != 2 &&
         t->bound_plan_id[0] && !strcmp(t->bound_plan_id, plan_id) &&
         t->ver.replay_proof && t->ver.level == D2K_VER_HANDSHAKE &&
         t->ver.budget != D2K_BUDGET_PASSED) {
@@ -15349,7 +15391,32 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
         trial_retire(s, t); ver_close(t); t->state = T_PLANNING;
         return;
     }
-    if (t->transport == 17 &&
+    /* A silent Initial on a second address can also replace the working
+       name binding. When rechecking planned traffic, replay proves only
+       the opening flight. Verify data on a fresh socket with its own receipt. */
+    if (planned_quic && (planned_stall || t->trigger_code == D2K_SUSPECT_SILENT) &&
+        !t->by_addr && !t->quic_ech && t->trig_snapped &&
+        quic_snap_is_multi(t->trig, t->trig_len) && !t->quic_data_active &&
+        t->ver.replay_proof && t->ver.level == D2K_VER_HANDSHAKE) {
+        say(s, "по %s QUIC: %s прошёл повтор рукопожатия, проверяю полный HTTP/3 перед заменой плана",
+            t->name, plan_id);
+        trial_retire(s,t); ver_close(t);
+        t->ver_seen = t->ver_ok = 0;
+        t->quic_data_slot = t->next_plan;
+        snprintf(t->quic_data_plan, sizeof t->quic_data_plan, "%s", plan_id);
+        t->next_plan--;
+        t->state = T_PLANNING;
+        return;
+    }
+    if (t->quic_data_active && (!t->ver_ok || t->ver.replay_proof ||
+        !quic_data_response(&t->ver) || t->ver.budget != D2K_BUDGET_PASSED ||
+        strcmp(t->quic_data_plan, plan_id))) {
+        say(s,"по %s план %s не подтвердил полный ответ HTTP/3 и бюджет при перепроверке",
+            t->name,plan_id);
+        trial_retire(s,t); ver_close(t); t->state = T_PLANNING;
+        return;
+    }
+    if (t->transport == 17 && !t->quic_data_active &&
         (t->quic_ech || quic_snap_is_multi(t->trig, t->trig_len)) &&
         (!t->ver.replay_proof || t->ver.level != D2K_VER_HANDSHAKE)) {
         say(s, "по %s QUIC-план не подтверждён: нет ServerHello на повтор пачки клиента",
@@ -15702,10 +15769,10 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
                             "не проверялся");
     }
     if (t->ver.replay_proof && t->transport == 17)
-        say(s, "по %s (QUIC, ECH) ПОДТВЕРЖДЕНО повтором пачки клиента на уровне "
+        say(s, "по %s (QUIC%s) ПОДТВЕРЖДЕНО повтором пачки клиента на уровне "
                "рукопожатия: %s (путь: %s) — сервер ответил нашему соединению под планом "
                "(план применён к потоку зонда); без ключей клиента прикладной уровень не измерен",
-            t->name, plan_id, candidate_path(t));
+            t->name, t->quic_ech ? ", ECH" : "", plan_id, candidate_path(t));
     else if (t->ver.replay_proof)
         say(s, "по %s (TCP, ECH) ПОДТВЕРЖДЕНО повтором приветствия клиента на уровне "
                "рукопожатия: %s (путь: %s) — ServerHello под планом (план применён к потоку "

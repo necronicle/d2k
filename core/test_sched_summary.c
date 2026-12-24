@@ -2135,6 +2135,76 @@ static void quic_family_evidence(void) {
     }
 }
 
+/* A second address can still be using an older plan after a catalog update. */
+static int stall_h3_complete, stall_h3_error;
+static d2k_ver_result stall_h3_probe(int fd,const char *ip,uint16_t port,
+    uint8_t transport,const char *name,int deadline,size_t wire,uint8_t shape) {
+    (void)generic_worker_probe(fd,ip,port,transport,name,deadline,wire,shape);
+    CHECK(transport==17 && wire>2000 && port==443);
+    return (d2k_ver_result){.fd=-1,.level=D2K_VER_APPLICATION,
+        .status=stall_h3_error==generic_worker_calls ? 403 : 200,
+        .body_complete=stall_h3_complete,.budget=D2K_BUDGET_PASSED};
+}
+
+static void stalled_multi_case(int mode) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    task *t=fixture(s);
+    d2k_sched_set_say(s,collect,NULL);
+    uint8_t a[1500],b[1500];size_t n[2]={0};const uint8_t *d[2]={a,b};
+    CHECK(!d2k_test_pq_initials(t->name,a,n,b,n+1));
+    t->trig_len=d2k_qsnap_pack(d,n,2,t->trig,sizeof t->trig);
+    CHECK(quic_snap_is_multi(t->trig,t->trig_len));
+    t->transport=17;t->trigger_shape=D2K_LINK_SHAPE_QUIC;
+    t->trigger_code=D2K_SUSPECT_QUIC_STALL;t->trigger_planned=D2K_LINK_PLANNED_YES;
+    t->trig_snapped=1;t->state=T_VERIFY;t->own_first=2;
+    t->trial_installed=t->ver_ok=t->next_plan=t->n_plans=1;
+    if(mode>=8) t->trigger_code=D2K_SUSPECT_SILENT;
+    if(mode==9) t->trigger_planned=D2K_LINK_PLANNED_NO;
+    strcpy(t->plans[0],"probe-after-stall");
+    strcpy(t->bound_plan_id,"plan-01234567");
+    char id[40];plan_ident(t->plans[0],id,sizeof id,t->ver_plan_id);
+    strcpy(t->trigger_executed_plan,mode ? "plan-76543210" : id);
+    t->ver.replay_proof=1;t->ver.level=D2K_VER_HANDSHAKE;
+    verify_confirm(s,t,1000);
+    if(mode==9) {
+        CHECK(cat.n_boxes && !t->quic_data_slot && strstr(rows,"outcome=probe-confirmed"));
+        d2k_sched_free(s);d2k_catalog_free(&cat);return;
+    }
+    CHECK(!cat.n_boxes && !t->report_closed && t->state==T_PLANNING);
+    CHECK(!t->trial_installed && t->next_plan==(mode ? 0u : 1u));
+    if(mode && t->next_plan==0) {
+        CHECK(!t->ver_ok && !t->ver_seen && t->quic_data_slot==1);
+        t->next_plan=1;
+        quic_data_begin(t,mode==2 ? "other-plan" : t->plans[0]);
+        CHECK(t->quic_data_active==(mode!=2) && !t->quic_data_slot);
+        if(mode!=2 && t->quic_data_active) {
+            d2k_sched_ver_fn saved=d2k_sched_ver_hook;
+            d2k_sched_ver_hook=stall_h3_probe;
+            stall_h3_complete=mode!=3;
+            stall_h3_error=mode==6 ? 1 : mode==7 ? 2 : 0;
+            generic_worker_calls=0;
+            worker_arg *arg=calloc(1,sizeof *arg);
+            arg->s=s;arg->t=t;arg->use_fd=-1;arg->budget=25;
+            arg->trig_len=t->trig_len;memcpy(arg->trig,t->trig,t->trig_len);
+            t->state=T_VERIFY;t->job=JOB_VERIFY;t->trial_installed=1;
+            worker_run(arg);free(arg);
+            d2k_sched_ver_hook=saved;
+            CHECK(generic_worker_calls==(mode==3 ? 1 : stall_h3_error ? stall_h3_error : D2K_QUIC_REPEATS));
+            CHECK((t->ver.level==D2K_VER_APPLICATION)==(mode!=3 && !stall_h3_error));
+            t->ver_ok=mode!=4;
+            if(mode==5)t->ver.budget=D2K_BUDGET_NOT_CHECKED;
+            verify_confirm(s,t,2000);
+            if(mode==1 || mode==8) {
+                CHECK(cat.n_boxes && strstr(rows,"outcome=probe-confirmed"));
+            } else {
+                CHECK(!cat.n_boxes && !t->report_closed && t->state==T_PLANNING);
+            }
+        }
+    }
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
 static void repeated_quic_case(int mode) {
     d2k_catalog cat={0};
     d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
@@ -2699,6 +2769,7 @@ int main(void) {
     }
     survey_resume_cases();
     quic_family_evidence();
+    for(int mode=0;mode<10;mode++)stalled_multi_case(mode);
     for(int mode=0;mode<4;mode++)repeated_quic_case(mode);
     alert_ladder_cases();
     raw_snapshot_origin();
