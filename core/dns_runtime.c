@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 #define _DEFAULT_SOURCE 1
@@ -550,7 +550,8 @@ int d2k_dns_runtime_gate(d2k_dns_runtime *r,const char *script,const char *bridg
         snprintf(port,sizeof port,"%u",(unsigned)r->port);
         char *argv[]={"sh",(char *)script,(char *)bridge,(char *)local,(char *)policy,port,NULL};
         int f[2];
-        if(pipe(f))return 0;
+        /* The Zig musl wrapper on MIPS may return the first fd on success. */
+        if(pipe(f)<0)return 0;
         posix_spawn_file_actions_t actions;
         if(f[0]<=2 || fcntl(f[1],F_SETFD,FD_CLOEXEC)<0 ||
            fcntl(f[1],F_SETFL,O_NONBLOCK)<0 || posix_spawn_file_actions_init(&actions)){

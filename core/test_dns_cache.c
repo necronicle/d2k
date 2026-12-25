@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 #include "d2k_dns_cache.h"
@@ -12,7 +12,39 @@
 #include <stdlib.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x); exit(1); } } while(0)
 
+static void short_lived_aaaa(void) {
+    d2k_dns_cache *c=d2k_dns_cache_new();
+    const char *name="www.instagram.com";
+    d2k_dns_origin old={.width=16,.port=443,.ip={0x2a,3,0x28,0x80,1}},due={0};
+    uint8_t ip[16]={0x2a,3,0x28,0x80,2},q[512],out[512];
+    char host[254];
+    size_t n=d2k_dns_question(name,28,7,q,sizeof q);
+    CHECK(c && n && d2k_dns_store(c,name,ip,1,1,100,&old));
+    CHECK(d2k_dns_cache_reply(c,q,n,out,sizeof out,100)==n+28 && out[n+9]==1);
+    CHECK(!d2k_dns_cache_reply(c,q,n,out,sizeof out,101));
+    /* No same-tick loop or stale answer. A retry still uses the failed IPv6. */
+    uint64_t tick=d2k_dns_cache_timer(c,100,host,&due);
+    CHECK(tick>100 && !due.width);
+    uint64_t retry=d2k_dns_cache_timer(c,tick,host,&due);
+    CHECK(retry>tick && due.width==16 && due.port==443 && !strcmp(host,name));
+    CHECK(!memcmp(due.ip,old.ip,16));
+    due.width=0;
+    CHECK(d2k_dns_cache_timer(c,tick,host,&due)==retry && !due.width);
+    CHECK(!d2k_dns_cache_timer(c,retry,host,&due) && due.width==16);
+    CHECK(!d2k_dns_cache_reply(c,q,n,out,sizeof out,retry));
+    /* A delayed worker for an older origin cannot replace a newer one. */
+    d2k_dns_origin newer=old;
+    newer.ip[4]=3;
+    CHECK(d2k_dns_store(c,name,ip,1,30,retry,&newer));
+    due.renewal=1;
+    CHECK(!d2k_dns_store(c,name,old.ip,1,30,retry+1,&due));
+    CHECK(d2k_dns_cache_reply(c,q,n,out,sizeof out,retry+1)==n+28);
+    CHECK(!memcmp(out+n+12,ip,16) && out[n+9]==29);
+    d2k_dns_cache_free(c);
+}
+
 int main(void) {
+    short_lived_aaaa();
     d2k_dns_cache *c=d2k_dns_cache_new();
     uint8_t q[512],out[512],ips[]={172,240,41,64,172,240,41,96};
     const char *name="FaFdUtFuFmA.in";

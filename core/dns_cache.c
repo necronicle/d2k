@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 #include "d2k_dns_cache.h"
@@ -14,7 +14,7 @@
  * confusing a dot inside a DNS label with a label boundary. */
 enum { BUCKETS=64, WAYS=4, MAX_WIRE=255, MAX_Q=12+MAX_WIRE+4 };
 typedef struct {
-    uint64_t expires, used, refresh;
+    uint64_t expires, used, refresh, renew_until;
     uint8_t key[MAX_WIRE], ip[32], width, length, count, attempts;
     d2k_dns_origin origin;
 } entry;
@@ -69,6 +69,24 @@ int d2k_dns_cache_store(d2k_dns_cache *c,const char *name,const uint8_t *ipv4,
     return d2k_dns_store(c,name,ipv4,count,ttl,now,&plain);
 }
 
+/* A client in the field still held the old address for 68 s. Allow three
+ * 30 s HTTPS verification periods after real demand. This deadline only
+ * schedules checks. DNS/CNAME TTL and HTTPS evidence still bound every reply. */
+enum { CLIENT_WAIT=90, REFRESH_LEAD=15, RETRY_DELAY=3 };
+static void schedule_refresh(d2k_dns_cache *c,entry *e,uint64_t now,int demand,int wait_ttl) {
+    if(e->origin.port!=443)return;
+    if(demand)e->renew_until=UINT64_MAX-now<CLIENT_WAIT?UINT64_MAX:now+CLIENT_WAIT;
+    if(e->refresh || e->attempts || e->expires>=e->renew_until)return;
+    /* The resolver can return the same expiration on each lookup. Ask it
+     * again at rollover instead of repeatedly halving the remaining TTL. */
+    uint64_t delay=e->expires-now;
+    if(!wait_ttl)delay-=delay>2*REFRESH_LEAD?REFRESH_LEAD:delay/2;
+    if(delay<RETRY_DELAY)delay=RETRY_DELAY;
+    if(delay>=e->renew_until-now)return;
+    e->refresh=now+delay;
+    if(!c->next || e->refresh<c->next)c->next=e->refresh;
+}
+
 int d2k_dns_store(d2k_dns_cache *c,const char *name,const uint8_t *ips,
                   size_t count,uint32_t ttl,uint64_t now,const d2k_dns_origin *origin) {
     unsigned w=origin->width;
@@ -82,6 +100,11 @@ int d2k_dns_store(d2k_dns_cache *c,const char *name,const uint8_t *ips,
     size_t n=len-16;
     lower(q+12,n);
     entry *e=slot(c,q+12,n,w,now,1);
+    /* A late refresh must not revive an evicted or superseded origin.
+     * A lookup while the worker was busy may have moved renew_until. */
+    if(origin->renewal && (e->width!=w || e->length!=n || memcmp(e->key,q+12,n) ||
+       e->origin.port!=origin->port || memcmp(e->origin.ip,origin->ip,w)))return 0;
+    int wait_ttl=origin->renewal && now+ttl<=e->expires;
     memcpy(e->key,q+12,n);
     memcpy(e->ip,ips,w*count);
     e->length=(uint8_t)n;
@@ -91,6 +114,8 @@ int d2k_dns_store(d2k_dns_cache *c,const char *name,const uint8_t *ips,
     e->refresh=0;
     e->attempts=0;
     e->expires=now+ttl;
+    if(!origin->renewal)e->renew_until=0;
+    schedule_refresh(c,e,now,!origin->renewal,wait_ttl);
     e->used=++c->tick;
     return 1;
 }
@@ -122,16 +147,11 @@ size_t d2k_dns_cache_lookup(d2k_dns_cache *c,const uint8_t *q,size_t len,
     lower(key,n);
     entry *e=slot(c,key,n,w,now,0);
     if(!e)return 0;
-    /* Only a cache hit arms a renewal. Clients may not query again until
-     * TTL expiry. Reserve up to one worker deadline for the refresh. */
-    if(name && failed && e->origin.port && !e->refresh && !e->attempts) {
-        uint64_t left=e->expires-now;
-        e->refresh=left<=5?now:e->expires-(left>30?15:left/2);
-        if(!e->refresh)e->refresh=1;
-        if(!c->next || e->refresh<c->next)c->next=e->refresh;
-    }
-    if(name && failed)(void)due(e,now,name,failed);
     if(e->expires<=now || cap<len+(12+w)*e->count) return 0;
+    if(name && failed){
+        schedule_refresh(c,e,now,1,0);
+        (void)due(e,now,name,failed);
+    }
     e->used=++c->tick;
     uint32_t ttl=(uint32_t)(e->expires-now);
     memcpy(out,q,end);
@@ -152,7 +172,9 @@ void d2k_dns_cache_clear(d2k_dns_cache *c) {
 }
 
 static int due(entry *e,uint64_t now,char name[254],d2k_dns_origin *failed) {
-    if(!e->refresh || now<e->refresh || now>=e->expires)return 0;
+    /* A timer may still request new evidence after expiry. The lookup
+     * path independently refuses to serve an expired address. */
+    if(!e->refresh || now<e->refresh || now>=e->renew_until)return 0;
     const uint8_t *key=e->key;
     size_t n=e->length;
     size_t k=0;
@@ -164,7 +186,7 @@ static int due(entry *e,uint64_t now,char name[254],d2k_dns_origin *failed) {
     }
     name[k]=0;
     *failed=e->origin;
-    e->refresh=(++e->attempts==1 && e->expires-now>3)?now+3:0;
+    e->refresh=(++e->attempts==1 && e->renew_until-now>RETRY_DELAY)?now+RETRY_DELAY:0;
     return 1;
 }
 /* The common path is one comparison. Only inspect slots on a timer tick. */
@@ -174,7 +196,7 @@ uint64_t d2k_dns_cache_timer(d2k_dns_cache *c,uint64_t now,char name[254],d2k_dn
     for(unsigned i=0;i<BUCKETS;i++)for(unsigned k=0;k<WAYS;k++){
         entry *e=&c->slots[i][k];
         if(!e->refresh)continue;
-        if(e->expires<=now){e->refresh=0;continue;}
+        if(e->renew_until<=now){e->refresh=0;continue;}
         if(!failed->width)(void)due(e,now,name,failed);
         if(e->refresh && (!c->next || e->refresh<c->next))c->next=e->refresh;
     }

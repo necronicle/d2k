@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 #ifndef D2K_DNS_CACHE_H
@@ -26,7 +26,7 @@ int d2k_dns_cache_store(d2k_dns_cache *, const char *name,
 size_t d2k_dns_cache_reply(d2k_dns_cache *, const uint8_t *query, size_t len,
                            uint8_t *out, size_t cap, uint64_t now);
 typedef struct {
-    uint8_t ip[16], width;
+    uint8_t ip[16], width, renewal;
     uint16_t port;
 } d2k_dns_origin;
 int d2k_dns_public(const uint8_t *,unsigned);
