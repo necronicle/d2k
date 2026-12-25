@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -208,15 +208,21 @@ static void resumed_shape_prepare(void) {
     q+=2+((size_t)form[q]<<8|form[q+1]);
     q+=1+form[q];
     size_t ext_at=q;unsigned ext=(unsigned)form[q]<<8|form[q+1];
-    CHECK(q+2+ext==n && n+85<sizeof form,"PSK fixture envelope");
-    if(q+2+ext!=n || n+85>=sizeof form)return;
+    CHECK(q+2+ext==n && n+180<sizeof form,"PSK fixture envelope");
+    if(q+2+ext!=n || n+180>=sizeof form)return;
     q=n;
+    const uint8_t ticket[]={0,35,0,16};
+    memcpy(form+q,ticket,sizeof ticket);q+=sizeof ticket;
+    size_t ticket_at=q;memset(form+q,0x6d,16);q+=16;
+    const uint8_t grease[]={0xfe,0x0d,0,58,0,0,1,0,1,23,0,32};
+    memcpy(form+q,grease,sizeof grease);q+=sizeof grease;
+    size_t enc_at=q;memset(form+q,0x6e,32);q+=32;
+    form[q++]=0;form[q++]=16;size_t payload_at=q;memset(form+q,0x6f,16);q+=16;
     /* A well-formed observed ticket with a binder; the own probe must
        replace the foreign identity and negotiate a fresh full handshake. */
-    const uint8_t mode[]={0,45,0,2,1,1};memcpy(form+q,mode,sizeof mode);q+=sizeof mode;
     form[q++]=0;form[q++]=41;form[q++]=0;form[q++]=75;
     form[q++]=0;form[q++]=38;
-    form[q++]=0;form[q++]=32;memset(form+q,0x5a,32);q+=32;
+    form[q++]=0;form[q++]=32;size_t identity_at=q;memset(form+q,0x5a,32);q+=32;
     memset(form+q,0,4);q+=4;
     form[q++]=0;form[q++]=33;form[q++]=32;memset(form+q,0xa5,32);q+=32;
     unsigned total_ext=ext+(unsigned)(q-n);form[ext_at]=total_ext>>8;form[ext_at+1]=total_ext;
@@ -226,8 +232,14 @@ static void resumed_shape_prepare(void) {
     CHECK(prepared!=NULL,err);
     if(prepared) {
         size_t fresh_len=0;const uint8_t *fresh=d2k_tls_form_probe_hello(prepared,&fresh_len);
-        CHECK(fresh_len==q && memcmp(fresh,form,q)!=0,
+        CHECK(fresh_len==q && memcmp(fresh+identity_at,form+identity_at,32) &&
+              memcmp(fresh+q-32,form+q-32,32),
               "foreign PSK ticket replaced in new probe form");
+        CHECK(fresh_len==q && memcmp(fresh+ticket_at,form+ticket_at,16),
+              "foreign TLS 1.2 ticket was reused");
+        CHECK(fresh_len==q && memcmp(fresh+enc_at,form+enc_at,32) &&
+              memcmp(fresh+payload_at,form+payload_at,16),
+              "client ECH data was reused");
     }
     d2k_tls_form_probe_free(prepared);
 }
@@ -368,7 +380,13 @@ int main(int argc,char **argv) {
         uint16_t port = free_port();
         d2k_ver_result r = probe(port); d2k_verify_close(&r);
         CHECK(r.level == D2K_VER_NOT_MEASURED && strstr(r.reason, "нет TCP"), "закрытый порт: не «нет TCP»");
+        char expected[32];snprintf(expected,sizeof expected,"errno=%d",ECONNREFUSED);
+        CHECK(strstr(r.reason,expected),"TLS 1.2: потеряна причина отказа TCP");
         printf("closed-port: level=%d reason=%s\n", (int)r.level, r.reason);
+        r=d2k_verify_probe_on(-1,"127.0.0.1",port,"localhost",3000,1200);
+        CHECK(r.level==D2K_VER_NOT_MEASURED && r.fd==-1 && strstr(r.reason,expected),
+              "TLS 1.3: потеряна причина отказа TCP");
+        d2k_verify_close(&r);
     }
     {   /* слушатель, закрывающий сразу: TCP есть, рукопожатия нет */
         int lfd = socket(AF_INET, SOCK_STREAM, 0);

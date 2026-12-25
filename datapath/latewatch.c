@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -86,7 +86,7 @@ static void ack(d2k_lw *lw, int ok, uint8_t reason, const uint8_t token[D2K_TRIA
     if (lw->ops.ack) lw->ops.ack(lw->ops.ctx, ok, reason, token);
 }
 
-static int wanted(const d2k_lw_slot *w) { return w->trial || w->observe || w->obs_pending || w->raw_pending || w->raw_active; }
+static int wanted(const d2k_lw_slot *w) { return w->trial || w->rx_expires_ns || w->observe || w->obs_pending || w->raw_pending || w->raw_active; }
 
 static void raw_ack(d2k_lw *lw,int ok,const uint8_t token[16]) {
     if (lw->raw_ops.ack) lw->raw_ops.ack(lw->raw_ops.ctx,ok,ok?D2K_ACK_OK:D2K_ACK_UNAVAILABLE,token);
@@ -151,7 +151,8 @@ static void owners_fail(d2k_lw *lw, d2k_lw_slot *w, const char *why) {
     text(&w->t, txt, sizeof txt);
     raw_cancel(lw,w,1);
     if (w->obs_pending) { w->obs_pending = 0; ack(lw, 0, D2K_ACK_UNAVAILABLE, w->obs_token); }
-    if (w->trial) {
+    if (w->trial || w->rx_expires_ns) {
+        w->rx_expires_ns = 0;
         w->trial = 0;
         say(lw, "d2kd: поздняя доставка %s: %s — опыт идёт без неё", txt, why);
     }
@@ -287,6 +288,19 @@ void d2k_lw_trial_del(d2k_lw *lw, const d2k_ct_tuple *t, uint64_t now) {
     reconcile(lw, w, now);
 }
 
+void d2k_lw_rx(d2k_lw *lw,const d2k_ct_tuple *t,const uint8_t id[16],uint64_t until,uint64_t now) {
+    if(until && (!lw->enabled || until<=now || until-now>D2K_LW_MAX_NS))return;
+    d2k_lw_slot *w=until?acquire(lw,t):find(lw,t);
+    if(!w)return;
+    if(until) {
+        if(w->rx_expires_ns && w->rx_expires_ns>now)return;
+        memcpy(w->rx_id,id,16);
+    } else if(!w->rx_expires_ns || memcmp(w->rx_id,id,16))return;
+    w->rx_expires_ns=until;
+    if(!wanted(w))w->why="проба загрузки снята";
+    reconcile(lw,w,now);
+}
+
 void d2k_lw_observe(d2k_lw *lw, const d2k_ct_tuple *t, uint32_t seconds,
                     const uint8_t token[D2K_TRIAL_ID_LEN], uint64_t now) {
     if (!lw->enabled) { ack(lw, 0, D2K_ACK_UNAVAILABLE, token); return; }
@@ -409,8 +423,10 @@ static void slot_done(d2k_lw *lw, d2k_lw_slot *w, const d2k_lw_done *d, uint64_t
         if (d->rc == 0) {
             w->installed = D2K_LW_YES;
             lw->st.set++;
+            uint64_t until=w->trial?w->expires_ns:0;
+            if(w->rx_expires_ns>until)until=w->rx_expires_ns;
             say(lw, "d2kd: поздняя доставка: метка 0x%x поставлена на запись %s, срок %llu с", (unsigned)lw->ops.bit,
-                txt, (unsigned long long)(w->trial && w->expires_ns > now ? (w->expires_ns - now) / NS_S : w->obs_secs));
+                txt, (unsigned long long)(until>now ? (until-now)/NS_S : w->obs_secs));
         } else {
             w->installed = d->rc == 1 ? D2K_LW_NO : D2K_LW_UNKNOWN;
             if (d->rc != 1) { lw->st.install_fail++; w->why = "установка не подтверждена"; }
@@ -547,6 +563,7 @@ void d2k_lw_peer_closed(d2k_lw *lw, uint64_t now) {
         w->obs_pending = 0;
         raw_cancel(lw,w,0);
         w->trial = 0;                    /* пробы контроллера сняты вместе с ним */
+        w->rx_expires_ns=0;
         if (!wanted(w)) w->why = "контроллер отключился";
         reconcile(lw, w, now);
     }
@@ -597,6 +614,7 @@ void d2k_lw_tick(d2k_lw *lw, uint64_t now, int controller_gone) {
             w->obs_pending = 0;
             raw_cancel(lw,w,0);
             w->trial = 0;
+            w->rx_expires_ns=0;
             w->why = "контроллер отключился";
         }
         if (w->raw_active || w->raw_pending) {
@@ -607,6 +625,10 @@ void d2k_lw_tick(d2k_lw *lw, uint64_t now, int controller_gone) {
             if (!w->used) continue;
         }
         if (w->observe && w->obs_expires_ns <= now) { obs_finish(lw, w, d2k_lateobs_result(&w->obs, 1), now); continue; }
+        if(w->rx_expires_ns && w->rx_expires_ns<=now) {
+            w->rx_expires_ns=0;
+            if(!wanted(w))w->why="срок пробы загрузки";
+        }
         if (w->trial && w->expires_ns <= now) {
             w->trial = 0;
             if (!wanted(w)) w->why = "срок";

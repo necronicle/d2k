@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -224,6 +224,9 @@ struct d2k_flow {
        slot and retransmissions cannot publish another snapshot. */
     int      hello_capture_done;
     uint32_t syn_seq;
+    /* #86. These three RX counters occupy existing alignment gaps. Only
+       an active client trial has a goal. Both offsets use hello_ack. */
+    uint32_t rx_client_goal;
     d2k_binding_context stream_plan_binding;
     uint8_t stream_plan_pending;
     /* 0 none, 1 first pending, 2 first sent, 3 late pending, 4 complete, 5 replay pending. */
@@ -233,6 +236,7 @@ struct d2k_flow {
     /* Составное приветствие этого потока уже отпущено без сборки, и событие
        об этом записано. Отпускается несколько пакетов, событие — одно. */
     int      noted_unassembled;
+    uint32_t rx_client_base; /* ACK at first client data after ServerHello */
 
     /* Признаки для обнаружения подозрений. Это НАБЛЮДЕНИЯ, а не диагноз:
      * §2.4 говорит, что таймаут не доказывает блокировку, а промах не
@@ -284,6 +288,7 @@ struct d2k_flow {
     uint8_t  hello_ack_valid;
     uint8_t  reply_hidden_told;
     uint32_t rev_after_hello;  /* пакетов с обратной стороны после приветствия */
+    uint32_t rx_client_end; /* highest observed end of server data */
     /* Последнее клиентское/серверное событие после приветствия. Нужны для
        UDP-сценария «первый Initial пропустили, повторы режутся»: сам факт
        одного ответа не доказывает, что последующий PTO тоже получил ответ. */

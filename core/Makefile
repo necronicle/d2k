@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # Ядро d2k. Здесь живёт оракул: то, что отличает «прошло» от «убито», по
@@ -64,7 +64,7 @@ HDR     = include/d2k_meas.h include/d2k_verdict.h include/d2k_crypto.h include/
           include/d2k_compose_internal.h include/d2k_link.h include/d2k_plantlv.h include/d2k_tls13.h include/d2k_volume.h include/d2k_sched.h \
           include/d2k_verify.h include/d2k_arm.h include/d2k_stun.h include/d2k_net4.h include/d2k_voice.h ../datapath/include/d2k_plan.h ../datapath/include/d2k_ctl.h ../datapath/include/d2k_ctlsrv.h
 HDR += ../datapath/include/d2k_rawmeasure.h ../datapath/include/d2k_rawmeasure_wire.h
-HDR += ../datapath/include/d2k_dns_family.h
+HDR += ../datapath/include/d2k_dns_family.h ../datapath/include/d2k_capture.h
 HDR += ../datapath/include/d2k_http_response.h ../datapath/include/d2k_http_request_stream.h
 HDR += ../synthesis/verification_status.h
 HDR += include/d2k_boxprops.h include/d2k_shadow_queue.h include/d2k_doh_contract.h include/d2k_shadow_workers.h
@@ -108,7 +108,8 @@ HDR += include/d2k_ip6frag_send.h
 HDR += profiles/rx_fake.h
 HDR += include/d2k_tls12.h
 HDR += include/d2k_resource.h
-HDR += include/d2k_http_reply.h
+HDR += include/d2k_http_reply.h include/d2k_httpsearch.h include/d2k_httprange.h
+HDR += include/d2k_httpdeliver.h
 HDR += include/d2k_domain.h include/d2k_groups.h
 HDR += include/d2k_diagnostics.h ../runtime/d2k_diagnostics_files.h
 diagnostics.o: diagnostics.c include/d2k_diagnostics.h
@@ -161,8 +162,8 @@ TESTS += test_ech test_sched_summary
 TESTS += test_domain test_groups
 TESTS += test_groups_catalog
 TESTS += test_http_reply
-HTTP_READ_SRC = verify.c dns_upstreams.c domain.c quicconn.c h3.c tls12.c p256.c compose.c measured.c hello.c meas.c link.c tls13.c suite.c mlkem.c keccak.c tls13core.c x25519.c
-HTTP_READ_OBJ = dns_upstreams.o domain.o verify.o quicconn.o h3.o tls12.o p256.o compose.o measured.o hello.o meas.o link.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o
+HTTP_READ_SRC = httprange.c verify.c dns_upstreams.c domain.c quicconn.c h3.c tls12.c p256.c compose.c measured.c hello.c meas.c link.c tls13.c suite.c mlkem.c keccak.c tls13core.c x25519.c
+HTTP_READ_OBJ = httprange.o dns_upstreams.o domain.o verify.o quicconn.o h3.o tls12.o p256.o compose.o measured.o hello.o meas.o link.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o
 # Сборка HTTP-плана из свобод (модель свойств + композер), чистые модули.
 HTTP_SYNTH_OBJ = ../synthesis/http_props.o ../synthesis/http_compose.o
 # Поиск обхода открытого HTTP (задача 51, шаг 4): исполнитель — настоящий
@@ -806,7 +807,8 @@ san-volume-context:
 # httpsearch.c тянет синтезатор плана из свобод (H1..H6), поэтому цикл
 # санитайзеров линкует и его модули: без них test_httpsearch_memory падает на
 # undefined reference d2k_http_compose_candidates (CI 02.12.2026).
-SAN_EXTRA_SRC = httpsprobe.c httpup_logic.c ../synthesis/http_compose.c ../synthesis/http_props.c
+# Only test_httpdeliver links the receiver and its httpsearch.c callbacks.
+SAN_EXTRA_SRC = httprange.c httpsprobe.c httpup_logic.c ../synthesis/http_compose.c ../synthesis/http_props.c
 # test_quicconn_fc гонит 1 МБ по UDP-петле без повторов: под ASan клиент
 # читает медленнее, на Linux приёмный буфер петли (208 КБ) переполняется,
 # датаграммы теряются, и ответ «не доходит». Это свойство стенда, а не кода;
@@ -869,6 +871,7 @@ san-loop: hello_profiles.inc tcp1620_whitelist.inc ../datapath/ctlprobe ../datap
 		if [ "$$t" = test_form_verify ]; then srcs="form_verify.c"; fi; \
 		if [ "$$t" = test_d2kapplication ]; then srcs="../synthesis/verification.c ../synthesis/application_search.c ../synthesis/application_policy.c ../synthesis/application_late.c ../synthesis/token_content.c ../synthesis/lower.c ../synthesis/application_history.c plantlv.c"; fi; \
 		if [ "$$t" = test_application_provider ]; then srcs="$$(printf '%s\n' $(SYNTH_SRC) $(RECORD_APP_SRC) diagnostics.c $(SCHED_TEST_SRC) $(DETECT_OBJ:.o=.c) $(UDP_ENGINE_SRC) $(D2KC_CT_SRC) provider_ips.c | sort -u | tr '\n' ' ')"; fi; \
+		if [ "$$t" = test_httpdeliver ]; then srcs="$(HTTP_READ_SRC) httpdeliver.c httpsearch.c httpup_logic.c plantlv.c quic.c quicwire.c crypto.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c ../synthesis/http_compose.c ../synthesis/http_props.c"; fi; \
 		if [ "$$t" = test_provider_ips ]; then srcs="provider_ips.c"; fi; \
 		if [ "$$t" = test_dns_capture ]; then srcs="dns_capture.c"; fi; \
 		if [ "$$t" = test_dns_cache ]; then srcs="dns_cache.c dns_message.c"; fi; \
@@ -1029,13 +1032,13 @@ cross: hello_profiles.inc tcp1620_whitelist.inc
 		udpplan.c -lpthread || exit 1
 	@echo "== d2kc целиком =="
 	@$(ZIG) cc -target aarch64-linux-musl $(CFLAGS) -I../detect/include -o /tmp/d2k-core-d2kc-a64 \
-		d2kc.c $(SYNTH_SRC) $(RECORD_APP_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c udpreplay.c synth.c wireplan.c shadow_queue.c $(NEWCHAIN_SRC) boxprops.c ../synthesis/verification.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c \
+		d2kc.c $(SYNTH_SRC) $(RECORD_APP_SRC) diagnostics.c httpsprobe.c httpsearch.c httprange.c httpdeliver.c httpup_logic.c sched.c udpreplay.c synth.c wireplan.c shadow_queue.c $(NEWCHAIN_SRC) boxprops.c ../synthesis/verification.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c \
 		props.c voice.c voice_discovery.c stun.c hello.c catalog.c groups.c domain.c match.c compose.c measured.c link.c volume.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c tls13core.c x25519.c \
-		verify.c ../datapath/dns_family.c dns_upstreams.c cpuquota.c verify_quic_replay.c quicconn.c h3.c $(DETECT_SRC) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(filter-out d2kc.c $(SYNTH_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c udpreplay.c synth.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c props.c voice.c voice_discovery.c stun.c hello.c catalog.c groups.c domain.c match.c compose.c measured.c link.c volume.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c tls13core.c x25519.c verify.c verify_quic_replay.c quicconn.c h3.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
+		verify.c ../datapath/dns_family.c dns_upstreams.c cpuquota.c verify_quic_replay.c quicconn.c h3.c $(DETECT_SRC) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(filter-out d2kc.c $(SYNTH_SRC) diagnostics.c httpsprobe.c httpsearch.c httprange.c httpdeliver.c httpup_logic.c sched.c udpreplay.c synth.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c props.c voice.c voice_discovery.c stun.c hello.c catalog.c groups.c domain.c match.c compose.c measured.c link.c volume.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c tls13core.c x25519.c verify.c verify_quic_replay.c quicconn.c h3.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
 	@$(MIPSEL_CC) $(CFLAGS) -I../detect/include -o /tmp/d2k-core-d2kc-mipsel \
-		d2kc.c $(SYNTH_SRC) $(RECORD_APP_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c udpreplay.c synth.c wireplan.c shadow_queue.c $(NEWCHAIN_SRC) boxprops.c ../synthesis/verification.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c \
+		d2kc.c $(SYNTH_SRC) $(RECORD_APP_SRC) diagnostics.c httpsprobe.c httpsearch.c httprange.c httpdeliver.c httpup_logic.c sched.c udpreplay.c synth.c wireplan.c shadow_queue.c $(NEWCHAIN_SRC) boxprops.c ../synthesis/verification.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c \
 		props.c voice.c voice_discovery.c stun.c hello.c catalog.c groups.c domain.c match.c compose.c measured.c link.c volume.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c tls13core.c x25519.c \
-		verify.c ../datapath/dns_family.c dns_upstreams.c cpuquota.c verify_quic_replay.c quicconn.c h3.c $(DETECT_SRC) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(filter-out d2kc.c $(SYNTH_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c udpreplay.c synth.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c props.c voice.c voice_discovery.c stun.c hello.c catalog.c groups.c domain.c match.c compose.c measured.c link.c volume.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c tls13core.c x25519.c verify.c verify_quic_replay.c quicconn.c h3.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
+		verify.c ../datapath/dns_family.c dns_upstreams.c cpuquota.c verify_quic_replay.c quicconn.c h3.c $(DETECT_SRC) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) $(filter-out d2kc.c $(SYNTH_SRC) diagnostics.c httpsprobe.c httpsearch.c httprange.c httpdeliver.c httpup_logic.c sched.c udpreplay.c synth.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c props.c voice.c voice_discovery.c stun.c hello.c catalog.c groups.c domain.c match.c compose.c measured.c link.c volume.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c tls13core.c x25519.c verify.c verify_quic_replay.c quicconn.c h3.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c,$(UDP_ENGINE_SRC)) -lpthread || exit 1
 	@echo "== test_measured целиком =="
 	@$(ZIG) cc -target aarch64-linux-musl $(CFLAGS) -o /tmp/d2k-core-test_measured-a64 \
 		test_measured.c compose.c measured.c plantlv.c hello.c meas.c link.c quic.c quicwire.c crypto.c ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c udpplan.c -lpthread || exit 1
@@ -1151,7 +1154,7 @@ release: fetch-release shadow-release hello_profiles.inc tcp1620_whitelist.inc r
 		if ! test -f "$$ssl_dir/libssl.a"; then ssl_dir="$(ROUTER_OPENSSL)/lib64"; fi; \
 		test -f "$$ssl_dir/libssl.a" && test -f "$$ssl_dir/libcrypto.a" || exit 1; \
 	$(ZIG) cc -target $(TARGET) $(TARGET_FLAGS) $(CFLAGS) -I../detect/include -I"$(ROUTER_OPENSSL)/include" -DD2K_TRUSTED_DOH -static -Wl,-S,--gc-sections \
-		-o $(BUILDDIR)/$(D2KC_OUTPUT)-linux-$(ARCH) $(D2KC_MAIN) $(if $(filter d2kc.c,$(D2KC_MAIN)),-DD2K_DNS_PILOT $(DNS_PILOT_SRC)) $(DOH_TLS_SRC) ../datapath/dns_family.c dns_upstreams.c cpuquota.c boxprops.c $(SYNTH_SRC) $(RECORD_APP_SRC) diagnostics.c httpsprobe.c httpsearch.c httpup_logic.c sched.c udpreplay.c synth.c wireplan.c shadow_queue.c $(NEWCHAIN_SRC) ../synthesis/verification.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c \
+		-o $(BUILDDIR)/$(D2KC_OUTPUT)-linux-$(ARCH) $(D2KC_MAIN) $(if $(filter d2kc.c,$(D2KC_MAIN)),-DD2K_DNS_PILOT $(DNS_PILOT_SRC)) $(DOH_TLS_SRC) ../datapath/dns_family.c dns_upstreams.c cpuquota.c boxprops.c $(SYNTH_SRC) $(RECORD_APP_SRC) diagnostics.c httpsprobe.c httpsearch.c httprange.c httpdeliver.c httpup_logic.c sched.c udpreplay.c synth.c wireplan.c shadow_queue.c $(NEWCHAIN_SRC) ../synthesis/verification.c stunprobe.c stuntrial.c quichello.c plantlv.c verdict.c meas.c \
 		crypto.c quic.c quicsnap.c quicsnap_reseal.c quicwire.c quicprobe.c quicarms.c ipfrag.c net4.c props.c voice.c voice_discovery.c stun.c hello.c catalog.c groups.c domain.c match.c compose.c measured.c link.c \
 		volume.c tls13.c suite.c mlkem.c keccak.c tls12.c p256.c tls13core.c x25519.c verify.c verify_quic_replay.c quicconn.c h3.c $(DETECT_SRC) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(D2KC_CT_SRC) ../datapath/wire_udp.c udpplan.c udpruntime.c -L"$$ssl_dir" -lssl -lcrypto -ldl -lpthread
 	@ls -l $(BUILDDIR)/$(D2KC_OUTPUT)-linux-$(ARCH)
@@ -1266,7 +1269,7 @@ test-sched-modes: test_sched sched.o stunprobe.o udpreplay.o synth.o wireplan.o 
 # умолчание verify_default зовёт d2k_verify_probe). Тест зонд подменяет, но
 # умолчание всё равно линкуется: крючок — точка подмены, а не условная сборка.
 HTTP_SYNTH_OBJ = ../synthesis/http_props.o ../synthesis/http_compose.o
-SCHED_TEST_OBJ = dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) boxprops.o ../synthesis/verification.o $(HTTP_SYNTH_OBJ) httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o \
+SCHED_TEST_OBJ = dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) boxprops.o ../synthesis/verification.o $(HTTP_SYNTH_OBJ) httpsprobe.o httpsearch.o httprange.o httpdeliver.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o \
     quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o \
     hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o \
     x25519.o verify.o tls12.o p256.o quicconn.o h3.o
@@ -1432,10 +1435,10 @@ DETECT_OBJ = ../detect/bridge.o ../detect/classify.o ../detect/poison.o \
 $(DETECT_OBJ): FORCE
 	$(MAKE) -C $(dir $@) $(notdir $@)
 
-d2kc d2kc-dns-pilot: d2kc.c $(DOH_TLS_SRC) $(DOH_TLS_HDR) dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o udpplan.o udpruntime.o \
+d2kc d2kc-dns-pilot: d2kc.c $(DOH_TLS_SRC) $(DOH_TLS_HDR) dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httprange.o httpdeliver.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o voice.o voice_discovery.o stun.o udpplan.o udpruntime.o \
       hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o verify.o tls12.o p256.o quicconn.o h3.o \
       $(DETECT_OBJ) $(HDR) $(D2KC_CT_SRC) ../datapath/wire_udp.c
-	$(CC) $(CFLAGS) $(OPENSSL_CFLAGS) -DD2K_TRUSTED_DOH -o $@ $< -DD2K_DNS_PILOT $(DNS_PILOT_SRC) $(DOH_TLS_SRC) dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o \
+	$(CC) $(CFLAGS) $(OPENSSL_CFLAGS) -DD2K_TRUSTED_DOH -o $@ $< -DD2K_DNS_PILOT $(DNS_PILOT_SRC) $(DOH_TLS_SRC) dns_family.o dns_upstreams.o shadow_queue.o cpuquota.o $(NEWCHAIN_OBJ) $(SYNTH_OBJ) $(RECORD_APP_OBJ) boxprops.o ../synthesis/verification.o diagnostics.o httpsprobe.o httpsearch.o httprange.o httpdeliver.o httpup_logic.o sched.o stunprobe.o udpreplay.o synth.o wireplan.o stuntrial.o verify_quic_replay.o quichello.o plantlv.o verdict.o meas.o crypto.o quic.o quicwire.o quicprobe.o quicsnap.o quicsnap_reseal.o quicarms.o ipfrag.o net4.o props.o \
 		voice.o voice_discovery.o stun.o udpplan.o udpruntime.o hello.o catalog.o groups.o domain.o match.o compose.o measured.o link.o volume.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o verify.o tls12.o p256.o quicconn.o h3.o \
 		$(DETECT_OBJ) ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c ../datapath/wire_udp.c \
 		$(D2KC_CT_SRC) $(OPENSSL_LIBS) $(TEST_LDFLAGS)
@@ -1816,7 +1819,7 @@ test-raw-measure-sched: test_raw_measure_sched
 	./test_raw_measure_sched
 check: test-raw-measure-sched
 
-verify.o test_verify_http: doh_h2.inc dns_question_wire.inc
+verify.o test_verify_http: doh_h2.inc https_h2.inc dns_question_wire.inc
 TESTS += test_verify_doh test_doh_h2
 .PHONY: test-dns-journal
 TESTS += test_dns_journal
@@ -1837,13 +1840,13 @@ check: test-verify-https-io
 .PHONY: test-verify-https-io
 test-verify-https-io: test_verify_https_io
 	./test_verify_https_io
-test_verify_https_io: test_verify_https_io.c verify.c doh_h2.inc quicconn.c tls12.o p256.o quicwire.o h3.o compose.o measured.o hello.o meas.o link.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o crypto.o dns_upstreams.o domain.o $(HDR)
+test_verify_https_io: test_verify_https_io.c verify.c doh_h2.inc https_h2.inc quicconn.c tls12.o p256.o quicwire.o h3.o compose.o measured.o hello.o meas.o link.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o crypto.o dns_upstreams.o domain.o $(HDR)
 	$(CC) $(CFLAGS) -o $@ $< tls12.o p256.o quicwire.o h3.o compose.o measured.o hello.o meas.o link.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o crypto.o libd2k_udp.a dns_upstreams.o domain.o $(TEST_LDFLAGS)
-test_verify_doh: test_verify_doh.c verify.c doh_h2.inc quicconn.c tls12.o p256.o quicwire.o h3.o compose.o measured.o hello.o meas.o link.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o crypto.o dns_upstreams.o domain.o $(HDR)
+test_verify_doh: test_verify_doh.c verify.c doh_h2.inc https_h2.inc quicconn.c tls12.o p256.o quicwire.o h3.o compose.o measured.o hello.o meas.o link.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o crypto.o dns_upstreams.o domain.o $(HDR)
 	$(CC) $(CFLAGS) -o $@ $< tls12.o p256.o quicwire.o h3.o compose.o measured.o hello.o meas.o link.o tls13.o suite.o mlkem.o keccak.o tls13core.o x25519.o crypto.o libd2k_udp.a dns_upstreams.o domain.o $(TEST_LDFLAGS)
 test-doh-h2: test_doh_h2
 	./test_doh_h2
-test_doh_h2: test_doh_h2.c verify.c doh_h2.inc $(filter-out verify.o,$(D2KFETCH_OBJ)) $(HDR)
+test_doh_h2: test_doh_h2.c verify.c doh_h2.inc https_h2.inc $(filter-out verify.o,$(D2KFETCH_OBJ)) $(HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(filter-out verify.o,$(D2KFETCH_OBJ)) $(TEST_LDFLAGS)
 
 TESTS += test_tls_sh_records
@@ -1870,7 +1873,7 @@ clean-preflight-event:
 	rm -f test_preflight_event
 
 TESTS += test_preflight_verify
-test_preflight_verify: test_preflight_verify.c verify.c doh_h2.inc $(filter-out verify.o,$(D2KFETCH_OBJ)) $(HDR)
+test_preflight_verify: test_preflight_verify.c verify.c doh_h2.inc https_h2.inc $(filter-out verify.o,$(D2KFETCH_OBJ)) $(HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(filter-out verify.o,$(D2KFETCH_OBJ)) $(TEST_LDFLAGS)
 test-preflight-verify: test_preflight_verify
 	./test_preflight_verify
@@ -1919,7 +1922,7 @@ san-tls12-suites:
 # Shadow observer and shared single-target task assembly.
 EXP_HDR = include/d2k_exp_task.h include/d2k_netarm.h $(wildcard ../model/include/*.h)
 SHADOW_HDR = include/d2k_shadow.h include/d2k_shadow_queue.h $(EXP_HDR)
-d2kexp d2kexp-linux-arm64 d2kshadow d2kshadow-linux-arm64 test_shadow test_shadow_parallel test_netarm: doh_h2.inc $(EXP_HDR)
+d2kexp d2kexp-linux-arm64 d2kshadow d2kshadow-linux-arm64 test_shadow test_shadow_parallel test_netarm: doh_h2.inc https_h2.inc $(EXP_HDR)
 d2kshadow: $(D2KSHADOW_SRC) $(HDR) $(SHADOW_HDR)
 	$(CC) $(CFLAGS) -I../model/include -o $@ $(D2KSHADOW_SRC) -lpthread
 d2kshadow-linux-arm64: $(D2KSHADOW_SRC) $(HDR) $(SHADOW_HDR)
@@ -2019,7 +2022,7 @@ TESTS += test_doh_authority
 check: test-doh-authority
 test-doh-authority: test_doh_authority
 	./test_doh_authority
-test_doh_authority: test_doh_authority.c verify.c doh_h2.inc $(filter-out verify.o,$(D2KFETCH_OBJ)) $(HDR)
+test_doh_authority: test_doh_authority.c verify.c doh_h2.inc https_h2.inc $(filter-out verify.o,$(D2KFETCH_OBJ)) $(HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(filter-out verify.o,$(D2KFETCH_OBJ)) $(TEST_LDFLAGS)
 
 TESTS += test_dns_service
@@ -2076,6 +2079,22 @@ test-doh-health-route: test_doh_health_route
 	./test_doh_health_route
 test_doh_health_route: test_doh_health_route.c sched.c test_task_slots.h $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(HDR) libd2k_udp.a
 	$(CC) $(CFLAGS) -o $@ $< $(filter-out sched.o,$(SCHED_TEST_OBJ)) $(TEST_LDFLAGS)
+
+TESTS += test_httprange
+.PHONY: test-httprange
+check: test-httprange
+test-httprange: test_httprange
+	./test_httprange
+test_httprange: test_httprange.c httpsearch.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) httpup_logic.c plantlv.o quic.o quicwire.o crypto.o $(HDR)
+	$(CC) $(CFLAGS) -o $@ $< httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) $(TEST_LDFLAGS)
+
+TESTS += test_httpdeliver
+.PHONY: test-httpdeliver
+check: test-httpdeliver
+test-httpdeliver: test_httpdeliver
+	./test_httpdeliver
+test_httpdeliver: test_httpdeliver.c httpdeliver.c httpsearch.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) httpup_logic.c plantlv.o quic.o quicwire.o crypto.o include/d2k_httpdeliver.h $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_httpdeliver.c httpdeliver.c httpsearch.c httpup_logic.c plantlv.o quic.o quicwire.o crypto.o ../datapath/plan_parse.c ../datapath/plan_apply.c ../datapath/wire.c $(HTTP_READ_OBJ) $(HTTP_SYNTH_OBJ) $(TEST_LDFLAGS)
 
 # Keep this after every TESTS +=: the target list expands immediately.
 $(TESTS) d2kask d2kc d2kvoice d2kfetch test_tls12 test_d2kc_proto test_ip6frag_send_live: libd2k_udp.a

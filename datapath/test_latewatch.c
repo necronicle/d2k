@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -320,6 +320,23 @@ int main(void) {
     CHECK(d2k_lw_family_repair_pending(&lw, 6), "IPv6 repair acknowledged before its new rule");
     deliver(&lw, 2, 0, 12*S);
     CHECK(!d2k_lw_family_repair_pending(&lw, 6), "restored IPv6 rules did not acknowledge repair");
+
+    reset(&lw,D2K_LW_BACKEND_MARK);
+    d2k_lw_rx(&lw,&t,TOK,60*S,10*S);
+    CHECK(count_op(D2K_LWOP_INSTALL)==1,"rx exact late capture");
+    deliver(&lw,last_of(D2K_LWOP_INSTALL),0,11*S);
+    d2k_lw_rx(&lw,&t,TOK2,0,12*S);
+    CHECK(!count_op(D2K_LWOP_CLEAR),"rx wrong token removed watch");
+    d2k_lw_trial_add(&lw,&t,70*S,13*S);
+    d2k_lw_rx(&lw,&t,TOK,0,14*S);
+    CHECK(!count_op(D2K_LWOP_CLEAR),"rx removed other trial");
+    d2k_lw_trial_del(&lw,&t,15*S);
+    CHECK(count_op(D2K_LWOP_CLEAR)==1,"rx final release");
+    reset(&lw,D2K_LW_BACKEND_MARK);
+    d2k_lw_rx(&lw,&t,TOK,60*S,10*S);
+    deliver(&lw,last_of(D2K_LWOP_INSTALL),0,11*S);
+    d2k_lw_tick(&lw,60*S,0);
+    CHECK(count_op(D2K_LWOP_CLEAR)==1,"rx original expiry");
 
     /* 1. Наблюдение: подтверждение и срок — от готовности установки; пакеты
           до неё не считаются; итог и снятие по сроку. */

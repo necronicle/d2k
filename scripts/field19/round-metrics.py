@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 """Журнальные величины круга: чем взята каждая цель, а не только открылась ли.
@@ -64,10 +64,16 @@ def parse(d):
             m = RE_REPORT.match(line)
             if m:
                 kv = {}
-                for tok in m.group(1).split():
+                fields, _, reason = m.group(1).partition(" why=")
+                for tok in fields.split():
                     if "=" in tok:
                         k, v = tok.split("=", 1)
                         kv[k] = v
+                if (kv.get("protocol") == "quic" and kv.get("outcome") == "probe-confirmed"
+                        and (kv.get("quic_proof") == "handshake-only"
+                             or ("quic_proof" not in kv and reason.startswith(
+                                 "повтор снимка подтвердил только рукопожатие")))):
+                    kv["outcome"] = "handshake-only"
                 searches.append(kv)
                 continue
             m = RE_Q.match(line)
@@ -115,7 +121,9 @@ def best(rows):
     rank = {"probe-confirmed": 0, "stun-confirmed": 0, "discovery-confirmed": 0,
             "probe-direct": 1, "failed": 2, "inconclusive": 3,
             "superseded": 4, "unknown": 5}
-    return sorted(rows, key=lambda r: (rank.get(r.get("outcome", ""), 9),
+    # A handshake alone cannot replace the result of a data check.
+    ranked = [r for r in rows if r.get("outcome") != "handshake-only"] or rows
+    return sorted(ranked, key=lambda r: (rank.get(r.get("outcome", ""), 9),
                                        int(r.get("probe_units", 0))))[0]
 
 
@@ -161,6 +169,14 @@ def round_table(d, searches, per, targets):
            median(units), sum(sum(1 for q in e["q"] if q["asked"]) for e in per.values()),
            sum(sum(1 for q in e["q"] if not q["asked"]) for e in per.values()),
            hops, resumes))
+    # Count all attempts, including failures hidden by the per-target best row.
+    scoped = [r for t in dict.fromkeys(scope) for r in by_target.get(t, ())]
+    handshakes = [r for r in scoped if r.get("outcome") == "handshake-only"]
+    failed = [r for r in scoped if r.get("outcome") == "failed"]
+    print("  Только рукопожатие QUIC %d, передача HTTP/3 не измерена" % len(handshakes))
+    print("  Неудачных поисков %d, целей %d, единиц %d" %
+          (len(failed), len({r.get("target") for r in failed}),
+           sum(int(r.get("probe_units", 0)) for r in failed)))
     return {t: (best(by_target[t]) if t in by_target else None) for t in scope}
 
 

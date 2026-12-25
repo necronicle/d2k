@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -61,7 +61,8 @@
 typedef long (*d2k_http_read_fn)(void *, uint8_t *, size_t, int, char *, size_t);
 typedef struct {
     int status, complete, connection_close, local_limit;
-    uint64_t body_bytes;
+    uint64_t body_bytes, body_expected;
+    int has_length, chunked, framing_valid, encoding, challenge;
     char location[2048];
     d2k_http_reply_result reply;
 } d2k_http_read_result;
@@ -97,6 +98,7 @@ typedef struct {
      * Для WARP это разные диагнозы, и обход у них разный. */
     uint64_t server_records;
     uint8_t  http_version;   /* 1 or 2, from authenticated ALPN */
+    uint8_t header_eof; /* read returned EOF before final HTTP/1 headers */
     uint8_t rx_tls_alert; /* explicit peer alert after handshake, zero otherwise */
     uint64_t rx_tls_wire_bytes; /* actual TLS recv bytes after handshake, incl. record headers */
     uint32_t rx_tls_record_missing; /* missing declared record body; not plaintext */
@@ -242,6 +244,9 @@ typedef struct {
  * кандидата перед зондом и снимает после. */
 void d2k_verify_proxy_post(int active);
 void d2k_verify_budget_set(unsigned budget_packets);
+/* Thread-scoped, borrowed input. NULL clears it. 1 = supported form,
+ * 2 = certificate compression replaced with padding, 0 = unavailable. */
+int d2k_verify_https_form_set(const uint8_t *,size_t,const char *sni,int grease);
 /* Форма приветствия клиента для зонда QUIC (задача 66): его собственный
    первый полёт пойдёт тем же числом датаграмм той же длины, что у клиента.
    NULL или нулевое n — как раньше. Поточная настройка: ставится перед одной

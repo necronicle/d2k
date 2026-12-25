@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -559,12 +559,18 @@ int d2k_props_contact_on(int use_fd, const char *ip, uint16_t port, d2k_hello h,
                                       local_port, out_fd);
 }
 
+static int contact_failure(int fd, int error) {
+    if (fd >= 0) close(fd);
+    errno = error;
+    return -1;
+}
+
 int d2k_props_contact_on_family(int use_fd, const char *ip, uint16_t port,
                                d2k_hello h, uint8_t family, uint8_t *local_addr,
                                uint16_t *local_port, int *out_fd) {
     if (out_fd) { *out_fd = -1; }
     if (!ip || strchr(ip, '%') || (family != 4 && family != 6)) {
-        if (use_fd >= 0) { close(use_fd); } return -1;
+        return contact_failure(use_fd, EINVAL);
     }
     /* Пустое приветствие законно, и это не послабление контракта, а второй
        его законный вход: зонд подтверждения (core/verify.c) ведёт СВОЁ
@@ -574,7 +580,7 @@ int d2k_props_contact_on_family(int use_fd, const char *ip, uint16_t port,
        завести второе обращение к цели рядом, а расходятся такие копии молча
        (см. шапку d2k_compose_internal.h). Указатель без длины — по-прежнему
        нарушение: это не «нечего слать», это испорченный вызов. */
-    if (h.len > 0 && !h.bytes) { if (use_fd >= 0) { close(use_fd); } return -1; }
+    if (h.len > 0 && !h.bytes) return contact_failure(use_fd, EINVAL);
 
     int af = family == 6 ? AF_INET6 : AF_INET;
     int fd = use_fd >= 0 ? use_fd : socket(af, SOCK_STREAM, 0);
@@ -607,36 +613,45 @@ int d2k_props_contact_on_family(int use_fd, const char *ip, uint16_t port,
         v4->sin_family = AF_INET; v4->sin_port = htons(port);
         dst = &v4->sin_addr; alen = sizeof *v4;
     }
-    if (inet_pton(af, ip, dst) != 1) { close(fd); return -1; }
+    if (inet_pton(af, ip, dst) != 1) return contact_failure(fd, EINVAL);
 
     /* Неблокирующий connect с явным потолком — тот же смысл, что
        connect_bounded в meas.c (не она сама: static там, и вариант здесь не
        нуждается в её остальном контракте): SYN-чёрная-дыра без потолка
        съела бы умолчание ядра (минуты), а не D2K_PROPS_ASK_WAIT_MS. */
     int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) { close(fd); return -1; }
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return contact_failure(fd, errno);
     if (connect(fd, (struct sockaddr *)&a, alen) != 0) {
-        if (errno != EINPROGRESS) { close(fd); return -1; }
+        if (errno != EINPROGRESS && errno != EINTR) return contact_failure(fd, errno);
         struct pollfd pfd;
         pfd.fd = fd; pfd.events = POLLOUT; pfd.revents = 0;
-        int pr = poll(&pfd, 1, (int)D2K_PROPS_ASK_WAIT_MS);
-        if (pr <= 0) { close(fd); return -1; }
+        struct timespec start, now;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        int left = (int)D2K_PROPS_ASK_WAIT_MS;
+        for (;;) {
+            int pr = poll(&pfd, 1, left);
+            if (pr > 0) break;
+            if (!pr) return contact_failure(fd, ETIMEDOUT);
+            if (errno != EINTR) return contact_failure(fd, errno);
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long elapsed = (now.tv_sec - start.tv_sec) * 1000L +
+                           (now.tv_nsec - start.tv_nsec) / 1000000L;
+            if (elapsed >= (long)D2K_PROPS_ASK_WAIT_MS) return contact_failure(fd, ETIMEDOUT);
+            left = (int)D2K_PROPS_ASK_WAIT_MS - (int)elapsed;
+        }
         int soerr = 0;
         socklen_t soerr_len = sizeof soerr;
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &soerr_len) < 0 || soerr != 0) {
-            close(fd);
-            return -1;
-        }
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &soerr_len) < 0)
+            return contact_failure(fd, errno);
+        if (soerr) return contact_failure(fd, soerr);
     }
-    (void)fcntl(fd, F_SETFL, flags);
+    if (fcntl(fd, F_SETFL, flags) < 0) return contact_failure(fd, errno);
 
     struct sockaddr_storage local;
     socklen_t local_len = sizeof local;
-    if (getsockname(fd, (struct sockaddr *)&local, &local_len) != 0) {
-        close(fd);
-        return -1;
-    }
-    if (local.ss_family != af) { close(fd); return -1; }
+    if (getsockname(fd, (struct sockaddr *)&local, &local_len) != 0)
+        return contact_failure(fd, errno);
+    if (local.ss_family != af) return contact_failure(fd, EAFNOSUPPORT);
     if (family == 6) {
         struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&local;
         if (local_addr) { memcpy(local_addr, &v6->sin6_addr, 16); }

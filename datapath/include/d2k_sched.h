@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -37,8 +37,8 @@
 
 typedef struct d2k_sched d2k_sched;
 
-/* slots — сколько пакетов можно держать одновременно,
- * slot_size — предельный размер одного пакета.
+/* slots — число заранее выделенных ячеек,
+ * slot_size — размер ячейки и предел обычной постановки.
  *
  * slot_size — это «сколько байт унесёт способ отправки», а НЕ «сколько байт
  * пакета мы берём у ядра» (--copy-range). Две разные величины: первая про
@@ -67,8 +67,14 @@ int d2k_sched_push(d2k_sched *s, uint64_t due_ns, const uint8_t *data, size_t le
 int d2k_sched_push_serial(d2k_sched *s, uint64_t due_ns, const uint8_t *data, size_t len,
                           const d2k_key *key, uint64_t execution);
 
+/* Only after the sender validated this packet against the actual route.
+ * The egress MTU may exceed the one used to size the queue at startup.
+ * A larger packet uses several existing slots. No partial enqueue. */
+int d2k_sched_push_routed(d2k_sched *s, uint64_t due_ns, const uint8_t *data, size_t len,
+                          const d2k_key *key, uint64_t execution);
+
 /* Забирает один созревший пакет, копируя его в буфер вызывающего.
- * 1 — забрали, 0 — созревших нет либо буфер мал (тогда пакет остаётся).
+ * 1 — забрали, 0 — созревших нет либо буфер мал (тогда пакет снят).
  * key — куда положить метку, с которой пакет клали; NULL, если она не нужна. */
 /* A deferred UDP tail that owns its NFQUEUE ID until it is emitted (review
  * I-A m-2): the caller gives that ID exactly one verdict when it pops it —

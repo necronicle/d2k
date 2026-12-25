@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -135,6 +135,8 @@ long d2k_tls_read(d2k_tls *t, uint8_t *buf, size_t cap, int wait_ms,
 /* Consumed TLS record bytes (including headers); missing is declared body only. */
 uint16_t d2k_tls_version(const d2k_tls *t);
 uint64_t d2k_tls_rx_wire_bytes(const d2k_tls *t);
+/* Raw EOF during a record read. Never implies authenticated closure. */
+int d2k_tls_rx_eof(const d2k_tls *t);
 uint8_t d2k_tls_rx_alert(const d2k_tls *t);
 uint32_t d2k_tls_rx_record_missing(const d2k_tls *t);
 

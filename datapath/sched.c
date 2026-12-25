@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -41,7 +41,10 @@ struct d2k_sched {
     entry   *heap;
     size_t   n;
 
-    size_t  *freelist;
+    /* The same links form the free list and each occupied packet chain.
+       Its byte length determines where the chain ends. */
+    size_t  *next;
+    size_t   first;
     size_t   nfree;
 
     uint64_t next_seq;
@@ -66,13 +69,13 @@ d2k_sched *d2k_sched_new(size_t slots, size_t slot_size) {
     s->slot_size = slot_size;
     s->mem = calloc(slots, slot_size);
     s->heap = calloc(slots, sizeof *s->heap);
-    s->freelist = calloc(slots, sizeof *s->freelist);
-    if (!s->mem || !s->heap || !s->freelist) {
+    s->next = calloc(slots, sizeof *s->next);
+    if (!s->mem || !s->heap || !s->next) {
         d2k_sched_free(s);
         return NULL;
     }
     for (size_t i = 0; i < slots; i++) {
-        s->freelist[i] = slots - 1 - i;   /* сверху стека — слот 0 */
+        s->next[i] = i + 1;
     }
     s->nfree = slots;
     return s;
@@ -84,7 +87,7 @@ void d2k_sched_free(d2k_sched *s) {
     }
     free(s->mem);
     free(s->heap);
-    free(s->freelist);
+    free(s->next);
     free(s);
 }
 
@@ -135,33 +138,45 @@ int d2k_sched_push(d2k_sched *s, uint64_t due_ns, const uint8_t *data, size_t le
 }
 
 static int push(d2k_sched *s, uint64_t due_ns, const uint8_t *data, size_t len,
-                const d2k_key *key, uint64_t execution, int owned, uint32_t id);
+                const d2k_key *key, uint64_t execution, int owned, uint32_t id, int routed);
 
 int d2k_sched_push_serial(d2k_sched *s, uint64_t due_ns, const uint8_t *data, size_t len,
                           const d2k_key *key, uint64_t execution) {
-    return push(s, due_ns, data, len, key, execution, 0, 0);
+    return push(s, due_ns, data, len, key, execution, 0, 0, 0);
+}
+
+int d2k_sched_push_routed(d2k_sched *s, uint64_t due_ns, const uint8_t *data, size_t len,
+                          const d2k_key *key, uint64_t execution) {
+    return push(s, due_ns, data, len, key, execution, 0, 0, 1);
 }
 
 int d2k_sched_push_owned(d2k_sched *s, uint64_t due_ns, const uint8_t *data, size_t len,
                          uint32_t id) {
-    return push(s, due_ns, data, len, NULL, 0, 1, id);
+    return push(s, due_ns, data, len, NULL, 0, 1, id, 0);
 }
 
 static int push(d2k_sched *s, uint64_t due_ns, const uint8_t *data, size_t len,
-                const d2k_key *key, uint64_t execution, int owned, uint32_t id) {
+                const d2k_key *key, uint64_t execution, int owned, uint32_t id, int routed) {
     if (!s || !data || len == 0) {
         return -2;
     }
-    if (len > s->slot_size) {
+    if (len > (routed ? D2K_SCHED_SLOT_MAX : s->slot_size)) {
         s->refusals++;
         return -2;
     }
-    if (s->n >= s->cap || s->nfree == 0) {
+    size_t need = len <= s->slot_size ? 1 : 1 + (len - 1) / s->slot_size;
+    if (s->n >= s->cap || need > s->nfree) {
         s->refusals++;
         return -1;
     }
-    size_t slot = s->freelist[--s->nfree];
-    memcpy(s->mem + slot * s->slot_size, data, len);
+    size_t slot = s->first;
+    for (size_t off = 0; off < len;) {
+        size_t n = len - off < s->slot_size ? len - off : s->slot_size;
+        memcpy(s->mem + s->first * s->slot_size, data + off, n);
+        s->first = s->next[s->first];
+        off += n;
+    }
+    s->nfree -= need;
 
     s->heap[s->n].due_ns = due_ns;
     s->heap[s->n].seq = s->next_seq++;
@@ -190,6 +205,20 @@ int d2k_sched_pop_due_serial(d2k_sched *s, uint64_t now_ns,
                              uint8_t *out, size_t outcap, size_t *len,
                              d2k_key *key, uint64_t *execution) {
     return d2k_sched_pop_due_ex(s, now_ns, out, outcap, len, key, execution, NULL, NULL);
+}
+
+static void take_slots(d2k_sched *s, const entry *e, uint8_t *out) {
+    size_t slot = e->slot;
+    for (size_t off = 0; off < e->len;) {
+        size_t n = e->len - off < s->slot_size ? e->len - off : s->slot_size;
+        if (out) memcpy(out + off, s->mem + slot * s->slot_size, n);
+        size_t next = s->next[slot];
+        s->next[slot] = s->first;
+        s->first = slot;
+        s->nfree++;
+        slot = next;
+        off += n;
+    }
 }
 
 int d2k_sched_pop_due_ex(d2k_sched *s, uint64_t now_ns,
@@ -229,7 +258,7 @@ int d2k_sched_pop_due_ex(d2k_sched *s, uint64_t now_ns,
             if (owner_id) { *owner_id = s->heap[0].owner_id; }
             if (len) { *len = 0; }
         }
-        s->freelist[s->nfree++] = s->heap[0].slot;
+        take_slots(s, &s->heap[0], NULL);
         s->n--;
         if (s->n > 0) {
             s->heap[0] = s->heap[s->n];
@@ -237,7 +266,7 @@ int d2k_sched_pop_due_ex(d2k_sched *s, uint64_t now_ns,
         }
         return was_owned ? -1 : 0;
     }
-    memcpy(out, s->mem + s->heap[0].slot * s->slot_size, s->heap[0].len);
+    take_slots(s, &s->heap[0], out);
     if (len) {
         *len = s->heap[0].len;
     }
@@ -247,7 +276,6 @@ int d2k_sched_pop_due_ex(d2k_sched *s, uint64_t now_ns,
     if (execution) { *execution = s->heap[0].execution; }
     if (owned) { *owned = s->heap[0].owned; }
     if (owner_id) { *owner_id = s->heap[0].owner_id; }
-    s->freelist[s->nfree++] = s->heap[0].slot;
 
     s->n--;
     if (s->n > 0) {

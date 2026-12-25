@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -98,6 +98,7 @@ struct d2k_tls12 {
     int have_io;
     uint64_t rx_wire_bytes;
     uint32_t rx_record_missing;
+    uint8_t rx_eof;
     uint8_t rx_alert;
     d2k_suite suite;       /* hash/HMAC/AEAD family from suite.c */
     size_t   iv_len;       /* GCM: 4; ChaCha20-Poly1305: 12 */
@@ -166,6 +167,7 @@ static int read_exact(d2k_tls12 *t, uint8_t *buf, size_t n, int body, int64_t de
             long r=t->io.read(t->io.context,buf+got,n-got,
                 (int)(left>INT_MAX?INT_MAX:left),err,errcap);
             if(r<=0 || (size_t)r>n-got) {
+                if (!r) t->rx_eof = 1;
                 if(!r)say(err,errcap,"measurement stream closed during TLS 1.2 record");
                 else if(r>0)say(err,errcap,"measurement stream exceeded read capacity");
                 return -1;
@@ -185,6 +187,7 @@ static int read_exact(d2k_tls12 *t, uint8_t *buf, size_t n, int body, int64_t de
         if (pr == 0) { continue; }
         ssize_t r = recv(t->fd, buf + got, n - got, 0);
         if (r == 0) {
+            t->rx_eof = 1;
             say(err, errcap, "соединение закрыто на %zu-м байте из %zu", got, n);
             return -1;
         }
@@ -948,5 +951,6 @@ const char *d2k_tls12_alpn(const d2k_tls12 *t) { return t ? t->alpn : ""; }
 void d2k_tls12_free(d2k_tls12 *t) { free(t); }
 
 uint64_t d2k_tls12_rx_wire_bytes(const d2k_tls12 *t) { return t ? t->rx_wire_bytes : 0; }
+int d2k_tls12_rx_eof(const d2k_tls12 *t) { return t && t->rx_eof; }
 uint8_t d2k_tls12_rx_alert(const d2k_tls12 *t) { return t ? t->rx_alert : 0; }
 uint32_t d2k_tls12_rx_record_missing(const d2k_tls12 *t) { return t ? (t->rx_record_missing) : 0; }

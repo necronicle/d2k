@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -102,6 +102,7 @@ struct d2k_tls {
     d2k_tls_io io;
     uint64_t rx_wire_bytes;
     uint32_t rx_record_missing;
+    uint8_t rx_eof;
     uint8_t rx_alert;
     uint8_t  c_key[32], c_iv[12];
     uint8_t  s_key[32], s_iv[12];
@@ -172,6 +173,7 @@ static int read_exact(d2k_tls *t, uint8_t *buf, size_t n, int body, int64_t dead
             long r=t->io.read(t->io.context,buf+got,n-got,
                 left>INT32_MAX?INT32_MAX:(int)left,err,errcap);
             if(r<=0 || (size_t)r>n-got) {
+                if (!r) t->rx_eof = 1;
                 last_read_errno = r==0 ? -1 : (r<0 ? errno : EINVAL);
                 if(r==0)say(err,errcap,"measurement transport closed during TLS record");
                 else if(r>0)say(err,errcap,"measurement transport returned an invalid length");
@@ -192,6 +194,7 @@ static int read_exact(d2k_tls *t, uint8_t *buf, size_t n, int body, int64_t dead
         if (pr == 0) { continue; }
         ssize_t r = recv(t->fd, buf + got, n - got, 0);
         if (r == 0) {
+            t->rx_eof = 1;
             say(err, errcap, "соединение закрыто на %zu-м байте из %zu", got, n);
             last_read_errno = -1;
             return -1;
@@ -379,6 +382,25 @@ static size_t form_prepare(d2k_tls *t, const uint8_t *form, size_t n,
         size_t el = (size_t)ch[q + 2] << 8 | ch[q + 3];
         q += 4;
         if (q + el > end) goto bad;
+        /* SessionTicket (RFC 5077) can be nonempty even on a client
+           offering TLS 1.3. Never present the originating session's ticket. */
+        if (et == 35 && el && d2k_t13_random(ch + q, el)) goto rnd;
+        /* Ordinary HTTPS reaches this form only for GREASE. A real ECH
+           exchange uses the separate configured-origin path. Do not carry
+           the observed encapsulation or encrypted payload into a new flow. */
+        if (et == 0xfe0d) {
+            if (el < 10 || ch[q] != 0) goto bad;
+            size_t enc = get16(ch + q + 6);
+            if (enc > el - 10) goto bad;
+            size_t payload = get16(ch + q + 8 + enc);
+            if (!payload || payload != el - 10 - enc) goto bad;
+            if (d2k_t13_random(ch + q + 5, 1) ||
+                (enc && d2k_t13_random(ch + q + 8, enc)) ||
+                d2k_t13_random(ch + q + 10 + enc, payload)) goto rnd;
+        }
+        /* A retry cookie, early data or renegotiation belongs to an
+           existing connection and is not an independent full handshake. */
+        if (et == 44 || et == 42 || (et == 0xff01 && (el != 1 || ch[q]))) goto bad;
         if (et == 43) { /* ClientHello.supported_versions */
             if (el < 3 || ch[q] != el - 1 || (ch[q] & 1)) goto bad;
             for (size_t i = q + 1; i < q + el; i += 2)
@@ -1119,6 +1141,7 @@ void d2k_tls_free(d2k_tls *t) {
 }
 
 uint64_t d2k_tls_rx_wire_bytes(const d2k_tls *t) { return t ? t->rx_wire_bytes + (t->v12 ? d2k_tls12_rx_wire_bytes(t->v12) : 0) : 0; }
+int d2k_tls_rx_eof(const d2k_tls *t) { return t && (t->v12 ? d2k_tls12_rx_eof(t->v12) : t->rx_eof); }
 uint8_t d2k_tls_rx_alert(const d2k_tls *t) { return t ? (t->v12 ? d2k_tls12_rx_alert(t->v12) : t->rx_alert) : 0; }
 uint32_t d2k_tls_rx_record_missing(const d2k_tls *t) { return t ? (t->v12 ? d2k_tls12_rx_record_missing(t->v12) : t->rx_record_missing) : 0; }
 

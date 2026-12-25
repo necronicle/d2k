@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -29,6 +29,7 @@ int main(void) {
         uint64_t before=d2k_tls12_rx_wire_bytes(t);
         long got=d2k_tls12_read(t,out,sizeof out,200,err,sizeof err);
         CHECK(d2k_tls12_rx_wire_bytes(t)-before==n);
+        CHECK(d2k_tls12_rx_eof(t)==(mode==0 || mode==2));
         CHECK(d2k_tls12_rx_record_missing(t)==(mode==0?2384u:0u));
         if(mode==3)CHECK(got==(long)sizeof plain&&!memcmp(out,plain,sizeof plain));
         else CHECK(got<0&&out[0]==0xa5);

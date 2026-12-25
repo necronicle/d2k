@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -506,6 +506,11 @@ static void test_record_endpoint_stream_candidate(void) {
 
 #include "d2k_preflight_lease.h"
 #include <arpa/inet.h>
+static int rx_watch_adds,rx_watch_dels;
+static void rx_test_watch(const d2k_pf_scope *scope,uint16_t sport,const uint8_t id[16],uint64_t until) {
+    CHECK(scope->client[1]==1 && scope->server[1]==2 && sport==21 && id[0]==1,"rx exact watch");
+    if(until) { CHECK(until==30,"rx watch expiry");rx_watch_adds++; } else rx_watch_dels++;
+}
 static void rx_trial(void) {
     const uint8_t epoch[16]={3};
     d2k_plantab *t=d2k_plantab_new(1);
@@ -544,6 +549,26 @@ static void rx_trial(void) {
     CHECK(!d2k_rx_trial_set(t,&a,13,20,id,mktcp()),"rx reinstall");
     d2k_plantab_clear_probes(t);
     CHECK(!d2k_rx_trial_find(t,&a,21,epoch,1,14),"rx disconnect");
+    d2k_rx_trial_watch(t,rx_test_watch);
+    p=mktcp();
+    CHECK(!d2k_rx_trial_set_goal(t,&a,20,30,id,p,45056),"rx progress install");
+    CHECK(!rx_watch_adds && !d2k_rx_trial_keep(t,&a,id,21),"no use before test");
+    CHECK(d2k_rx_trial_find(t,&a,21,epoch,1,21)==p && d2k_plantab_binding(t,p,&ctx),"rx goal owner");
+    CHECK(d2k_rx_trial_find(t,&a,21,epoch,1,21)==p && rx_watch_adds==1,"one watch");
+    CHECK(d2k_rx_trial_goal(t,p)==45056 && !d2k_rx_trial_keep(t,&a,id,21),"no keep before progress");
+    CHECK(!d2k_rx_trial_progress(t,&ctx,id,epoch,1,45055,22),"short answer");
+    CHECK(!d2k_rx_trial_progress(t,&ctx,other,epoch,1,45056,22),"wrong trial");
+    CHECK(!d2k_rx_trial_progress(t,&ctx,id,epoch,2,45056,22),"wrong incarnation");
+    CHECK(!d2k_rx_trial_progress(t,&ctx,id,(uint8_t[16]){4},1,45056,22),"wrong epoch");
+    CHECK(!rx_watch_dels && !d2k_rx_trial_find(t,&a,22,epoch,2,22),"no early reuse");
+    CHECK(d2k_rx_trial_progress(t,&ctx,id,epoch,1,45056,23) && rx_watch_dels==1,"stop on progress");
+    CHECK(!d2k_rx_trial_progress(t,&ctx,id,epoch,1,46000,24),"one observation");
+    CHECK(!d2k_rx_trial_keep(t,&a,other,24) && !d2k_rx_trial_find(t,&a,22,epoch,2,24),"await owner");
+    CHECK(d2k_rx_trial_keep(t,&a,id,25) && d2k_rx_trial_find(t,&a,22,epoch,2,25)==p,"scoped reuse");
+    d2k_pf_scope b=a;b.client[1]++;
+    CHECK(!d2k_rx_trial_find(t,&b,22,epoch,3,26) && !d2k_rx_trial_goal(t,p),"no other client or new watch");
+    CHECK(!d2k_rx_trial_keep(t,&a,id,30) && !d2k_rx_trial_find(t,&a,22,epoch,2,30),"never extend");
+    CHECK(rx_watch_adds==1 && rx_watch_dels==1,"no duplicate capture");
     d2k_plantab_free(t);
 }
 

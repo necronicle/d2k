@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -55,6 +55,8 @@
 #include "d2k_quicconn.h"
 #include "d2k_quicprobe.h" /* D2K_QUIC_ARM_DATA_BYTES, d2k_quic_arm_data_judge */
 #include "d2k_tls13.h"
+#include "d2k_hello.h"
+#include <strings.h>
 #include "d2k_tls12.h"
 #include "d2k_verify.h"
 #include "d2k_dns_upstreams.h"
@@ -311,6 +313,7 @@ typedef struct {
     d2k_resource_scan *scan;
     body_capture *capture;
     int local_limit; /* отказ по нашему пределу (строка chunk длиннее буфера) */
+    int http2;
     uint8_t prefix[4096];
     size_t prefix_len;
 } body_stream;
@@ -410,8 +413,8 @@ static int read_http_body(body_stream *s, int status, int has_length,
                           uint64_t *body_bytes, uint64_t *body_expected) {
     *body_bytes = 0;
     *body_expected = has_length ? length : 0;
-    if (status == 204 || status == 304) { return 1; }
-    if (has_length) {
+    if (!s->http2 && (status == 204 || status == 304)) { return 1; }
+    if (!s->http2 && has_length) {
         uint64_t already = (uint64_t)(s->used - s->pos);
         if (already > length) { already = length; }
         body_feed(s, s->buf + s->pos, (size_t)already);
@@ -464,13 +467,22 @@ static int read_http_body(body_stream *s, int status, int has_length,
         if (left <= 0) { snprintf(s->err, s->errcap, "тайм-аут чтения тела"); return 0; }
         if (s->err && s->errcap) s->err[0] = '\0';
         long got = s->rd(s->sess, s->buf, 8192, (int)left, s->err, s->errcap);
-        if (got == 0) { *body_expected = *body_bytes; return 1; }
+        if (got == 0) {
+            if (s->http2 && ((status==204 || status==304) ? *body_bytes!=0 :
+                             (has_length && length!=*body_bytes))) {
+                body_say(s,"HTTP/2: длина DATA не совпала с объявленной");return 0;
+            }
+            if (!has_length) *body_expected = *body_bytes;
+            return 1;
+        }
         if (got < 0) { body_read_reason(s, got); return 0; }
         if (UINT64_MAX - *body_bytes < (uint64_t)got) { body_say(s, "тело вне диапазона"); return 0; }
         body_feed(s, s->buf, (size_t)got);
         *body_bytes += (uint64_t)got;
     }
 }
+
+static int reading_http2(read_fn rd,void *sess);
 
 static int read_status_buf(uint8_t *buf, size_t capacity,
                           read_fn rd, void *sess, int wait_ms,
@@ -495,6 +507,7 @@ static int read_status_buf(uint8_t *buf, size_t capacity,
                           int *conn_close, body_capture *capture, char *err, size_t errcap,
                           d2k_ver_result *out) {
     size_t used = 0;
+    if (out) out->header_eof = 0;
     if (local_limit) { *local_limit = 0; }
     if (conn_close) { *conn_close = 0; }
     if (err && errcap) { err[0] = '\0'; }
@@ -710,6 +723,7 @@ static int read_status_buf(uint8_t *buf, size_t capacity,
                 bs.used = used; bs.pos = hdr_len + 4;
                 bs.until = until; bs.err = err; bs.errcap = errcap;
                 bs.capture = capture;
+                bs.http2=reading_http2(rd,sess);
                 d2k_resource_scan scan = {0};
                 if (html && encoding == 0 && code >= 200 && code < 300 &&
                     (!cloudflare_challenge || !*cloudflare_challenge)) bs.scan = &scan;
@@ -742,7 +756,7 @@ static int read_status_buf(uint8_t *buf, size_t capacity,
                    тело до закрытия соединения (нет ни длины, ни chunked). */
                 if (conn_close) {
                     *conn_close = conn_token_close || (buf[7] == '0' && !conn_token_keep) ||
-                        (!has_length && !chunked && code != 204 && code != 304);
+                        (!bs.http2 && !has_length && !chunked && code != 204 && code != 304);
                 }
                 *http_reply = d2k_http_reply_classify(code, location, encoding,
                     bs.prefix, bs.prefix_len, got + (complete ? 0 : 1));
@@ -777,6 +791,7 @@ static int read_status_buf(uint8_t *buf, size_t capacity,
         err[0] = '\0';
         long got = rd(sess, buf + used, capacity - 1 - used, (int)left, err, errcap);
         if (got <= 0) {
+            if (out && got == 0) out->header_eof = 1;
             if (!err[0]) {
                 if (got == 0) {
                     snprintf(err, errcap, "сервер закрыл соединение до конца заголовков ответа%s",
@@ -824,8 +839,8 @@ static int read_status_rd(read_fn rd, void *sess, int wait_ms,
 void d2k_http_read_response(d2k_http_read_fn rd, void *ctx, int wait_ms,
                             d2k_http_read_result *r, char *err, size_t cap) {
     memset(r, 0, sizeof *r);
-    r->status = read_status_rd(rd, ctx, wait_ms, NULL, &r->body_bytes,
-        NULL, &r->complete, NULL, NULL, NULL, NULL,
+    r->status = read_status_rd(rd, ctx, wait_ms, &r->challenge, &r->body_bytes,
+        &r->body_expected, &r->complete, &r->has_length, &r->chunked, &r->framing_valid, &r->encoding,
         r->location, sizeof r->location, NULL, NULL, &r->reply,
         &r->local_limit, &r->connection_close, NULL, err, cap, NULL);
 }
@@ -840,6 +855,10 @@ d2k_ver_result d2k_verify_probe(const char *ip, uint16_t port, const char *sni,
    Меньше нуля — создать свой, тогда это в точности d2k_verify_probe. */
 typedef int (*write_fn)(void *sess, const uint8_t *buf, size_t len,
                         char *err, size_t errcap);
+
+static long page_h2_read(void *,uint8_t *,size_t,int,char *,size_t);
+static int page_h2_write(void *,const uint8_t *,size_t,char *,size_t);
+static int page_h2_block(uint8_t *,size_t,const char *,const char *,const char *,int);
 
 static int write13(void *sess, const uint8_t *buf, size_t len,
                    char *err, size_t errcap) {
@@ -1010,6 +1029,11 @@ static long read_eof(void *ctx, uint8_t *buf, size_t cap, int wait_ms, char *err
    запрос». Молчание (тайм-аут без закрытия) — обрыв коробкой; закрытие или
    сброс сервером раньше порога — «не применимо». Повтор без роста счётчика
    пакетов — тоже «не применимо»: счёт сломан, а не коробка пропустила. */
+static int reading_http2(read_fn rd,void *sess) {
+    if(rd==read_eof)rd=((eof_reader *)sess)->rd;
+    return rd==page_h2_read;
+}
+
 static void budget_tcp(read_fn rd, write_fn wr, void *sess, const budget_io *io,
                        const char *req, size_t req_len, int deadline_ms,
                        unsigned budget, int conn_close, d2k_ver_result *r) {
@@ -1351,7 +1375,9 @@ static void request_page_budget(read_fn rd, write_fn wr, void *sess,
                                   encoding == 2 ? "gzip, deflate" : "identity";
     for (int redirects = 0; redirects <= 3; redirects++) {
         char req[FETCH_TARGET_MAX + 1024];
-        int n = range_len > 0
+        int n = wr==page_h2_write
+            ? page_h2_block((uint8_t *)req,sizeof req,host,path,accept_encoding,range_len)
+            : range_len > 0
             ? snprintf(req, sizeof req,
                        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\n"
                        "Accept: */*\r\nAccept-Encoding: %s\r\nRange: bytes=0-%d\r\n"
@@ -1388,9 +1414,13 @@ static void request_page_budget(read_fn rd, write_fn wr, void *sess,
         snprintf(r->http_evidence, sizeof r->http_evidence, "%s", http_reply.evidence);
         if (r->cloudflare_challenge) {
             r->level = D2K_VER_CHALLENGE;
+            char size[32]="?";
+            if (r->body_has_length && r->body_framing_valid)
+                snprintf(size,sizeof size,"%llu",(unsigned long long)r->body_expected);
             snprintf(r->reason, sizeof r->reason,
-                     "HTTP %d Cloudflare challenge, тело %s", code,
-                     r->body_complete ? "полное" : "неполное");
+                     "HTTP %d Cloudflare challenge, тело %s (%llu/%s байт)", code,
+                     r->body_complete ? "полное" : "неполное",
+                     (unsigned long long)r->body_bytes,size);
             return;
         }
         /* HTTP 451 — ОТКАЗ САЙТА ТОЛЬКО ОТ САЙТА (24.10.2026).
@@ -1533,6 +1563,16 @@ static void request_page_budget(read_fn rd, write_fn wr, void *sess,
    socket can leave the route selected without that mark, so baseline probes
    must prepare the socket first and pass its already-bound fd to the shared
    connection helper. */
+/* Failure before TLS cannot measure a plan for the ClientHello. Keep
+   SO_ERROR for the scheduler even after the failed socket is closed. */
+static void verify_tcp_failed(d2k_ver_result *r, int error) {
+    if (error == EADDRNOTAVAIL || error == EADDRINUSE || error == EINVAL ||
+        error == EAFNOSUPPORT || error == EBADF || error == EMFILE || error == ENFILE ||
+        error == ENOBUFS || error == ENOMEM || error == EACCES || error == EPERM)
+        r->local_refusal = 1;
+    snprintf(r->reason, sizeof r->reason, "нет TCP (errno=%d, %.110s)", error, strerror(error));
+}
+
 static int verify_contact(int use_fd, const char *ip, uint16_t port,
                           uint32_t mark, uint8_t family, uint8_t *local_addr,
                           uint16_t *local_port, int *out_fd) {
@@ -1549,7 +1589,103 @@ static int verify_contact(int use_fd, const char *ip, uint16_t port,
 }
 
 #include "doh_h2.inc"
+#include "https_h2.inc"
 void d2k_verify_proxy_post(int active) { dh2_proxy_post=active; }
+
+/* Borrowed only for one worker operation (like g_verify_budget). The
+   original hello is never written to, sent verbatim or kept in a catalog. */
+typedef struct {
+    const uint8_t *record;
+    size_t n, sni_at, sni_len, compression, padding;
+} https_form;
+static __thread https_form active_form;
+
+static int form_host(const https_form *f, const char *sni, size_t wire) {
+    return f->record && wire==f->n && sni && strlen(sni)==f->sni_len &&
+        !strncasecmp((const char *)f->record+f->sni_at,sni,f->sni_len);
+}
+
+/* Offer application protocols we can actually exchange. The ordinary
+   verifier must not copy an opaque extension, an HRR cookie, client
+   credentials or the ciphertext of a real ECH connection. */
+int d2k_verify_https_form_set(const uint8_t *b,size_t n,const char *sni,int grease) {
+    active_form=(https_form){0};
+    if (!b || !n) return 0;
+    https_form f={.record=b,.n=n};
+    if(n<44 || n>4096 || !d2k_hello_complete(b,n) || 5+dns16(b+3)!=n ||
+       d2k_hello_sni(b,n,&f.sni_at,&f.sni_len) || !form_host(&f,sni,n))return 0;
+    int ech=d2k_hello_ech_offer(b,n,NULL);
+    if(ech<0 || (ech && !grease))return 0;
+    uint8_t alpn[256];size_t len=0;
+    int has=d2k_hello_alpn(b,n,alpn,sizeof alpn,&len);
+    if(has<0 || (has && !len))return 0;
+    for(size_t i=0;i<len;i+=1+alpn[i]) {
+        if(!((alpn[i]==2 && !memcmp(alpn+i+1,"h2",2)) ||
+             (alpn[i]==8 && !memcmp(alpn+i+1,"http/1.1",8))))return 0;
+    }
+    size_t q=44u+b[43];
+    if(q+2>n)return 0;
+    q+=2+dns16(b+q);
+    if(q>=n)return 0;
+    q+=1+b[q];
+    if(q+2>n || q+2+dns16(b+q)!=n)return 0;
+    q+=2;
+    unsigned names=0,protocols=0;
+    while(q+4<=n) {
+        unsigned type=dns16(b+q), z=dns16(b+q+2);
+        if(q+4+z>n)return 0;
+        switch(type) {
+        case 0:
+            if(++names!=1 || z!=f.sni_len+5 || f.sni_at!=q+9)return 0;
+            break;
+        case 16: if(++protocols!=1)return 0;break;
+        case 21: if(f.padding)return 0;f.padding=q;break;
+        case 27: if(f.compression)return 0;f.compression=q;break;
+        case 5: /* Anonymous OCSP request only. */
+            if(z!=5 || memcmp(b+q+4,"\1\0\0\0\0",5))return 0;
+            break;
+        case 18: case 22: case 23: case 49: if(z)return 0;break;
+        case 10: case 11: case 13: case 28: case 34: case 35: case 41:
+        case 43: case 45: case 50: case 51: case 17513: case 17613:
+        case 0xca34: case 0xfe0d: case 0xff01: break;
+        default:
+            if((type&0x0f0f)!=0x0a0a || type>>8!=(type&255) || z>1)return 0;
+        }
+        q+=4+z;
+    }
+    if(q!=n || !names)return 0;
+    active_form=f;
+    return f.compression ? 2 : 1;
+}
+
+/* The embedded TLS reader checks names on Certificate, and has no
+   CompressedCertificate decoder. Preserve the wire length without offering
+   an encoding it cannot verify. Merge an existing padding extension. */
+static void https_form_bytes(const https_form *f,uint8_t *out) {
+    memcpy(out,f->record,f->n);
+    size_t c=f->compression,p=f->padding;
+    if(c) {
+        size_t z=4+dns16(out+c+2);
+        if(!p) { p=c;out[p]=0;out[p+1]=21; }
+        else {
+            size_t extra=dns16(out+p+2)+z;
+            if(p>c) {
+                memmove(out+c,out+c+z,p-c-z+4);
+                p-=z;
+            } else {
+                size_t end=p+4+dns16(out+p+2);
+                memmove(out+end+z,out+end,c-end);
+            }
+            out[p+2]=(uint8_t)(extra>>8);out[p+3]=(uint8_t)extra;
+        }
+    }
+    if(p)memset(out+p+4,0,dns16(out+p+2));
+}
+static int connect_client_form(int fd,const char *sni,int ms,d2k_tls **out,char *err,size_t cap) {
+    uint8_t hello[4096];
+    https_form_bytes(&active_form,hello);
+    return d2k_tls_connect_form(fd,NULL,sni,hello,active_form.n,ms,out,err,cap);
+}
 
 static d2k_ver_result verify_probe13_internal(int use_fd, const char *ip, uint16_t port,
                                         const char *sni, int deadline_ms,
@@ -1598,7 +1734,7 @@ static d2k_ver_result verify_probe13_internal(int use_fd, const char *ip, uint16
             r.local_refusal = 1;
             snprintf(r.reason, sizeof r.reason, "метка измерительного сокета не поставилась");
         } else {
-            snprintf(r.reason, sizeof r.reason, "нет TCP");
+            verify_tcp_failed(&r, errno);
         }
         return r;
     }
@@ -1609,7 +1745,9 @@ static d2k_ver_result verify_probe13_internal(int use_fd, const char *ip, uint16
     char err[160];
     err[0] = '\0';
     d2k_tls *t = NULL;
-    int tls_rc = ech ? d2k_tls_connect_ech(r.fd, sni, ech, deadline_ms,
+    int client_form=!ech && !explicit_fetch && form_host(&active_form,sni,hello_wire);
+    int tls_rc = client_form ? connect_client_form(r.fd,sni,deadline_ms,&t,err,sizeof err)
+                     : ech ? d2k_tls_connect_ech(r.fd, sni, ech, deadline_ms,
                                           hello_wire, &t, err, sizeof err)
                      : d2k_tls_connect(r.fd, sni, deadline_ms, hello_wire, &t, err, sizeof err);
     if (tls_rc != 0) {
@@ -1624,11 +1762,41 @@ static d2k_ver_result verify_probe13_internal(int use_fd, const char *ip, uint16
     budget_io io = { fd_packets, fd_peer_spoke, &r.fd };
     r.negotiated_tls=d2k_tls_version(t);
     uint64_t wire_before=d2k_tls_rx_wire_bytes(t);
-    request_page_budget(read13, write13, t, host, encoding, path,
-                        deadline_ms, 0, &io, g_verify_budget, &r, err, sizeof err, explicit_fetch,
-                        range_len);
+    const char *alpn=client_form ? d2k_tls_alpn(t) : "";
+    if(client_form && r.name_ok!=1) {
+        r.peer_auth_failed=1;
+        snprintf(r.reason,sizeof r.reason,"TLS-форма: имя не подтверждено сертификатом");
+    } else if(!strcmp(alpn,"h2")) {
+        r.http_version=2;
+        page_h2 *h=calloc(1,sizeof *h);
+        if(!h) {
+            r.local_limit=1;
+            snprintf(r.reason,sizeof r.reason,"не хватило памяти под соединение HTTP/2");
+        } else {
+            h->io.read=read13;h->io.write=write13;h->io.session=t;h->io.wait_ms=deadline_ms;
+            request_page_budget(page_h2_read,page_h2_write,h,host,encoding,path,deadline_ms,
+                                r.negotiated_tls==0x0303,&io,g_verify_budget,&r,err,
+                                sizeof err,explicit_fetch,range_len);
+            if(h->local)r.local_limit=1;
+            if(h->invalid) {
+                r.unsupported=1;
+                r.body_framing_valid=0;
+            }
+            free(h->block);free(h);
+        }
+    } else if(*alpn && strcmp(alpn,"http/1.1")) {
+        r.unsupported=1;
+        snprintf(r.reason,sizeof r.reason,"неподдерживаемый ALPN зонда HTTPS");
+    } else {
+        r.http_version=1;
+        request_page_budget(read13, write13, t, host, encoding, path,
+                            deadline_ms, r.negotiated_tls==0x0303, &io, g_verify_budget, &r,
+                            err, sizeof err, explicit_fetch,range_len);
+    }
     r.rx_tls_wire_bytes=d2k_tls_rx_wire_bytes(t)-wire_before;
     r.rx_tls_alert=d2k_tls_rx_alert(t);
+    if (!r.status && r.http_request_sent && (d2k_tls_rx_eof(t)))
+        r.header_eof=1;
     r.rx_tls_record_missing=d2k_tls_rx_record_missing(t);
     long dp = d2k_verify_packets_hook(r.fd);
     r.data_packets = dp > 0 ? (unsigned)dp : 0;
@@ -1781,7 +1949,7 @@ d2k_ver_result d2k_verify_probe_alpn_on(int use_fd, const char *ip, uint16_t por
     int contact = verify_contact(use_fd, ip, port, 0, r.family,
                                  r.local_addr, &r.local_port, &r.fd);
     if (contact != 0) {
-        snprintf(r.reason, sizeof r.reason, "нет TCP");
+        verify_tcp_failed(&r, errno);
         return r;
     }
     r.level = D2K_VER_TRANSPORT;
@@ -1823,6 +1991,9 @@ static d2k_ver_result verify_probe12_internal(int use_fd, const char *ip, uint16
                                              uint32_t mark, const char *path,
                                              int explicit_fetch, int doh,
                                              int range_len) {
+    if(!explicit_fetch && !doh && form_host(&active_form,sni,hello_wire))
+        return verify_probe13_internal(use_fd,ip,port,sni,deadline_ms,hello_wire,
+                                       encoding,mark,path,NULL,0,range_len);
     d2k_ver_result r;
     memset(&r, 0, sizeof r);
     r.fd = -1;
@@ -1856,7 +2027,7 @@ static d2k_ver_result verify_probe12_internal(int use_fd, const char *ip, uint16
             r.local_refusal = 1;
             snprintf(r.reason, sizeof r.reason, "метка измерительного сокета не поставилась");
         } else {
-            snprintf(r.reason, sizeof r.reason, "нет TCP");
+            verify_tcp_failed(&r, errno);
         }
         return r;
     }
@@ -1887,6 +2058,8 @@ static d2k_ver_result verify_probe12_internal(int use_fd, const char *ip, uint16
     }
     r.rx_tls_wire_bytes=d2k_tls12_rx_wire_bytes(t)-wire_before;
     r.rx_tls_alert=d2k_tls12_rx_alert(t);
+    if (!r.status && r.http_request_sent && (d2k_tls12_rx_eof(t)))
+        r.header_eof=1;
     r.rx_tls_record_missing=d2k_tls12_rx_record_missing(t);
     long dp = d2k_verify_packets_hook(r.fd);
     r.data_packets = dp > 0 ? (unsigned)dp : 0;
@@ -1914,7 +2087,7 @@ d2k_ver_result d2k_verify_probe12_handshake_on(int use_fd, const char *ip, uint1
             r.local_refusal = 1;
             snprintf(r.reason, sizeof r.reason, "метка измерительного сокета не поставилась");
         } else {
-            snprintf(r.reason, sizeof r.reason, "нет TCP");
+            verify_tcp_failed(&r, errno);
         }
         return r;
     }
@@ -2583,6 +2756,8 @@ static d2k_ver_result verify_https_owned(const d2k_tls_io *transport,const d2k_t
         &r,err,sizeof err,1, 0);
     r.rx_tls_wire_bytes=(legacy?d2k_tls12_rx_wire_bytes(tls12):d2k_tls_rx_wire_bytes(tls))-before;
     r.rx_tls_alert=legacy?d2k_tls12_rx_alert(tls12):d2k_tls_rx_alert(tls);
+    if (!r.status && r.http_request_sent && (legacy?d2k_tls12_rx_eof(tls12):d2k_tls_rx_eof(tls)))
+        r.header_eof=1;
     r.rx_tls_record_missing=legacy?d2k_tls12_rx_record_missing(tls12):d2k_tls_rx_record_missing(tls);
     if(https_notify(&watch,D2K_HTTPS_EXCHANGE_END,NULL,0,&r)) {
         r.local_refusal=1;

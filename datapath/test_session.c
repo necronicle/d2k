@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -688,6 +688,102 @@ static const d2k_jrn_entry *last_exchange(const d2k_session *s) {
         if (e && e->kind == D2K_JRN_EXCHANGE) return e;
     }
     return NULL;
+}
+
+static void test_rx_client_progress(void) {
+    uint8_t hello[512],pkt[1700],buf[8192];
+    size_t hl=build_hello(hello);
+    const uint8_t versions[]={0,43,0,3,2,3,4};
+    const uint8_t client_plan[]={
+        'D','2','K','P', 0,1,0,5,0,0,0,4,
+        0,2,0,2,6,1, 1,0,0,4,0,0,0,1, 1,3,0,1,0, 1,9,0,1,1
+    };
+    size_t at=5+4+2+32;
+    at+=1+hello[at];
+    at+=2+((size_t)hello[at]<<8|hello[at+1]);
+    at+=1+hello[at];
+    memcpy(hello+hl,versions,sizeof versions);
+    hl+=sizeof versions;
+    wr16(hello+at,(uint16_t)(hl-at-2));
+    wr16(hello+7,(uint16_t)(hl-9));
+    wr16(hello+3,(uint16_t)(hl-5));
+    const uint8_t sh[47]={22,3,3,0,42,2,0,0,38,3,3,[44]=0x13,[45]=1};
+    const uint8_t rec[1400]={23,3,3,5,115};
+    const uint8_t req[37]={23,3,3,0,32};
+    for(int mode=0;mode<7;mode++) {
+        d2k_session *s=d2k_session_new(64,64);
+        d2k_plan *p=NULL;char err[160];
+        CHECK(!d2k_plan_load(client_plan,sizeof client_plan,&p,err,sizeof err),"rx test plan");
+        d2k_pf_scope scope={.family=4,.client={192,168,1,67},.server={1,2,3,4},
+            .name="hetzner.com",.server_port=htons16(443),.shape=D2K_PLAN_SHAPE_MODERN};
+        CHECK(!d2k_rx_trial_set_goal(d2k_session_plans(s),&scope,0,1000,
+                (uint8_t[16]){86},p,mode==3 ? 0 : 45056),"rx measured client setup");
+        const uint16_t port=47786;
+        uint32_t base=mode==1 ? UINT32_MAX-10000u : 5000;
+        d2k_result r;
+        size_t n=cut_seq(pkt,build_pkt(pkt,port,2,NULL,0),999,0);
+        d2k_session_packet(s,pkt,n,1,buf,sizeof buf,&r);
+        n=cut_seq(pkt,build_rev_pkt(pkt,port,0x12,NULL,0),base-1u,1000);
+        d2k_session_packet(s,pkt,n,2,buf,sizeof buf,&r);
+        n=cut_seq(pkt,build_pkt(pkt,port,0x18,hello,hl),1000,base);
+        d2k_session_packet(s,pkt,n,3,buf,sizeof buf,&r);
+        CHECK(r.applied && r.trial_id[0]==86,"rx applied to client");
+        uint64_t execution=r.execution_id;
+        if(mode!=2)for(size_t i=0;i<=r.n_out;i++)d2k_session_sent(s,4,&r.key,execution);
+        uint32_t cl=1000+(uint32_t)hl;
+        n=cut_seq(pkt,build_rev_pkt(pkt,port,0x18,sh,sizeof sh),base,cl);
+        d2k_session_packet(s,pkt,n,5,buf,sizeof buf,&r);
+        n=cut_seq(pkt,build_pkt(pkt,port,0x18,req,sizeof req),cl,base+sizeof sh);
+        d2k_session_packet(s,pkt,n,6,buf,sizeof buf,&r);
+        cl+=sizeof req;
+        uint32_t pos=base+sizeof sh;
+        for(int i=0;i<(mode>=4?14:35);i++) {
+            n=cut_seq(pkt,build_rev_pkt(pkt,port,0x18,rec,sizeof rec),pos,cl);
+            d2k_session_packet(s,pkt,n,7+i*2,buf,sizeof buf,&r);
+            pos+=sizeof rec;
+            n=cut_seq(pkt,build_pkt(pkt,port,0x10,NULL,0),cl,pos);
+            d2k_session_packet(s,pkt,n,8+i*2,buf,sizeof buf,&r);
+            if(i==24 || i==30)CHECK(last_exchange(s) && last_exchange(s)->code!=D2K_TCP_RX_PROGRESS,
+                                    "25 or 31 packets alone cannot prove client progress");
+        }
+        if(mode>=4) {
+            /* A server FIN can beat curl's RST to the queue. Only the
+               RST is evidence, and only while this trial is being judged. */
+            if(mode==4) {
+                n=cut_seq(pkt,build_pkt(pkt,port,0x11,NULL,0),cl++,pos);
+                d2k_session_packet(s,pkt,n,98,buf,sizeof buf,&r);
+            }
+            n=cut_seq(pkt,build_rev_pkt(pkt,port,0x11,NULL,0),pos,cl);
+            d2k_session_packet(s,pkt,n,99,buf,sizeof buf,&r);
+            CHECK(!last_suspect(s) && r.verdict==D2K_VERDICT_ACCEPT,"FIN alone is not a failed trial");
+            if(mode==5) {
+                const uint64_t deadline=99+3000000000ull;
+                d2k_session_sweep(s,deadline-1);
+                d2k_session_expire(s,deadline-1,120000000000ull);
+                CHECK(d2k_session_flows_tcp(s)==1 && !last_suspect(s),"wait only for a late client reset");
+                d2k_session_expire(s,deadline,120000000000ull);
+                CHECK(!d2k_session_flows_tcp(s) && !last_suspect(s),"short wait expires without a signal");
+            } else {
+                n=cut_seq(pkt,build_pkt(pkt,port,0x14,NULL,0),cl,pos+1);
+                d2k_session_packet(s,pkt,n,100,buf,sizeof buf,&r);
+                const d2k_jrn_entry *late=last_suspect(s);
+                CHECK(late && late->code==D2K_SUSPECT_RST_AFTER_APP && late->execution_id==execution &&
+                      late->trial_id[0]==86,"late client RST retains trial after server FIN");
+            }
+        }
+        const d2k_journal *j=d2k_session_journal(s);
+        int reports=0;
+        for(size_t i=0;i<d2k_journal_count(j);i++) {
+            const d2k_jrn_entry *e=d2k_journal_at(j,i);
+            if(e->kind!=D2K_JRN_EXCHANGE || e->code!=D2K_TCP_RX_PROGRESS)continue;
+            reports++;
+            CHECK(e->num>=45056 && e->execution_id==execution && e->trial_id[0]==86 &&
+                  e->binding.temporary && e->flow_incarnation && e->d_server_hello &&
+                  (e->d_tos&8),"rx progress tied to this execution");
+        }
+        CHECK(reports==(mode<2),"one report after acknowledged progress, also across sequence wrap");
+        d2k_session_free(s);
+    }
 }
 
 static void test_exchange_carries_execution(void) {
@@ -3232,6 +3328,7 @@ int main(void) {
     }
     test_flow_name_reaches_result();
     test_suspect_tells_planned();
+    test_rx_client_progress();
     test_exchange_carries_execution();
     test_acked_hello_reset_without_tls_reply();
     test_late_rst_after_tls_appdata();

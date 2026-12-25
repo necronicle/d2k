@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -51,5 +51,32 @@ int main(void) {
     memset(command+40,0,4);
     d2k_ctlsrv_command(&cx,D2K_CMD_DEL_PREFLIGHT_LEASE,command,n);
     if(d2k_rx_trial_find(d2k_session_plans(cx.sess),&scope,123,(uint8_t[16]){1},1,101))FAIL();
+    /* #86. Byte goal is specific to SET_RX_TRIAL. KEEP cannot be used on
+       an unmeasured flow, with a different token or to change the expiry. */
+    d2k_plantab *tab=d2k_session_plans(cx.sess);
+    const uint8_t epoch[16]={1};
+    command[42]=1;
+    uint64_t bad=cx.bad_cmds;
+    d2k_ctlsrv_command(&cx,D2K_CMD_SET_RX_TRIAL,command,n+sizeof tls);
+    if(cx.bad_cmds!=bad+1)FAIL();
+    command[36]=176; /* 45056 bytes */
+    d2k_ctlsrv_command(&cx,D2K_CMD_SET_RX_TRIAL,command,n+sizeof tls);
+    d2k_binding_context ctx=cx.installed_binding;
+    const d2k_plan *measured=d2k_rx_trial_find(tab,&scope,123,epoch,1,110);
+    if(!measured || !ctx.temporary || d2k_rx_trial_goal(tab,measured)!=45056)FAIL();
+    command[36]=command[42]=0;
+    d2k_ctlsrv_command(&cx,D2K_CMD_KEEP_RX_TRIAL,command,n);
+    if(cx.bad_cmds!=bad+2 || d2k_rx_trial_find(tab,&scope,124,epoch,2,111))FAIL();
+    if(!d2k_rx_trial_progress(tab,&ctx,id,epoch,1,45056,112))FAIL();
+    command[46+name_len]^=1;
+    d2k_ctlsrv_command(&cx,D2K_CMD_KEEP_RX_TRIAL,command,n);
+    command[46+name_len]^=1;
+    command[42]=1;
+    d2k_ctlsrv_command(&cx,D2K_CMD_KEEP_RX_TRIAL,command,n);
+    if(cx.bad_cmds!=bad+4 || d2k_rx_trial_find(tab,&scope,124,epoch,2,113))FAIL();
+    command[42]=0;
+    d2k_ctlsrv_command(&cx,D2K_CMD_KEEP_RX_TRIAL,command,n);
+    if(d2k_rx_trial_find(tab,&scope,124,epoch,2,114)!=measured ||
+       d2k_rx_trial_find(tab,&scope,125,epoch,3,256000000))FAIL();
     d2k_session_free(cx.sess);puts("preflight lease control: all checks passed");return 0;
 }

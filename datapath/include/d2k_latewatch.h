@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -92,6 +92,8 @@ typedef struct {
     struct d2k_raw_base base;
     uint64_t gen;
     uint64_t expires_ns, obs_expires_ns, obs_secs;
+    uint64_t rx_expires_ns;
+    uint8_t rx_id[D2K_TRIAL_ID_LEN];
     uint64_t retry_ns, retry_step_ns;
     uint64_t delivered_at_set;
     const char *why;
@@ -138,6 +140,9 @@ void d2k_lw_start(d2k_lw *lw, uint64_t now);
  * (ставится или уже стоит), -1 — мест/способа нет. */
 int  d2k_lw_trial_add(d2k_lw *lw, const d2k_ct_tuple *t, uint64_t expires_ns, uint64_t now);
 void d2k_lw_trial_del(d2k_lw *lw, const d2k_ct_tuple *t, uint64_t now);
+/* The client trial shares delivery with other observers, but owns only
+   its own token. Zero expiry releases that token. */
+void d2k_lw_rx(d2k_lw *,const d2k_ct_tuple *,const uint8_t id[16],uint64_t until,uint64_t now);
 
 /* Позднее наблюдение t на seconds под токеном. Подтверждение (ops.ack) — по
  * готовности доставки; срок — от неё. Отказ — ops.ack(0, причина). Повторный

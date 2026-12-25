@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -12,6 +12,7 @@
 #include "d2k_contract.h"
 
 static int failures, legacy_calls, modern_calls, baseline_calls;
+static int cancel_after_get, cancel_requested;
 static int expected_legacy;
 static const char *expected_path;
 static size_t expected_wire;
@@ -35,13 +36,15 @@ static int retry_outcome;
    при этом остальные identity режутся на ~23 КБ. Ответ не начался — мерить
    было нечем. Маска номеров вызовов, которые вернут пустой ответ. */
 static unsigned unstarted;
-static uint8_t peer_alert;
+static uint8_t peer_alert, header_eof;
+static int alert_start;
 static int short_206;
 static int complete_ok;
 static int send_fail;
 /* Поле 17.10.2026, LR-rx8-1, rua.gr: «identity-1 HTTP 200, тело 4497/0,
    complete=0» — поток встал на ~6 КБ, ниже полосы: тоже нечем мерить. */
 static unsigned early_cut;
+static int early_fixed,early_challenge;
 static int full_non_2xx;
 static int expected_gzip_call2 = -1;
 static const char *hint_host, *hint_for_path, *cut_path, *last_path;
@@ -215,8 +218,10 @@ d2k_ver_result d2k_verify_probe_baseline(const char *ip, uint16_t port,
         }
     }
     if (unstarted & (1u << baseline_calls)) {
+        if(cancel_after_get==baseline_calls+1)
+            __atomic_store_n(&cancel_requested,1,__ATOMIC_RELAXED);
         memset(&r, 0, sizeof r); r.fd = -1;
-        r.rx_tls_alert=peer_alert;
+        r.rx_tls_alert=baseline_calls>=alert_start?peer_alert:0;r.header_eof=header_eof;
         r.level = D2K_VER_HANDSHAKE; r.name_ok = 1; r.negotiated_tls = 0x0304;
         r.http_request_sent = 1;   /* запрос ушёл, ответа нет — молчание сервера */
         snprintf(r.reason, sizeof r.reason,
@@ -260,6 +265,15 @@ d2k_ver_result d2k_verify_probe_baseline(const char *ip, uint16_t port,
         r.http_request_sent = 1;
         r.status = 200; r.body_framing_valid = 1; r.body_chunked = 1;
         r.body_bytes = 4497; r.rx_tls_wire_bytes = 6063; r.rx_tls_record_missing = 1342;
+        if(early_fixed) {
+            r.body_has_length=1; r.body_chunked=0; r.body_expected=5164;
+            r.body_bytes=3251+(baseline_calls & 1); r.rx_tls_record_missing=0;
+            if(early_challenge) {
+                r.status=403; r.cloudflare_challenge=1; r.level=D2K_VER_CHALLENGE;
+                if(early_challenge==2) { r.body_complete=1; r.body_bytes=r.body_expected; }
+                if(early_challenge==3) { r.body_framing_valid=0; }
+            }
+        }
     }
     if (repeat_missing && baseline_calls == 1) {
         memset(&r, 0, sizeof r); r.fd = -1;
@@ -286,6 +300,10 @@ d2k_ver_result d2k_verify_probe_baseline(const char *ip, uint16_t port,
         } else if (retry_outcome == 2) {
             r.body_has_length = 1; r.body_complete = 1;
             r.body_bytes = r.body_expected = 30182;
+        } else if (retry_outcome == 3) {
+            r.status = 403; r.level = D2K_VER_CHALLENGE; r.cloudflare_challenge = 1;
+            r.body_has_length = r.body_complete = 1;
+            r.body_bytes = r.body_expected = 5164;
         } else if (encoding) {
             r.body_chunked = 1; r.body_encoding = 1; r.body_complete = 1;
             r.body_bytes = r.body_expected = 6000;
@@ -753,6 +771,16 @@ int main(void) {
     CHECK(strstr(passed.rx_reason, "30182") != NULL);
     /* Отрицательное измерение — тоже не обрыв: пути обрыва нет. */
     CHECK(!passed.measured_path[0]);
+    /* A challenge for a linked asset cannot supply the original document's
+       short 403 or identify the client's stalled path. */
+    retry_outcome = 3; baseline_calls = 0; last_path = NULL; hint_status = 200;
+    d2k_vol_result asset_challenge = {0};
+    probe_response_volume(&asset_challenge, "127.0.0.1", 443, "context.test", 0, 1536, 0x2f, NULL);
+    CHECK(baseline_calls == 2 && asset_challenge.rx_challenge && asset_challenge.rx_unmeasured);
+    CHECK(!asset_challenge.rx_short && !asset_challenge.rx_short_status && !asset_challenge.rx_short_bytes);
+    CHECK(!asset_challenge.rx_cut && !asset_challenge.rx_direct_complete && !asset_challenge.measured_path[0]);
+    CHECK(strstr(asset_challenge.rx_reason, "5164/5164") && strstr(asset_challenge.rx_reason, "другой ресурс"));
+    CHECK(!strstr(asset_challenge.rx_reason, hint_for_path));
     retry_outcome = 0;
     /* Подсказки нет — честный непроверенный бюджет остаётся как есть, без
        выдумок, и лишнего зонда не заказываем. */
@@ -788,16 +816,92 @@ int main(void) {
     /* Контроль добавлен ревью 02.12.2026: тишина засчитывается, только если
        её повторяет контрольная передача того же вопроса. */
     unstarted = 0xF; expected_gzip_call = -1; baseline_calls = 0;
+    /* #86. The scheduler has handed the target to the client's trial.
+       An in-flight read may finish but there must be no retry or control. */
+    for(int limit=0;limit<=2;limit++) {
+        baseline_calls=0;
+        d2k_vol_result cancelled={0};
+        cancel_after_get=limit;cancel_requested=limit==0;
+        d2k_volume_set_cancel(&cancel_requested);
+        probe_response_volume(&cancelled,"127.0.0.1",443,"context.test",0,1536,0x2f,NULL);
+        d2k_volume_set_cancel(NULL);
+        CHECK(baseline_calls==limit && cancelled.probes==limit && cancelled.rx_unmeasured);
+        CHECK(!cancelled.rx_cut && !cancelled.rx_silent_after_handshake);
+    }
+    cancel_after_get=0;baseline_calls=0;
     d2k_vol_result mute = {0};
     probe_response_volume(&mute, "127.0.0.1", 443, "context.test", 0, 1536, 0x2f, NULL);
     CHECK(baseline_calls == 4 && mute.rx_cut && mute.rx_silent_after_handshake && !mute.rx_unmeasured);
     CHECK(strstr(mute.rx_reason, "ответа нет") != NULL);
+    CHECK(strstr(mute.rx_reason,"wire 0") && strstr(mute.rx_reason,"полных заголовков"));
+    /* Protocol errors and refusals are answers, even without a status. */
+    d2k_ver_result invalid_h2={.level=D2K_VER_HANDSHAKE,.name_ok=1,
+        .negotiated_tls=0x0304,.http_version=2,.http_request_sent=1,.unsupported=1};
+    CHECK(!d2k_volume_rx_silent_after_handshake(&invalid_h2));
+    invalid_h2.unsupported=0; invalid_h2.local_refusal=1;
+    CHECK(!d2k_volume_rx_silent_after_handshake(&invalid_h2));
+    invalid_h2.local_refusal=0; invalid_h2.peer_auth_failed=1;
+    CHECK(!d2k_volume_rx_silent_after_handshake(&invalid_h2));
+    invalid_h2.peer_auth_failed=0; invalid_h2.unsupported=1;
+    invalid_h2.rx_tls_record_missing=5; invalid_h2.rx_tls_wire_bytes=16384;
+    CHECK(!d2k_volume_rx_partial(&invalid_h2));
+    invalid_h2.status=200; invalid_h2.body_framing_valid=invalid_h2.body_has_length=1;
+    invalid_h2.body_bytes=16384; invalid_h2.body_expected=24576;
+    CHECK(!d2k_volume_rx_partial(&invalid_h2));
+    header_eof=1;baseline_calls=0;
+    d2k_vol_result closed={0};
+    probe_response_volume(&closed,"127.0.0.1",443,"context.test",0,1536,0x2f,NULL);
+    CHECK(!closed.rx_cut && !closed.rx_silent_after_handshake && closed.rx_unmeasured);
+    CHECK(strstr(closed.rx_reason,"EOF"));
+    header_eof=0;
     peer_alert=10;baseline_calls=0;
     d2k_vol_result rejected={0};
     probe_response_volume(&rejected,"127.0.0.1",443,"context.test",0,1536,0x2f,NULL);
     CHECK(!rejected.rx_cut && !rejected.rx_silent_after_handshake && rejected.rx_unmeasured);
     CHECK(rejected.rx_alert==10 && rejected.rx_alert_tls==0x0304);
+    CHECK(baseline_calls == 1 && rejected.probes == 1);
+    alert_start=2; baseline_calls=0;
+    d2k_vol_result control_alert={0};
+    probe_response_volume(&control_alert,"127.0.0.1",443,"context.test",0,1536,0x2f,NULL);
+    CHECK(baseline_calls==3 && control_alert.rx_unmeasured && !control_alert.rx_cut);
+    CHECK(control_alert.rx_alert==10 && control_alert.rx_alert_tls==0x0304 &&
+          strstr(control_alert.rx_reason,"alert 10"));
+    alert_start=0;
     peer_alert=0;
+    /* #86. Two empty reads and an HTTP response on the control connection.
+       A partial challenge must survive the hand-off from the control. */
+    unstarted=3; early_cut=4; early_fixed=early_challenge=1; baseline_calls=0;
+    d2k_vol_result mixed={0};
+    probe_response_volume(&mixed,"127.0.0.1",443,"context.test",0,1536,0x2f,NULL);
+    CHECK(baseline_calls==3 && mixed.probes==3 && mixed.rx_unmeasured && mixed.rx_challenge);
+    CHECK(!mixed.rx_cut && !mixed.rx_silent_after_handshake && !mixed.rx_direct_complete && !mixed.rx_short);
+    CHECK(strstr(mixed.rx_reason,"challenge") && strstr(mixed.rx_reason,"403") &&
+          strstr(mixed.rx_reason,"3251/5164") && strstr(mixed.rx_reason,"complete=0"));
+    unstarted=0;
+    for(int step=0;step<3;step++) {
+        /* The challenge replaces identity-2, the tiebreaker or gzip. */
+        noisy_second=step==1;
+        expected_gzip_call=step==2?2:-1;
+        early_cut=step?4:2; baseline_calls=0;
+        d2k_vol_result other={0};
+        probe_response_volume(&other,"127.0.0.1",443,"context.test",0,1536,0x2f,NULL);
+        CHECK(baseline_calls==(step?3:2) && !other.rx_cut && !other.rx_direct_complete);
+        CHECK(other.rx_challenge && other.rx_unmeasured && !other.rx_short);
+        CHECK(strstr(other.rx_reason,step==2?"gzip":step==1?"identity-3":"identity-2"));
+    }
+    expected_gzip_call=-1;
+    early_cut=1; early_challenge=2; baseline_calls=0;
+    d2k_vol_result full_page={0};
+    probe_response_volume(&full_page,"127.0.0.1",443,"context.test",0,1536,0x2f,NULL);
+    CHECK(baseline_calls==1 && full_page.rx_challenge && full_page.rx_short &&
+          full_page.rx_short_status==403 && full_page.rx_short_bytes==5164 &&
+          !full_page.rx_cut && !full_page.rx_direct_complete && !full_page.rx_unmeasured);
+    early_challenge=3; baseline_calls=0;
+    d2k_vol_result bad_length={0};
+    probe_response_volume(&bad_length,"127.0.0.1",443,"context.test",0,1536,0x2f,NULL);
+    CHECK(bad_length.rx_challenge && bad_length.rx_unmeasured && !bad_length.rx_short &&
+          strstr(bad_length.rx_reason,"3251/?") && !strstr(bad_length.rx_reason,"/5164"));
+    early_cut=0; early_fixed=early_challenge=0;
     /* ТИШИНА ПОСЛЕ СБОЯ — ТОЛЬКО ПРИ ПОВТОРЕ КОНТРОЛЕМ (ревью 02.12.2026).
        Первая попытка сорвалась, вторая дошла до рукопожатия и замолчала.
        Пока контрольная передача не повторила тишину, это не обрыв: сервис мог
@@ -850,6 +954,19 @@ int main(void) {
     d2k_vol_result early = {0};
     probe_response_volume(&early, "127.0.0.1", 443, "context.test", 0, 1536, 0x2f, NULL);
     CHECK(baseline_calls == 4 && early.rx_cut && early.rx_at_kb == 23);
+    early_cut=3; early_fixed=1; expected_gzip_call=-1; baseline_calls=0;
+    d2k_vol_result two_small={0};
+    probe_response_volume(&two_small,"127.0.0.1",443,"context.test",0,1536,0x2f,NULL);
+    CHECK(baseline_calls==2 && two_small.rx_unmeasured && !two_small.rx_cut &&
+          !two_small.rx_silent_after_handshake && !two_small.rx_direct_complete && !two_small.rx_short);
+    CHECK(strstr(two_small.rx_reason,"3251/5164") && strstr(two_small.rx_reason,"3252/5164"));
+    early_challenge=1; baseline_calls=0;
+    d2k_vol_result blocked_page={0};
+    probe_response_volume(&blocked_page,"127.0.0.1",443,"context.test",0,1536,0x2f,NULL);
+    CHECK(baseline_calls==1 && blocked_page.rx_unmeasured && !blocked_page.rx_cut &&
+          !blocked_page.rx_silent_after_handshake && !blocked_page.rx_direct_complete && !blocked_page.rx_short);
+    CHECK(strstr(blocked_page.rx_reason,"3251/5164") && strstr(blocked_page.rx_reason,"challenge"));
+    early_fixed=early_challenge=0;
     early_cut = 0; expected_gzip_call = 2;
     /* Завершённый не-2xx ответ выше полосы (403 на 20 КБ) — не rx_unmeasured,
        не rx_short, и не rx_direct_complete. */

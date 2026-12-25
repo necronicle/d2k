@@ -53,6 +53,7 @@ core/*
 !core/*.c
 !core/*.h
 !core/doh_h2.inc
+!core/https_h2.inc
 !core/dns_question_wire.inc
 !core/google_prefixes.inc
 !core/sched_dns.inc

@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -98,10 +98,13 @@ typedef struct rx_entry {
     uint64_t incarnation;
     uint8_t flow_epoch[16];
     uint16_t sport;
+    uint32_t goal;
+    uint8_t watching,progress,kept;
 } rx_entry;
 
 struct d2k_plantab {
     rx_entry *rx;
+    d2k_rx_watch_fn rx_watch;
     uint64_t revision;
     uint64_t next_binding;
     uint8_t epoch[16];
@@ -158,8 +161,18 @@ d2k_plantab *d2k_plantab_new(size_t cap) {
     return t;
 }
 
+void d2k_rx_trial_watch(d2k_plantab *t,d2k_rx_watch_fn watch) {
+    t->rx_watch=watch;
+}
+
+static void rx_unwatch(d2k_plantab *t,rx_entry *e) {
+    if(e->watching && t->rx_watch)t->rx_watch(&e->scope,e->sport,e->plan->binding_trial_id,0);
+    e->watching=0;
+}
+
 static void rx_remove(d2k_plantab *t,rx_entry **slot) {
     rx_entry *e=*slot;
+    rx_unwatch(t,e);
     *slot=e->next;
     d2k_plan_free(e->plan);
     free(e);
@@ -318,10 +331,15 @@ static int rx_same(const d2k_pf_scope *a,const d2k_pf_scope *b) {
 
 int d2k_rx_trial_set(d2k_plantab *t,const d2k_pf_scope *s,uint64_t now,uint64_t until,
                      const uint8_t id[16],d2k_plan *p) {
+    return d2k_rx_trial_set_goal(t,s,now,until,id,p,0);
+}
+
+int d2k_rx_trial_set_goal(d2k_plantab *t,const d2k_pf_scope *s,uint64_t now,uint64_t until,
+                          const uint8_t id[16],d2k_plan *p,uint32_t goal) {
     const uint8_t zero[16]={0};
     size_t n=0;
     if(!t || !s || !p || p->preflight || p->transport!=6 || p->proto!=1 ||
-       !id || !memcmp(id,zero,16) || until<=now || s->path || !s->server_port ||
+       !id || !memcmp(id,zero,16) || until<=now || s->path || !s->server_port || goal>INT32_MAX ||
        (s->family!=4 && s->family!=6) || !memcmp(s->client,zero,s->family==4?4:16) ||
        !memcmp(s->server,zero,s->family==4?4:16) ||
        (s->shape!=D2K_PLAN_SHAPE_MODERN && s->shape!=D2K_PLAN_SHAPE_ECH_TCP) ||
@@ -340,7 +358,7 @@ int d2k_rx_trial_set(d2k_plantab *t,const d2k_pf_scope *s,uint64_t now,uint64_t 
     if(!e){d2k_plan_free(p);return -1;}
     p->binding_exact_shape=1;
     memcpy(p->binding_trial_id,id,16);
-    *e=(rx_entry){.scope=*s,.plan=p,.until=until,.next=t->rx};
+    *e=(rx_entry){.scope=*s,.plan=p,.until=until,.next=t->rx,.goal=goal};
     t->rx=e;
     t->revision++;
     return 0;
@@ -361,7 +379,7 @@ void d2k_rx_trial_del(d2k_plantab *t,const d2k_pf_scope *s,const uint8_t id[16])
 /* A reused TCP tuple is a different trial consumer, even before expiry. */
 static int rx_flow_matches(const rx_entry *e,uint16_t sport,const uint8_t epoch[16],uint64_t incarnation) {
     if(!sport || !incarnation || !epoch || !memcmp(epoch,(uint8_t[16]){0},16))return 0;
-    return !e->sport || (e->sport==sport && e->incarnation==incarnation &&
+    return e->kept || !e->sport || (e->sport==sport && e->incarnation==incarnation &&
                          !memcmp(e->flow_epoch,epoch,16));
 }
 
@@ -389,14 +407,53 @@ const d2k_plan *d2k_rx_trial_find(d2k_plantab *t,const d2k_pf_scope *s,uint16_t 
         if(rx_same(&e->scope,s) && rx_flow_matches(e,sport,epoch,incarnation) &&
            !area_bypassed(t,(const uint8_t *)s->name,strlen(s->name),s->shape,s->family) &&
            !area_bypassed(t,(const uint8_t *)s->name,strlen(s->name),D2K_PLAN_SHAPE_MODERN,s->family)) {
-            e->sport=sport;
-            e->incarnation=incarnation;
-            memcpy(e->flow_epoch,epoch,16);
+            if(!e->sport) {
+                e->sport=sport;
+                e->incarnation=incarnation;
+                memcpy(e->flow_epoch,epoch,16);
+                if(e->goal && t->rx_watch) {
+                    t->rx_watch(s,sport,e->plan->binding_trial_id,e->until);
+                    e->watching=1;
+                }
+            }
             return e->plan;
         }
         slot=&e->next;
     }
     return NULL;
+}
+
+uint32_t d2k_rx_trial_goal(const d2k_plantab *t,const d2k_plan *p) {
+    for(const rx_entry *e=t->rx;e;e=e->next)
+        if(e->plan==p && !e->progress)return e->goal;
+    return 0;
+}
+
+int d2k_rx_trial_progress(d2k_plantab *t,const d2k_binding_context *b,const uint8_t id[16],
+                          const uint8_t epoch[16],uint64_t incarnation,uint32_t bytes,uint64_t now) {
+    for(rx_entry *e=t->rx;e;e=e->next) {
+        d2k_binding_context actual;
+        if(e->progress || !e->goal || !e->sport || now>=e->until || bytes<e->goal ||
+           incarnation!=e->incarnation || memcmp(epoch,e->flow_epoch,16) ||
+           memcmp(id,e->plan->binding_trial_id,16) || !d2k_plantab_binding(t,e->plan,&actual) ||
+           !d2k_binding_equal(&actual,b))continue;
+        rx_unwatch(t,e);
+        e->progress=1;
+        return 1;
+    }
+    return 0;
+}
+
+/* The controller must have received the execution and the progress report.
+   Retain exactly the original scope and absolute expiry. */
+int d2k_rx_trial_keep(d2k_plantab *t,const d2k_pf_scope *s,const uint8_t id[16],uint64_t now) {
+    for(rx_entry *e=t->rx;e;e=e->next)
+        if(e->progress && now<e->until && rx_same(&e->scope,s) &&
+           !memcmp(id,e->plan->binding_trial_id,16)) {
+            e->kept=1;
+            return 1;
+        }
+    return 0;
 }
 
 static const area_entry *area_match(const d2k_plantab *t, const uint8_t *name,

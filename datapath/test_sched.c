@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -55,6 +55,71 @@ int main(void) {
     size_t len = 0;
     d2k_key tag = any_key(6, 1);
     d2k_key back;
+
+    /* Startup observed a tunnel MTU of 1280. The checked IPv4 route now
+       accepts 1500 bytes. Preserve packet identity, order and a held ID. */
+    {
+        d2k_sched *s=d2k_sched_new(4,1280);
+        uint8_t big[1500], out[1500];
+        for(size_t i=0;i<sizeof big;i++) big[i]=(uint8_t)(i*31);
+        CHECK(d2k_sched_push_owned(s,200,big,100,41)==0,"owned");
+        CHECK(d2k_sched_push_routed(s,100,big,sizeof big,&tag,123)==0,"validated 1500 rejected after MTU change");
+        CHECK(d2k_sched_push_routed(s,99,big,sizeof big,&tag,456)==-1,"must refuse atomically when only one slot remains");
+        CHECK(d2k_sched_push_routed(s,100,big,1200,&tag,789)==0,"last free slot");
+        CHECK(d2k_sched_count(s)==3 && d2k_sched_refusals(s)==1,"unexpected count");
+        int owned=0;uint32_t id=0;uint64_t execution=0;
+        memset(out,0,sizeof out);
+        CHECK(d2k_sched_pop_due_ex(s,100,out,sizeof out,&len,&back,&execution,&owned,&id)==1 &&
+              !owned && execution==123 && len==sizeof big && !memcmp(out,big,len) &&
+              d2k_key_equal(&back,&tag),"bad reassembly or execution");
+        CHECK(d2k_sched_pop_due_ex(s,100,out,sizeof out,&len,&back,&execution,&owned,&id)==1 &&
+              !owned && execution==789 && len==1200 && !memcmp(out,big,len),"lost equal deadline");
+        CHECK(d2k_sched_pop_due_ex(s,200,out,sizeof out,&len,&back,&execution,&owned,&id)==1 &&
+              owned && id==41 && len==100 && !memcmp(out,big,len),"lost NFQUEUE owner");
+        CHECK(d2k_sched_push_routed(s,1,big,sizeof big,&tag,987)==0,"reuse");
+        CHECK(d2k_sched_pop_due(s,2,out,1200,&len,&back)==0 && !d2k_sched_count(s),"short output");
+        for(int j=0;j<4;j++)CHECK(d2k_sched_push(s,3,big,1280,&tag)==0,"leaked slot");
+        d2k_sched_free(s);
+    }
+
+    /* A fragmented free list, equal deadlines and a mix of one-, two- and
+       many-slot packets. Compare against a simple ordered reference. */
+    {
+        enum { CAP=19, CELL=31 };
+        struct stored { uint64_t id, at; size_t len; } ref[CAP];
+        size_t n=0,used=0;
+        uint32_t seed=7;
+        d2k_sched *s=d2k_sched_new(CAP,CELL);
+        for(uint64_t step=1;step<=12000;step++) {
+            seed=seed*1664525u+1013904223u;
+            uint8_t bytes[221], out[221];
+            if((!n || (seed & 7u)<5) && step<11970) {
+                size_t len0=1+(seed>>8)%sizeof bytes;
+                for(size_t j=0;j<len0;j++)bytes[j]=(uint8_t)(step+j);
+                size_t needed=(len0+CELL-1)/CELL;
+                uint64_t at=1+(seed>>16)%9;
+                int rc=d2k_sched_push_routed(s,at,bytes,len0,&tag,step);
+                if(used+needed>CAP) CHECK(rc==-1,"overflow changed queue");
+                else {
+                    CHECK(!rc,"unexpected rejection");
+                    ref[n++]=(struct stored){step,at,len0}; used+=needed;
+                }
+            } else if(n) {
+                size_t j=0;
+                for(size_t k=1;k<n;k++) if(ref[k].at<ref[j].at)j=k;
+                uint64_t exec=0;
+                CHECK(d2k_sched_pop_due_serial(s,10,out,sizeof out,&len,&back,&exec)==1 &&
+                    len==ref[j].len && exec==ref[j].id,"lost serial or order");
+                for(size_t k=0;k<ref[j].len;k++)CHECK(out[k]==(uint8_t)(ref[j].id+k),"data mismatch");
+                used-=(ref[j].len+CELL-1)/CELL;
+                memmove(ref+j,ref+j+1,(n-j-1)*sizeof *ref); n--;
+            }
+            CHECK(d2k_sched_count(s)==n,"incorrect active count");
+            if(fails) break;
+        }
+        CHECK(!n && !used,"reference not drained");
+        d2k_sched_free(s);
+    }
 
     /* --- пустая очередь ---------------------------------------------------- */
     {
@@ -251,6 +316,63 @@ int main(void) {
             }
         }
         CHECK(d2k_sched_count(s) == 0, "стресс: очередь не опустела");
+        d2k_sched_free(s);
+    }
+
+    /* --- длинная серия и отказ соседей ------------------------------------ */
+    {
+        enum { CAP=64, CELL=64, N=3000 };
+        d2k_sched *s=d2k_sched_new(CAP,CELL);
+        uint8_t data[1500],out[1500];
+        size_t lens[N];uint32_t ids[N];int have=0;
+        uint64_t refus=0,ex=0;
+        for(uint32_t i=0;i<N;i++) {
+            size_t len=1+(size_t)((i*37u+i/7u)%1500u);
+            for(size_t j=0;j<len;j++)data[j]=(uint8_t)(i+j*13u);
+            /* Hold at most 55 small packets; a large one alternates with
+               neighbours and refusals must not corrupt accepted packets. */
+            size_t need=(len<=CELL)?1:1+(len-1)/CELL;
+            size_t used=0;
+            for(int k=0;k<have;k++)used+=(lens[k]<=CELL)?1:1+(lens[k]-1)/CELL;
+            int expect=(have+1<=55 && used+need<=CAP)?0:-1;
+            int rc=d2k_sched_push_routed(s,1000+i%5,data,len,&tag,i);
+            CHECK(rc==expect,"series push verdict");
+            if(rc==0) {
+                lens[have]=len;ids[have]=i;have++;CHECK(d2k_sched_count(s)==(size_t)have,"series count");
+            } else refus++;
+            CHECK(d2k_sched_refusals(s)==refus,"series refusal count");
+            if(have>=55 || (i%17u)==0) {
+                /* Pop the head (smallest due, then earliest insertion among
+                   held) and verify exact bytes/size; this recycles slots. */
+                size_t pick=0;
+                for(size_t k=1;k<(size_t)have;k++) {
+                    uint32_t a=ids[k],b=ids[pick];
+                    if((a%5u)<(b%5u))pick=k;
+                }
+                CHECK(d2k_sched_pop_due_serial(s,100000,out,sizeof out,&len,&back,&ex)==1,"series pop");
+                if(len!=lens[pick]) {CHECK(0,"series length");break;}
+                uint32_t id=ids[pick];size_t want=(size_t)(1+(id*37u+id/7u)%1500u);
+                if(len!=want){CHECK(0,"series size mismatch");break;}
+                for(size_t j=0;j<len;j++)if(out[j]!=(uint8_t)(id+j*13u)){CHECK(0,"series bytes");break;}
+                memmove(lens+pick,lens+pick+1,((size_t)have-pick-1)*sizeof *lens);
+                memmove(ids+pick,ids+pick+1,((size_t)have-pick-1)*sizeof *ids);
+                have--;
+            }
+            if(fails)break;
+        }
+        while(have>0) {
+            size_t pick=0;
+            for(size_t k=1;k<(size_t)have;k++)
+                if((ids[k]%5u)<(ids[pick]%5u))pick=k;
+            CHECK(d2k_sched_pop_due_serial(s,100000,out,sizeof out,&len,&back,&ex)==1,"series drain");
+            uint32_t id=ids[pick];size_t want=(size_t)(1+(id*37u+id/7u)%1500u);
+            if(len!=want){CHECK(0,"series drain size");break;}
+            for(size_t j=0;j<len;j++)if(out[j]!=(uint8_t)(id+j*13u)){CHECK(0,"series drain bytes");break;}
+            memmove(lens+pick,lens+pick+1,((size_t)have-pick-1)*sizeof *lens);
+            memmove(ids+pick,ids+pick+1,((size_t)have-pick-1)*sizeof *ids);
+            have--;
+        }
+        CHECK(d2k_sched_count(s)==0,"series not empty");
         d2k_sched_free(s);
     }
 

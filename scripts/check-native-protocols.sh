@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # Independent TLS 1.2/1.3 and HTTP/3 application proof over native IPv6.
@@ -13,7 +13,7 @@ if [ "${1:-}" != --inside ]; then
     WORK=$(mktemp -d /tmp/d2k-native-protocols.XXXXXX)
     trap 'rm -rf "$WORK"' EXIT INT TERM
     cd "$ROOT"
-    tar -cf - core/include datapath/include runtime/d2k_protocol.h core/profiles/psl_index.h core/profiles/rx_fake.h core/tcp1620_whitelist.inc core/doh_h2.inc core/dns_question_wire.inc core/verify.c core/dns_upstreams.c core/domain.c core/suite.c core/mlkem.c core/keccak.c core/tls13.c core/tls12.c core/p256.c \
+    tar -cf - core/include datapath/include runtime/d2k_protocol.h core/profiles/psl_index.h core/profiles/rx_fake.h core/tcp1620_whitelist.inc core/doh_h2.inc core/https_h2.inc core/dns_question_wire.inc core/verify.c core/dns_upstreams.c core/domain.c core/suite.c core/mlkem.c core/keccak.c core/tls13.c core/tls12.c core/p256.c \
         core/tls13core.c core/x25519.c core/crypto.c core/hello.c core/hello_profiles.inc \
         core/meas.c core/link.c core/compose.c core/measured.c core/quicconn.c core/quicwire.c core/h3.c \
         tests/native-protocol-probe.c tests/native-h3-server.py scripts/check-native-protocols.sh \

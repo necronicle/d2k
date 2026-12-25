@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -160,6 +160,9 @@ const char *d2k_suspect_text(uint8_t code);
  * answered this execution only, not the application or protocol. Generic RAW
  * trials (proved by exact flow guard) still require ECHO/PROGRESS. */
 #define D2K_RAW_PROOF_REPLY          66
+/* Cumulative TCP data acknowledged by the trial client after ClientHello.
+ * Transport progress only. No claim about the requested HTTPS object. */
+#define D2K_TCP_RX_PROGRESS          67
 
 const char *d2k_refuse_text(uint8_t code);
 

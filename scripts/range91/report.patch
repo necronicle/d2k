@@ -1,0 +1,72 @@
+--- a/run.sh
++++ b/run.sh
+@@ -76,17 +76,32 @@
+     newkey=$(inode "$log") || return 0
+     size=$(bytes "$log") || return 0
+     if [ "$newkey" != "$logkey" ] || [ "$size" -lt "$skip" ]; then
++        # Maintenance copies the retained tail back into the same inode.
++        # Resume after the last processed record, even if its prefix was cut.
+         skip=0
++        if [ -s .cursor ]; then
++            skip=$(awk 'BEGIN {getline mark < ".cursor"}
++                {pos+=length($0)+1}
++                length($0)>=length(mark) && substr($0,length($0)-length(mark)+1)==mark {
++                    print pos; exit
++                }' "$log")
++            if [ -z "$skip" ] || [ "$skip" -gt "$size" ]; then
++                echo log_gap=1 >> "$report"
++                skip=0
++            fi
++        fi
+         echo log_rotated=1 >> "$report"
+     fi
+     logkey=$newkey
+     [ "$size" -gt "$skip" ] || return 0
+-    tail -c "+$((skip+1))" "$log" | head -c "$((size-skip))" | awk -v t="$elapsed" '
+-    /HTTP / {
++    tail -c "+$((skip+1))" "$log" | head -c "$((size-skip))" | awk -v t="$elapsed" -v limit="$((size-skip))" '
++    # Only advance over complete lines. Keep the cursor private.
++    {n=length($0)+1; if (used+n>limit) exit; used+=n; lastline=$0}
++    /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] HTTP [^ ]+[: ]/ || /^(d2kc: )?HTTP доставка / {
+         kind=""
+-        if(index($0,"обрыв после ")) kind="cut"
++        if($0 ~ /^[0-9:]+ HTTP [^ ]+: обрыв после [0-9]+ байт тела, заявленная длина не достигнута/) kind="cut"
+         if(index($0,"поиск не начат")) kind="skipped"
+-        if(index($0,"клиент получил ")) kind="measured"
++        if($0 ~ /: клиент получил [0-9]+ байт, зонд [0-9]+\/[0-9]+/) kind="measured"
+         if(index($0," Range, id=")) kind=index($0,"границы и версия совпали")?"range_ok":"range_failed"
+         if(index($0,"выбор доставки")) kind="selected"
+         if(index($0,"HTTP доставка ")) {
+@@ -103,8 +118,12 @@
+                 last[kind]=substr($0,RSTART,RLENGTH)
+         }
+     }
+-    END {for(k in count) print "t=" t,k,"count=" count[k],last[k]}' >> "$report"
+-    skip=$size
++    END {
++        print used+0 > ".used"
++        if (used) print substr(lastline,length(lastline)>512 ? length(lastline)-511 : 1) > ".cursor"
++        for(k in count) print "t=" t,k,"count=" count[k],last[k]}' >> "$report"
++    read -r consumed < .used
++    skip=$((skip+consumed))
+ }
+ # shellcheck disable=SC2329
+ finish() {
+@@ -128,6 +147,7 @@
+             rc=2
+         fi
+     fi
++    rm -f .cursor .used
+     echo "exit=$rc" >> "$report"
+     rmdir "$lock"
+     [ "$changed" = 1 ] && [ "$rc" != 2 ] && rm -rf "$here/state" "$here/d2kc" "$here/d2kd" "$here/counters"
+@@ -151,6 +171,9 @@
+     mount -o bind "$here/d2kd" "$bin/d2kd"
+     logkey=$(inode "$log" 2>/dev/null || echo none)
+     skip=$(bytes "$log" 2>/dev/null || echo 0)
++    if [ "$skip" -gt 0 ]; then
++        head -c "$skip" "$log" | tail -c 512 | tail -n 1 > .cursor
++    fi
+     "$svc" engine-start
+     pair "$here"
+     p=$(cat "$root/run/d2k.pid")

@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -64,12 +64,29 @@
 #define READ_MIN_MS  1500
 #define READ_MAX_MS  12000
 
+static __thread const int *cancel_flag;
+
+void d2k_volume_set_cancel(const int *flag) {
+    cancel_flag=flag;
+}
+
+static int volume_cancelled(void) {
+    return cancel_flag && __atomic_load_n(cancel_flag,__ATOMIC_RELAXED);
+}
+
+/* A rejected response (for instance RST_STREAM before HEADERS) is not
+   evidence of a silent peer or of a byte limit. */
+static int rx_usable(const d2k_ver_result *r) {
+    return r && !r->local_limit && !r->local_refusal && !r->unsupported &&
+           !r->peer_auth_failed && !r->replay_proof;
+}
+
 /* A partial encrypted record is visible even before the first HTTP header.
    This is suspicion, not a verdict. Unknown versions, replayed hellos and
    local limits cannot establish the application record context. */
 static int rx_wire_partial(const d2k_ver_result *r) {
-    return r && r->level == D2K_VER_HANDSHAKE && r->name_ok == 1 &&
-        !r->status && !r->replay_proof && !r->local_limit &&
+    return rx_usable(r) && r->level == D2K_VER_HANDSHAKE && r->name_ok == 1 &&
+        !r->status &&
         (r->negotiated_tls == 0x0303 || r->negotiated_tls == 0x0304) &&
         r->rx_tls_record_missing &&
         r->rx_tls_wire_bytes >= (uint64_t)D2K_VOL_MIN_KB * 1024;
@@ -89,15 +106,15 @@ int d2k_volume_rx_silent_after_handshake(const d2k_ver_result *r) {
     /* Молчание считается молчанием ТОЛЬКО когда запрос ушёл (ревью
        02.12.2026): нулевой статус после сорвавшейся записи в TLS — это
        «запроса не было», и обрывом ответа такой исход называть нельзя. */
-    return r && r->level == D2K_VER_HANDSHAKE && r->name_ok == 1 &&
-        !r->local_limit && !r->replay_proof && !r->rx_tls_alert && r->http_request_sent &&
+    return rx_usable(r) && r->level == D2K_VER_HANDSHAKE && r->name_ok == 1 &&
+        !r->rx_tls_alert && !r->header_eof && r->http_request_sent &&
         (r->negotiated_tls == 0x0303 || r->negotiated_tls == 0x0304) &&
         r->status == 0 && r->body_bytes == 0 &&
         r->rx_tls_wire_bytes < (uint64_t)D2K_VOL_MIN_KB * 1024;
 }
 
 int d2k_volume_rx_partial(const d2k_ver_result *r) {
-    return rx_wire_partial(r) || (r && r->status >= 200 && r->status < 300 && !r->body_complete &&
+    return rx_wire_partial(r) || (rx_usable(r) && r->status >= 200 && r->status < 300 && !r->body_complete &&
         r->body_encoding == 0 && r->body_framing_valid &&
         r->body_has_length != r->body_chunked &&
         r->body_bytes >= (uint64_t)D2K_VOL_MIN_KB * 1024 &&
@@ -667,25 +684,91 @@ uint64_t d2k_volume_range_for_path(const char *path) {
     return (uint64_t)vol_range_len(path);
 }
 
+/* Keep both observations for diagnostics only. Even an identical short
+   prefix says nothing about the version of the resource or a volume cut. */
+typedef struct {
+    int attempted;
+    char first[96];
+} rx_retry;
+
+static int rx_post_alert(const d2k_ver_result *r) {
+    return r->rx_tls_alert && r->level == D2K_VER_HANDSHAKE && r->name_ok == 1 &&
+           r->http_request_sent && !r->status && !r->body_bytes && !r->local_limit &&
+           !r->peer_auth_failed && !r->replay_proof;
+}
+
+/* #86. An explicit reply can arrive on any GET, including the control
+   after two timeouts. Keep just the framing facts, never its headers or URL.
+   Only a complete short first answer is eligible for the existing #75 path. */
+static int rx_terminal_reply(d2k_vol_result *res, const d2k_ver_result *r,
+                             const char *stage, int first, int identity) {
+    if(volume_cancelled()) {
+        res->rx_unmeasured=1;
+        snprintf(res->rx_reason,sizeof res->rx_reason,"замер отменён");
+        return 1;
+    }
+    if (rx_post_alert(r)) {
+        if (identity) {
+            res->rx_alert = r->rx_tls_alert;
+            res->rx_alert_tls = r->negotiated_tls;
+        }
+        res->rx_unmeasured = 1;
+        snprintf(res->rx_reason, sizeof res->rx_reason,
+                 "%s TLS %04x: alert %u до заголовков HTTP (wire %llu)", stage,
+                 r->negotiated_tls, (unsigned)r->rx_tls_alert, (unsigned long long)r->rx_tls_wire_bytes);
+        return 1;
+    }
+    if (!r->cloudflare_challenge || !r->status) return 0;
+    res->rx_challenge = 1;
+    if (first && r->body_complete && r->body_bytes < (uint64_t)D2K_VOL_MIN_KB * 1024) {
+        res->rx_short = 1;
+        res->rx_short_status = r->status;
+        res->rx_short_bytes = r->body_bytes;
+    } else {
+        res->rx_unmeasured = 1;
+    }
+    char expected[24] = "?";
+    if (r->body_has_length && r->body_framing_valid)
+        snprintf(expected, sizeof expected, "%llu", (unsigned long long)r->body_expected);
+    snprintf(res->rx_reason, sizeof res->rx_reason,
+             "%s HTTP %d challenge, тело %llu/%s, complete=%d, TLS=%04x wire=%llu",
+             stage, r->status, (unsigned long long)r->body_bytes, expected, r->body_complete,
+             r->negotiated_tls, (unsigned long long)r->rx_tls_wire_bytes);
+    return 1;
+}
+
 static d2k_ver_result rx_probe(d2k_vol_result *res, const char *ip, uint16_t port, const char *sni,
                                size_t hello_wire, int tls12, int encoding,
-                               uint32_t mark, const char *path, int *retried) {
+                               uint32_t mark, const char *path, rx_retry *retry) {
+    if (retry) *retry = (rx_retry){0};
+    if(volume_cancelled())return (d2k_ver_result){.fd=-1};
     res->probes++;
-    if (retried) *retried = 0;
     d2k_ver_result r = d2k_verify_probe_path_range_on(-1, ip, port, sni, 6000,
                                                   hello_wire, tls12, encoding, mark, path,
                                                   vol_range_len(path));
+    if(volume_cancelled())return r;
     /* Тот же шум — и ответ, вставший раньше полосы (поле 17.10.2026, LR-rx8-1:
        «HTTP 200, тело 4497/0, complete=0»): ни обрыва в полосе, ни отрицания. */
     int early = r.status >= 200 && r.status < 300 && !r.body_complete &&
                 r.body_bytes < (uint64_t)D2K_VOL_MIN_KB * 1024;
     if ((r.status == 0 || early) && r.level == D2K_VER_HANDSHAKE && r.name_ok == 1 &&
         (r.negotiated_tls == 0x0303 || r.negotiated_tls == 0x0304) &&
-        !r.local_limit && !d2k_volume_rx_partial(&r)) {
+        !r.local_limit && !rx_post_alert(&r) && !r.cloudflare_challenge && !d2k_volume_rx_partial(&r)) {
+        if (retry) {
+            retry->attempted = 1;
+            if (early) {
+                char size[32]="?";
+                if (r.body_has_length && r.body_framing_valid)
+                    snprintf(size,sizeof size,"%llu",(unsigned long long)r.body_expected);
+                snprintf(retry->first, sizeof retry->first,
+                         "HTTP %d %llu/%s TLS=%04x, повтор ", r.status,
+                         (unsigned long long)r.body_bytes, size, r.negotiated_tls);
+            }
+        }
         d2k_verify_close(&r);
         nap_ms(RESPONSE_PROBE_GAP_MS);
+        if(volume_cancelled())return (d2k_ver_result){.fd=-1};
         res->probes++;
-        if (retried) *retried = 1;
         r = d2k_verify_probe_path_range_on(-1, ip, port, sni, 6000,
                                      hello_wire, tls12, encoding, mark, path,
                                      vol_range_len(path));
@@ -709,16 +792,22 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
                                    size_t hello_wire, uint32_t mark, const char *path,
                                    char *retry, size_t retry_cap) {
     if (!res || !ip || !sni || !sni[0] || port == 80) { return 0; }
-    int retried_after_failure = 0;
+    rx_retry attempts;
     d2k_ver_result a = rx_probe(res, ip, port, sni, hello_wire, tls12, 0, mark, path,
-                                &retried_after_failure);
+                                &attempts);
     /* A redirect or retry replaces the previous observation. */
-    res->rx_alert = a.level == D2K_VER_HANDSHAKE && a.name_ok == 1 &&
-        a.http_request_sent && !a.status && !a.body_bytes && !a.local_limit &&
-        !a.peer_auth_failed && !a.replay_proof ? a.rx_tls_alert : 0;
-    res->rx_alert_tls = res->rx_alert ? a.negotiated_tls : 0;
+    res->rx_alert = res->rx_challenge = 0;
+    res->rx_alert_tls = 0;
     /* Длина диапазона, которой мерили, — вместе с путём (T006). */
     res->range_len = d2k_volume_range_for_path(path);
+    /* Only the initial resource has a buffer for a same-host hint.
+       A challenge on that hint cannot stand in for a short first reply. */
+    const int original = retry != NULL;
+    if (rx_terminal_reply(res, &a, original ? "identity-1" : "другой ресурс, identity-1",
+                          original, 1)) {
+        d2k_verify_close(&a);
+        return 0;
+    }
     /* ДИАПАЗОН БЕЗ ОПОРЫ (поле 30.11.2026): ответ 206 обязан назвать свой
        диапазон. Без Content-Range или со стартом не с 0 частичное тело не
        отличить от полного короткого — вывод в любую сторону был бы выдумкой,
@@ -746,10 +835,15 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
         res->n_resources = a.n_resources;
     }
     snprintf(res->rx_reason, sizeof res->rx_reason,
-             "identity-1 HTTP %d, тело %llu/%llu, complete=%d, TLS=%04x wire=%llu missing=%u: %.60s",
-             a.status, (unsigned long long)a.body_bytes,
+             "identity-1 %.88sHTTP %d, тело %llu/%llu, complete=%d, TLS=%04x wire=%llu missing=%u %.40s",
+             attempts.first, a.status, (unsigned long long)a.body_bytes,
              (unsigned long long)a.body_expected, a.body_complete, a.negotiated_tls,
-             (unsigned long long)a.rx_tls_wire_bytes, a.rx_tls_record_missing, a.reason);
+             (unsigned long long)a.rx_tls_wire_bytes, a.rx_tls_record_missing,
+             a.reason);
+    if (a.header_eof && a.http_request_sent && !a.status)
+        snprintf(res->rx_reason, sizeof res->rx_reason,
+                 "TLS %04x: EOF до полных заголовков HTTP (wire %llu)",
+                 a.negotiated_tls, (unsigned long long)a.rx_tls_wire_bytes);
     if (!d2k_volume_rx_partial(&a)) {
         /* ЗАВЕРШЁННЫЙ ОТВЕТ МЕНЬШЕ ПОЛОСЫ — БЮДЖЕТ НЕ ПРОВЕРЕН. Отличаем
            «обрыв не воспроизвёлся» от «мерить было нечем»: ответ дошёл до
@@ -786,9 +880,14 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
                    обрыв не засчитывается: исход остаётся неопределённым
                    (§2.4 — «не измерено» не равно «нет»). */
                 int confirmed = 1;
-                if (retried_after_failure) {
+                if (attempts.attempted) {
                     d2k_ver_result ctl = rx_probe(res, ip, port, sni, hello_wire,
                                                   tls12, 0, mark, path, NULL);
+                    if (rx_terminal_reply(res, &ctl, "контроль после тишины", 0, 1)) {
+                        d2k_verify_close(&ctl);
+                        d2k_verify_close(&a);
+                        return 0;
+                    }
                     confirmed = d2k_volume_rx_silent_after_handshake(&ctl);
                     d2k_verify_close(&ctl);
                 }
@@ -803,7 +902,7 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
                     res->rx_silent_after_handshake = 1;
                     res->rx_at_kb = 0;
                     snprintf(res->rx_reason, sizeof res->rx_reason,
-                             "TLS %04x: рукопожатие прошло, ответа нет (wire %llu)",
+                             "TLS %04x: полных заголовков ответа нет (wire %llu)",
                              a.negotiated_tls, (unsigned long long)a.rx_tls_wire_bytes);
                 }
             } else {
@@ -817,6 +916,11 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
     else res->rx_partial_bytes = a.body_bytes;
     nap_ms(RESPONSE_PROBE_GAP_MS);
     d2k_ver_result b = rx_probe(res, ip, port, sni, hello_wire, tls12, 0, mark, path, NULL);
+    if (rx_terminal_reply(res, &b, "identity-2", 0, 1)) {
+        d2k_verify_close(&a);
+        d2k_verify_close(&b);
+        return 0;
+    }
     snprintf(res->rx_reason, sizeof res->rx_reason,
              "identity-1 partial=%llu/%llu TLS=%04x wire=%llu missing=%u; "
              "identity-2 HTTP %d body=%llu complete=%d TLS=%04x wire=%llu missing=%u: %.40s",
@@ -836,6 +940,12 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
            третий identity-прогон того же домена — см. d2k_volume_rx_needs_repeat. */
         nap_ms(RESPONSE_PROBE_GAP_MS);
         d2k_ver_result c = rx_probe(res, ip, port, sni, hello_wire, tls12, 0, mark, path, NULL);
+        if (rx_terminal_reply(res, &c, "identity-3", 0, 1)) {
+            d2k_verify_close(&a);
+            d2k_verify_close(&b);
+            d2k_verify_close(&c);
+            return 0;
+        }
         int agreed = d2k_volume_rx_pair_agrees(&a, &c);
         snprintf(res->rx_reason, sizeof res->rx_reason,
                  "identity-1 partial=%llu wire=%llu; identity-2 HTTP %d body=%llu "
@@ -860,6 +970,12 @@ static int measure_response_volume(d2k_vol_result *res, const char *ip,
     }
     nap_ms(RESPONSE_PROBE_GAP_MS);
     d2k_ver_result gz = rx_probe(res, ip, port, sni, hello_wire, tls12, 1, mark, path, NULL);
+    if (rx_terminal_reply(res, &gz, "gzip", 0, 0)) {
+        d2k_verify_close(&a);
+        d2k_verify_close(&b);
+        d2k_verify_close(&gz);
+        return 0;
+    }
     snprintf(res->rx_reason, sizeof res->rx_reason,
              "identity %llu/%llu (пакетов %u/%u); gzip HTTP %d, тело %llu, complete=%d, "
              "encoding=%d, пакетов %u; TLS RX wire=%llu/%llu/%llu missing=%u/%u/%u%s",
@@ -906,6 +1022,7 @@ static void probe_response_volume(d2k_vol_result *res, const char *ip,
     nap_ms(RESPONSE_PROBE_GAP_MS);
     (void)measure_response_volume(res, ip, port, sni, tls12, hello_wire, mark, retry,
                                   NULL, 0);
+    if (res->rx_challenge) return;
     /* ПОВТОР НЕ ДОШЁЛ ДО TLS — БЮДЖЕТ ТАК И НЕ ПРОВЕРЕН. Непроверенный
        бюджет первого ответа остаётся в силе: он сказал правду о себе, а
        повтор не сказал ничего. Без этого один неудавшийся повтор отменял бы
@@ -951,6 +1068,7 @@ static d2k_vol_result volume_probe_path(const char *ip, uint16_t port, const cha
         return res;
     }
 
+    if(volume_cancelled())return res;
     int64_t started = now_ms();
     res.probes++;
     int fd = connect_bounded(ip, port, mark, res.reason, sizeof res.reason);
@@ -992,6 +1110,14 @@ static d2k_vol_result volume_probe_path(const char *ip, uint16_t port, const cha
     int read_timeout = READ_MAX_MS;
 
     for (int i = 0; i < D2K_VOL_STEPS; i++) {
+        if(volume_cancelled()) {
+            if(tls)d2k_tls_free(tls);
+            if(tls_legacy)d2k_tls12_free(tls_legacy);
+            close(fd);
+            res.rx_unmeasured=1;
+            snprintf(res.reason,sizeof res.reason,"замер отменён");
+            return res;
+        }
         char req[D2K_VOL_CHUNK + 512];
         int n;
         if (i == 0) {

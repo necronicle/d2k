@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -58,6 +58,7 @@
 #ifndef D2K_HTTPSEARCH_H
 #define D2K_HTTPSEARCH_H
 #define D2K_HS_KEEPALIVE_PROOF 1
+#include "d2k_httprange.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -78,6 +79,7 @@ typedef enum {
     D2K_HS_DECOY          /* ответ на приманку: имя приманки в ответе или
                              400/421 — сервер получил склейку приманки с
                              запросом, а не запрос цели */,
+    D2K_HS_DIFFERENT,     /* another response cannot settle the observed cut */
     D2K_HS_CUT            /* обрыв: заголовки ответа сервера пришли, тело
                              оборвалось раньше заявленной длины (поле 15.10.2026,
                              media5.cdnbase.com: 33120 из 106050 байт) */
@@ -99,7 +101,69 @@ typedef struct {
     char host[256];
     char repeat_path[1024]; /* empty only for generic initial GET / experience */
     int cut;                /* поиск по обрыву ответа: первый запрос — тоже repeat_path */
+    uint64_t cut_bytes;     /* the observed response must get past this offset */
+    uint64_t cut_length;    /* exact Content-Length of the reproduced cut */
+    int range_probe;         /* direct baseline of a client HTTP 200 cut only */
+    d2k_range_object match;
 } d2k_hs_job;
+
+typedef struct {
+    d2k_range_result result;
+    d2k_range_object object;
+    uint64_t from, through;
+    unsigned requests;
+    int status;
+} d2k_hs_range;
+
+/* A verified range choice belongs to exactly one experience and to one live
+   client context. It is a candidate delivery method, never a completed
+   transfer or a DONE mark. */
+#define D2K_HS_DELIVERY_MS (5ll * 60 * 1000)
+typedef struct {
+    uint8_t family;
+    uint8_t server[16];
+    uint8_t client[16];
+    uint16_t client_port; /* host order */
+    char host[256];
+    char path[1024];
+    d2k_range_object object;
+    uint64_t boundary;   /* first byte not confirmed in the client prefix */
+    uint64_t verified;   /* exclusive end proven by the two controls */
+    uint64_t experience; /* diagnostic identity of that search */
+    int64_t expires_ms;  /* absolute CLOCK_MONOTONIC */
+} d2k_hs_delivery;
+
+/* Exact network context of a repeated client request. The old client port
+   belongs to the cut connection and is not required for a new connection;
+   server_port must be 80. */
+typedef struct {
+    uint8_t family;
+    uint8_t client[16], server[16];
+    uint16_t client_port, server_port;
+} d2k_hs_tuple;
+
+typedef enum {
+    D2K_DELIVER_DIRECT = 0, /* nothing sent to the client: keep direct path */
+    D2K_DELIVER_OK = 1,     /* complete body sent */
+    D2K_DELIVER_CLIENT_STOP = 2, /* client closed/cancelled or write failed */
+    D2K_DELIVER_FAILED = 3  /* bytes were sent, transfer incomplete: close */
+} d2k_deliver_result;
+
+typedef struct {
+    uint64_t bytes;        /* body bytes actually sent to the client */
+    uint64_t length;       /* expected body length, 0 without a decision */
+    unsigned requests;     /* Range HTTP requests made by this call */
+    int status;            /* last Range HTTP status observed */
+    int64_t first_byte_ms; /* relative to call start, -1 if nothing sent */
+    int64_t total_ms;
+    size_t peak_buffer;    /* bytes allocated for header + Range part buffers */
+    unsigned sockets_peak; /* controller sockets used by this call */
+    unsigned connections;  /* distinct TCP connections used for the body */
+    unsigned concurrency;  /* simultaneous delivery workers (1 sequential) */
+    int range_result;      /* last d2k_range_result */
+    int cancelled;         /* client socket closed while waiting */
+    uint64_t experience;
+} d2k_hs_deliver_stats;
 
 typedef struct {
     d2k_hs_answer answer;
@@ -118,6 +182,9 @@ typedef struct {
     uint8_t local_ip[16]; /* actual connected socket, not a guessed interface */
     uint16_t local_port; /* host order */
     int fd;               /* его сокет: опоздавший ответ закрывает его */
+    uint64_t received, declared;
+    int http_status;
+    d2k_hs_range range;
 } d2k_hs_result;
 
 /* Порт и срок зонда; тесты подставляют свои. */
@@ -214,6 +281,48 @@ void d2k_httpsearch_ack(d2k_httpsearch *hs, const uint8_t trial_id[16], int ok, 
 int d2k_httpsearch_applied(d2k_httpsearch *hs, const d2k_ev *event);
 /* Ответ зонда. */
 void d2k_httpsearch_result(d2k_httpsearch *hs, const d2k_hs_result *r, int64_t now_ms);
+/* Exact verified range delivery of one experience. 1 — точное совпадение и
+   срок не истёк. Не означает ни DONE, ни состоявшейся передачи клиенту. */
+int d2k_httpsearch_delivery(const d2k_httpsearch *hs, const char *host, uint8_t family,
+                            const uint8_t *server, const uint8_t *client, uint16_t client_port,
+                            const char *path, int64_t now_ms, d2k_hs_delivery *out);
+/* Repeated request context without the old client source port. Ambiguous
+   matches (two live choices for one context) are refused. */
+int d2k_httpsearch_delivery_request(const d2k_httpsearch *hs, const char *host, uint8_t family,
+                            const uint8_t *server, const uint8_t *client, const char *path,
+                            int64_t now_ms, d2k_hs_delivery *out);
+/* Serve one plain GET request from the owned client connection. Nothing is
+   sent when the exact match is absent or the first part fails; after the
+   response headers start, an error returns FAILED and the caller closes the
+   connection without replaying the delivered prefix. */
+d2k_deliver_result d2k_httpsearch_deliver(d2k_httpsearch *hs, const d2k_hs_tuple *tuple,
+                            const char *request, size_t request_len, int client_fd,
+                            int64_t now_ms, d2k_hs_delivery *selected,
+                            d2k_hs_deliver_stats *stats);
+/* Validate that request repeats the verified plain GET of this binding. */
+int d2k_httpsearch_request_matches(const d2k_hs_delivery *d, const char *request, size_t request_len);
+/* Execute one already selected delivery without touching the search state;
+   used by a receiver that owns the accepted client socket. `changed` is set
+   when the origin version differed before the first client byte. */
+typedef struct {
+    int (*open_port)(void *ctx, uint8_t family, int *fd, uint16_t *sport);
+    void (*close_port)(void *ctx, int fd);
+    void *ctx;
+} d2k_hs_deliver_io;
+d2k_deliver_result d2k_httpsearch_deliver_ready(const d2k_hs_delivery *d,
+                            const d2k_hs_tuple *tuple, const char *request,
+                            size_t request_len, int client_fd, int64_t now_ms,
+                            const d2k_hs_deliver_io *io, uint16_t probe_port,
+                            uint16_t probe_ms, d2k_hs_deliver_stats *stats,
+                            int *changed);
+/* Copy live exact delivery bindings for a production receiver. */
+size_t d2k_httpsearch_deliveries(const d2k_httpsearch *hs, int64_t now_ms,
+                                 d2k_hs_delivery *out, size_t max);
+/* Owner-side notification: the origin version of this exact experience
+   changed. A delayed notification for an already replaced experience must
+   not remove the newer binding. 1 — matching binding removed. */
+int d2k_httpsearch_delivery_changed(d2k_httpsearch *hs, const d2k_hs_delivery *d,
+                                    int64_t now_ms);
 /* Сроки: подтверждения, ответа, события APPLIED. */
 void d2k_httpsearch_tick(d2k_httpsearch *hs, int64_t now_ms);
 /* Идёт ли сейчас поиск (для тестов и журнала). */

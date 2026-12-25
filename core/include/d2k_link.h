@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -461,6 +461,9 @@ int d2k_link_set_preflight_trial(int fd,const uint8_t *ip,uint8_t family,uint16_
     uint8_t shape,const char *plan,const uint8_t token[D2K_TRIAL_ID_LEN],char *err,size_t errcap);
 int d2k_link_set_preflight_lease(int,const d2k_pf_scope *,uint32_t,const char *,
     const uint8_t [16],char *,size_t);
+int d2k_link_set_rx_trial(int,const d2k_pf_scope *,uint32_t,uint32_t,const char *,
+    const uint8_t [16],char *,size_t);
+int d2k_link_keep_rx_trial(int,const d2k_pf_scope *,const uint8_t [16],char *,size_t);
 int d2k_link_del_preflight_lease(int,const d2k_pf_scope *,const uint8_t [16],char *,size_t);
 int d2k_link_commit_endpoint_trial(int, const uint8_t *, uint8_t, uint16_t, uint8_t,
     const uint8_t trial[16], char *, size_t);

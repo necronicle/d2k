@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -3204,6 +3204,32 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
        наступает позже первого — сообщить только о первом значит навсегда
        оставить контроллер на уровне 2. */
     const uint8_t appdata_bit = (uint8_t)(1u << (23 - 20));
+    /* #86. Capture the ACK at the first client data after ServerHello.
+       Require subsequent server data AND its cumulative client ACK. A
+       retransmission, handshake bytes or a large conntrack packet count
+       cannot advance this measurement. Offsets wrap with TCP sequence. */
+    if(fl->rx_client_goal && fl->hello_ack_valid && fl->rev_server_hello &&
+       !controller_probe && !fl->controller_probe && !syn && !rst && ack) {
+        uint32_t offset=ack_seq-fl->hello_ack;
+        if(!fwd && inbound_ok && tcp_payload) {
+            uint32_t end=seq+tcp_payload-fl->hello_ack;
+            if(end<=INT32_MAX && end>fl->rx_client_end)fl->rx_client_end=end;
+        } else if(fwd && offset && offset<=fl->rx_client_end) {
+            if(!fl->rx_client_base && tcp_payload)fl->rx_client_base=offset;
+            if(fl->rx_client_base && offset>=fl->rx_client_base &&
+               offset-fl->rx_client_base>=fl->rx_client_goal &&
+               (fl->rev_types&appdata_bit) && fl->plan_done && !fl->damaged &&
+               fl->execution_id && fl->sends_done && !fl->sends_left && !fl->sends_failed) {
+                uint32_t bytes=offset-fl->rx_client_base;
+                fl->rx_client_goal=0;
+                if(d2k_rx_trial_progress(s->plans,&fl->execution_binding,fl->execution_trial_id,
+                                         fl->flow_epoch,fl->incarnation,bytes,now_ns)) {
+                    d2k_jrn_detail det={.tos=fl->rev_types,.server_hello=1,.planned=D2K_PLANNED_YES};
+                    d2k_journal_add_exchange_bound(s->jrn,now_ns,&key,D2K_TCP_RX_PROGRESS,bytes,&det,fl);
+                }
+            }
+        }
+    }
     uint8_t raw_proof = 0;
     if (!fl->controller_probe && !fl->saw_hello && fl->raw_seen && fl->plan_done &&
         has_payload && ack && !rst && !syn)
@@ -3301,6 +3327,20 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             rd32(t + 8) - fl->hello_ack > fl->rev_payload_after_hello;
         const int response_went_on =
             (fl->rev_types & (uint8_t)(1u << (23 - 20))) || ack_beyond;
+        enum { WAIT_CLIENT_FIN=1, WAIT_RX_RST=2 };
+        /* During the one measured client trial only, a server FIN can
+           precede a late client RST. Pass both FINs and retain the owner
+           for the existing FIN grace period. Never infer a failure here. */
+        if(fin && !rst && (!fwd || fl->pending_fin==WAIT_RX_RST) &&
+           fl->rx_client_goal && fl->rev_server_hello && response_went_on &&
+           fl->execution_id && fl->plan_done && !fl->damaged &&
+           fl->sends_done && !fl->sends_left && !fl->sends_failed) {
+            if(!fl->pending_fin)fl->pending_fin_ns=now_ns;
+            fl->pending_fin=WAIT_RX_RST;
+            d2k_capture_forget(&s->capture,&key);
+            out->skipped="закрытие пробы после ответа, ждём возможный сброс";
+            return 0;
+        }
         /* FIN клиента после ответа: поток держим до FIN/RST сервера или до
            молчания и смотрим, не повторится ли FIN с тем же концом. Повтор
            значит, что подтверждения с той стороны не пришло — сервер не
@@ -3313,7 +3353,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         if (fin && !rst && fwd && fl->saw_hello &&
             (fl->plan_done || !fl->controller_probe) && response_went_on) {
             uint32_t fin_seq = rd32(t + 4) + (uint32_t)(total - ihl - doff);
-            if (fl->pending_fin && fl->pending_fin_seq == fin_seq) {
+            if (fl->pending_fin==WAIT_CLIENT_FIN && fl->pending_fin_seq == fin_seq) {
                 d2k_jrn_detail det;
                 memset(&det, 0, sizeof det);
                 det.server_hello = fl->rev_server_hello;
@@ -3322,7 +3362,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             if (!fl->pending_fin || fl->pending_fin_seq != fin_seq) {
                 fl->pending_fin_ns = now_ns; /* окно повтора — от первого FIN */
             }
-            fl->pending_fin = 1; fl->pending_fin_seq = fin_seq;
+            fl->pending_fin = WAIT_CLIENT_FIN; fl->pending_fin_seq = fin_seq;
             d2k_capture_forget(&s->capture, &key);
             out->skipped = "клиент закрывает поток после ответа; ждём подтверждение или повтор FIN";
             return 0; /* retain bounded flow metadata, never hold/drop the FIN */
@@ -3940,6 +3980,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             memcpy(scope.server,ip.dst.bytes,ip.family==6?16:4);
             memcpy(scope.name,pkt+payload_off+tls.sni_off,tls.sni_len);
             use=d2k_rx_trial_find(s->plans,&scope,sport_be,fl->flow_epoch,fl->incarnation,now_ns);
+            if(use)fl->rx_client_goal=d2k_rx_trial_goal(s->plans,use);
         }
         /* Имя и отказ по форме — в результат, для журнала решений (24.10.2026).
            Та же пара, что на UDP выше: по ней видно, видел ли датапат этот

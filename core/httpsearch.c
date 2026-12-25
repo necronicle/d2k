@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -28,6 +28,7 @@
 #include "d2k_httpsearch.h"
 #include "d2k_httpup.h"
 #include "d2k_verify.h"
+#include "d2k_volume.h"
 #include "d2k_plantlv.h"
 #include "../synthesis/http_compose.h"   /* сборка HTTP-плана из свобод (H1..H6) */
 
@@ -43,6 +44,8 @@ int d2k_hs_probe_ms = 6000;
 /* Подтверждение — два опыта подряд; каждый проверяет два полных ответа
    на одной TCP-связи. Одиночный ответ не доказывает keep-alive. */
 #define HS_CONFIRM    2
+/* One blocked write to the owned client connection may wait this long. */
+#define D2K_HS_DELIVERY_WRITE_MS 10000
 
 static int64_t mono_ms(void) {
     struct timespec t;
@@ -61,6 +64,7 @@ const char *d2k_hs_answer_name(d2k_hs_answer a) {
     case D2K_HS_CLOSED:       return "закрытие без ответа";
     case D2K_HS_CONNECT_FAIL: return "соединение не установилось";
     case D2K_HS_DECOY:        return "ответ на приманку, не на запрос цели";
+    case D2K_HS_DIFFERENT:    return "сравнить ответ с обрывом нельзя";
     case D2K_HS_CUT:          return "обрыв тела ответа";
     default:                  return "нет";
     }
@@ -250,6 +254,49 @@ static int hs_exchange_ok(const d2k_hs_result *r) {
          (r->server_closed && r->complete_responses == 1 && r->requests_sent == 1));
 }
 
+/* Two bounded controls on fresh sockets. Neither is a GET under the packet
+   candidate. Never count them as keep-alive replies or APPLIED executions. */
+static int check_range_prefix(void *ctx,const uint8_t *p,size_t n) {
+    return ctx && memcmp(ctx,p,n)!=0;
+}
+
+static void measure_range(const d2k_hs_job *job,d2k_hs_result *r,const hs_reader *rd,
+                          size_t start,size_t end,int64_t deadline) {
+    const uint64_t floor=(uint64_t)D2K_VOL_MIN_KB*1024;
+    if(!job->range_probe || !job->cut || job->cut_bytes<floor || r->received<floor ||
+       r->http_status!=200 || r->requests_sent!=1 || !job->repeat_path[0] ||
+       !end || start>=end || end>rd->used || r->declared<=r->received ||
+       r->declared<=job->cut_bytes)return;
+    d2k_hs_range *q=&r->range;
+    q->result=d2k_range_source(rd->head+start,end-start,r->declared,&q->object);
+    if(q->result!=D2K_RANGE_OK)return;
+    /* Use a piece shorter than both observed prefixes. The 12 KiB value is
+       only the default span: once both measurements and the saved prefix
+       confirm a larger verified range, allow it up to the memory-bounded cap.
+       The generic 12 KiB cut-detection threshold is not changed. */
+    uint64_t smaller=job->cut_bytes<r->received?job->cut_bytes:r->received;
+    uint64_t span=smaller-smaller/4;
+    size_t saved=rd->used>end?rd->used-end:0;
+    if(span>D2K_RANGE_SPAN_MAX)span=D2K_RANGE_SPAN_MAX;
+    if(span>saved)span=saved;
+    if(!span) { q->result=D2K_RANGE_LOCAL;return; }
+    q->object.span=(size_t)span;
+    if(rd->used-end<q->object.span) { q->result=D2K_RANGE_LOCAL;return; }
+    q->from=r->received>job->cut_bytes?r->received:job->cut_bytes;
+    d2k_range_stats st;
+    q->result=d2k_range_read(job->fd,job->host,job->repeat_path,&q->object,0,q->object.span,
+        deadline,check_range_prefix,rd->head+end,&st);
+    q->status=st.status;q->requests=st.requests;
+    if(q->result==D2K_RANGE_STOP)q->result=D2K_RANGE_PREFIX;
+    if(q->result!=D2K_RANGE_OK)return;
+    uint64_t left=r->declared-q->from;
+    uint64_t through=q->from+(left>q->object.span?q->object.span:left);
+    q->result=d2k_range_read(job->fd,job->host,job->repeat_path,&q->object,q->from,through,
+        deadline,check_range_prefix,NULL,&st);
+    q->status=st.status;q->requests+=st.requests;
+    if(q->result==D2K_RANGE_OK)q->through=through;
+}
+
 static void probe_run(const d2k_hs_job *job, d2k_hs_result *r, char *capture, size_t cap);
 void d2k_hs_probe_run(const d2k_hs_job *job, d2k_hs_result *r) {
     size_t cap = D2K_VERIFY_HEADER_LIMIT + 1;
@@ -338,7 +385,9 @@ static void probe_run(const d2k_hs_job *job, d2k_hs_result *r, char *capture, si
     char req[1536];
     for(unsigned request=0;request<2;request++) {
         const char *path=(request||job->cut)&&job->repeat_path[0]?job->repeat_path:"/";
-        int rl=snprintf(req,sizeof req,"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n",path,job->host);
+        int rl=snprintf(req,sizeof req,"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\n"
+            "Accept: */*\r\n%sConnection: keep-alive\r\n\r\n",path,job->host,
+            job->cut_bytes?"Accept-Encoding: identity\r\n":"");
         if(rl<=0||(size_t)rl>=sizeof req){r->answer=D2K_HS_GARBAGE;return;}
         hs_reader reader={0};reader.fd=fd;reader.head=capture;reader.cap=cap;capture[0]=0;
         clock_gettime(CLOCK_MONOTONIC,&reader.sent);
@@ -382,10 +431,40 @@ static void probe_run(const d2k_hs_job *job, d2k_hs_result *r, char *capture, si
         snprintf(r->status,sizeof r->status,"HTTP/1.1 %d",response.status);
         const char *line=reader.head+fstart,*eol=fend?memchr(line,'\r',reader.used-fstart):NULL;
         if(eol){size_t n=(size_t)(eol-line);if(n>=sizeof r->status)n=sizeof r->status-1;memcpy(r->status,line,n);r->status[n]=0;}
+        r->http_status=response.status;
+        r->received=response.body_bytes;
+        r->declared=response.has_length && response.framing_valid ? response.body_expected : 0;
         if(r->answer!=D2K_HS_REAL)return;
+        /* Check EACH response before counting keep-alive successes. An error
+           page or a smaller object cannot answer a question about this cut. */
+        if(job->cut_bytes && (response.status!=200 || response.challenge ||
+            !response.framing_valid || response.encoding ||
+            (job->cut_length && r->declared!=job->cut_length) ||
+            (r->declared && r->declared<=job->cut_bytes) ||
+            (response.complete && r->received<=job->cut_bytes))) {
+            snprintf(r->why,sizeof r->why,"HTTP %d, тело %llu/%llu, исходная граница %llu, длина %llu",
+                response.status,(unsigned long long)r->received,(unsigned long long)r->declared,
+                (unsigned long long)job->cut_bytes,(unsigned long long)job->cut_length);
+            r->answer=D2K_HS_DIFFERENT;return;
+        }
+        if(job->match.length) {
+            d2k_range_object current;
+            if(!fend || fend<=fstart || d2k_range_source(reader.head+fstart,fend-fstart,
+                  r->declared,&current)!=D2K_RANGE_OK ||
+               current.length!=job->match.length || strcmp(current.etag,job->match.etag)) {
+                r->answer=D2K_HS_DIFFERENT;
+                snprintf(r->why,sizeof r->why,"версия объекта не подтверждена");
+                return;
+            }
+        }
         if(!response.complete) {
-            /* Заголовки настоящего ответа пришли, тело — нет: обрыв, не мусор. */
-            r->answer=D2K_HS_CUT;return;
+            char cause[sizeof r->why];
+            snprintf(cause,sizeof cause,"%s",r->why);
+            snprintf(r->why,sizeof r->why,"HTTP %d, тело %llu/%llu, %.72s",response.status,
+                (unsigned long long)r->received,(unsigned long long)r->declared,cause);
+            r->answer=D2K_HS_CUT;
+            measure_range(job,r,&reader,fstart,fend,deadline+2*(int64_t)d2k_hs_probe_ms);
+            return;
         }
         r->complete_responses++;
         if(response.connection_close) {
@@ -575,6 +654,13 @@ typedef struct {
     char key[40];          /* подтверждённый кандидат; "" — нет */
     char repeat_path[1024];
     int cut;               /* поиск идёт по обрыву ответа, не по порталу */
+    uint64_t cut_bytes;    /* consumed with repeat_path on admission */
+    int range_probe;
+    uint8_t cut_client[16]; /* observed client of this cut experience */
+    uint16_t cut_client_port;
+    int cut_have_client;
+    d2k_hs_delivery *deliveries; /* verified range choices of exact experiences */
+    size_t n_deliveries, cap_deliveries;
     int repro_gap, evidence_lost;
     live_failure *failures;
     size_t n_failures;
@@ -587,7 +673,17 @@ typedef struct {
     int64_t wall;          /* когда подтверждён (стенные часы, из файла) */
 } rec;
 
-typedef struct { char host[256]; uint8_t family, addr[16]; } pend;
+typedef struct {
+    char host[256];
+    uint8_t family, addr[16];
+    char repeat_path[1024];
+    int cut;
+    uint64_t cut_bytes, cut_length;
+    int range_probe;
+    uint8_t client[16];
+    uint16_t client_port;
+    int have_client;
+} pend;
 
 /* ПРЕДЕЛЫ HTTP-СОСТОЯНИЯ — ПО ЖИЗНЕННОМУ ЦИКЛУ, А НЕ БЮДЖЕТ ПОИСКА.
    Поиск HTTP ведёт одну цель за раз, остальные ждут в очереди. Ждущих целей
@@ -626,6 +722,14 @@ struct d2k_httpsearch {
         uint8_t family, addr[16];
         int recheck;
         int cut;
+        uint64_t cut_bytes, cut_length;
+        int range_probe;
+        d2k_hs_range range;
+        uint8_t client[16];
+        uint16_t client_port;
+        int have_client;
+        unsigned trials_executed; /* candidate trials with matching APPLIED */
+        int unmeasured;           /* a candidate was not confirmed executed */
         char cands[N_CANDS * 4 + 8][40];
         size_t n_cands, idx;
         int ok;            /* настоящих ответов подряд у текущего кандидата */
@@ -690,6 +794,78 @@ static rec *rec_find(const d2k_httpsearch *hs, const char *host, uint8_t family)
     return NULL;
 }
 
+#define HS_DELIVERIES_MAX 8
+static int delivery_same_context(const d2k_hs_delivery *d,uint8_t family,const uint8_t *server,
+                                 const uint8_t *client,uint16_t client_port,const char *path) {
+    size_t n=family==6?16:4;
+    return d->family==family && !memcmp(d->server,server,n) && !memcmp(d->client,client,n) &&
+           d->client_port==client_port && !strcmp(d->path,path);
+}
+/* Replace only the same exact experience context; keep other clients/paths.
+   A repeat request arrives on a new source port, so the stored identity is the
+   client address + server + path, not the cut connection's port. */
+static int delivery_same_request(const d2k_hs_delivery *d,uint8_t family,const uint8_t *server,
+                                 const uint8_t *client,const char *path) {
+    size_t n=family==6?16:4;
+    return d->family==family && !memcmp(d->server,server,n) && !memcmp(d->client,client,n) &&
+           !strcmp(d->path,path);
+}
+static int delivery_put(rec *r,const d2k_hs_delivery *in,int64_t now) {
+    for(size_t i=0;i<r->n_deliveries;i++) {
+        d2k_hs_delivery *old=&r->deliveries[i];
+        if(!delivery_same_request(old,in->family,in->server,in->client,in->path))continue;
+        if(old->expires_ms>now && old->object.length==in->object.length &&
+           !strcmp(old->object.etag,in->object.etag)) {
+            /* A repeat observation of the same version keeps the original
+               experience identity; it does not create a duplicate binding. */
+            return 1;
+        }
+        *old=*in;
+        return 1;
+    }
+    size_t kept=0;
+    for(size_t i=0;i<r->n_deliveries;i++)
+        if(r->deliveries[i].expires_ms>now) {
+            if(kept!=i)r->deliveries[kept]=r->deliveries[i];
+            kept++;
+        }
+    r->n_deliveries=kept;
+    if(r->n_deliveries>=HS_DELIVERIES_MAX)return 0;
+    if(r->n_deliveries==r->cap_deliveries) {
+        size_t nc=r->cap_deliveries?r->cap_deliveries*2:2;
+        if(nc>HS_DELIVERIES_MAX)nc=HS_DELIVERIES_MAX;
+        d2k_hs_delivery *nv=realloc(r->deliveries,nc*sizeof *nv);
+        if(!nv)return 0;
+        r->deliveries=nv;r->cap_deliveries=nc;
+    }
+    r->deliveries[r->n_deliveries++]=*in;
+    return 1;
+}
+static void delivery_drop_context(rec *r,uint8_t family,const uint8_t *server,const uint8_t *client,
+                                  uint16_t client_port,const char *path) {
+    if(!r||!server||!client)return;
+    size_t kept=0;
+    for(size_t i=0;i<r->n_deliveries;i++) {
+        if(delivery_same_context(&r->deliveries[i],family,server,client,client_port,path))continue;
+        if(kept!=i)r->deliveries[kept]=r->deliveries[i];
+        kept++;
+    }
+    r->n_deliveries=kept;
+}
+static void delivery_drop_request_context(rec *r,uint8_t family,const uint8_t *server,
+                                          const uint8_t *client,const char *path) {
+    if(!r||!server||!client||!path)return;
+    size_t n=family==6?16:4,kept=0;
+    for(size_t i=0;i<r->n_deliveries;i++) {
+        const d2k_hs_delivery *d=&r->deliveries[i];
+        if(d->family==family && !memcmp(d->server,server,n) &&
+           !memcmp(d->client,client,n) && !strcmp(d->path,path))continue;
+        if(kept!=i)r->deliveries[kept]=r->deliveries[i];
+        kept++;
+    }
+    r->n_deliveries=kept;
+}
+
 static int queued(const d2k_httpsearch *hs, const char *host, uint8_t family) {
     for (size_t i = 0; i < hs->n_q; i++)
         if (hs->q[i].family == family && !strcasecmp(hs->q[i].host, host)) return 1;
@@ -712,6 +888,7 @@ static int rec_evict(d2k_httpsearch *hs) {
     }
     if (victim == hs->n_recs) return -1;
     free(hs->recs[victim].failures);
+    free(hs->recs[victim].deliveries);
     memmove(&hs->recs[victim], &hs->recs[victim + 1],
             (hs->n_recs - victim - 1) * sizeof *hs->recs);
     hs->n_recs--;
@@ -874,7 +1051,7 @@ void d2k_httpsearch_free(d2k_httpsearch *hs) {
     if (!hs) { return; }
     if (hs->cur.phase == PH_ACK || hs->cur.phase == PH_RUN) { drop_probe(hs); }
     drop_socket(hs);
-    for(size_t i=0;i<hs->n_recs;i++)free(hs->recs[i].failures);
+    for(size_t i=0;i<hs->n_recs;i++){free(hs->recs[i].failures);free(hs->recs[i].deliveries);}
     free(hs->recs);
     free(hs->q);
     free(hs);
@@ -887,6 +1064,469 @@ int d2k_httpsearch_busy(const d2k_httpsearch *hs) {
 const char *d2k_httpsearch_plan_of(const d2k_httpsearch *hs, const char *host, uint8_t family) {
     const rec *r = hs && host ? rec_find(hs, host, family) : NULL;
     return r && r->key[0] && !r->revoked ? r->key : NULL;
+}
+
+int d2k_httpsearch_delivery(const d2k_httpsearch *hs, const char *host, uint8_t family,
+                            const uint8_t *server, const uint8_t *client, uint16_t client_port,
+                            const char *path, int64_t now_ms, d2k_hs_delivery *out) {
+    if (!hs || !out || !host_ok(host) || (family != 4 && family != 6) ||
+        !server || !client || !path || !hs_path_ok(path) || !client_port) { return 0; }
+    const rec *r = rec_find(hs, host, family);
+    if (!r) { return 0; }
+    size_t n = family == 6 ? 16 : 4;
+    for (size_t i = 0; i < r->n_deliveries; i++) {
+        const d2k_hs_delivery *d = &r->deliveries[i];
+        if (d->expires_ms <= now_ms) { continue; }
+        if (d->family != family || memcmp(d->server, server, n) ||
+            memcmp(d->client, client, n) || d->client_port != client_port ||
+            strcmp(d->path, path)) { continue; }
+        *out = *d;
+        return 1;
+    }
+    return 0;
+}
+
+int d2k_httpsearch_delivery_request(const d2k_httpsearch *hs, const char *host, uint8_t family,
+                            const uint8_t *server, const uint8_t *client, const char *path,
+                            int64_t now_ms, d2k_hs_delivery *out) {
+    if (!hs || !out || !host_ok(host) || (family != 4 && family != 6) ||
+        !server || !client || !path || !hs_path_ok(path)) { return 0; }
+    const rec *r = rec_find(hs, host, family);
+    if (!r) { return 0; }
+    /* A working permanent plan owns this name; range is not its replacement. */
+    if (r->key[0] && !r->revoked) { return 0; }
+    size_t n = family == 6 ? 16 : 4;
+    const d2k_hs_delivery *found = NULL;
+    for (size_t i = 0; i < r->n_deliveries; i++) {
+        const d2k_hs_delivery *d = &r->deliveries[i];
+        if (d->expires_ms <= now_ms) { continue; }
+        if (d->family != family || memcmp(d->server, server, n) ||
+            memcmp(d->client, client, n) || strcmp(d->path, path)) { continue; }
+        if (found) { return 0; } /* ambiguous context is not exact */
+        found = d;
+    }
+    if (!found) { return 0; }
+    *out = *found;
+    return 1;
+}
+
+static int name_is(const char *p,size_t n,const char *word) {
+    return strlen(word)==n && !strncasecmp(p,word,n);
+}
+/* Only a plain GET without conditions, credentials, cookies, body or a
+   different encoding is a repeat of the verified representation. Headers
+   are never forwarded to the range probe. */
+static int plain_delivery_request(const char *req,size_t len,const char *host,
+                                  const char *path,char out_host[256]) {
+    if(!req || len<18 || len>65536 || !host_ok(host) || !hs_path_ok(path))return 0;
+    const char *found=NULL;
+    for(size_t i=0;i+3<len;i++)if(!memcmp(req+i,"\r\n\r\n",4)){found=req+i;break;}
+    if(!found || (size_t)(found+4-req)!=len)return 0;
+    const char *end=found+2; /* blank line start; headers end at found */
+    const char *eol=NULL;
+    for(size_t i=0;i+1<(size_t)(found-req);i++)if(req[i]=='\r'&&req[i+1]=='\n'){eol=req+i;break;}
+    if(!eol)return 0;
+    if((size_t)(eol-req)<14 || memcmp(req,"GET ",4))return 0;
+    const char *target=req+4,*sp=target;
+    while(sp<eol && *sp!=' ')sp++;
+    if(sp==target || sp+9>eol || memcmp(sp," HTTP/1.",8) ||
+       (sp[8]!='0' && sp[8]!='1') || sp+9!=eol)return 0;
+    size_t plen=(size_t)(sp-target);
+    if(plen==0 || plen>=1024 || target[0]!='/')return 0;
+    char got_path[1024];
+    for(size_t i=0;i<plen;i++) {
+        unsigned char c=(unsigned char)target[i];
+        if(c<=32 || c>=127 || c=='?' || c=='#' || c=='\\')return 0;
+        got_path[i]=(char)c;
+    }
+    got_path[plen]=0;
+    if(strcmp(got_path,path)!=0 || !hs_path_ok(got_path))return 0;
+    const char *p=eol+2;int hosts=0;
+    out_host[0]=0;
+    while(p<end) {
+        const char *e=p;
+        while(e+1<end && !(e[0]=='\r'&&e[1]=='\n'))e++;
+        if(e+1>=end || e[0]!='\r'||e[1]!='\n')return 0;
+        if(e==p)return 0;
+        if(*p==' '||*p=='\t')return 0;
+        const char *colon=p;
+        while(colon<e && *colon!=':')colon++;
+        if(colon==p || colon>=e)return 0;
+        for(const char *k=p;k<colon;k++) {
+            unsigned char c=(unsigned char)*k;
+            if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'))return 0;
+        }
+        size_t nl=(size_t)(colon-p);
+        const char *v=colon+1,*z=e;
+        while(v<z && (*v==' '||*v=='\t'))v++;
+        while(v<z && (z[-1]==' '||z[-1]=='\t'))z--;
+        size_t vl=(size_t)(z-v);
+        for(const char *k=v;k<z;k++) {
+            unsigned char c=(unsigned char)*k;
+            if(c<32 || c==127)return 0;
+        }
+        if(name_is(p,nl,"Host")) {
+            if(hosts++)return 0;
+            if(vl==0 || vl>=255)return 0;
+            size_t hl=vl;
+            if(hl>3 && !memcmp(v+hl-3,":80",3))hl-=3;
+            if(hl==0 || hl>=256)return 0;
+            for(size_t i=0;i<hl;i++)out_host[i]=(char)v[i];
+            out_host[hl]=0;
+            if(!host_ok(out_host) || strcasecmp(out_host,host)!=0)return 0;
+        } else if(name_is(p,nl,"Range") || name_is(p,nl,"If-Range") ||
+                  name_is(p,nl,"If-Match") || name_is(p,nl,"If-None-Match") ||
+                  name_is(p,nl,"If-Modified-Since") || name_is(p,nl,"If-Unmodified-Since") ||
+                  name_is(p,nl,"Authorization") || name_is(p,nl,"Proxy-Authorization") ||
+                  name_is(p,nl,"Cookie") || name_is(p,nl,"Transfer-Encoding") ||
+                  name_is(p,nl,"Content-Length") || name_is(p,nl,"Expect") ||
+                  name_is(p,nl,"Upgrade") || name_is(p,nl,"TE") || name_is(p,nl,"Trailer") ||
+                  name_is(p,nl,"Proxy-Connection")) {
+            return 0;
+        } else if(name_is(p,nl,"Accept-Encoding")) {
+            if(vl!=8 || strncasecmp(v,"identity",8))return 0;
+        }
+        p=e+2;
+    }
+    return hosts==1;
+}
+
+static int deliver_send(int fd,const void *data,size_t n,int64_t deadline) {
+    const uint8_t *p=data;
+    while(n) {
+        ssize_t w=send(fd,p,n,0);
+        if(w<0 && (errno==EINTR))continue;
+        if(w<0 && (errno==EAGAIN||errno==EWOULDBLOCK)) {
+            int64_t left=deadline-mono_ms();
+            if(left<=0)return -1;
+            struct pollfd q={fd,POLLOUT,0};
+            int rc=poll(&q,1,(int)(left>1000?1000:left));
+            if(rc<0 && errno==EINTR)continue;
+            if(rc<=0 && mono_ms()>=deadline)return -1;
+            continue;
+        }
+        if(w<=0)return -1;
+        p+=w;n-=(size_t)w;
+    }
+    return 0;
+}
+
+typedef struct {
+    uint64_t bytes;
+    uint64_t first_byte_ms;
+    int started,client_error;
+    int64_t start;
+    const d2k_hs_delivery *d;
+    int fd;
+} deliver_sink_ctx;
+
+static int deliver_sink(void *ctx,const uint8_t *data,size_t n) {
+    deliver_sink_ctx *c=ctx;
+    if(!c->started) {
+        char head[512];
+        int h=snprintf(head,sizeof head,"HTTP/1.1 200 OK\r\nContent-Length: %llu\r\n"
+            "ETag: %s\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+            (unsigned long long)c->d->object.length,c->d->object.etag);
+        if(h<=0 || (size_t)h>=sizeof head){c->client_error=1;return -1;}
+        c->started=1;
+        c->first_byte_ms=(uint64_t)(mono_ms()-c->start);
+        if(deliver_send(c->fd,head,(size_t)h,mono_ms()+D2K_HS_DELIVERY_WRITE_MS)) {
+            c->client_error=1;return -1;
+        }
+    }
+    if(deliver_send(c->fd,data,n,mono_ms()+D2K_HS_DELIVERY_WRITE_MS)) {
+        c->client_error=1;return -1;
+    }
+    c->bytes+=n;
+    return 0;
+}
+
+d2k_deliver_result d2k_httpsearch_deliver(d2k_httpsearch *hs, const d2k_hs_tuple *tuple,
+                            const char *request, size_t request_len, int client_fd,
+                            int64_t now_ms, d2k_hs_delivery *selected,
+                            d2k_hs_deliver_stats *stats) {
+    if(stats)memset(stats,0,sizeof *stats);
+    if(selected)memset(selected,0,sizeof *selected);
+    if(!hs || !tuple || (tuple->family!=4 && tuple->family!=6) ||
+       tuple->server_port!=80 || !tuple->client_port || client_fd<0 ||
+       !request || request_len==0)return D2K_DELIVER_DIRECT;
+    size_t n=tuple->family==6?16:4;
+    int any=0;
+    for(size_t i=0;i<n;i++)any|=(int)tuple->client[i]|(int)tuple->server[i];
+    if(!any)return D2K_DELIVER_DIRECT;
+    d2k_hs_delivery d;
+    memset(&d,0,sizeof d);
+    char host[256]="",path[1024]="";
+    /* Extract Host and target conservatively for lookup. */
+    if(request_len<18 || request_len>65536)return D2K_DELIVER_DIRECT;
+    const char *first_end=NULL;
+    for(size_t i=0;i+1<request_len;i++)if(request[i]=='\r'&&request[i+1]=='\n'){first_end=request+i;break;}
+    if(!first_end)return D2K_DELIVER_DIRECT;
+    if((size_t)(first_end-request)<14 || memcmp(request,"GET ",4))return D2K_DELIVER_DIRECT;
+    const char *target=request+4,*sp=target;
+    while(sp<first_end && *sp!=' ')sp++;
+    if(sp==target || sp-target>=1024 || target[0]!='/')return D2K_DELIVER_DIRECT;
+    memcpy(path,target,(size_t)(sp-target));path[sp-target]=0;
+    int got_host=0;
+    {
+        const char *p=first_end+2;
+        while(p+1<request+request_len) {
+            const char *e=p;
+            while(e+1<request+request_len && !(e[0]=='\r'&&e[1]=='\n'))e++;
+            if(e+1>=request+request_len)break;
+            if(e==p)break;
+            if(e-p>5 && !strncasecmp(p,"Host:",5)) {
+                if(got_host++)return D2K_DELIVER_DIRECT;
+                const char *v=p+5,*z=e;
+                while(v<z && (*v==' '||*v=='\t'))v++;
+                while(v<z && (z[-1]==' '||z[-1]=='\t'))z--;
+                size_t vl=(size_t)(z-v);
+                if(vl>3 && !strncmp(v+vl-3,":80",3))vl-=3;
+                if(vl==0 || vl>=sizeof host)return D2K_DELIVER_DIRECT;
+                memcpy(host,v,vl);host[vl]=0;
+            }
+            p=e+2;
+        }
+    }
+    if(!got_host || !host_ok(host) || !hs_path_ok(path))return D2K_DELIVER_DIRECT;
+    if(!d2k_httpsearch_delivery_request(hs,host,tuple->family,tuple->server,tuple->client,
+                                        path,now_ms,&d))return D2K_DELIVER_DIRECT;
+    if(!plain_delivery_request(request,request_len,d.host,d.path,host)) {
+        say(hs,"HTTP %s: повторный запрос не повторяет проверенный GET — доставка не начата",d.host);
+        return D2K_DELIVER_DIRECT;
+    }
+    if(stats) {
+        stats->length=d.object.length;
+        stats->experience=d.experience;
+        stats->first_byte_ms=-1;
+    }
+    if (selected)*selected=d;
+    if(!d.object.span || d.object.span>D2K_RANGE_SPAN_MAX)return D2K_DELIVER_DIRECT;
+    if(!hs->ops.open_port || !hs->ops.close_port)return D2K_DELIVER_DIRECT;
+    int base=-1;uint16_t sport=0;
+    if(hs->ops.open_port(hs->ops.ctx,tuple->family,&base,&sport)!=0 || base<0)return D2K_DELIVER_DIRECT;
+    int64_t start=mono_ms();
+    struct sockaddr_storage ss;memset(&ss,0,sizeof ss);socklen_t sl=0;
+    if(tuple->family==6) {
+        struct sockaddr_in6 *a=(struct sockaddr_in6 *)&ss;
+        a->sin6_family=AF_INET6;a->sin6_port=htons(d2k_hs_probe_port);
+        memcpy(&a->sin6_addr,tuple->server,16);sl=sizeof *a;
+    } else {
+        struct sockaddr_in *a=(struct sockaddr_in *)&ss;
+        a->sin_family=AF_INET;a->sin_port=htons(d2k_hs_probe_port);
+        memcpy(&a->sin_addr,tuple->server,4);sl=sizeof *a;
+    }
+    int flags=fcntl(base,F_GETFL,0);
+    int peer_ok=0;
+    if(flags>=0 && !fcntl(base,F_SETFL,flags|O_NONBLOCK)) {
+        int cr=connect(base,(struct sockaddr *)&ss,sl);
+        if(!cr)peer_ok=1;
+        else if(errno==EINPROGRESS) {
+            int64_t until=mono_ms()+D2K_HS_DELIVERY_WRITE_MS;
+            for(;;) {
+                int64_t left=until-mono_ms();if(left<=0)break;
+                struct pollfd q={base,POLLOUT,0};
+                int rc=poll(&q,1,(int)(left>1000?1000:left));
+                if(rc<0&&errno==EINTR)continue;
+                if(rc<=0)break;
+                int err=0;socklen_t el=sizeof err;
+                if(!getsockopt(base,SOL_SOCKET,SO_ERROR,&err,&el) && !err)peer_ok=1;
+                break;
+            }
+        }
+    }
+    if(!peer_ok) {
+        hs->ops.close_port(hs->ops.ctx,base);
+        say(hs,"HTTP %s: сокет доставки диапазонов не соединился — прямой путь без изменений",d.host);
+        return D2K_DELIVER_DIRECT;
+    }
+    int cflags=fcntl(client_fd,F_GETFL,0);
+    if(cflags>=0)(void)fcntl(client_fd,F_SETFL,cflags|O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+    int nosig=1;(void)setsockopt(client_fd,SOL_SOCKET,SO_NOSIGPIPE,&nosig,sizeof nosig);
+#endif
+    d2k_range_object obj=d.object;
+    deliver_sink_ctx ctx={.start=start,.d=&d,.fd=client_fd};
+    d2k_range_stats rs;
+    memset(&rs,0,sizeof rs);
+    int64_t timeout=(int64_t)d2k_hs_probe_ms*2;
+    if(timeout<2000)timeout=2000;
+    d2k_range_delivery_policy pol={.reuse=1,.max_concurrency=0};
+    d2k_range_result rr=d2k_range_read_delivery_watch_progress(base,client_fd,d.host,d.path,
+                                             &obj,0,obj.length,timeout,&pol,
+                                             deliver_sink,&ctx,&rs);
+    hs->ops.close_port(hs->ops.ctx,base);
+    if(cflags>=0)(void)fcntl(client_fd,F_SETFL,cflags);
+    int64_t total=mono_ms()-start;
+    if(stats) {
+        stats->bytes=ctx.bytes;
+        stats->requests=rs.requests;
+        stats->status=rs.status;
+        stats->first_byte_ms=ctx.started?(int64_t)ctx.first_byte_ms:-1;
+        stats->total_ms=total;
+        stats->peak_buffer=rs.peak_buffer;
+        stats->sockets_peak=rs.sockets_peak?rs.sockets_peak:1;
+        stats->connections=rs.connections;stats->concurrency=rs.concurrency;
+        stats->range_result=(int)rr;
+        stats->cancelled=rs.cancelled;
+    }
+    d2k_deliver_result out;
+    if(rr==D2K_RANGE_CHANGED || rs.changed) {
+        rec *r=rec_find(hs,d.host,d.family);
+        if(r)delivery_drop_request_context(r,d.family,d.server,d.client,d.path);
+    }
+    if(rr==D2K_RANGE_OK && ctx.started && ctx.bytes==obj.length) {
+        out=D2K_DELIVER_OK;
+        say(hs,"HTTP %s: доставка диапазонов завершена — тело %llu байт за %lld мс, "
+            "первый байт %lld мс, запросов %u, буфер %zu",d.host,
+            (unsigned long long)ctx.bytes,(long long)total,
+            (long long)(ctx.started?(int64_t)ctx.first_byte_ms:-1),
+            rs.requests,rs.peak_buffer);
+    } else if(ctx.client_error || rs.cancelled) {
+        out=D2K_DELIVER_CLIENT_STOP;
+        say(hs,"HTTP %s: клиент закрыл соединение во время доставки — передано %llu из %llu, запросов %u",
+            d.host,(unsigned long long)ctx.bytes,(unsigned long long)obj.length,rs.requests);
+    } else if(!ctx.started && ctx.bytes==0) {
+        if(rr==D2K_RANGE_CHANGED) {
+            say(hs,"HTTP %s: версия объекта изменилась до первого байта — доставка снята, прямой путь",d.host);
+        } else {
+            say(hs,"HTTP %s: доставка не начата, %s — прямой путь без изменений",
+                d.host,d2k_range_reason(rr));
+        }
+        out=D2K_DELIVER_DIRECT;
+    } else {
+        out=D2K_DELIVER_FAILED;
+        say(hs,"HTTP %s: доставка прервана после %llu из %llu байт, %s — повтор префикса запрещён",
+            d.host,(unsigned long long)ctx.bytes,(unsigned long long)obj.length,
+            d2k_range_reason(rr));
+    }
+    return out;
+}
+
+int d2k_httpsearch_request_matches(const d2k_hs_delivery *d,
+                                   const char *request, size_t request_len) {
+    if (!d || !request || !request_len) return 0;
+    char host[256];
+    return plain_delivery_request(request, request_len, d->host, d->path, host);
+}
+
+size_t d2k_httpsearch_deliveries(const d2k_httpsearch *hs, int64_t now_ms,
+                                 d2k_hs_delivery *out, size_t max) {
+    if (!hs || !out || !max) return 0;
+    size_t n = 0;
+    for (size_t i = 0; i < hs->n_recs && n < max; i++) {
+        const rec *r = &hs->recs[i];
+        /* A working permanent plan owns this name; range is not its replacement. */
+        if (r->key[0] && !r->revoked) continue;
+        for (size_t k = 0; k < r->n_deliveries && n < max; k++) {
+            if (r->deliveries[k].expires_ms > now_ms) out[n++] = r->deliveries[k];
+        }
+    }
+    return n;
+}
+
+int d2k_httpsearch_delivery_changed(d2k_httpsearch *hs, const d2k_hs_delivery *d,
+                                    int64_t now_ms) {
+    (void)now_ms;
+    if (!hs || !d || !host_ok(d->host) || (d->family != 4 && d->family != 6)) return 0;
+    rec *r = rec_find(hs, d->host, d->family);
+    if (!r) return 0;
+    size_t n = d->family == 6 ? 16 : 4;
+    size_t kept = 0;
+    int removed = 0;
+    for (size_t i = 0; i < r->n_deliveries; i++) {
+        const d2k_hs_delivery *cur = &r->deliveries[i];
+        int same = cur->experience == d->experience && cur->family == d->family &&
+            !memcmp(cur->server, d->server, n) && !memcmp(cur->client, d->client, n) &&
+            !strcmp(cur->path, d->path) && cur->object.length == d->object.length &&
+            !strcmp(cur->object.etag, d->object.etag);
+        if (same) { removed = 1; continue; }
+        if (kept != i) r->deliveries[kept] = r->deliveries[i];
+        kept++;
+    }
+    r->n_deliveries = kept;
+    return removed;
+}
+
+d2k_deliver_result d2k_httpsearch_deliver_ready(const d2k_hs_delivery *d,
+                            const d2k_hs_tuple *tuple, const char *request,
+                            size_t request_len, int client_fd, int64_t now_ms,
+                            const d2k_hs_deliver_io *io, uint16_t probe_port,
+                            uint16_t probe_ms, d2k_hs_deliver_stats *stats,
+                            int *changed) {
+    if (stats) memset(stats, 0, sizeof *stats);
+    if (stats) stats->first_byte_ms = -1;
+    if (changed) *changed = 0;
+    if (!d || !tuple || !io || !io->open_port || !io->close_port ||
+        (tuple->family != 4 && tuple->family != 6) || tuple->server_port != 80 ||
+        !tuple->client_port || client_fd < 0 || !request || !request_len)
+        return D2K_DELIVER_DIRECT;
+    if (d->expires_ms <= now_ms) return D2K_DELIVER_DIRECT;
+    if (!d2k_httpsearch_request_matches(d, request, request_len)) return D2K_DELIVER_DIRECT;
+    if (stats) { stats->length = d->object.length; stats->experience = d->experience; }
+    if (!d->object.span || d->object.span > D2K_RANGE_SPAN_MAX) return D2K_DELIVER_DIRECT;
+    int base = -1; uint16_t sport = 0;
+    if (io->open_port(io->ctx, tuple->family, &base, &sport) != 0 || base < 0)
+        return D2K_DELIVER_DIRECT;
+    int64_t start = mono_ms();
+    struct sockaddr_storage ss; memset(&ss, 0, sizeof ss); socklen_t sl = 0;
+    if (tuple->family == 6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+        a->sin6_family = AF_INET6; a->sin6_port = htons(probe_port);
+        memcpy(&a->sin6_addr, tuple->server, 16); sl = sizeof *a;
+    } else {
+        struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+        a->sin_family = AF_INET; a->sin_port = htons(probe_port);
+        memcpy(&a->sin_addr, tuple->server, 4); sl = sizeof *a;
+    }
+    int flags = fcntl(base, F_GETFL, 0), peer_ok = 0;
+    if (flags >= 0 && !fcntl(base, F_SETFL, flags | O_NONBLOCK)) {
+        int cr = connect(base, (struct sockaddr *)&ss, sl);
+        if (!cr) peer_ok = 1;
+        else if (errno == EINPROGRESS) {
+            int64_t until = mono_ms() + D2K_HS_DELIVERY_WRITE_MS;
+            for (;;) {
+                int64_t left = until - mono_ms(); if (left <= 0) break;
+                struct pollfd q = { base, POLLOUT, 0 };
+                int rc = poll(&q, 1, (int)(left > 1000 ? 1000 : left));
+                if (rc < 0 && errno == EINTR) continue;
+                if (rc <= 0) break;
+                int err = 0; socklen_t el = sizeof err;
+                if (!getsockopt(base, SOL_SOCKET, SO_ERROR, &err, &el) && !err) peer_ok = 1;
+                break;
+            }
+        }
+    }
+    if (!peer_ok) { io->close_port(io->ctx, base); return D2K_DELIVER_DIRECT; }
+    int cflags = fcntl(client_fd, F_GETFL, 0);
+    if (cflags >= 0) (void)fcntl(client_fd, F_SETFL, cflags | O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+    int nosig = 1; (void)setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig);
+#endif
+    d2k_range_object obj = d->object;
+    deliver_sink_ctx ctx = { .start = start, .d = d, .fd = client_fd };
+    d2k_range_stats rs; memset(&rs, 0, sizeof rs);
+    int64_t timeout = (int64_t)probe_ms * 2;
+    if (timeout < 2000) timeout = 2000;
+    d2k_range_delivery_policy pol = { .reuse = 1, .max_concurrency = 0 };
+    d2k_range_result rr = d2k_range_read_delivery_watch_progress(base, client_fd, d->host,
+        d->path, &obj, 0, obj.length, timeout, &pol, deliver_sink, &ctx, &rs);
+    io->close_port(io->ctx, base);
+    if (cflags >= 0) (void)fcntl(client_fd, F_SETFL, cflags);
+    int64_t total = mono_ms() - start;
+    if (stats) {
+        stats->bytes = ctx.bytes; stats->requests = rs.requests; stats->status = rs.status;
+        stats->first_byte_ms = ctx.started ? (int64_t)ctx.first_byte_ms : -1;
+        stats->total_ms = total; stats->peak_buffer = rs.peak_buffer;
+        stats->sockets_peak = rs.sockets_peak ? rs.sockets_peak : 1;
+        stats->range_result = (int)rr; stats->cancelled = rs.cancelled;
+        stats->connections = rs.connections; stats->concurrency = rs.concurrency;
+    }
+    if (changed && (rr == D2K_RANGE_CHANGED || rs.changed)) *changed = 1;
+    if (rr == D2K_RANGE_OK && ctx.started && ctx.bytes == obj.length) return D2K_DELIVER_OK;
+    if (ctx.client_error || rs.cancelled) return D2K_DELIVER_CLIENT_STOP;
+    if (!ctx.started && ctx.bytes == 0) return D2K_DELIVER_DIRECT;
+    return D2K_DELIVER_FAILED;
 }
 
 int d2k_httpsearch_props(const d2k_httpsearch *hs, d2k_http_props *out) {
@@ -950,6 +1590,9 @@ static int open_job(d2k_httpsearch *hs, d2k_hs_job *job) {
     snprintf(job->host, sizeof job->host, "%s", hs->cur.host);
     snprintf(job->repeat_path,sizeof job->repeat_path,"%s",hs->cur.repeat_path);
     job->cut=hs->cur.cut;
+    job->cut_bytes=hs->cur.cut_bytes;
+    job->cut_length=hs->cur.cut_length;
+    job->range_probe=hs->cur.range_probe;
     return 0;
 }
 
@@ -962,8 +1605,52 @@ static void revoke_owned(d2k_httpsearch *hs,rec *r) {
         (void)hs->ops.del_plan(hs->ops.ctx,r->host,r->family,&r->binding);
 }
 
+static int choose_range_delivery(d2k_httpsearch *hs, int64_t now) {
+    const d2k_hs_range *q = &hs->cur.range;
+    if (!hs->cur.cut || !hs->cur.have_client || !hs->cur.client_port ||
+        q->result != D2K_RANGE_OK ||
+        !q->object.length || !q->object.etag[0] || !hs->cur.cut_length ||
+        hs->cur.cut_length != q->object.length || q->through <= hs->cur.cut_bytes ||
+        !hs->cur.trials_executed || !hs->cur.judged || hs->cur.unmeasured) { return 0; }
+    rec *r = rec_get(hs, hs->cur.host, hs->cur.family);
+    if (!r) { return 0; }
+    /* An active permanent plan still owns this name; range never replaces it. */
+    if (r->key[0] && !r->revoked) { return 0; }
+    d2k_hs_delivery d;
+    memset(&d, 0, sizeof d);
+    d.family = hs->cur.family;
+    memcpy(d.server, hs->cur.addr, hs->cur.family == 6 ? 16 : 4);
+    memcpy(d.client, hs->cur.client, hs->cur.family == 6 ? 16 : 4);
+    d.client_port = hs->cur.client_port;
+    snprintf(d.path, sizeof d.path, "%s", hs->cur.repeat_path);
+    d.object.length = q->object.length;
+    d.object.span = q->object.span ? q->object.span : D2K_RANGE_SPAN;
+    if (d.object.span > D2K_RANGE_SPAN_MAX) d.object.span = D2K_RANGE_SPAN_MAX;
+    memcpy(d.object.etag, q->object.etag, sizeof d.object.etag);
+    d.boundary = hs->cur.cut_bytes;
+    d.verified = q->through;
+    d.experience = hs->cur.diagnostic_id;
+    d.expires_ms = now + D2K_HS_DELIVERY_MS;
+    snprintf(d.host, sizeof d.host, "%s", hs->cur.host);
+    return delivery_put(r, &d, now);
+}
+
+static int decide_range_delivery(d2k_httpsearch *hs, int64_t now) {
+    if (!choose_range_delivery(hs, now)) { return 0; }
+    say(hs, "HTTP %s: выбор доставки — диапазоны, опыт %llu: тело %llu байт, ETag %s, "
+            "граница %llu, проверено до %llu, срок %lld мс; проверка диапазонов не "
+            "подтверждает доставку и не означает DONE",
+        hs->cur.host, (unsigned long long)hs->cur.diagnostic_id,
+        (unsigned long long)hs->cur.range.object.length, hs->cur.range.object.etag,
+        (unsigned long long)hs->cur.cut_bytes, (unsigned long long)hs->cur.range.through,
+        (long long)D2K_HS_DELIVERY_MS);
+    finish(hs, now, "range-decision", "verified-range-not-delivered");
+    return 1;
+}
+
 static void all_failed(d2k_httpsearch *hs, int64_t now) {
     rec *r = rec_get(hs, hs->cur.host, hs->cur.family);
+    if (decide_range_delivery(hs, now)) { return; }
     if (!hs->cur.judged) {
         /* Ни одного судимого испытания (ревью I-2): исполнение не
            подтвердилось, датапат отказал или не ответил. О коробке это
@@ -985,6 +1672,7 @@ static void all_failed(d2k_httpsearch *hs, int64_t now) {
         r->key[0] = '\0';
         if (hs->ops.changed) { hs->ops.changed(hs->ops.ctx); }
     }
+    if (decide_range_delivery(hs, now)) { return; }
     if(hs->cur.conflicts) {
         if (r) { r->no_before_ms = now + D2K_HS_RETRY_MS; }
         say(hs,"HTTP %s: поиск завершён без принятого плана: %zu кандидатов прошли зонд, "
@@ -1142,6 +1830,7 @@ static void note_property(d2k_httpsearch *hs, const char *key) {
 static void judge_trial(d2k_httpsearch *hs, const d2k_hs_result *r, int64_t now) {
     const char *key = hs->cur.cands[hs->cur.idx];
     if (!trial_executed(hs,r)) {
+        hs->cur.unmeasured = 1;
         say(hs, "HTTP %s: «%s» — исполнение каждого запроса на потоке зонда не подтверждено "
             "(APPLIED %d, отправлено запросов %u), кандидат не судим",
             hs->cur.host, key,hs->cur.applied,r->requests_sent);
@@ -1150,6 +1839,7 @@ static void judge_trial(d2k_httpsearch *hs, const d2k_hs_result *r, int64_t now)
         next_candidate(hs, now);
         return;
     }
+    hs->cur.trials_executed++;
     if (hs_exchange_ok(r) || r->answer == D2K_HS_INJECTED ||
         r->answer == D2K_HS_CUT) { hs->cur.judged++; }
     if (hs_exchange_ok(r)) {
@@ -1316,29 +2006,40 @@ static void build_fallback(d2k_httpsearch *hs) {
     for (size_t i = 0; i < nk; i++) { add_cand(hs, keys[i]); }
 }
 
-static void start(d2k_httpsearch *hs, const char *host, uint8_t family, const uint8_t *addr,
-                  int recheck, int64_t now) {
+static void start(d2k_httpsearch *hs, const pend *p, int recheck, int64_t now) {
     memset(&hs->cur, 0, sizeof hs->cur);
     hs->cur.cand_idx_seen = (size_t)-1;
     hs->cur.diagnostic_start=now;hs->cur.diagnostic_id=++hs->diagnostic_seq;
     hs->cur.fd = -1;
-    snprintf(hs->cur.host, sizeof hs->cur.host, "%s", host);
-    hs->cur.family = family;
-    memcpy(hs->cur.addr, addr, family == 6 ? 16 : 4);
+    snprintf(hs->cur.host, sizeof hs->cur.host, "%s", p->host);
+    hs->cur.family = p->family;
+    memcpy(hs->cur.addr, p->addr, p->family == 6 ? 16 : 4);
     hs->cur.recheck = recheck;
-    rec *context=rec_find(hs,host,family);
+    rec *context=rec_find(hs,p->host,p->family);
     if(context&&context->repro_gap) {
-        say(hs,"HTTP %s: контекст запроса утрачен или не поддержан — воспроизведение не начато",host);
+        say(hs,"HTTP %s: контекст запроса утрачен или не поддержан — воспроизведение не начато",p->host);
         diagnostic_end(hs,now,"inconclusive","request-context-unavailable");return;
     }
-    if(context)snprintf(hs->cur.repeat_path,sizeof hs->cur.repeat_path,"%s",context->repeat_path);
-    if(context)hs->cur.cut=context->cut;
+    snprintf(hs->cur.repeat_path,sizeof hs->cur.repeat_path,"%s",p->repeat_path);
+    hs->cur.cut=p->cut;
+    hs->cur.cut_bytes=p->cut_bytes;
+    hs->cur.cut_length=p->cut_length;
+    hs->cur.range_probe=p->range_probe;
+    memcpy(hs->cur.client,p->client,sizeof hs->cur.client);
+    hs->cur.client_port=p->client_port;
+    hs->cur.have_client=p->have_client;
+    if(context) {
+        context->cut=0; context->cut_bytes=0; context->range_probe=0;
+        context->repeat_path[0]=0; context->cut_client_port=0;
+        context->cut_have_client=0;
+        memset(context->cut_client,0,sizeof context->cut_client);
+    }
     d2k_hs_job job;
     hs->cur.job_seq = ++hs->job_seq;
     int opened = open_job(hs, &job) == 0;
     job.seq = hs->cur.job_seq;
     if (!opened || !hs->ops.start_probe || hs->ops.start_probe(hs->ops.ctx, &job) != 0) {
-        say(hs, "HTTP %s: зонд не запустился — поиск не начат", host);
+        say(hs, "HTTP %s: зонд не запустился — поиск не начат", p->host);
         diagnostic_end(hs,now,"local-abort","probe-start-failed");
         drop_socket(hs);
         hs->cur.phase = PH_IDLE;
@@ -1348,7 +2049,7 @@ static void start(d2k_httpsearch *hs, const char *host, uint8_t family, const ui
     hs->cur.sport = 0;
     hs->cur.phase = PH_BASE;
     hs->cur.deadline = now + (int64_t)d2k_hs_probe_ms * 3;
-    say(hs, "HTTP %s: %s — база: тот же запрос своим зондом без плана", host,
+    say(hs, "HTTP %s: %s — база: тот же запрос своим зондом без плана", p->host,
         hs->cur.cut ? (recheck ? "обрыв ответа при подтверждённом плане, перепроверка"
                                : "обрыв ответа без портала — поиск обхода HTTP")
         : recheck ? "вставка при подтверждённом плане, перепроверка"
@@ -1366,7 +2067,7 @@ static void start_next(d2k_httpsearch *hs, int64_t now) {
         memmove(hs->q, hs->q + 1, (hs->n_q - 1) * sizeof *hs->q);
         hs->n_q--;
         rec *r = rec_find(hs, p.host, p.family);
-        start(hs, p.host, p.family, p.addr, r && r->key[0], now);
+        start(hs, &p, r && r->key[0], now);
     }
     queue_trim(hs);
 }
@@ -1381,6 +2082,14 @@ static rec *live_owner(d2k_httpsearch *hs,const char *host,uint8_t family,
     return r;
 }
 
+static void pend_base(pend *p, const char *host, uint8_t family, const uint8_t *addr) {
+    memset(p, 0, sizeof *p);
+    snprintf(p->host, sizeof p->host, "%s", host);
+    p->family = family;
+    memcpy(p->addr, addr, family == 6 ? 16 : 4);
+}
+static void portal_ctx(d2k_httpsearch *hs, const pend *p, int64_t now);
+
 int d2k_httpsearch_bound_failure(d2k_httpsearch *hs, const char *host, uint8_t family,
                                 const uint8_t *addr, const uint8_t plan_id[16], const d2k_binding_context *binding, uint64_t execution_id, int64_t request_ms, const char *path, int64_t now) {
     if(!addr)return 0;
@@ -1388,6 +2097,8 @@ int d2k_httpsearch_bound_failure(d2k_httpsearch *hs, const char *host, uint8_t f
     if(!r)return 0;
     if(remember_live_failure(r,addr,binding,execution_id,request_ms))r->evidence_lost=1;
     r->revoked=1;r->no_before_ms=0;
+    r->cut=0;r->cut_bytes=0;r->range_probe=0;
+    memset(r->cut_client,0,sizeof r->cut_client);r->cut_client_port=0;r->cut_have_client=0;
     r->repro_gap=!hs_path_ok(path) || r->evidence_lost;
     r->repeat_path[0]=0;
     if(!r->repro_gap)snprintf(r->repeat_path,sizeof r->repeat_path,"%s",path);
@@ -1397,7 +2108,10 @@ int d2k_httpsearch_bound_failure(d2k_httpsearch *hs, const char *host, uint8_t f
     if(hs->cur.phase!=PH_IDLE&&hs->cur.family==family&&!strcasecmp(hs->cur.host,host)) {
         drop_probe(hs);finish(hs,now,"cancelled","context-changed");
     }
-    d2k_httpsearch_portal(hs,host,family,addr,now);
+    pend p;
+    pend_base(&p,host,family,addr);
+    if(!r->repro_gap)snprintf(p.repeat_path,sizeof p.repeat_path,"%s",path);
+    portal_ctx(hs,&p,now);
     return 1;
 }
 
@@ -1410,14 +2124,21 @@ static void missing_response(d2k_httpsearch *hs, const char *host, uint8_t famil
     }
     rec *r=rec_get(hs,host,family);
     if(!r)return;
-    if(hs->cur.phase!=PH_IDLE && hs->cur.family==family && !strcasecmp(hs->cur.host,host))return;
-    r->cut=1;
-    snprintf(r->repeat_path,sizeof r->repeat_path,"%s",path);
-    r->repro_gap=0;
+    if(is_current(hs,r) || queued(hs,host,family) || r->evidence_lost ||
+       ((!r->key[0] || r->revoked) && now<r->no_before_ms))return;
     say(hs,"HTTP %s: %s до первого байта ответа на %s — проверяю тем же запросом на собственном потоке",
         host,retry?"клиент повторил запрос":"RST",path);
-    d2k_httpsearch_portal(hs,host,family,addr,now);
+    pend p;
+    pend_base(&p,host,family,addr);
+    p.cut=1;
+    p.repeat_path[0]=0;
+    snprintf(p.repeat_path,sizeof p.repeat_path,"%s",path);
+    r->repro_gap=0;
+    portal_ctx(hs,&p,now);
 }
+
+static void observed_cut(d2k_httpsearch *,const char *,uint8_t,const uint8_t *,
+                         const uint8_t *,uint16_t,const char *,uint64_t,int,int64_t);
 
 int d2k_httpsearch_control(d2k_httpsearch *hs,const d2k_ev *ev,int64_t now) {
     if(!hs || !ev)return 0;
@@ -1438,7 +2159,12 @@ int d2k_httpsearch_control(d2k_httpsearch *hs,const d2k_ev *ev,int64_t now) {
         return 1;
     }
     if(ev->kind==D2K_EV_HTTP_RESPONSE && ev->code==4 && ev->transport==6 && ev->high_port==80) {
-        d2k_httpsearch_cut(hs,ev->name,ev->family,ev->high_ip,ev->live_http_path,ev->live_body_bytes,now);
+        static const uint8_t zero[16];
+        if(memcmp(ev->trial_id,zero,16) || !ev->live_request_no)return 0;
+        int eligible=ev->live_http_status==200 && !ev->live_execution &&
+                     !memcmp(ev->plan_id,zero,16) && !d2k_binding_known(&ev->execution_binding);
+        observed_cut(hs,ev->name,ev->family,ev->high_ip,ev->low_ip,ev->low_port,
+                     ev->live_http_path,ev->live_body_bytes,eligible,now);
         return 1;
     }
     if(ev->kind==D2K_EV_HTTP_RESPONSE && (ev->code==5 || ev->code==6) &&
@@ -1465,6 +2191,12 @@ int d2k_httpsearch_control(d2k_httpsearch *hs,const d2k_ev *ev,int64_t now) {
    «не взят» значит обрыв тела, а успех — два полных тела подряд. */
 void d2k_httpsearch_cut(d2k_httpsearch *hs, const char *host, uint8_t family,
                         const uint8_t *addr, const char *path, uint64_t got, int64_t now) {
+    observed_cut(hs,host,family,addr,NULL,0,path,got,0,now);
+}
+
+static void observed_cut(d2k_httpsearch *hs,const char *host,uint8_t family,const uint8_t *addr,
+                         const uint8_t *client,uint16_t client_port,const char *path,
+                         uint64_t got,int eligible,int64_t now) {
     if (!hs || !addr || (family != 4 && family != 6) || !host_ok(host)) { return; }
     if (!hs_path_ok(path)) {
         say(hs, "HTTP %s: обрыв ответа на пути, который зонд не повторит, — поиск не начат", host);
@@ -1472,25 +2204,53 @@ void d2k_httpsearch_cut(d2k_httpsearch *hs, const char *host, uint8_t family,
     }
     rec *r = rec_get(hs, host, family);
     if (!r) { return; }
-    if (hs->cur.phase != PH_IDLE && hs->cur.family == family && !strcasecmp(hs->cur.host, host)) { return; }
-    if (!r->cut || !r->repeat_path[0]) {
-        r->cut = 1;
-        snprintf(r->repeat_path, sizeof r->repeat_path, "%s", path);
+    if (is_current(hs,r)) return;
+    pend p;
+    pend_base(&p,host,family,addr);
+    p.cut=1;
+    p.cut_bytes=got;
+    p.range_probe=eligible && got>=(uint64_t)D2K_VOL_MIN_KB*1024;
+    int have=0;
+    if(client) {
+        memcpy(p.client,client,family==6?16:4);
+        for(size_t i=0;i<(family==6?16u:4u);i++)have|=(int)client[i];
     }
-    r->repro_gap = 0;
-    say(hs, "HTTP %s: обрыв ответа на %s после %llu байт тела — до заявленной длины не дошло",
-        host, path, (unsigned long long)got);
-    d2k_httpsearch_portal(hs, host, family, addr, now);
+    p.client_port=client?client_port:0;
+    p.have_client=have!=0;
+    snprintf(p.repeat_path,sizeof p.repeat_path,"%s",path);
+    r->repro_gap=0;
+    if (queued(hs,host,family)) {
+        /* A queued event is replaced as a whole: address and request context
+           must always belong to the same observation. */
+        if(!r->evidence_lost) {
+            for(size_t i=0;i<hs->n_q;i++) {
+                if(hs->q[i].family==family && !strcasecmp(hs->q[i].host,host)) {
+                    hs->q[i]=p;
+                    break;
+                }
+            }
+            say(hs,"HTTP %s: контекст в очереди обновлён по свежему обрыву",host);
+        }
+        return;
+    }
+    if (r->evidence_lost || ((!r->key[0] || r->revoked) && now<r->no_before_ms)) return;
+    say(hs,"HTTP %s: обрыв после %llu байт тела, заявленная длина не достигнута",
+        host,(unsigned long long)got);
+    portal_ctx(hs,&p,now);
 }
 
-void d2k_httpsearch_portal(d2k_httpsearch *hs, const char *host, uint8_t family,
-                           const uint8_t *addr, int64_t now) {
-    if (!hs || !addr || (family != 4 && family != 6) || !host_ok(host)) { return; }
+static void portal_ctx(d2k_httpsearch *hs, const pend *p, int64_t now) {
+    if (!hs || !p || (p->family != 4 && p->family != 6) || !host_ok(p->host)) { return; }
+    const char *host = p->host;
+    uint8_t family = p->family;
     if (hs->cur.phase != PH_IDLE && hs->cur.family == family && !strcasecmp(hs->cur.host, host)) {
         return;
     }
     for (size_t i = 0; i < hs->n_q; i++) {
-        if (hs->q[i].family == family && !strcasecmp(hs->q[i].host, host)) { return; }
+        if (hs->q[i].family == family && !strcasecmp(hs->q[i].host, host)) {
+            hs->q[i] = *p;
+            return;
+        }
     }
     rec *r = rec_find(hs, host, family);
     if(r&&r->repro_gap) {
@@ -1498,7 +2258,7 @@ void d2k_httpsearch_portal(d2k_httpsearch *hs, const char *host, uint8_t family,
     }
     if (r && (!r->key[0] || r->revoked) && now < r->no_before_ms) { return; }
     if (hs->cur.phase == PH_IDLE) {
-        start(hs, host, family, addr, r && r->key[0], now);
+        start(hs, p, r && r->key[0], now);
         return;
     }
     if (hs->n_q >= HS_PENDING_MAX) {
@@ -1512,11 +2272,15 @@ void d2k_httpsearch_portal(d2k_httpsearch *hs, const char *host, uint8_t family,
         hs->q = nv;
         hs->cap_q = nc;
     }
-    pend *p = &hs->q[hs->n_q++];
-    memset(p, 0, sizeof *p);
-    snprintf(p->host, sizeof p->host, "%s", host);
-    p->family = family;
-    memcpy(p->addr, addr, family == 6 ? 16 : 4);
+    hs->q[hs->n_q++] = *p;
+}
+
+void d2k_httpsearch_portal(d2k_httpsearch *hs, const char *host, uint8_t family,
+                           const uint8_t *addr, int64_t now) {
+    if (!hs || !addr || (family != 4 && family != 6) || !host_ok(host)) { return; }
+    pend p;
+    pend_base(&p,host,family,addr);
+    portal_ctx(hs,&p,now);
 }
 
 void d2k_httpsearch_ack(d2k_httpsearch *hs, const uint8_t trial[16], int ok, int64_t now) {
@@ -1527,6 +2291,7 @@ void d2k_httpsearch_ack(d2k_httpsearch *hs, const uint8_t trial[16], int ok, int
         say(hs, "HTTP %s: «%s» — датапат отверг пробный план, кандидат не судим",
             hs->cur.host, key);
         hs->cur.sport = 0;
+        hs->cur.unmeasured = 1;
         hs->cur.ok = 0;
         hs->cur.idx++;
         next_candidate(hs, now);
@@ -1542,6 +2307,9 @@ void d2k_httpsearch_ack(d2k_httpsearch *hs, const uint8_t trial[16], int ok, int
     snprintf(job.host, sizeof job.host, "%s", hs->cur.host);
     snprintf(job.repeat_path,sizeof job.repeat_path,"%s",hs->cur.repeat_path);
     job.cut=hs->cur.cut;
+    job.cut_bytes=hs->cur.cut_bytes;
+    job.cut_length=hs->cur.cut_length;
+    job.match=hs->cur.range.object;
     if (!hs->ops.start_probe || hs->ops.start_probe(hs->ops.ctx, &job) != 0) {
         say(hs, "HTTP %s: зонд не запустился — поиск остановлен", hs->cur.host);
         drop_probe(hs);
@@ -1589,6 +2357,20 @@ void d2k_httpsearch_result(d2k_httpsearch *hs, const d2k_hs_result *r, int64_t n
         }
         return;
     }
+    if (r->answer==D2K_HS_DIFFERENT) {
+        rec *rr=rec_find(hs,hs->cur.host,hs->cur.family);
+        if(rr) {
+            if(hs->cur.have_client)
+                delivery_drop_context(rr,hs->cur.family,hs->cur.addr,hs->cur.client,
+                                      hs->cur.client_port,hs->cur.repeat_path);
+            rr->no_before_ms=now+D2K_HS_INCONCLUSIVE_MS;
+        }
+        say(hs,"HTTP %s: %s, %s, испытание без вывода о плане",
+            hs->cur.host,d2k_hs_answer_name(r->answer),r->why);
+        drop_probe(hs);
+        finish(hs,now,"inconclusive","incomparable-response");
+        return;
+    }
     if (hs->cur.phase == PH_BASE) {
         drop_socket(hs);
         /* H5 keepalive_reinspect: первый keep-alive подзапрос получил полный
@@ -1615,6 +2397,21 @@ void d2k_httpsearch_result(d2k_httpsearch *hs, const d2k_hs_result *r, int64_t n
             return;
         }
         if (r->answer == (hs->cur.cut ? D2K_HS_CUT : D2K_HS_INJECTED)) {
+            if(hs->cur.cut && r->http_status==200 && r->declared>r->received && hs->cur.cut_bytes) {
+                say(hs,"HTTP %s: клиент получил %llu байт, зонд %llu/%llu",hs->cur.host,
+                    (unsigned long long)hs->cur.cut_bytes,(unsigned long long)r->received,
+                    (unsigned long long)r->declared);
+                if(r->received>hs->cur.cut_bytes)hs->cur.cut_bytes=r->received;
+                hs->cur.cut_length=r->declared;
+                if(hs->cur.range_probe && r->range.result!=D2K_RANGE_NONE) {
+                    hs->cur.range=r->range;
+                    say(hs,"HTTP %s Range, id=%llu, %s, запросов %u, HTTP %d, граница %llu, "
+                         "проверено до %llu, результат относится только к зонду",hs->cur.host,
+                        (unsigned long long)hs->cur.diagnostic_id,d2k_range_reason(r->range.result),
+                        r->range.requests,r->range.status,(unsigned long long)hs->cur.cut_bytes,
+                        (unsigned long long)r->range.through);
+                }
+            }
             build_cands(hs);
             say(hs, "HTTP %s: база — %s воспроизведён%s; своих планов %zu, затем вопросы разреза и checksum-приманки",
                 hs->cur.host, hs->cur.cut ? "обрыв тела ответа" : "вставка провайдера",
@@ -1714,6 +2511,7 @@ void d2k_httpsearch_tick(d2k_httpsearch *hs, int64_t now) {
         say(hs, "HTTP %s: «%s» — датапат не подтвердил пробный план за %d мс, кандидат не судим",
             hs->cur.host, hs->cur.cands[hs->cur.idx], HS_ACK_MS);
         drop_probe(hs);
+        hs->cur.unmeasured = 1;
         hs->cur.ok = 0;
         hs->cur.idx++;
         next_candidate(hs, now);

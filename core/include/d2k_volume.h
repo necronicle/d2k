@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -44,6 +44,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "d2k_verify.h"
+
+/* Worker-local flag, atomically raised by the scheduler. Clear after use. */
+void d2k_volume_set_cancel(const int *flag);
 
 /* Ступень лестницы объёма и число ступеней: накопленный объём растёт
  * 4, 8, 12 … 40 КБ и покрывает весь наблюдавшийся разброс обрыва. */
@@ -96,6 +99,7 @@ typedef struct {
     char     rx_reason[256]; /* отдельный исход GET, даже если TX не дошёл до TLS */
     uint16_t rx_alert_tls; /* TLS version of the rejected identity request */
     uint8_t  rx_alert;     /* explicit post-handshake alert before HTTP */
+    uint8_t  rx_challenge; /* the probe received a challenge page, possibly incomplete */
     int      rx_tls_unavailable; /* прямой GET не дошёл до TLS; RX-тела ещё не измерить */
     /* ОТВЕТ ЗОНДА ЗАВЕРШИЛСЯ, НЕ ДОЙДЯ ДО ИЗМЕРЯЕМОЙ ПОЛОСЫ: бюджет объёма
      * НЕ ПРОВЕРЕН. Это D2K_VOL_SHORT в домене RX, то есть отсутствие

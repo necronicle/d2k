@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -226,8 +226,9 @@ static void *serve_keepalive(void *arg) {
     }
     close(c);return NULL;
 }
-static d2k_hs_result keepalive_path(const char *first,const char *second,const char *path) {
-    ka_srv v={socket(AF_INET,SOCK_STREAM,0),first,second,path,0,0};
+static d2k_hs_result keepalive_observed(const char *first,const char *second,const char *path,
+                                         uint64_t got,uint64_t length) {
+    ka_srv v={socket(AF_INET,SOCK_STREAM,0),first,second,path,0,got!=0};
     struct sockaddr_in a={0};a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(0x7f000001u);
     socklen_t al=sizeof a; CHECK(!bind(v.fd,(struct sockaddr *)&a,sizeof a)&&!listen(v.fd,1),"keepalive listen");
     getsockname(v.fd,(struct sockaddr *)&a,&al);d2k_hs_probe_port=ntohs(a.sin_port);d2k_hs_probe_ms=800;
@@ -235,6 +236,7 @@ static d2k_hs_result keepalive_path(const char *first,const char *second,const c
     d2k_hs_job job={0};job.fd=socket(AF_INET,SOCK_STREAM,0);job.family=4;job.addr[0]=127;job.addr[3]=1;
     snprintf(job.host,sizeof job.host,"target.example");
     if(path)snprintf(job.repeat_path,sizeof job.repeat_path,"%s",path);
+    job.cut=!!got;job.cut_bytes=got;job.cut_length=length;
     d2k_hs_result r;d2k_hs_probe_run(&job,&r);
     struct sockaddr_in local={0};socklen_t ll=sizeof local;
     CHECK(!getsockname(job.fd,(struct sockaddr *)&local,&ll) &&
@@ -243,6 +245,9 @@ static d2k_hs_result keepalive_path(const char *first,const char *second,const c
     close(job.fd);pthread_join(th,NULL);close(v.fd);
     if(path)CHECK(v.matched,"actual second socket request must retain observed path");
     d2k_hs_probe_port=80;d2k_hs_probe_ms=6000;return r;
+}
+static d2k_hs_result keepalive_path(const char *first,const char *second,const char *path) {
+    return keepalive_observed(first,second,path,0,0);
 }
 static d2k_hs_result keepalive_local(const char *first,const char *second) { return keepalive_path(first,second,NULL); }
 static void test_keepalive_portal(void) {
@@ -370,10 +375,25 @@ static void test_probe_cut(void) {
     d2k_hs_result r;d2k_hs_probe_run(&job,&r);
     close(job.fd);pthread_join(th,NULL);close(v.fd);
     CHECK(v.matched,"cut mode: the first request goes to the client's resource path");
+    CHECK(r.received==5 && r.declared==30 && r.http_status==200 && strstr(r.why,"5/30"),
+          "report the measured body, not only a read error");
     CHECK(r.answer==D2K_HS_CUT && !r.complete_responses,"a real header with a short body is a cut, not garbage");
     d2k_hs_probe_port=80;d2k_hs_probe_ms=6000;
 }
 
+static void test_incomparable_cut(void) {
+    const char *small="HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc";
+    const char *denial="HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\n\r\nnope";
+    const char *ok="HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd";
+    d2k_hs_result r=keepalive_observed(small,small,"/a",3,0);
+    CHECK(r.answer==D2K_HS_DIFFERENT,"a short complete body never crosses the previous boundary");
+    r=keepalive_observed(denial,denial,"/a",3,4);
+    CHECK(r.answer==D2K_HS_DIFFERENT,"a complete 403 cannot restore a truncated file");
+    r=keepalive_observed(ok,small,"/a",2,4);
+    CHECK(r.answer==D2K_HS_DIFFERENT,"a smaller second representation cannot confirm the candidate");
+    r=keepalive_observed(ok,ok,"/a",3,4);
+    CHECK(r.answer==D2K_HS_REAL && r.complete_responses==2,"both original-length bodies crossed the boundary");
+}
 static d2k_hs_ops ops_of(fake *f) {
     d2k_hs_ops o = {f_open, f_close, f_set_probe, f_del_probe, f_set_plan, f_del_plan,
                     f_start, f_say, f_changed, f};
@@ -567,6 +587,7 @@ static void test_cut_search(void) {
           !strcmp(f.job.repeat_path, "/media/theme/fast.5.css"),
           "a cut without a plan starts the base on the client's resource path");
     CHECK(strstr(f.said, "обрыв") != NULL, "the base says it is a cut, not a portal");
+    CHECK(f.job.cut_bytes==33120 && f.job.range_probe,"observed boundary must reach the baseline");
     d2k_hs_result r = res(&f, D2K_HS_CUT);
     r.seq = f.job.seq; r.fd = f.job.fd;
     d2k_httpsearch_result(hs, &r, now += 100);
@@ -574,6 +595,7 @@ static void test_cut_search(void) {
     int sp = f.set_probe_n;
     trial(hs, &f, &now, 1, D2K_HS_CUT);
     CHECK(f.set_probe_n == sp + 1, "a cut under a candidate is a negative outcome, next candidate");
+    CHECK(!f.job.range_probe && f.job.cut_bytes==33120,"never extend a packet trial with Range");
     trial(hs, &f, &now, 1, D2K_HS_REAL);
     trial(hs, &f, &now, 1, D2K_HS_REAL);
     CHECK(f.set_plan_n == 1 && !strcmp(f.last_plan_host, "media5.cdnbase.com") &&
@@ -591,6 +613,21 @@ static void test_cut_search(void) {
           "a complete body in the base starts no search");
     d2k_httpsearch_free(hs);
     CHECK(f.open_n == f.close_n, "cut probe sockets closed");
+
+    memset(&f,0,sizeof f);hs=d2k_httpsearch_new(&ops);
+    e.trial_id[0]=7;
+    CHECK(!d2k_httpsearch_control(hs,&e,now) && !f.start_n,"a probe cannot start a client search");
+    e.trial_id[0]=0;
+    CHECK(d2k_httpsearch_control(hs,&e,now) && f.start_n==1,"live cut");
+    r=res(&f,D2K_HS_REAL);r.seq=f.job.seq;r.fd=f.job.fd;
+    d2k_httpsearch_result(hs,&r,now+=100);
+    snprintf(e.live_http_path,sizeof e.live_http_path,"/next.ts");
+    e.live_body_bytes=17172;e.high_ip[3]++;
+    now+=D2K_HS_RECHECK_MS+1;
+    CHECK(d2k_httpsearch_control(hs,&e,now) && f.start_n==2 &&
+          !strcmp(f.job.repeat_path,"/next.ts") && f.job.cut_bytes==17172 &&
+          f.job.addr[3]==e.high_ip[3],"a new cut must replace the previous address, path and boundary together");
+    d2k_httpsearch_free(hs);
 }
 
 static void test_reset_before_response_starts_direct_check(void) {
@@ -1746,6 +1783,7 @@ int main(void) {
     test_base_connect_fail_is_unmeasured();
     test_silent_base_after_portal();
     test_probe_cut();
+    test_incomparable_cut();
     test_cut_search();
     test_cut_retry_and_inconclusive();
     test_property_needs_confirmation();

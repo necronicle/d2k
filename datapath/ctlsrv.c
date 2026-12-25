@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -128,11 +128,13 @@ static void ack(d2k_ctlsrv *cx, uint16_t type, int ok, uint8_t reason) {
             type == D2K_CMD_SET_NAME_PROBE || type == D2K_CMD_SET_NAME_BOUND ||
             type == D2K_CMD_SET_ENDPOINT_BOUND || type == D2K_CMD_SET_PREFLIGHT_TRIAL ||
             type == D2K_CMD_SET_PREFLIGHT_LEASE || type == D2K_CMD_DEL_PREFLIGHT_LEASE ||
+            type == D2K_CMD_SET_RX_TRIAL || type == D2K_CMD_KEEP_RX_TRIAL ||
             type == D2K_CMD_SET_DNS_ENDPOINT) {
             memcpy(body+len, cx->area_id, D2K_TRIAL_ID_LEN); len += D2K_TRIAL_ID_LEN;
         }
         if(type==D2K_CMD_SET_NAME_BOUND || type==D2K_CMD_SET_ENDPOINT_BOUND ||
            type==D2K_CMD_SET_PREFLIGHT_TRIAL || type==D2K_CMD_SET_PREFLIGHT_LEASE ||
+           type==D2K_CMD_SET_RX_TRIAL ||
            type==D2K_CMD_SET_DNS_ENDPOINT) {
             d2k_ctl_binding_write(body+len,&cx->installed_binding); len+=D2K_CTL_BINDING_LEN;
         }
@@ -557,6 +559,8 @@ void d2k_ctlsrv_command(void *vctx, uint16_t type, const uint8_t *b, size_t len)
         ack(cx, type, rc >= 0, rc == -1 ? D2K_ACK_NO_ROOM : rc < 0 ? D2K_ACK_BAD_ARGS : D2K_ACK_OK);
         return;
     }
+    case D2K_CMD_SET_RX_TRIAL:
+    case D2K_CMD_KEEP_RX_TRIAL:
     case D2K_CMD_SET_PREFLIGHT_LEASE:
     case D2K_CMD_DEL_PREFLIGHT_LEASE: {
         /* The v34 lease scope/format already carries client, server, name,
@@ -574,15 +578,24 @@ void d2k_ctlsrv_command(void *vctx, uint16_t type, const uint8_t *b, size_t len)
                 memcpy(scope.name,b+46,name_len);scope.name[name_len]=0;id=b+46+name_len;
             }
         }
-        int set=type==D2K_CMD_SET_PREFLIGHT_LEASE;
+        int measured=type==D2K_CMD_SET_RX_TRIAL;
+        uint32_t goal=measured?scope.path:0;
+        if(measured)scope.path=0;
+        int set=type==D2K_CMD_SET_PREFLIGHT_LEASE || measured;
         if(!id || !canonical_address(scope.family,scope.client) ||
            !canonical_address(scope.family,scope.server) ||
+           memchr(scope.name,0,name_len) || (measured && (!goal || goal>INT32_MAX)) ||
            (set && (!lease_ms || lease_ms>D2K_PREFLIGHT_LEASE_MAX_MS ||
                     len<=D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN+name_len+16)) ||
            (!set && len!=D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN+name_len+16)) {
             ack(cx,type,0,D2K_ACK_BAD_ARGS);return;
         }
         memcpy(cx->area_id,id,16);
+        if(type==D2K_CMD_KEEP_RX_TRIAL) {
+            int kept=!lease_ms && !scope.path && d2k_rx_trial_keep(tab,&scope,id,cx->now_ns);
+            ack(cx,type,kept,kept?D2K_ACK_OK:D2K_ACK_BAD_ARGS);
+            return;
+        }
         if(!set) {
             if(scope.path) (void)d2k_session_del_preflight_lease(cx->sess,&scope,id);
             else d2k_rx_trial_del(tab,&scope,id);
@@ -591,13 +604,16 @@ void d2k_ctlsrv_command(void *vctx, uint16_t type, const uint8_t *b, size_t len)
         if(cx->now_ns>UINT64_MAX-(uint64_t)lease_ms*1000000) {ack(cx,type,0,D2K_ACK_BAD_ARGS);return;}
         d2k_plan *plan=NULL;char err[200];size_t off=D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN+name_len+16;
         if(d2k_plan_load(b+off,len-off,&plan,err,sizeof err)) {ack(cx,type,0,D2K_ACK_BAD_PLAN);return;}
+        if(measured && plan->preflight) {
+            d2k_plan_free(plan);ack(cx,type,0,D2K_ACK_BAD_PLAN);return;
+        }
         if(!plan->preflight) {
             if(scope.path || (scope.shape!=D2K_PLAN_SHAPE_MODERN &&
                               scope.shape!=D2K_PLAN_SHAPE_ECH_TCP) ||
                lease_ms>D2K_RX_LEASE_MAX_MS) {
                 d2k_plan_free(plan);ack(cx,type,0,D2K_ACK_BAD_ARGS);return;
             }
-            int rc=d2k_rx_trial_set(tab,&scope,cx->now_ns,cx->now_ns+(uint64_t)lease_ms*1000000,id,plan);
+            int rc=d2k_rx_trial_set_goal(tab,&scope,cx->now_ns,cx->now_ns+(uint64_t)lease_ms*1000000,id,plan,goal);
             if(!rc)d2k_plantab_binding(tab,plan,&cx->installed_binding);
             ack(cx,type,!rc,rc==-1?D2K_ACK_NO_ROOM:rc?D2K_ACK_BAD_ARGS:D2K_ACK_OK);
             return;

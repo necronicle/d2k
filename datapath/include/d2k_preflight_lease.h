@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -21,6 +21,14 @@ typedef struct {
 } d2k_pf_scope;
 
 /* TLS download trials reuse the scope encoding only. No SYN changes. */
+typedef void (*d2k_rx_watch_fn)(const d2k_pf_scope *,uint16_t sport_be,const uint8_t id[16],uint64_t until);
+void d2k_rx_trial_watch(d2k_plantab *,d2k_rx_watch_fn);
+int d2k_rx_trial_set_goal(d2k_plantab *,const d2k_pf_scope *,uint64_t now,uint64_t until,
+                          const uint8_t id[16],d2k_plan *,uint32_t goal);
+uint32_t d2k_rx_trial_goal(const d2k_plantab *,const d2k_plan *);
+int d2k_rx_trial_progress(d2k_plantab *,const d2k_binding_context *,const uint8_t id[16],
+                          const uint8_t epoch[16],uint64_t incarnation,uint32_t bytes,uint64_t now);
+int d2k_rx_trial_keep(d2k_plantab *,const d2k_pf_scope *,const uint8_t id[16],uint64_t now);
 int d2k_rx_trial_set(d2k_plantab *,const d2k_pf_scope *,uint64_t now,uint64_t until,
                      const uint8_t id[16],d2k_plan *); /* consumes plan */
 void d2k_rx_trial_del(d2k_plantab *,const d2k_pf_scope *,const uint8_t id[16]);

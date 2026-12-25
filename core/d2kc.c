@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -78,6 +78,7 @@ static const char *provider_ips_path;
 #include "d2k_diagnostics.h"
 #include "../runtime/d2k_diagnostics_files.h"
 #include "d2k_httpsprobe.h"
+#include "d2k_httpdeliver.h"
 #include "d2k_httpsearch.h"
 #include "d2k_plantlv.h"
 #include "d2k_groups.h"
@@ -584,6 +585,7 @@ static void sched_say(void *ctx, const char *line) {
 
 /* Поиск обхода самого HTTP (шаг 4): имена, у которых HTTPS нет. */
 static d2k_httpsearch *g_hs;
+static d2k_httpdeliver *g_hd;
 static d2k_hs_runner *g_hr;
 static int g_link_fd = -1;
 static uint32_t g_probe_mark;
@@ -1225,6 +1227,21 @@ int main(int argc, char **argv) {
         g_hs = d2k_httpsearch_new(&ops);
         if (g_hs) { hs_measured_poisons(g_hs, &cat); }
     }
+    if (g_hs && !synthesis_only) {
+        d2k_httpdeliver_cfg hcfg = {
+            .listen_port = 18080, .probe_port = 80,
+            .probe_ms = (uint16_t)d2k_hs_probe_ms, .mark = g_probe_mark,
+            .install_rules = 1, .origin = d2k_httpdeliver_original_dst, .origin_ctx = NULL
+        };
+        g_hd = d2k_httpdeliver_new(&hcfg);
+        if (!g_hd) {
+            fprintf(stderr, "d2kc: приёмник HTTP-диапазонов не завёлся — "
+                            "перехват не ставится, действующий трафик без изменений\n");
+        } else {
+            printf("d2kc: приёмник HTTP-диапазонов готов, порт %u (прослушивание только при активных привязках)\n",
+                   (unsigned)d2k_httpdeliver_port(g_hd));
+        }
+    }
     if (!g_hs && !synthesis_only) {
         fprintf(stderr, "d2kc: поиск обхода HTTP не завёлся — вставка в HTTP без HTTPS "
                         "останется как есть\n");
@@ -1342,6 +1359,7 @@ int main(int argc, char **argv) {
     int64_t last_live = 0;
 
     int64_t last_tick = now_ms(), last_save = last_tick;
+    size_t last_hd_deliveries = 0;
 #ifdef D2K_TRUSTED_DOH
     int64_t last_ip_save=last_tick;
 #endif
@@ -1599,6 +1617,25 @@ int main(int argc, char **argv) {
             if (d2k_hs_runner_done(g_hr, &hr)) { d2k_httpsearch_result(g_hs, &hr, now_ms()); }
         }
         if (g_hs) { d2k_httpsearch_tick(g_hs, now_ms()); }
+        if (g_hd && g_hs) {
+            int64_t t = now_ms();
+            d2k_hs_delivery ch[D2K_HTTPDELIVER_MAX];
+            size_t nch = d2k_httpdeliver_take_changed(g_hd, ch, D2K_HTTPDELIVER_MAX);
+            for (size_t i = 0; i < nch; i++) {
+                if (d2k_httpsearch_delivery_changed(g_hs, &ch[i], t))
+                    fprintf(stderr, "d2kc: HTTP доставка %s: версия изменилась — привязка опыта снята\n",
+                            ch[i].host);
+            }
+            d2k_hs_delivery dl[D2K_HTTPDELIVER_MAX];
+            size_t n = d2k_httpsearch_deliveries(g_hs, t, dl, D2K_HTTPDELIVER_MAX);
+            /* Idle receiver: no sync, rule reconciliation or listener work
+               once there are no live bindings, pending rule cleanup or
+               invalidation to publish. */
+            if (n || last_hd_deliveries || nch || d2k_httpdeliver_pending(g_hd)) {
+                d2k_httpdeliver_sync(g_hd, dl, n, t);
+                last_hd_deliveries = n;
+            }
+        }
         /* Таблица датапата вытесняет давно не нужные записи (LRU): свои
            HTTP-планы ставятся заново раз в 30 мин (ревью M-5). */
         static int64_t last_http_push;
@@ -1721,6 +1758,7 @@ int main(int argc, char **argv) {
     d2k_httpsprobe_free(hp);
     /* Сперва дождаться зонда (он держит сокет), потом снять свою пробу. */
     d2k_hs_runner_free(g_hr);
+    d2k_httpdeliver_free(g_hd);
     d2k_httpsearch_free(g_hs);
 #ifdef D2K_TRUSTED_DOH
     d2k_dns_capture_free(dns_capture);
