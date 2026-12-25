@@ -1331,6 +1331,7 @@ typedef struct {
     uint32_t   rx_client_goal; /* TCP bytes, strictly beyond the measured client cut */
     uint32_t   rx_client_bytes; /* nonzero while waiting for the scoped KEEP acknowledgement */
     uint64_t   rx_client_execution;
+    uint8_t    rx_retry_known_no_ts;
     uint8_t    rx_endpoint_changed;
     uint8_t    challenge_token[D2K_TRIAL_ID_LEN];
     d2k_binding_context challenge_binding;
@@ -7572,9 +7573,11 @@ static int install_next(d2k_sched *s, task *t) {
     t->exec_nak = 0;
     for (;;) {
     while (t->next_plan < t->n_plans) {
+        if(t->rx_retry_known_no_ts && t->next_plan>=t->n_known)return -1;
         if (t->probes >= sched_probe_cap(t)) { return -1; }
         const char *text = t->plans[t->next_plan++];
         quic_data_begin(t, text);
+        if(t->rx_retry_known_no_ts && (strstr(text," tcpts") || preflight_text(text)))continue;
         /* Ступени лестницы по TX-обрыву, когда бюджет потока на этой цели
            не измерить: подтвердить их нечем — не ставим и не судим. */
         if (t->ladder_unmeasurable && ladder_candidate_at(t, t->next_plan - 1)) continue;
@@ -7753,7 +7756,7 @@ static int install_next(d2k_sched *s, task *t) {
         if (t->probe_fd >= 0) { close(t->probe_fd); t->probe_fd = -1; }
     }
         /* Запасной перебор — последний этап оригинального инструмента. */
-        if(t->family_fast==1 || t->own_first == 2) return -1;
+        if(t->rx_retry_known_no_ts || t->family_fast==1 || t->own_first == 2) return -1;
         /* Свой план позднего закрытия (rx_saved_bootstrap) — не замер. Его
            неудача ведёт к полному замеру, а не к запасному списку: поле
            14.10.2026, www.bbc.com — «8 планов из запасного перебора донора»
@@ -17111,10 +17114,53 @@ static void on_refused_unfit(d2k_sched *s, const d2k_ev *ev) {
     (void)on_suspect(s, &suspicion);
 }
 
+/* #78. REFUSED не несёт binding, но возвращает уникальный токен окна.
+ * Только для прямого порядка FLOW_UNFIT однозначно означает отсутствие
+ * TCP Timestamp. Не переносим это наблюдение на другие потоки цели. */
+static int rx_client_unfit(d2k_sched *s,task *t,const d2k_ev *ev) {
+    if(t->state!=T_CLIENT_WAIT || !t->rx_client_wait || t->rx_client_applied ||
+       ev->code!=D2K_REFUSE_FLOW_UNFIT || ev->transport!=6 || ev->family!=t->family ||
+       !d2k_binding_known(&t->challenge_binding) || s->now_ms>=t->blind_until_ms ||
+       (ev->execution_binding.generation && !d2k_binding_equal(&ev->execution_binding,&t->challenge_binding)) ||
+       memcmp(ev->trial_id,t->challenge_token,D2K_TRIAL_ID_LEN) || !blind_plan_is_ours(t,ev) ||
+       (ev->client_shape && ev->client_shape!=t->blind_shape) ||
+       !t->next_plan || t->next_plan>t->n_known || t->n_known>t->n_plans)return 0;
+    d2k_pf_scope scope;
+    if(!rx_client_scope(t,&scope))return 0;
+    int low=ev->low_port==t->port && ev->high_port && !memcmp(ev->low_ip,scope.server,16) &&
+            !memcmp(ev->high_ip,scope.client,16);
+    int high=ev->high_port==t->port && ev->low_port && !memcmp(ev->high_ip,scope.server,16) &&
+             !memcmp(ev->low_ip,scope.client,16);
+    if(low==high)return 0;
+    const char *plan=t->plans[t->next_plan-1];
+    if(!strstr(plan," tcpts") || !strstr(plan,"\norder forward\n"))return 0;
+
+    say(s,"по %s клиент без метки времени TCP, проба %s не исполнилась на порту %u",
+        t->name,t->blind_plan_id,(unsigned)(low?ev->high_port:ev->low_port));
+    challenge_release(s,t);
+    memset(&t->challenge_binding,0,sizeof t->challenge_binding);
+    memset(t->challenge_token,0,sizeof t->challenge_token);
+    t->blind_plan_id[0]=0;
+    t->blind_until_ms=0;
+    /* Оставляем только уже отобранные замером известные планы. Новую
+       гипотезу по одному короткому HTTP-ответу на клиенте не испытываем. */
+    while(t->next_plan<t->n_known && (strstr(t->plans[t->next_plan]," tcpts") ||
+          preflight_text(t->plans[t->next_plan])))t->next_plan++;
+    if(t->next_plan<t->n_known && !binding_for(s,t->name,6,t->family)) {
+        t->rx_retry_known_no_ts=1;
+        t->state=T_PLANNING;
+    } else {
+        search_report(s,t,s->now_ms,"inconclusive",NULL,"план несовместим с потоком клиента");
+        task_done(s,t);
+    }
+    return 1;
+}
+
 static void on_refused(d2k_sched *s, const d2k_ev *ev) {
     if (ev->code == 0) { return; }
     for (size_t i = 0; i < s->task_count; i++) {
         task *t = s->tasks[i];
+        if(rx_client_unfit(s,t,ev))return;
         if((t->state==T_RAW_TRIAL || t->state==T_RAW_WATCH) &&
            ev_matches_flow(ev,&t->trigger_flow) && plan_id_is_ours(t,ev) && applied_trial_is_ours(t,ev)) {
             if(t->state==T_RAW_WATCH && (!ev->execution_id || ev->execution_id!=t->raw_execution_id))continue;
@@ -21036,6 +21082,12 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                 continue;
             }
             if (inst != 0) {
+                if(t->rx_retry_known_no_ts) {
+                    search_report(s,t,now_ms,"inconclusive",NULL,"проверка сохранённых планов без метки TCP завершена без подтверждения");
+                    task_done(s,t);
+                    moved++;
+                    continue;
+                }
                 if (t->own_first == 2) {
                     /* Порция кончилась: следующие свои планы по свежести,
                        пока они есть (задача 49). Испытанные на проводе — в

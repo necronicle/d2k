@@ -2135,7 +2135,8 @@ static void plan_news_scope(void) {
  * No observation from a real browser yet. */
 static void short_cdn_reply(void) {
     enum { SHORT_403, SHORT_404, UNKNOWN_PLAN, NON_CLIENT, PARTIAL_BODY,
-           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503, XBOX_403, CDN_MOVE, CASES };
+           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503, XBOX_403, CDN_MOVE,
+           RX_UNFIT, RX_UNFIT_LAST, CASES };
     for (int mode=0; mode<CASES; ++mode) {
         const int challenge=mode==SHORT_403 || mode==LATE_503 || mode==TIMEOUT_503;
         const int delayed=mode==LATE_404 || mode==LATE_503 || mode==TIMEOUT_503;
@@ -2172,7 +2173,7 @@ static void short_cdn_reply(void) {
         inet_pton(AF_INET,t->ip,t->ver_early[0].b_ip);
         /* #78: the second saved plan received a complete, non-challenge
            403 after the client's FIN retry at 23 KiB. */
-        if(mode==XBOX_403 || mode==CDN_MOVE) {
+        if(mode>=XBOX_403) {
             t->trigger_code=D2K_SUSPECT_FIN_RETRY;
             t->trigger_shape=D2K_SHAPE_MODERN;
             t->vol.rx_at_kb=t->flow_cut_kb=23;
@@ -2180,6 +2181,14 @@ static void short_cdn_reply(void) {
             t->vol.rx_short_bytes=t->ver.body_bytes=111;
             t->n_plans=7;t->next_plan=t->n_known=2;
             strcpy(t->plans[1],t->plans[0]);
+            if(mode>=RX_UNFIT) {
+                t->next_plan=1;
+                t->n_known=mode==RX_UNFIT ? 3 : 2;
+                strcpy(t->plans[2],t->plans[0]);
+                for(int i=0;i<2;i++)
+                    CHECK(!d2k_rx_volume_plan_client(i,D2K_SHAPE_MODERN,1492,"example.org",1,
+                                                     t->plans[i],sizeof t->plans[i]));
+            }
         }
         if(mode==PLANNED_TRIGGER)t->trigger_planned=D2K_LINK_PLANNED_YES;
         if(mode==MISSING_RECEIPT || mode==LATE_404)t->receipt_due_ms=899;
@@ -2205,7 +2214,7 @@ static void short_cdn_reply(void) {
             if(mode==LATE_404)CHECK(t->ver_ok);
             d2k_sched_tick(s,901);
         }
-        CHECK((t->state==T_CLIENT_WAIT)==(mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 || mode==LATE_503 || mode==XBOX_403 || mode==CDN_MOVE));
+        CHECK((t->state==T_CLIENT_WAIT)==(mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 || mode==LATE_503 || mode>=XBOX_403));
         if(t->state==T_CLIENT_WAIT) {
             CHECK(t->rx_client_wait && !t->challenge_wait);
             d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_PREFLIGHT_LEASE,.num=256};
@@ -2263,6 +2272,51 @@ static void short_cdn_reply(void) {
             memcpy(ev.trial_id,ack.trial_id,16);
             strcpy(ev.name,t->name);
             remember(s,&ev);
+            if(mode>=RX_UNFIT) {
+                d2k_ev refusal={.kind=D2K_EV_REFUSED,.code=D2K_REFUSE_FLOW_UNFIT,
+                    .family=4,.transport=6,.low_port=55111,.high_port=443};
+                memcpy(refusal.low_ip,ev.low_ip,16);
+                memcpy(refusal.high_ip,ev.high_ip,16);
+                memcpy(refusal.plan_id,ev.plan_id,16);
+                memcpy(refusal.trial_id,ev.trial_id,16);
+                for(int i=0;i<12;i++) {
+                    d2k_ev other=refusal;
+                    if(i==0)other.trial_id[0]^=1;
+                    if(i==1)other.plan_id[0]^=1;
+                    if(i==2)other.low_ip[3]++;
+                    if(i==3)other.high_ip[3]++;
+                    if(i==4)other.high_port++;
+                    if(i==5)other.transport=17;
+                    if(i==6)other.family=6;
+                    if(i==7)other.code=D2K_REFUSE_NOT_APPLIED;
+                    if(i==8)other.client_shape=D2K_SHAPE_LEGACY;
+                    if(i==9){other.execution_binding=ack.execution_binding;other.execution_binding.generation++;}
+                    if(i==10)t->rx_client_applied=1;
+                    if(i==11)s->now_ms=t->blind_until_ms;
+                    d2k_sched_event(s,&other);
+                    t->rx_client_applied=0;
+                    s->now_ms=900;
+                    CHECK(t->state==T_CLIENT_WAIT && t->rx_client_wait && t->next_plan==1);
+                }
+                d2k_sched_event(s,&refusal);
+                CHECK(!t->rx_client_wait && !cat.n_boxes && !s->confirms);
+                if(mode==RX_UNFIT) {
+                    CHECK(t->state==T_PLANNING && t->next_plan==2 && !t->probes);
+                    CHECK(!d2k_binding_known(&t->challenge_binding));
+                    s->mark=0; /* local socket only, no SO_MARK on macOS */
+                    d2k_sched_tick(s,901);
+                    CHECK(t->state==T_TRIAL_SETTLE && t->next_plan==3 && t->probes==1);
+                    d2k_sched_event(s,&refusal);
+                    CHECK(t->state==T_TRIAL_SETTLE && !t->unsent_code && !t->ver_unsent_seen);
+                    trial_retire(s,t);
+                    t->state=T_PLANNING;
+                    strcpy(t->plans[3],t->plans[2]);
+                    d2k_sched_tick(s,902);
+                    CHECK(t->state==T_FREE && !s->confirms && strstr(rows,"outcome=inconclusive"));
+                } else CHECK(t->state==T_FREE && strstr(rows,"outcome=inconclusive"));
+                d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+                continue;
+            }
             ev.kind=D2K_EV_APPLIED;
             ev.trial_id[0]^=1;
             d2k_sched_event(s,&ev);
