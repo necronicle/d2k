@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -129,6 +129,11 @@ if (fs.existsSync(stage) || !fs.existsSync(path.join(path.dirname(stage),'previo
  fs.writeFileSync(${JSON.stringify(path.join(tmp, 'bad-health-footprint'))},stage);
 }
 const mode=process.env.HEALTH_FAULT || '';
+const clock=path.join(runtime,'waited');
+const pause=Number(process.argv[2]);
+const waited=pause ? Number(fs.readFileSync(clock,'utf8'))+pause : 0;
+fs.writeFileSync(clock,String(waited));
+if(waited>10) process.exit(1);
 const release=fs.readFileSync(path.join(dir,'release-id'),'utf8').trim();
 const services=[['d2kd','d2kd.pid'],['d2kc','d2k.pid']];
 if(mode==='panel-ok') services.push(['d2kpanel','d2k-panel.pid']);
@@ -140,15 +145,26 @@ for (const [name,pidfile] of services) {
  }
  const pid=fs.readFileSync(path.join(dir,'run',pidfile),'utf8').trim();
  fs.mkdirSync(path.join(proc,pid),{recursive:true});
- fs.writeFileSync(path.join(proc,pid,'stat'),pid+' ('+name+') S '+Array(18).fill('0').join(' ')+' 99\\n');
+ const ticks=mode==='restart' && name==='d2kc' && waited>=4 ? 100 : 99;
+ fs.writeFileSync(path.join(proc,pid,'stat'),pid+' ('+name+') S '+Array(18).fill('0').join(' ')+' '+ticks+'\\n');
  const exe=path.join(proc,pid,'exe');try {fs.unlinkSync(exe);} catch {}
  fs.symlinkSync(path.join(sbin,name),exe);
  const file=path.join(runtime,name+'.health');
  let stamp=99000;try {stamp=Math.max(99000,Number(fs.readFileSync(file,'utf8').split(' ')[3])+1);} catch {}
  if(mode==='stalled'||(mode==='tg-stalled'&&name==='d2ktg'))stamp=99000;
+ if(name==='d2kd' && (mode==='delayed'||mode==='regression')) {
+   stamp=waited===0 ? 99000 : 101000;
+   if(mode==='regression' && waited>=4) stamp--;
+ }
+ if(name==='d2kc' && ['delayed','restart','frozen','backwards','regression'].includes(mode)) {
+   stamp=99000;
+   if((mode==='delayed'||mode==='regression') && waited>=4) stamp+=3197;
+   if(mode==='restart' && waited>=4) stamp+=4000;
+   if(mode==='backwards' && waited) stamp--;
+ }
  if(mode==='stale')stamp=1;
  if(mode==='exe') { fs.unlinkSync(exe); fs.symlinkSync(path.join(dir,'config'),exe); }
- const start=mode==='incarnation'?98:99;
+ const start=mode==='incarnation'?98:ticks;
  const peer=mode==='peer'?'wrong':release;
  const rid=mode==='release'?'old':release;
  const boot=mode==='boot'?'old-boot':'test-boot';
@@ -157,7 +173,7 @@ for (const [name,pidfile] of services) {
  fs.writeFileSync(file,'D2KH1 '+pid+' '+start+' '+stamp+' '+boot+' '+rid+' '+wire+' '+(name==='d2kc'?peer:'-')+' '+(name==='d2kc'?1:0)+' '+ready+' 0\\n');
 }
 `);
-fs.writeFileSync(path.join(stub,'sleep'), '#!/bin/sh\n[ "$1" != 1 ] || exec /bin/sleep "$@"\nexec '+JSON.stringify(process.execPath)+' '+JSON.stringify(heartbeat)+'\n', {mode:0o755});
+fs.writeFileSync(path.join(stub,'sleep'), '#!/bin/sh\n[ "$1" != 1 ] || exec /bin/sleep "$@"\nexec '+JSON.stringify(process.execPath)+' '+JSON.stringify(heartbeat)+' "$1"\n', {mode:0o755});
 
 const env = {
   ...process.env, D2K_PROC_DIR: proc, D2K_RUNTIME_DIR: runtime, D2K_STUB_PATH: stub, D2K_DIR: dir, D2K_SBIN: sbin, D2K_INIT: init,
@@ -262,6 +278,7 @@ try {
   assert.equal(withEnv({ BACKUP_FAULT: 'kill' }, 'install').signal, 'SIGKILL');
   assert.equal(read(path.join(sbin, 'd2kd')), 'binary r1\n');
   assert.equal(run('install').status, 0, read(path.join(dir, 'log/update.log')));
+  assert.equal(read(path.join(runtime,'waited')), '2');
   assert(!fs.existsSync(path.join(tmp, 'bad-health-footprint')), 'health must run with only the rollback archive');
   s = state();
   assert.equal(s.last_ok, true); assert.equal(s.current, 'r2'); assert.equal(s.busy, '');
@@ -297,11 +314,52 @@ try {
   release('r2');
   assert.equal(run('install').status, 0);
 
-  for (const fault of ['stale', 'stalled', 'incarnation', 'release', 'peer', 'exe', 'boot', 'wire', 'ready']) {
+  const updateLog = path.join(dir, 'log/update.log');
+  const offset = read(updateLog).length;
+  release('delayed');
+  assert.equal(withEnv({HEALTH_FAULT:'delayed'}, 'install').status, 0, 'late controller heartbeat triggered rollback');
+  assert.equal(state().current, 'delayed');
+  assert.equal(state().bad_release, '');
+  assert.equal(read(path.join(runtime,'waited')), '4');
+  const delayedLog = read(updateLog).slice(offset);
+  assert.match(delayedLog, /d2kc.*не обновился heartbeat за 2 с/);
+  assert.deepEqual([...delayedLog.matchAll(/d2kc pid=\d+ start=99 heartbeat=(\d+) wire=28/g)].map(m => m[1]),
+    ['99000', '99000', '102197'], 'retain validated samples after cleanup');
+  assertClean();
+  release('r2');
+  assert.equal(run('install').status, 0);
+
+  for (const [fault, reason, waited] of [
+    ['regression', /d2kd.*heartbeat.*назад/, 4],
+    ['frozen', /d2kc.*heartbeat.*10 с/, 10],
+    ['restart', /d2kc.*процесс/, 4],
+    ['backwards', /d2kc.*heartbeat.*назад/, 2]
+  ]) {
+    release('bad-' + fault);
+    const from = read(updateLog).length;
+    assert.notEqual(withEnv({HEALTH_FAULT:fault}, 'install').status, 0);
+    assert.equal(read(path.join(runtime,'waited')), String(waited));
+    assert.equal(state().current, 'r2');
+    assert.equal(state().bad_release, 'bad-' + fault);
+    assert.match(state().last_message, reason);
+    assert.match(read(updateLog).slice(from), reason);
+    const result = state().last_message;
+    assert.equal(run('check').status, 0);
+    assert.equal(state().last_message, result, 'manual check must preserve the rollback reason');
+    assertClean();
+  }
+
+  for (const [fault, reason] of [
+    ['stale', /d2kd.*heartbeat.*10 с/], ['stalled', /d2kd.*heartbeat.*10 с/],
+    ['incarnation', /d2kd.*другого процесса/], ['release', /d2kd.*версия службы/],
+    ['peer', /d2kc.*версия датапата/], ['exe', /d2kd.*хеш/],
+    ['boot', /d2kd.*загрузки/], ['wire', /d2kc.*протокола/], ['ready', /d2kd.*не готова/]
+  ]) {
     release('bad-' + fault);
     const outcome = spawnSync('/bin/sh', [updater, 'install'], { env: { ...env, HEALTH_FAULT: fault }, encoding: 'utf8' });
     assert.notEqual(outcome.status, 0, 'unhealthy live PID accepted: ' + fault);
     assert.equal(state().current, 'r2', 'unhealthy release must roll back');
+    assert.match(state().last_message, reason, fault);
   }
 
   for (const [label, config] of [
@@ -313,6 +371,7 @@ try {
     fs.writeFileSync(path.join(dir, 'config'), config);
     release('missing-optional-' + label);
     assert.notEqual(run('install').status, 0, 'missing enabled panel must roll back: ' + label);
+    assert.match(state().last_message, /d2kpanel.*PID/);
     assert.equal(state().current, 'r2');
     fs.writeFileSync(path.join(dir, 'config'), 'MODE=apply\nPANEL_LISTEN=\n');
   }
@@ -364,6 +423,7 @@ try {
   assert.notEqual(run('install').status, 0);
   s = state();
   assert.equal(s.last_ok, false); assert.equal(s.bad_release, 'r3'); assert.equal(s.current, 'r2');
+  assert.match(s.last_message, /установщик.*код 1/);
   assert.equal(read(path.join(sbin, 'd2kd')), 'binary r2\n');
   assert.equal(read(path.join(sbin, 'd2kfetch')), 'fetch r2\n', 'прибор возвращается вместе с контроллером');
   assert.equal(read(path.join(dir, 'panel/index.html')), 'panel r2\n');
@@ -374,6 +434,7 @@ try {
   release('r4', { pid: dead });
   assert.notEqual(run('install').status, 0);
   assert.equal(state().bad_release, 'r4'); assert.equal(read(path.join(sbin, 'd2kd')), 'binary r2\n');
+  assert.match(state().last_message, /d2kd.*999999/);
   assert.equal(read(path.join(sbin, 'd2kfetch')), 'fetch r2\n', 'прибор возвращается вместе с контроллером');
 
   // Не прошедший проверку выпуск ночью не ставится, вручную — да.

@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # shellcheck disable=SC1090 # dynamic shell fixtures or runtime config
@@ -158,7 +158,7 @@ health_sample() {
     health_proc=${D2K_PROC_DIR:-/proc}
     health_runtime=${D2K_RUNTIME_DIR:-/tmp/d2k}
     health_release=$(current_id)
-    [ -n "$health_release" ] || return 1
+    [ "$health_release" = "$rid" ] || { health_error="не совпал установленный выпуск"; return 1; }
     # Match S99d2k defaults and shell assignment semantics, including quoted
     # empty values, leading spaces and comments; print only fixed component names.
     health_optional=$(
@@ -167,7 +167,7 @@ health_sample() {
         [ ! -r "$CONF" ] || . "$CONF" >/dev/null 2>&1 || exit 1
         [ -z "$PANEL_LISTEN" ] || printf '%s\n' panel
         [ "$TG_ENABLED" != 1 ] || printf '%s\n' telegram
-    ) || return 1
+    ) || { health_error="не удалось прочитать настройки служб"; return 1; }
     set -- d2kd:d2kd.pid d2kc:d2k.pid
     case "$health_optional" in *panel*) set -- "$@" d2kpanel:d2k-panel.pid ;; esac
     health_components "$@" || return 1
@@ -181,48 +181,115 @@ health_sample() {
 health_components() {
     for health_item in "$@"; do
         health_name=${health_item%:*}
-        health_pid=$(cat "$DIR/run/${health_item#*:}" 2>/dev/null) || return 1
-        case "$health_pid" in ''|*[!0-9]*) return 1 ;; esac
-        kill -0 "$health_pid" 2>/dev/null || return 1
+        health_pid=$(cat "$DIR/run/${health_item#*:}" 2>/dev/null) || health_pid=
+        case "$health_pid" in
+            ''|0|*[!0-9]*) health_error="$health_name — нет корректного PID"; return 1 ;;
+        esac
+        kill -0 "$health_pid" 2>/dev/null || {
+            health_error="$health_name — процесс PID $health_pid недоступен"; return 1
+        }
         # A live PID or heartbeat alone cannot identify the installed executable.
         health_disk=$(openssl dgst -sha256 -r "$SBIN/$health_name" 2>/dev/null | cut -d' ' -f1)
         health_exe=$(openssl dgst -sha256 -r "$health_proc/$health_pid/exe" 2>/dev/null | cut -d' ' -f1)
-        [ -n "$health_disk" ] && [ "$health_disk" = "$health_exe" ] || return 1
-        awk -v pid="$health_pid" -v rid="$health_release" -v name="$health_name" '
+        [ -n "$health_disk" ] && [ "$health_disk" = "$health_exe" ] || {
+            health_error="$health_name — не подтверждён хеш запущенного файла"; return 1
+        }
+        health_row=$(awk -v pid="$health_pid" -v rid="$health_release" -v name="$health_name" '
+          function fail(message) { row=""; print message; exit 1 }
           FILENAME==ARGV[1] {sub(/^.*\) /, ""); if($1!="Z" && $1!="X") start=$20; next}
           FILENAME==ARGV[2] {boot=$1; next}
           FILENAME==ARGV[3] {
-            if(NF!=11 || $1!="D2KH1" || $2!=pid || !start || $3!=start ||
-               $5!=boot || $6!=rid || $7!~/^[0-9]+$/ || $7<1 || $10!=1 ||
-               $4!~/^[0-9]+$/ || $4<1) exit 1
-            if(name=="d2kc" && ($8!=rid || $9!=1)) exit 1
-            print name,pid,start,$4,$7; ok=1
+            if(FNR!=1 || NF!=11 || $1!="D2KH1" || $4!~/^[0-9]+$/ || $4<1) fail("неверный формат heartbeat")
+            if($2!=pid || start!~/^[0-9]+$/ || !start || $3!=start) fail("heartbeat от другого процесса")
+            if($5!=boot) fail("heartbeat от другой загрузки роутера")
+            if($6!=rid) fail("не совпала версия службы")
+            if($7!~/^[0-9]+$/ || $7<1) fail("неверная версия протокола")
+            if($10!=1) fail("служба не готова")
+            if(name=="d2kc" && $8!=rid) fail("не совпала версия датапата")
+            if(name=="d2kc" && $9!=1) fail("нет связи с датапатом")
+            row=name " " pid " " start " " $4 " " $7
           }
-          END {if(!ok) exit 1}
+          END {if(row) print row}
         ' "$health_proc/$health_pid/stat" "$health_proc/sys/kernel/random/boot_id" \
-          "$health_runtime/$health_name.health" || return 1
+          "$health_runtime/$health_name.health" 2>/dev/null) || {
+            health_error="$health_name — ${health_row:-не удалось прочитать heartbeat или данные процесса}"
+            return 1
+        }
+        [ -n "$health_row" ] || { health_error="$health_name — пустой heartbeat"; return 1; }
+        printf '%s\n' "$health_row" || return 1
     done
 }
 
+# Keep only the validated fields in update.log after staging cleanup.
+health_snapshot() {
+    health_error="не удалось сохранить снимок служб"
+    health_sample > "$1" || return 1
+    log "$(awk '{printf "%s%s pid=%s start=%s heartbeat=%s wire=%s", sep,$1,$2,$3,$4,$5; sep="; "}' "$1")" || :
+}
+
+# Only an unchanged heartbeat permits another sample (exit 10). Compare with
+# the first stamp for progress and the most recent one for clock regression.
+health_progress() {
+    awk '
+        function fail(message) {print message; bad=1; exit 1}
+        NF!=5 {fail("неполный снимок служб")}
+        version && version!=$5 {fail($1 " — не совпала версия протокола")}
+        {version=$5}
+        FILENAME==ARGV[1] {
+            if(!($1 in stamp)) {
+                pid[$1]=$2; start[$1]=$3; stamp[$1]=$4; count++
+            }
+            previous[$1]=$4; next
+        }
+        {
+            if($2!=pid[$1] || $3!=start[$1]) fail($1 " — изменился процесс")
+            if($4<previous[$1]) fail($1 " — heartbeat сдвинулся назад")
+            if($4==stamp[$1]) pending=pending (pending ? " и " : "") $1
+            seen++
+        }
+        END {
+            if(bad) exit 1
+            if(seen!=count || seen<2) fail("изменился состав служб")
+            if(pending) {print pending " — не обновился heartbeat"; exit 10}
+        }' "$WORK/health.before" "$WORK/health.after"
+}
+
 healthy() {
-    sleep "$HEALTH_WAIT"
-    health_sample > "$WORK/health.before" || return 1
+    health_error="не удалось дождаться запуска служб"
+    sleep "$HEALTH_WAIT" || return 1
+    health_snapshot "$WORK/health.before" || return 1
     tg_before=$health_tg
-    sleep 2
-    health_sample > "$WORK/health.after" || return 1
+    # Same grace period as D2K_HEARTBEAT_STALE_MS. Never compare monotonic
+    # stamps to /proc/uptime, which also counts time spent suspended.
+    health_waited=0
+    while :; do
+        health_error="не удалось дождаться повторной проверки служб"
+        sleep 2 || return 1
+        health_waited=$((health_waited + 2))
+        health_snapshot "$WORK/health.after" || return 1
+        if health_error=$(health_progress); then
+            break
+        else
+            health_rc=$?
+        fi
+        if [ "$health_rc" != 10 ]; then
+            health_error=${health_error:-не удалось сравнить снимки служб}
+            return 1
+        fi
+        health_error="$health_error за $health_waited с"
+        [ "$health_waited" -lt 10 ] || return 1
+        cat "$WORK/health.after" >> "$WORK/health.before" || {
+            health_error="не удалось сохранить историю проверки служб"; return 1
+        }
+        log "$health_error; повторяю проверку"
+    done
     if [ -n "$health_tg" ] && ! printf '%s\n%s\n' "$tg_before" "$health_tg" |
         awk 'NR==1 {pid=$2; start=$3; stamp=$4; wire=$5}
              NR==2 {ok=NF==5 && $2==pid && $3==start && $4>stamp && $5==wire}
              END {exit !ok}'; then
         log "предупреждение: работа d2ktg не подтверждена, проверьте журнал Telegram" || :
     fi
-    # Advancing heartbeats establish current main-loop progress without mixing
-    # CLOCK_MONOTONIC with /proc/uptime (which includes time spent suspended).
-    # Require the same process incarnation and one wire version.
-    awk 'NR==FNR {pid[$1]=$2; start[$1]=$3; stamp[$1]=$4; wire[$1]=$5; count++; next}
-         {if($2!=pid[$1] || $3!=start[$1] || $4<=stamp[$1] || $5!=wire[$1] ||
-             (version && version!=$5)) bad=1; version=$5; seen++}
-         END {exit bad || seen!=count || seen<2}' "$WORK/health.before" "$WORK/health.after"
+    return 0
 }
 
 # Publish a PID-specific claim before inspecting a stale legacy lock. Two
@@ -375,7 +442,7 @@ install_release() {
     fi
     prev=$(current_id)
     log "ставлю выпуск $rid (был ${prev:-неизвестен})"
-    installed=0
+    install_rc=0
     D2K_LOCAL="$WORK/release" D2K_RELEASE_ID="$rid" D2K_UPDATING=1 \
            sh -c '
                echo $$ > "$1/installer" &&
@@ -386,17 +453,17 @@ install_release() {
                    exec sh "$script" --verified-update "$2"
                fi
                exec sh "$script"
-           ' sh "$claim" "$$" "$WORK" >> "$LOG" 2>&1 && installed=1
+           ' sh "$claim" "$$" "$WORK" >> "$LOG" 2>&1 || install_rc=$?
     # Older installers leave the full extracted release on tmpfs. Drop it
     # before waiting for the live services or starting rollback.
     if ! rm -rf "$WORK/release"; then
         log "не удалось удалить распакованный выпуск $rid"
-        if [ "$installed" = 1 ]; then
+        if [ "$install_rc" = 0 ]; then
             finish false "$rid" "установщик завершился, очистка не удалась; проверка служб отложена"
             return 1
         fi
     fi
-    if [ "$installed" = 1 ] && healthy; then
+    if [ "$install_rc" = 0 ] && healthy; then
         if ! retire_backup; then
             finish false "$rid" "выпуск $rid прошёл проверку, очистка не завершена" ""
             return 1
@@ -404,19 +471,24 @@ install_release() {
         finish true "$rid" "установлен выпуск $rid" ""
         return 0
     fi
-    log "выпуск $rid не прошёл проверку — возвращаю ${prev:-прежнюю версию}"
+    if [ "$install_rc" != 0 ]; then
+        failure="выпуск $rid — установщик завершился с ошибкой (код $install_rc)"
+    else
+        failure="выпуск $rid не прошёл проверку ($health_error)"
+    fi
+    log "$failure — возвращаю ${prev:-прежнюю версию}"
     if ! "$INIT" stop >> "$LOG" 2>&1; then
-        finish false "$rid" "выпуск $rid не прошёл проверку; остановка не удалась, файлы не перезаписаны; копия: $WORK/previous.tar" "$rid"
+        finish false "$rid" "$failure; остановка не удалась; файлы не перезаписаны; копия: $WORK/previous.tar" "$rid"
         return 1
     fi
     if tar -xf "$WORK/previous.tar" -C "${ROOT:-/}" && "$INIT" start >> "$LOG" 2>&1; then
         if retire_backup; then
-            finish false "$rid" "выпуск $rid не прошёл проверку; возвращена прежняя версия" "$rid"
+            finish false "$rid" "$failure; возвращена прежняя версия" "$rid"
         else
-            finish false "$rid" "возвращена прежняя версия, очистка не завершена" "$rid"
+            finish false "$rid" "$failure; возвращена прежняя версия; очистка не завершена" "$rid"
         fi
     else
-        finish false "$rid" "выпуск $rid не прошёл проверку, и прежняя версия не вернулась; копия: $WORK/previous.tar" "$rid"
+        finish false "$rid" "$failure; прежняя версия не вернулась; копия: $WORK/previous.tar" "$rid"
     fi
     return 1
 }
