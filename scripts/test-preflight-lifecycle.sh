@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # shellcheck disable=SC1091,SC2034 # dynamic shell fixtures or runtime config
@@ -49,10 +49,11 @@ running() { return 0; }
 fw_installed() { checks=$((checks+1)); if [ "$settle" = 1 ]; then [ "$checks" -ge 3 ]; else return "$missing"; fi; }
 checks=0; settle=0
 engine_stop() { echo stop >> "$RUN/calls"; }
-start_engine() { echo start >> "$RUN/calls"; }
+start_engine() { echo start >> "$RUN/calls"; missing=${restart_missing:-0}; }
 svc_log() { :; }
 engine_evidence() { :; }
 D2K_PREFLIGHT=1
+MODE=apply
 missing=0
 : > "$RUN/calls"
 reapply auto
@@ -75,6 +76,12 @@ reapply auto
 can_partial=0
 reapply auto
 [ "$(cat "$RUN/calls")" = "$(printf 'stop\nstart')" ]
+: > "$RUN/calls"
+missing=1
+restart_missing=1
+if reapply auto; then echo 'unverified repair was reported as recovered' >&2; exit 1; fi
+[ "$(cat "$RUN/calls")" = "$(printf 'stop\nstart')" ]
+restart_missing=0
 : > "$RUN/calls"
 missing=0
 reapply

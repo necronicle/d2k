@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # shellcheck disable=SC2016,SC2094 # dynamic shell fixtures or runtime config
@@ -73,6 +73,7 @@ fi
 if [ "$tool:$table:${STUB_NAT_WRITE_FAIL:-0}" = iptables:nat:1 ]; then
     case "$op" in -A|-I) exit 4 ;; esac
 fi
+if [ "$tool:$table:$op:${STUB_MANGLE_UNREADABLE:-0}" = iptables:mangle:-S:1 ]; then exit 4; fi
 dir=$FW_STATE/$tool/$table
 mkdir -p "$dir"
 for builtin in PREROUTING INPUT FORWARD OUTPUT POSTROUTING; do [ -e "$dir/$builtin" ] || : > "$dir/$builtin"; done
@@ -117,6 +118,7 @@ s99() {
         PATH="$1/bin:$PATH"
         STATE_DIR=$1/state; RUN=$1/run; RUNTIME_DIR=$RUN; SERVICE_LOG=$RUN/test-service.log; FW_V4ONLY=$RUN/fw-ipv4-only; FW_V6_REBUILDING=$RUN/fw-ipv6-rebuilding; FW_LOCK=$1/fw.lock; PROC_DIR=$1/proc
         USER_RULES=$STATE_DIR/user-rules
+        ENGINE_WANT=$RUN/engine.want; RECOVER_STATE=$RUN/recover.state
         MODE=observe
         # Most fixtures exercise an explicitly enabled candidate. The default
         # assertion below opts out of this test-only setting.
@@ -127,6 +129,18 @@ s99() {
         shift; eval "$1"' sh "$TMP" "$S99_SNIPPET"
 }
 rules() { FW_STATE="$TMP/fw" "$TMP/bin/$1" -t "$2" -S 2>/dev/null; }
+
+# The field sample must distinguish a failed listing from missing rules.
+check_sample() (
+    family=$1 expected=$2 prefix=$3; shift 3
+    rc=0
+    line=$(env FW_STATE="$TMP/fw" PATH="$TMP/bin:$PATH" "$@" \
+        sh "$ROOT/scripts/check-keenetic-mangle.sh" "$family" 2>"$TMP/sample.err") || rc=$?
+    case "$rc $line " in
+        "$expected $family $prefix "*) ;;
+        *) fail "$family sample expected $expected ($prefix), got $rc ($line)" ;;
+    esac
+)
 
 # BusyBox on Entware can reject fractional sleep. Preserve the same elapsed
 # startup budget and remember the supported interval within this command.
@@ -307,6 +321,63 @@ if S99_SNIPPET="$nat_auto" s99 STUB_NAT_WRITE_FAIL=1 >/dev/null 2>&1; then fail 
 [ ! -f "$TMP/run/unexpected-stop" ] || fail "NAT failure stopped the engine"
 S99_SNIPPET="$nat_auto" s99 >/dev/null 2>&1 || fail "later NAT repair failed"
 ok "NDM NAT rewrite restores owned rules in place and retries write failure without restart"
+
+# #97. Both failures used to return "defer" forever with no IPv4 path.
+# Keep the real installation and verification functions in the restart double.
+mixed_auto='D2K_PREFLIGHT=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0;
+    CONF=$RUN/test-config; : > "$RUN/preflight-active"; : > "$ENGINE_WANT";
+    ENGINE_ACTION=reapply-auto; running() { return 0; }; engine_evidence() { :; };
+    svc_log() { echo "$*" >> "$SERVICE_LOG"; };
+    engine_stop() { :; };
+    start_engine() {
+        echo restart >> "$RUN/restarts"; STUB_NAT_WRITE_FAIL=0
+        fw_up && fw_installed
+    };
+    sleep() { :; }; reapply auto'
+for loss in unreadable mixed nat empty; do
+    mv "$TMP/fw/iptables/mangle" "$TMP/reset97-$loss"
+    case "$loss" in
+        unreadable)
+            if S99_SNIPPET="$mixed_auto" s99 STUB_MANGLE_UNREADABLE=1; then fail "unreadable mangle looks healthy"; fi
+            [ ! -e "$TMP/run/restarts" ] || fail "a failed listing is not proof of wiped mangle"
+            mv "$TMP/fw/iptables/mangle" "$TMP/unreadable97"
+            mv "$TMP/reset97-$loss" "$TMP/fw/iptables/mangle"
+            continue ;;
+        mixed)
+            FW_STATE="$TMP/fw" "$TMP/bin/ip6tables" -t mangle -D POSTROUTING -j D2K_OUT
+            check_sample iptables 1 'state=missing rc=0 post=0'
+            check_sample ip6tables 1 'state=missing rc=0 post=0' ;;
+        nat) : > "$TMP/fw/iptables/nat/POSTROUTING" ;;
+        empty)
+            for chain in D2K_IN D2K_OUT; do
+                FW_STATE="$TMP/fw" "$TMP/bin/iptables" -t mangle -N "$chain"
+            done ;;
+    esac
+    rm -f "$TMP/run/recover.state" "$TMP/run/restarts"
+    : > "$TMP/run/test-service.log"
+    fail_nat=0; [ "$loss" != nat ] || fail_nat=1
+    S99_SNIPPET="$mixed_auto && fw_installed" s99 STUB_NAT_WRITE_FAIL="$fail_nat" >"$TMP/loss97.log" 2>&1 ||
+        { cat "$TMP/loss97.log" "$TMP/run/test-service.log"; fail "wiped IPv4 left deferred ($loss)"; }
+    S99_SNIPPET="$mixed_auto && fw_installed" s99 || fail "second successful notification ($loss)"
+    [ "$(wc -l < "$TMP/run/restarts")" -eq 1 ] || fail "unbounded restarts ($loss)"
+    [ ! -f "$TMP/run/recover.state" ] || fail "a successful repair penalized future daemon recovery"
+    rules iptables mangle | grep -qFx -- '-A POSTROUTING -j D2K_OUT' || fail "missing outbound hook ($loss)"
+    rules iptables nat | cmp -s - "$TMP/old-nat" || fail "lost or duplicated NAT ($loss)"
+    rules iptables mangle | grep -qF -- '--comment keep-owner' || fail "saved owner rule lost ($loss)"
+done
+# Rolling back a partial installation must not replace the owner's saved
+# exceptions with a snapshot from before user_rules_restore.
+owner_rebuild='D2K_PREFLIGHT=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0;
+    stop_pidfile() { :; }; fw_up'
+if S99_SNIPPET="$owner_rebuild" s99 STUB_NAT_WRITE_FAIL=1 >/dev/null 2>&1; then
+    fail "startup with failed NAT reported success"
+fi
+S99_SNIPPET="$owner_rebuild && fw_installed" s99 || fail "startup after failed NAT"
+rules iptables mangle | grep -qF -- '--comment keep-owner' || fail "rollback discarded the saved exception"
+FW_STATE="$TMP/fw" "$TMP/bin/iptables" -t mangle -D D2K_OUT -m comment --comment keep-owner -j RETURN
+S99_SNIPPET="FW_AUTO_RESTART=1; $owner_rebuild && fw_installed" s99 || fail "rebuild after owner removal"
+if rules iptables mangle | grep -qF -- '--comment keep-owner'; then fail "deleted exception resurrected"; fi
+ok "#97 confirmed mangle loss with partial IPv6 or NAT failure recovers, unknown state never restarts"
 # Numeric aliases of the reserved marks are conflicts too.
 if S99_SNIPPET='D2K_PREFLIGHT=1; MARK=49; preflight_validate' s99 >/dev/null 2>&1; then fail "preflight numeric mark collision accepted"; fi
 S99_SNIPPET='[ "$D2K_RECORD_SHIFT" = 1 ] && [ "$(tcp_window)" = "$TCP_RECORD_CONNBYTES" ]' s99 D2K_RECORD_FIXTURE=0 >/dev/null 2>&1 ||
@@ -1222,6 +1293,12 @@ ok "late delivery rules of a live d2kd survive reapply/rollback; removed after i
 : > "$TMP/state/user-rules"
 S99_SNIPPET='D2K_PREFLIGHT=1; D2K_PREFLIGHT_V6=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0;
     preflight_ipv6_available() { return 0; }; dns_excl_sync_unlocked() { :; }; fw_up' s99 >/dev/null 2>&1 || fail "IPv6 preflight setup"
+for tool in iptables ip6tables; do
+    check_sample "$tool" 0 'state=ok rc=0' STUB_XTABLES_BUSY=1
+done
+check_sample iptables 2 'state=unknown rc=4' STUB_MANGLE_UNREADABLE=1
+check_sample ip6tables 2 'state=unknown rc=3' STUB_V6_MANGLE_BROKEN=1
+ok "field checks wait for xtables and keep read errors separate from missing rules"
 FW_STATE="$TMP/fw" "$TMP/bin/iptables" -t mangle -I D2K_OUT 1 -m comment --comment keep-owner -j RETURN
 FW_STATE="$TMP/fw" "$TMP/bin/ip6tables" -t mangle -I D2K_OUT 1 -m comment --comment keep-owner -j RETURN
 printf '%s\n' 'iptables -A D2K_OUT -m comment --comment keep-owner -j RETURN' \
@@ -1257,6 +1334,7 @@ done
 ok "full IPv6 and simultaneous IPv4/IPv6 wipes preserve daemons and owner rules"
 for tool in ip6tables iptables; do
     : > "$TMP/fw/$tool/mangle/D2K_PFCLR"
+    check_sample "$tool" 1 'state=missing rc=0'
     FW_STATE="$TMP/fw" "$TMP/bin/$tool" -t mangle -D D2K_OUT -p tcp -m conntrack --ctdir ORIGINAL \
         -m connmark --mark 0x08000000/0x08000000 -j NFQUEUE --queue-num 2000 --queue-bypass
     S99_SNIPPET='D2K_PREFLIGHT=1; MODE=apply; LATE_WATCH=0; VOICE_LATE=0;

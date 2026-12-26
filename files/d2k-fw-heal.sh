@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # d2k-fw-heal.sh — восстановление правил NFQUEUE, когда их снесли.
@@ -46,11 +46,43 @@ LOCK_STALE="${LOCK_STALE:-60}"
 
 now_s() { date +%s 2>/dev/null || echo 0; }
 
+repair_due() {
+    now=$(now_s)
+    last=0
+    if [ -f "$HEAL_LAST" ]; then read -r last < "$HEAL_LAST" || last=0; fi
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    [ "$now" -lt "$last" ] || [ $((now - last)) -ge "$MIN_INTERVAL" ]
+}
+
+repair_busy() {
+    [ -d "$HEAL_LOCK" ] || return 1
+    lock_age=$((now - $(date -r "$HEAL_LOCK" +%s 2>/dev/null || echo "$now")))
+    if [ "$lock_age" -gt "$LOCK_STALE" ]; then
+        rmdir "$HEAL_LOCK" 2>/dev/null && return 1
+    fi
+    return 0
+}
+
 # Служба сама знает, стоят ли её правила ЦЕЛИКОМ (fw_installed в S99d2k
 # проверяет и зацепки цепочек, и правила очереди в обе стороны по обоим
 # протоколам). Второй реализации этой проверки здесь нет намеренно: разойдись
 # они — сторож лечил бы не то, что сломано.
 [ -x "$INIT_SCRIPT" ] || exit 0
+
+# Claim an eligible event before any slow work, including when it coincides
+# with the periodic check. A deferred event stays pending. The periodic
+# check must still reach recover even if a firewall repair is busy.
+case ${D2K_HEAL_SOURCE:-} in
+    ndm|watchdog)
+        pending=${D2K_RUNTIME_DIR:-/tmp/d2k}/ndm-fw.pending
+        if [ -f "$pending" ]; then
+            if repair_due && ! repair_busy && rm "$pending" 2>/dev/null; then
+                export D2K_HEAL_SOURCE=ndm
+            elif [ "$D2K_HEAL_SOURCE" = ndm ]; then
+                exit 0
+            fi
+        fi ;;
+esac
 
 # Упавший демон (этап 29): служба сама решает, поднимать ли его — только по
 # намерению после штатного запуска, не после stop/engine-stop/обновления, с
@@ -79,19 +111,9 @@ if printf '%s\n' "$state" | grep -q "правила: стоят"; then
     exit 0
 fi
 
-last=$(cat "$HEAL_LAST" 2>/dev/null || echo 0)
-now=$(now_s)
-if [ $((now - last)) -lt "$MIN_INTERVAL" ]; then
-    exit 0
-fi
-
+repair_due || exit 0
 if ! mkdir "$HEAL_LOCK" 2>/dev/null; then
-    # Замок занят. Протухший снимаем: иначе упавший экземпляр запирает лечение
-    # насовсем, и это отказ хуже того, от которого сторож защищает.
-    lock_age=$((now - $(date -r "$HEAL_LOCK" +%s 2>/dev/null || echo "$now")))
-    if [ "$lock_age" -gt "$LOCK_STALE" ]; then
-        rmdir "$HEAL_LOCK" 2>/dev/null
-    fi
+    repair_busy
     exit 0
 fi
 

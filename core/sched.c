@@ -1916,9 +1916,11 @@ typedef struct {
 typedef struct {
     char name[256], plan_id[40];
     uint8_t kind, transport, shape, family;
-    uint8_t confirmed;
+    uint8_t confirmed, withdraw;
     uint64_t confirmed_event;
 } installed_area;
+
+enum area_phase { AREA_BEGIN, AREA_PRUNE, AREA_EXCEPTIONS, AREA_FAMILIES };
 
 typedef struct {
     char host[256], path[512], ip[INET6_ADDRSTRLEN];
@@ -2170,7 +2172,10 @@ struct d2k_sched {
     uint64_t area_sequence;
     uint8_t area_id[D2K_TRIAL_ID_LEN];
     int64_t area_deadline_ms;
-    int area_sync_failed;
+    enum area_phase area_phase;
+    size_t area_cursor, area_withdraw;
+    uint64_t area_revision;
+    int area_check_exceptions, area_retried;
 
     /* Сколько событий датапат потерял к последнему отчёту. Нужно затем, что
        МОЛЧАНИЕ — не доказательство: пропавший обмен неотличим от «плана не
@@ -9813,7 +9818,7 @@ int d2k_sched_sync(d2k_sched *s) {
     s->sync_unshaped = 0;
     s->sync_recheck = 0;
     s->sync_unfit = 0;
-    s->area_sync_failed = 0;
+    s->area_phase = AREA_BEGIN;
     if (!s->initial_sync_done) {
         s->initial_sync_done = 1;
         restore_voice_catalog(s);
@@ -9989,9 +9994,69 @@ static int desired_has_key(const d2k_sched *s, const installed_area *a) {
     const d2k_group_state *g = s->cat->groups;
     if (!g) return 0;
     installed_area d;
-    for (size_t i = 0; i < d2k_group_slots(g)+g->n_observations; i++)
+    size_t slots = d2k_group_slots(g);
+    size_t end = a->kind == 1 ? slots : slots + g->n_observations;
+    for (size_t i = a->kind == 1 ? 0 : slots; i < end; i++) {
+        /* Only perform the full conflict/evidence check on the same name. */
+        if (i < slots) {
+            d2k_domain_group v;
+            if (!d2k_group_at(g,i,&v) || strcmp(v.suffix,a->name)) continue;
+        } else if (strcmp(d2k_group_rows(g)[i-slots].name,a->name)) continue;
         if (desired_area(s, i, &d) && area_key_same(a, &d)) return 1;
+    }
     return 0;
+}
+
+static size_t area_index(const d2k_sched *s, const installed_area *a) {
+    for (size_t i=0; i<s->n_areas; i++)
+        if (area_key_same(a, &s->areas[i])) return i;
+    return s->n_areas;
+}
+
+/* An ECH offer may fall back to an ordinary TLS 1.3 suffix. An ECH
+ * exclusion must therefore be in force before either suffix can be used. */
+static int area_covers(const installed_area *suffix, const installed_area *exception) {
+    return suffix->kind == 1 && suffix->family == exception->family &&
+        suffix->transport == exception->transport &&
+        (suffix->shape == exception->shape ||
+         (suffix->shape == D2K_SHAPE_MODERN && exception->shape == D2K_LINK_SHAPE_ECH_TCP)) &&
+        d2k_domain_member(exception->name, suffix->name);
+}
+
+/* Only needed in a degraded pass. Test the actual wire keys, including
+ * acknowledged exceptions from older passes, without allocating on OOM. */
+static int area_missing_exception(const d2k_sched *s, const installed_area *suffix) {
+    const d2k_group_state *g = s->cat->groups;
+    size_t slots = d2k_group_slots(g);
+    for (size_t i=0; i<g->n_observations; i++) {
+        installed_area a;
+        if (!desired_area(s, slots+i, &a) || !area_covers(suffix, &a)) continue;
+        size_t j = area_index(s, &a);
+        if (j == s->n_areas || !s->areas[j].confirmed) return 1;
+    }
+    return 0;
+}
+
+static void area_unconfirmed(d2k_sched *s, const installed_area *a) {
+    if (a->kind != 2) return;
+    s->area_check_exceptions = 1;
+    /* Stop advertising unsafe inheritance while its removal awaits ACK. */
+    for (size_t i=0; i<s->n_areas; i++) {
+        if (!area_covers(&s->areas[i],a)) continue;
+        s->areas[i].confirmed = 0;
+        s->areas[i].withdraw = 1;
+        s->area_withdraw = i+1;
+    }
+}
+
+static const char *area_command_name(uint16_t cmd) {
+    switch (cmd) {
+        case D2K_CMD_SET_BYPASS: return "SET_BYPASS";
+        case D2K_CMD_DEL_BYPASS: return "DEL_BYPASS";
+        case D2K_CMD_SET_SUFFIX: return "SET_SUFFIX";
+        case D2K_CMD_DEL_SUFFIX: return "DEL_SUFFIX";
+        default: return "unknown";
+    }
 }
 
 static void write_live_groups(FILE *f, const d2k_sched *s) {
@@ -10091,49 +10156,82 @@ static int area_reserve(d2k_sched *s,size_t need) {
 }
 
 static int sync_areas(d2k_sched *s) {
-    if (s->area_sync_failed) return 0;
     if (s->area_command) {
         if (s->now_ms < s->area_deadline_ms) return 1;
-        say(s, "область %s: ACK не пришёл; применение не подтверждено", s->area_pending.name);
+        say(s, "область %s: ACK не пришёл; применение не подтверждено (%s)",
+            s->area_pending.name, area_command_name(s->area_command));
         /* A lost ACK does not prove the write was rejected. Retain uncertain
            installation so a later disable/change can explicitly remove it. */
-        size_t i;
-        for (i=0; i<s->n_areas; i++) if (area_key_same(&s->area_pending,&s->areas[i])) break;
+        size_t i = area_index(s, &s->area_pending);
         if (s->areas && i<s->areas_capacity) {
             s->areas[i]=s->area_pending; s->areas[i].confirmed=0;
             if (i==s->n_areas) s->n_areas++;
         }
-        s->area_command = 0;
-        /* Retry only unconfirmed area state; a late ACK keeps its old ID. */
+        uint16_t cmd=s->area_command;
+        s->area_command=0;
+        if (s->area_phase != AREA_BEGIN && s->area_revision==s->cat->revision && !s->area_retried) {
+            /* The same command with a fresh ID, without rewinding the walk. */
+            s->area_retried = 1;
+            int remove = cmd==D2K_CMD_DEL_BYPASS || cmd==D2K_CMD_DEL_SUFFIX;
+            if (sync_area_send(s,&s->area_pending,remove)>0) return 1;
+        }
+        if (cmd==D2K_CMD_SET_BYPASS) area_unconfirmed(s,&s->area_pending);
+        s->area_retried = 0;
         return 1;
     }
-    for (size_t i = 0; i < s->n_areas; i++) {
-        if (!desired_has_key(s, &s->areas[i])) {
-            int rc = sync_area_send(s, &s->areas[i], 1);
-            if (rc < 0) s->area_sync_failed = 1;
-            return rc > 0;
+    /* Withdraw every unsafe ancestor before another key can wait for ACK.
+       Descending order also survives the swap-on-delete used by the ACK. */
+    while (s->area_withdraw) {
+        installed_area *a=&s->areas[--s->area_withdraw];
+        if (!a->withdraw) continue;
+        a->withdraw=0;
+        (void)sync_area_send(s,a,1);
+        return 1;
+    }
+    /* Continue after the command that was just answered. Restart the walk
+       if learning changed the rows between ACKs. Deletions swap in the last
+       element, so scanning the installed entries backwards is stable. */
+    if (s->area_phase == AREA_BEGIN || s->area_revision != s->cat->revision) {
+        s->area_revision = s->cat->revision;
+        s->area_cursor = s->n_areas;
+        s->area_phase = AREA_PRUNE;
+        s->area_check_exceptions = s->area_retried = 0;
+    }
+    if (s->area_phase == AREA_PRUNE) {
+        while (s->area_cursor) {
+            installed_area *a = &s->areas[--s->area_cursor];
+            if (desired_has_key(s,a)) continue;
+            (void)sync_area_send(s,a,1);
+            return 1;
         }
+        s->area_phase = AREA_EXCEPTIONS;
     }
     const d2k_group_state *g = s->cat->groups;
     if (!g) return 0;
     /* Exceptions before suffixes: a known clean/failed child must never
      * receive a broad plan during initial synchronized installation. */
-    for (int kind = 2; kind >= 1; kind--) {
-        for (size_t i = 0; i < d2k_group_slots(g)+g->n_observations; i++) {
+    size_t slots = d2k_group_slots(g);
+    for (;;) {
+        int exceptions = s->area_phase == AREA_EXCEPTIONS;
+        size_t count = exceptions ? g->n_observations : slots;
+        while (s->area_cursor < count) {
+            size_t i = s->area_cursor++ + (exceptions ? slots : 0);
             installed_area a;
-            if (!desired_area(s, i, &a) || a.kind != kind) continue;
-            size_t j;
-            for (j = 0; j < s->n_areas; j++) if (area_key_same(&a, &s->areas[j])) break;
-            if (j < s->n_areas && s->areas[j].confirmed && !strcmp(a.plan_id, s->areas[j].plan_id)) continue;
+            if (!desired_area(s,i,&a)) continue;
+            if (!exceptions && s->area_check_exceptions && area_missing_exception(s,&a)) continue;
+            size_t j = area_index(s,&a);
+            if (j < s->n_areas && s->areas[j].confirmed && !strcmp(a.plan_id,s->areas[j].plan_id)) continue;
             if (j == s->n_areas && area_reserve(s,s->n_areas+1)) {
-                say(s, "области: не хватает памяти для активных правил"); return 0;
-            }
-            int rc = sync_area_send(s, &a, 0);
-            if (rc < 0) s->area_sync_failed = 1;
-            return rc > 0;
+                say(s, "область %s: не хватает памяти для активного правила", a.name);
+            } else if (sync_area_send(s,&a,0)>0) return 1;
+            area_unconfirmed(s,&a);
+            s->area_retried=0;
+            return 1;
         }
+        if (!exceptions) return 0;
+        s->area_phase = AREA_FAMILIES;
+        s->area_cursor = 0;
     }
-    return 0;
 }
 
 /* Самая длинная посылка плана каталога — тем же шлюзом, что у датапата на
@@ -18164,11 +18262,12 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
         if (s->area_command && ev->code == s->area_command &&
             !memcmp(ev->trial_id, s->area_id, sizeof s->area_id)) {
             if (((ev->num >> 8) & 255) != 1) {
-                say(s, "область %s отвергнута датапатом (код %u)", s->area_pending.name, (unsigned)(ev->num & 255));
-                s->area_sync_failed = 1;
+                say(s, "область %s отвергнута датапатом (код %u) %s transport=%u shape=%u ipv%u",
+                    s->area_pending.name, (unsigned)(ev->num & 255), area_command_name(ev->code),
+                    s->area_pending.transport, s->area_pending.shape, s->area_pending.family);
+                if (ev->code == D2K_CMD_SET_BYPASS) area_unconfirmed(s,&s->area_pending);
             } else {
-                size_t i;
-                for (i = 0; i < s->n_areas; i++) if (area_key_same(&s->area_pending, &s->areas[i])) break;
+                size_t i = area_index(s,&s->area_pending);
                 if (ev->code == D2K_CMD_DEL_SUFFIX || ev->code == D2K_CMD_DEL_BYPASS) {
                     if (i < s->n_areas) s->areas[i] = s->areas[--s->n_areas];
                 } else if (s->areas && i < s->areas_capacity) {
@@ -18178,6 +18277,7 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
                     if (i == s->n_areas) s->n_areas++;
                 }
             }
+            s->area_retried = 0;
             s->area_command = 0;
             return 0;
         }

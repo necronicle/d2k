@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -305,9 +305,10 @@ void         d2k_plantab_clear_probes(d2k_plantab *t);
 #define D2K_PLAN_SHAPE_DNS 9
 
 /* Learned areas never consume/evict exact bindings. Set owns p on all paths,
- * like set_name_family. Exceptions are exact and context-specific. */
-#define D2K_PLAN_SUFFIX_MAX 64
-#define D2K_PLAN_BYPASS_MAX 256
+ * like set_name_family. Exceptions are exact and context-specific. Both
+ * tables grow on demand. Failure to grow returns -1 without eviction. */
+size_t d2k_plantab_suffix_count(const d2k_plantab *);
+size_t d2k_plantab_bypass_count(const d2k_plantab *);
 int d2k_plantab_set_suffix_family(d2k_plantab *, const uint8_t *, size_t,
     uint64_t, d2k_plan *, uint8_t shape, uint8_t family);
 int d2k_plantab_del_suffix_family(d2k_plantab *, const uint8_t *, size_t,

@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # shellcheck disable=SC3043
@@ -1531,15 +1531,24 @@ late_chains_down() {
 # nft таблица d2k своя и снимается целиком.
 USER_RULES=$STATE_DIR/user-rules
 user_rules_save() {
+    local _wiped _listed
     mkdir -p "$STATE_DIR" 2>/dev/null || return 0
     _new=$USER_RULES.new.$$
     : > "$_new" || return 0
     for fw_tool in iptables ip6tables; do
         # Each chain can disappear independently during a partial firewall
-        # failure. Preserve its saved rules only when that chain cannot be
-        # read; a readable empty chain means the owner removed its rules.
+        # failure. Normally a readable chain is authoritative, even if empty.
+        # During automatic recovery both chains may be bare shells left by
+        # a flush. Don't erase a saved exception on that empty snapshot.
+        _wiped=0
+        if [ "${FW_AUTO_RESTART:-0}" = 1 ] &&
+           _listed=$("$fw_tool" -t mangle -S 2>/dev/null) &&
+           ! printf '%s\n' "$_listed" | grep -Eq '^-A (D2K_OUT|D2K_IN) '; then
+            _wiped=1
+        fi
         for _save_chain in "$CHAIN_OUT" "$CHAIN_IN"; do
-            if { [ "$fw_tool" != iptables ] || [ -z "${RUN:-}" ] || [ ! -f "$RUN/fw-ipv4-rebuilding" ]; } &&
+            if [ "$_wiped" = 0 ] &&
+               { [ "$fw_tool" != iptables ] || [ -z "${RUN:-}" ] || [ ! -f "$RUN/fw-ipv4-rebuilding" ]; } &&
                { [ "$fw_tool" != ip6tables ] || [ ! -f "${FW_V6_REBUILDING:-}" ]; } &&
                command -v "$fw_tool" >/dev/null 2>&1 &&
                _saved_rules=$("$fw_tool" -t mangle -S "$_save_chain" 2>/dev/null); then
@@ -1589,7 +1598,8 @@ fw_iptables_down() {
     local dns_shutdown_rc=0
     dns_local_routes_down || dns_shutdown_rc=1
     rm -f "$RUN/dns-routes.applied" "$RUN/dns-routes.reconciled"
-    user_rules_save
+    # During rollback the new chains have not received the owner's rules yet.
+    [ "${1:-}" = rollback ] || user_rules_save
     rm -f "$RUN"/late-watch-off.* "$RUN"/voice-late-off.* "$RUN"/quic-initial-off.* 2>/dev/null
     ppe_down
     for fw_tool in iptables ip6tables; do
@@ -1923,7 +1933,7 @@ dns_family_sync() {
 
 fw_down_unlocked() {
     local fw_remove_rc=0
-    fw_iptables_down || fw_remove_rc=1
+    fw_iptables_down "${1:-}" || fw_remove_rc=1
     if command -v nft >/dev/null 2>&1 && nft_has "$NFT_TABLE"; then
         nft delete table inet "$NFT_TABLE" || fw_remove_rc=1
     fi
@@ -2375,7 +2385,7 @@ fw_up() {
                 stop_pidfile "$CT_PID"
                 stop_pidfile "$DP_PID"
             fi
-            fw_down_unlocked
+            fw_down_unlocked rollback
             rc=1
         fi
     fi
@@ -2806,17 +2816,20 @@ load_modules() {
     done
 }
 
-# Until the first successful start there is no watchdog. Retry only full
-# service starts, never an explicit engine operation or a configuration error.
+# No watchdog exists during startup or after engine_stop in automatic repair.
+# A failed repair retries only the wanted engine, never an explicit operation.
 startup_failed() {
-    local delay socket
+    local delay socket scope=service
     socket=0
     [ ! -S "$SOCK" ] || socket=1
     svc_log "startup-failed stage=$1 action=$ENGINE_ACTION queue=$QUEUE_NUM peer=${bound:-none} socket=$socket" >&2
     [ "$1" = cleanup ] || engine_stop || svc_log "не удалось полностью остановить движок после ошибки запуска" >&2
     case "$ENGINE_ACTION" in
         start|restart) delay=5 ;;
-        start-retry) delay=$((START_DELAY * 2)) ;;
+        reapply-auto|reapply-auto-watchdog|reapply-auto-ndm)
+            [ "${FW_AUTO_RESTART:-0}" = 1 ] && [ -f "$ENGINE_WANT" ] || return 0
+            delay=5; scope=engine ;;
+        start-retry) delay=$((START_DELAY * 2)); scope=${START_SCOPE:-service} ;;
         *) return 0 ;;
     esac
     [ "$delay" -le "$RECOVER_MAX_S" ] || delay=$RECOVER_MAX_S
@@ -2825,7 +2838,7 @@ startup_failed() {
     local ticket token timer_shell
     ticket=$(mktemp "$RUNTIME_DIR/start.retry.XXXXXX") || die "не создать билет повтора"
     token=${ticket##*/}
-    if ! printf '%s %s\n' "$token" "$delay" > "$ticket" ||
+    if ! printf '%s %s %s\n' "$token" "$delay" "$scope" > "$ticket" ||
        ! mv -f "$ticket" "$RUNTIME_DIR/start.retry"; then
         rm -f "$ticket"
         die "не удалось запланировать повтор запуска"
@@ -2850,8 +2863,8 @@ startup_failed() {
 }
 
 retry_start() {
-    local owner START_DELAY
-    if ! read -r owner START_DELAY 2>/dev/null < "$RUNTIME_DIR/start.retry" ||
+    local owner START_DELAY START_SCOPE
+    if ! read -r owner START_DELAY START_SCOPE 2>/dev/null < "$RUNTIME_DIR/start.retry" ||
        [ "$owner" != "${1:-}" ]; then
         svc_log "startup-retry cancelled service_pid=$$" >/dev/null || :
         return 0
@@ -2861,6 +2874,11 @@ retry_start() {
     if [ "$MODE" = off ]; then
         svc_log "startup-retry disabled service_pid=$$" >/dev/null || :
         return 0
+    fi
+    if [ "$START_SCOPE" = engine ]; then
+        [ -f "$ENGINE_WANT" ] || return 0
+        start_engine
+        return $?
     fi
     start
 }
@@ -2946,11 +2964,15 @@ start_engine() {
 
     shadow_reconcile
 
+    # Poll the NDM flag on the existing tick. Keep periodic checks on
+    # their own schedule even while a previous repair holds the lock.
     WATCHLOOP="elapsed=${HEAL_EVERY:-60}
     while :; do
         if [ \$elapsed -ge ${HEAL_EVERY:-60} ]; then
-            D2K_HEAL_SOURCE=watchdog \"$HEAL\" >/dev/null 2>&1
+            D2K_HEAL_SOURCE=watchdog D2K_RUNTIME_DIR=\"$RUNTIME_DIR\" \"$HEAL\" >/dev/null 2>&1
             elapsed=0
+        elif [ -f \"$RUNTIME_DIR/ndm-fw.pending\" ]; then
+            D2K_HEAL_SOURCE=ndm D2K_RUNTIME_DIR=\"$RUNTIME_DIR\" \"$HEAL\" >/dev/null 2>&1
         elif [ \"$FW_BACKEND\" = iptables ] && [ -r \"$RUN/dns-routes\" ] &&
              ! cmp -s \"$RUN/dns-routes\" \"$RUN/dns-routes.reconciled\"; then
             \"$0\" dns-ensure >/dev/null 2>&1
@@ -2958,10 +2980,8 @@ start_engine() {
         sleep 2
         elapsed=\$((elapsed + 2))
     done"
-    # Сторож правил — отдельным процессом, и его отсутствие НЕ отменяет обход,
-    # а только страховку. Период 60 с унаследован у z2k (её сторож живёт
-    # вызовом планировщика раз в минуту); событийный хук NDM реагирует
-    # быстрее, а этот ловит сбросы, на которые хук не сработал.
+    # Событие NDM проверяем на каждом двухсекундном такте. Без события
+    # полная проверка идёт по обычному минутному расписанию.
     if [ -x "$HEAL" ]; then
         rm -f "$HL_PID.start"
         if spawn_daemon -S -b -m -p "$HL_PID" -x /bin/sh -- -c "$WATCHLOOP"; then
@@ -3765,11 +3785,36 @@ fw_recover_partial() (
         -m mark --mark "$MARK" -j MASQUERADE || exit 2
     exit 1
 )
-# NDM периодически сносит чужие правила. Сторож есть: событийный хук
-# /opt/etc/ndm/netfilter.d/001-d2k.sh и периодическая страховка
-# d2k-fw-heal.sh — оба зовут ЭТУ команду, а не повторяют её содержимое.
+# #97. PFCLR cannot be repaired without anchors in D2K_IN/OUT. NAT repair
+# can fail before a detached rebuild, too. Empty or detached chains also
+# mean no interception. Only a successful fresh listing proves the loss.
+fw_main_missing() (
+    [ "$FW_BACKEND" = iptables ] || exit 1
+    fw_lock_acquire || exit 1
+    trap 'fw_lock_release' EXIT
+    for tool in iptables ip6tables; do
+        [ "$tool" != ip6tables ] || [ ! -f "$FW_V4ONLY" ] || continue
+        listed=$("$tool" -t mangle -S 2>/dev/null) || continue
+        if printf '%s\n' "$listed" | awk '
+            $1=="-A" && $2=="D2K_IN" && / -j NFQUEUE / {inc=1}
+            $1=="-A" && $2=="D2K_OUT" && / -j NFQUEUE / {out=1}
+            $1=="-A" && $3=="-j" {
+                if ($2=="POSTROUTING" && $4=="D2K_OUT") post=1
+                if ($2=="FORWARD" && $4=="D2K_IN") fwd=1
+                if ($2=="INPUT" && $4=="D2K_IN") input=1
+            }
+            END {exit (inc && out && post && fwd && input) ? 1 : 0}'; then
+            svc_log "fw-recovery tool=$tool stage=$1 нарушен основной перехват mangle"
+            exit 0
+        fi
+    done
+    exit 1
+)
+
+# Сторож вызывает эту команду и по сигналу NDM, и по расписанию.
 # Руками она тоже годится.
 reapply() {
+    local FW_AUTO_RESTART=0
     preflight_validate || return 1
     record_shift_validate || return 1
     watch_validate || return 1
@@ -3778,7 +3823,7 @@ reapply() {
     running "$DP_PID" || die "датапат не работает — ставить правила не для кого"
     # The earlier watchdog status was taken outside the service lock.
     if [ "${1:-}" = auto ]; then
-        local attempt=0 repair_rc
+        local attempt=0 repair_rc repair_stage
         while :; do
             if FW_DIAG=1 fw_installed; then return 0; fi
             if fw_recover_mangle; then
@@ -3787,11 +3832,15 @@ reapply() {
             else
                 repair_rc=$?
             fi
-            if [ "$repair_rc" != 2 ] && fw_recover_partial; then
-                svc_log "правила preflight и NAT восстановлены без перезапуска движка"
-                return 0
-            elif [ "$?" = 2 ]; then
-                repair_rc=2
+            repair_stage=mangle-nat
+            if [ "$repair_rc" != 2 ]; then
+                repair_stage=partial
+                if fw_recover_partial; then
+                    svc_log "правила preflight и NAT восстановлены без перезапуска движка"
+                    return 0
+                else
+                    repair_rc=$?
+                fi
             fi
             [ "$FW_BACKEND" = iptables ] || break
             [ "$attempt" -lt 2 ] || break
@@ -3801,17 +3850,28 @@ reapply() {
             svc_log "повтор проверки правил перед перезапуском ($attempt/2)"
             sleep 1
         done
-        if [ "$repair_rc" = 2 ]; then
-            svc_log "восстановление preflight или NAT отложено до следующей проверки, движок работает"
+        if [ "$repair_rc" = 2 ] && ! fw_main_missing "$repair_stage"; then
+            svc_log "восстановление preflight или NAT отложено до следующей проверки, stage=$repair_stage"
             return 1
         fi
+        FW_AUTO_RESTART=1
     fi
     if [ "${TCP_WATCH:-0}" = 1 ] || [ -f "$RUN/tcp-watch-active" ] ||
        [ "${D2K_PREFLIGHT:-0}" = 1 ] || [ -f "$RUN/preflight-active" ]; then
+        if [ "$FW_AUTO_RESTART" = 1 ]; then
+            [ "$MODE" != off ] && running "$DP_PID" || return 1
+            # The heal hook already serializes and rate-limits requests.
+            # A successful rules repair must not delay future crash recovery.
+            if fw_installed; then return 0; fi
+        fi
         engine_evidence "restart:firewall"
         svc_log "перезапуск движка для восстановления правил"
-        engine_stop && start_engine || return $?
-        if [ "${1:-}" = auto ]; then svc_log "правила восстановлены сторожем"; fi
+        engine_stop || { startup_failed cleanup; return 1; }
+        start_engine || return $?
+        if [ "$FW_AUTO_RESTART" = 1 ]; then
+            fw_installed || { svc_log "после перезапуска правила не подтверждены"; return 1; }
+            svc_log "правила восстановлены сторожем"
+        fi
         return 0
     fi
     legacy_http_stop

@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # shellcheck disable=SC2016 # fixture strings are expanded by the child shell
@@ -30,7 +30,7 @@ printf '%s\n' "$(($(date +%s) + 3600))" 149.154.167.50 > "$2"
 printf '%s' "${CODE:-200}"
 EOF
 # End after three passes without sleeping.
-sed -i.bak 's/^    sleep 60$/    rounds=$((${rounds:-0}+1)); [ "$rounds" -lt 3 ] || exit 0/' "$root/watch"
+sed -i.bak 's/^    wait_for_nat$/    rounds=$((${rounds:-0}+1)); [ "$rounds" -lt 3 ] || exit 0/' "$root/watch"
 cat > "$root/bin/d2ktg" <<'EOF'
 #!/bin/sh
 [ "$1" = --check-dc-map ] && [ -s "$2" ] && [ "${INVALID:-0}" = 0 ]

@@ -57,10 +57,17 @@ typedef struct {
 } probe_entry;
 
 typedef struct {
-    uint8_t name[D2K_TARGET_NAME_MAX];
-    uint8_t len, transport, shape, family;
     d2k_plan *plan;
+    uint8_t len, transport, shape, family;
+    uint8_t name[];
 } area_entry;
+
+/* Sorted pointers keep moves cheap and store only the actual name bytes.
+ * Growth is confined to control commands, never packet processing. */
+typedef struct {
+    area_entry **v;
+    size_t used, cap;
+} area_table;
 
 /* ИНВАРИАНТ УПЛОТНЕНИЯ, общий для всего файла: занятые записи всегда лежат
  * ПОДРЯД в v[0..used), свободные — в v[used..cap). Читают его find_name,
@@ -115,9 +122,7 @@ struct d2k_plantab {
     size_t used;
     probe_entry *probes;
     size_t probe_used;
-    area_entry suffixes[D2K_PLAN_SUFFIX_MAX];
-    area_entry bypasses[D2K_PLAN_BYPASS_MAX];
-    size_t suffix_used, bypass_used;
+    area_table suffixes, bypasses;
 };
 
 /* One counter per table; its random epoch namespaces it across restarts.
@@ -179,6 +184,14 @@ static void rx_remove(d2k_plantab *t,rx_entry **slot) {
     t->revision++;
 }
 
+static void area_free(area_table *a) {
+    for (size_t i = 0; i < a->used; i++) {
+        d2k_plan_free(a->v[i]->plan);
+        free(a->v[i]);
+    }
+    free(a->v);
+}
+
 void d2k_plantab_free(d2k_plantab *t) {
     if (!t) {
         return;
@@ -194,7 +207,8 @@ void d2k_plantab_free(d2k_plantab *t) {
         d2k_plan_free(t->probes[i].plan);
         free(t->probes[i].raw_guard);
     }
-    for (size_t i = 0; i < t->suffix_used; i++) d2k_plan_free(t->suffixes[i].plan);
+    area_free(&t->suffixes);
+    area_free(&t->bypasses);
     free(t->probes);
     free(t->v);
     free(t);
@@ -203,19 +217,23 @@ void d2k_plantab_free(d2k_plantab *t) {
 /* Имена сравниваются без учёта регистра: в SNI регистр незначим, а клиенты
    пишут по-разному. Своя функция, а не strncasecmp — тот зависит от локали, и
    в турецкой локали «I» ведёт себя не так, как ждёт остальной мир. */
-static int name_eq(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen) {
+static int name_cmp(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen) {
     if (alen != blen) {
-        return 0;
+        return alen < blen ? -1 : 1;
     }
     for (size_t i = 0; i < alen; i++) {
         uint8_t x = a[i], y = b[i];
         if (x >= 'A' && x <= 'Z') { x = (uint8_t)(x - 'A' + 'a'); }
         if (y >= 'A' && y <= 'Z') { y = (uint8_t)(y - 'A' + 'a'); }
         if (x != y) {
-            return 0;
+            return (int)x - y;
         }
     }
-    return 1;
+    return 0;
+}
+
+static int name_eq(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen) {
+    return name_cmp(a, alen, b, blen) == 0;
 }
 
 static uint8_t shape_transport(uint8_t shape) {
@@ -247,29 +265,62 @@ static int suffix_member(const area_entry *e, const uint8_t *name, size_t len) {
            name_eq(name+len-e->len, e->len, e->name, e->len);
 }
 
-static area_entry *area_exact(area_entry *v, size_t used, const uint8_t *name,
-    size_t len, uint8_t transport, uint8_t shape, uint8_t family) {
-    for (size_t i = 0; i < used; i++) {
-        area_entry *e = &v[i];
-        if (e->transport == transport && e->shape == shape && e->family == family &&
-            name_eq(e->name, e->len, name, len)) return e;
+static area_entry *area_exact(const area_table *a, const uint8_t *name, size_t len,
+    uint8_t shape, uint8_t family, size_t *position) {
+    /* Valid shape determines transport. Both mutators validate that mapping. */
+    size_t lo = 0, hi = a->used;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        area_entry *e = a->v[mid];
+        int cmp = (int)e->family - family;
+        if (!cmp) cmp = (int)e->shape - shape;
+        if (!cmp) cmp = name_cmp(e->name, e->len, name, len);
+        if (!cmp) {
+            if (position) *position = mid;
+            return e;
+        }
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid;
     }
+    if (position) *position = lo;
     return NULL;
 }
 
-static int area_set(d2k_plantab *t, area_entry *v, size_t *used, size_t cap,
+static int area_resize(area_table *a, size_t capacity) {
+    if (!capacity) {
+        free(a->v);
+        a->v = NULL;
+    } else {
+        if (capacity > SIZE_MAX / sizeof *a->v) return -1;
+        area_entry **v = realloc(a->v, capacity * sizeof *v);
+        if (!v) return -1;
+        a->v = v;
+    }
+    a->cap = capacity;
+    return 0;
+}
+
+static int area_set(d2k_plantab *t, area_table *a,
     const uint8_t *name, size_t len, uint8_t transport, uint8_t shape,
     uint8_t family, d2k_plan *p) {
     if ((p && p->preflight) || !area_name_valid(name, len) || transport != shape_transport(shape) ||
         !transport || (family != 4 && family != 6)) {
         d2k_plan_free(p); return -2;
     }
-    area_entry *e = area_exact(v, *used, name, len, transport, shape, family);
+    size_t pos;
+    area_entry *e = area_exact(a, name, len, shape, family, &pos);
     if (!e) {
-        if (*used == cap) { d2k_plan_free(p); return -1; }
-        e = &v[(*used)++];
+        e = malloc(sizeof *e + len);
+        if (!e || (a->used == a->cap && (a->cap > SIZE_MAX / 2 ||
+            area_resize(a, a->cap ? a->cap * 2 : 8)))) {
+            free(e); d2k_plan_free(p); return -1;
+        }
+        e->plan = NULL;
         memcpy(e->name, name, len); e->len = (uint8_t)len;
         e->transport = transport; e->shape = shape; e->family = family;
+        memmove(a->v + pos + 1, a->v + pos, (a->used - pos) * sizeof *a->v);
+        a->v[pos] = e;
+        a->used++;
     }
     d2k_plan_free(e->plan); e->plan = p; t->revision++;
     bind_context(t, p, D2K_BIND_SUFFIX, family, shape, 0);
@@ -283,44 +334,48 @@ int d2k_plantab_set_suffix_family(d2k_plantab *t, const uint8_t *name, size_t le
         shape == D2K_PLAN_SHAPE_HTTP || d2k_plan_proto(p) == D2K_PLAN_PROTO_HTTP) {
         d2k_plan_free(p); return -2;   /* HTTP — только точное имя */
     }
-    return area_set(t, t->suffixes, &t->suffix_used, D2K_PLAN_SUFFIX_MAX,
+    return area_set(t, &t->suffixes,
         name, len, shape_transport(shape), shape, family, p);
 }
 
 int d2k_plantab_set_bypass_family(d2k_plantab *t, const uint8_t *name, size_t len,
     uint8_t transport, uint8_t shape, uint8_t family) {
     if (!t) return -2;
-    return area_set(t, t->bypasses, &t->bypass_used, D2K_PLAN_BYPASS_MAX,
+    return area_set(t, &t->bypasses,
         name, len, transport, shape, family, NULL);
 }
 
-static int area_del(d2k_plantab *t, area_entry *v, size_t *used,
+static int area_del(d2k_plantab *t, area_table *a,
     const uint8_t *name, size_t len, uint8_t transport, uint8_t shape, uint8_t family) {
     if (!t || !name || !len) return 0;
-    area_entry *e = area_exact(v, *used, name, len, transport, shape, family);
-    if (!e) return 0;
-    d2k_plan_free(e->plan); *e = v[--*used]; memset(&v[*used], 0, sizeof *v);
+    size_t pos;
+    area_entry *e = area_exact(a, name, len, shape, family, &pos);
+    if (!e || e->transport != transport) return 0;
+    d2k_plan_free(e->plan);
+    free(e);
+    a->used--;
+    memmove(a->v + pos, a->v + pos + 1, (a->used - pos) * sizeof *a->v);
+    if (!a->used) (void)area_resize(a, 0);
+    else if (a->cap > 8 && a->used <= a->cap / 4) (void)area_resize(a, a->cap / 2);
     t->revision++; return 1;
 }
 
 int d2k_plantab_del_suffix_family(d2k_plantab *t, const uint8_t *name, size_t len,
     uint8_t transport, uint8_t shape, uint8_t family) {
-    return t ? area_del(t, t->suffixes, &t->suffix_used, name, len, transport, shape, family) : 0;
+    return t ? area_del(t, &t->suffixes, name, len, transport, shape, family) : 0;
 }
 
 int d2k_plantab_del_bypass_family(d2k_plantab *t, const uint8_t *name, size_t len,
     uint8_t transport, uint8_t shape, uint8_t family) {
-    return t ? area_del(t, t->bypasses, &t->bypass_used, name, len, transport, shape, family) : 0;
+    return t ? area_del(t, &t->bypasses, name, len, transport, shape, family) : 0;
 }
+
+size_t d2k_plantab_suffix_count(const d2k_plantab *t) { return t ? t->suffixes.used : 0; }
+size_t d2k_plantab_bypass_count(const d2k_plantab *t) { return t ? t->bypasses.used : 0; }
 
 static int area_bypassed(const d2k_plantab *t, const uint8_t *name, size_t len,
     uint8_t shape, uint8_t family) {
-    for (size_t i = 0; i < t->bypass_used; i++) {
-        const area_entry *e = &t->bypasses[i];
-        if (e->family == family && e->shape == shape && name && len &&
-            name_eq(e->name, e->len, name, len)) return 1;
-    }
-    return 0;
+    return name && len && area_exact(&t->bypasses, name, len, shape, family, NULL);
 }
 
 static int rx_same(const d2k_pf_scope *a,const d2k_pf_scope *b) {
@@ -458,13 +513,17 @@ int d2k_rx_trial_keep(d2k_plantab *t,const d2k_pf_scope *s,const uint8_t id[16],
 
 static const area_entry *area_match(const d2k_plantab *t, const uint8_t *name,
     size_t len, uint8_t shape, uint8_t family) {
-    const area_entry *best = NULL;
-    for (size_t i = 0; i < t->suffix_used; i++) {
-        const area_entry *e = &t->suffixes[i];
-        if (e->shape == shape && e->family == family && suffix_member(e, name, len) &&
-            (!best || e->len > best->len)) best = e;
+    /* Longest match first, at DNS label boundaries only. */
+    if (!name || !t->suffixes.used) return NULL;
+    while (len) {
+        const area_entry *e = area_exact(&t->suffixes, name, len, shape, family, NULL);
+        if (e) return e;
+        const uint8_t *dot = memchr(name, '.', len);
+        if (!dot) break;
+        len -= (size_t)(dot + 1 - name);
+        name = dot + 1;
     }
-    return best;
+    return NULL;
 }
 
 uint64_t d2k_plantab_revision(const d2k_plantab *t) { return t ? t->revision : 0; }
@@ -535,8 +594,8 @@ static int stream_candidate(const d2k_plantab *t, const uint8_t *name,
         if (e->kind == KEY_NAME &&
             (!name || !len || name_eq(e->name, e->name_len, name, len))) { return 1; }
     }
-    for (size_t i = 0; i < t->suffix_used; i++) {
-        const area_entry *e = &t->suffixes[i];
+    for (size_t i = 0; i < t->suffixes.used; i++) {
+        const area_entry *e = t->suffixes.v[i];
         if (e->family == family && e->transport == 6 &&
             ((!record_only && d2k_plan_stream_input(e->plan)) ||
              d2k_plan_record_boundary(e->plan,NULL)) &&
@@ -1877,13 +1936,9 @@ const d2k_plan *d2k_plantab_find_by_binding(const d2k_plantab *t,
             return pe->plan;
         }
     }
-    for (size_t i = 0; i < t->suffix_used; i++) {
-        if (t->suffixes[i].plan && d2k_plantab_binding(t, t->suffixes[i].plan, &c) &&
-            d2k_binding_equal(&c, b)) { return t->suffixes[i].plan; }
-    }
-    for (size_t i = 0; i < t->bypass_used; i++) {
-        if (t->bypasses[i].plan && d2k_plantab_binding(t, t->bypasses[i].plan, &c) &&
-            d2k_binding_equal(&c, b)) { return t->bypasses[i].plan; }
+    for (size_t i = 0; i < t->suffixes.used; i++) {
+        const d2k_plan *p = t->suffixes.v[i]->plan;
+        if (d2k_plantab_binding(t, p, &c) && d2k_binding_equal(&c, b)) return p;
     }
     return NULL;
 }

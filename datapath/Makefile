@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # Датапат d2k. Здесь живёт то, что видит чужие пакеты, и только оно.
@@ -169,6 +169,14 @@ test_plan_alloc: test_plan_alloc.c plan_parse.c plan_internal.h $(HDR)
 test-plan-alloc: test_plan_alloc
 	./test_plan_alloc
 check: test-plan-alloc
+
+TESTS += test_area_alloc
+test_area_alloc: test_area_alloc.c plans.c plan_parse.o plan_apply.o $(COREOBJ) $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_area_alloc.c plan_parse.o plan_apply.o $(COREOBJ) $(LDFLAGS)
+.PHONY: test-area-alloc
+test-area-alloc: test_area_alloc
+	./test_area_alloc
+check: test-area-alloc
 
 .PHONY: test-addr
 test-addr: test_addr
@@ -625,6 +633,7 @@ san-force:
 		if [ "$$t" = test_quic_sink ]; then extra="$(CORE_DIR)/mlkem.c $(CORE_DIR)/keccak.c"; fi; \
 		sources="$(SRC)"; if [ "$$t" = test_postnat_alloc ]; then sources="postnat_packet.c"; fi; \
 		if [ "$$t" = test_plan_alloc ]; then sources="$(filter-out plan_parse.c,$(SRC))"; fi; \
+		if [ "$$t" = test_area_alloc ]; then sources="$(filter-out plans.c,$(SRC))"; fi; \
 		if [ "$$t" = test_exp_peers ]; then sources="$(filter-out ctl.c,$(SRC))"; fi; \
 		$(CC) $(SANFLAGS) -o $@ $*.c $$sources $(CORESRC) $$extra
 /tmp/d2k-san-planlab: san-force Makefile planlab.c plan_parse.c plan_apply.c $(CORESRC) $(HDR)

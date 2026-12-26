@@ -1523,6 +1523,9 @@ static void print_stats(const d2k_session *s, const d2k_sched *sched,
            d2k_plantab_shape_misses(d2k_session_plans((d2k_session *)s)));
     printf("планов по целям %zu из %zu\n",
            d2k_session_plan_count(s), d2k_session_plan_capacity(s));
+    const d2k_plantab *areas = d2k_session_plans((d2k_session *)s);
+    printf("семейств %zu, исключений %zu\n",
+           d2k_plantab_suffix_count(areas), d2k_plantab_bypass_count(areas));
     for (size_t i = 0; i < n_reasons; i++) {
         printf("  пропуск «%s»: %" PRIu64 "\n", reasons[i].text, reasons[i].n);
     }

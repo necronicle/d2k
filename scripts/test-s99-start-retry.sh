@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # Isolated boot test. Only lifecycle functions and dispatch come from S99.
@@ -18,19 +18,24 @@ echo 'tick() { if command -v usleep >/dev/null; then usleep 50000; else command 
 . "$T/tick"
 init=$T/init
 s99=$ROOT/files/S99d2k
-awk '/^(xt_wait|start_engine|start|startup_failed|retry_start|engine_unwant|engine_lock|locked|dir_lock_acquire|dir_lock_release|svc_log|die|die_with_log)\(\) / {show=1}
+awk '/^(xt_wait|start_engine|start|startup_failed|retry_start|engine_unwant|engine_lock|locked|dir_lock_acquire|dir_lock_release|svc_log|die|die_with_log|reapply)\(\) / {show=1}
      show {print} /^}/ {show=0}' "$s99" > "$init"
 {
+sed -n '/^ENGINE_ACTION=/,/^fi$/p' "$s99"
 cat <<'STUB'
 . "$T/tick"
 MODE=$(cat "$T/mode")
-ENGINE_ACTION=$1
 ENGINE_LOCK=$T/lock RUNTIME_DIR=$T RUN=$T DIR=$T LOG=$T
 SERVICE_LOG=$T/service.log ENGINE_WANT=$T/want RECOVER_STATE=$T/recover
 MARK=1 PROBE_MARK=2 MEASURE_MARK=3 QUEUE_NUM=2000 FW_BACKEND=iptables
 BIN=/bin/sh DPBIN=/bin/sh DP_PID=$T/dp CT_PID=$T/ct SOCK=$T/socket
 HEAL=$T/no-heal FW_V6_REBUILDING=$T/fw6 UPDATER=$T/no-updater CONF=$T/mode
 RECOVER_MAX_S=900 D2K_WAIT_TICKS=1
+fw_installed() { return 1; }
+fw_recover_mangle() { return 1; }
+fw_recover_partial() { return 1; }
+engine_evidence() { :; }
+watch_contract_matches() { return 0; }
 wait_tenth() { tick; }
 say() { :; }
 prepare_runtime() { :; }
@@ -165,4 +170,36 @@ grep -q 'startup-retry disabled' "$T/service.log" || fail 'off did not cancel pe
 rm "$T/delays"
 if sh "$init" start; then fail 'MODE=off started service'; fi
 [ ! -e "$T/delays" ] || fail 'MODE=off queued a retry'
+
+# An automatic firewall restart takes its watchdog down with the daemons.
+# A failed restart must retain an independent, cancelable engine-only retry.
+echo apply > "$T/mode"
+rm -f "$T/retried" "$T/go.5" "$T/go.10" "$T/calls"
+touch "$T/go.1"
+sh "$init" engine-start || fail "engine restart fixture"
+touch "$T/fw-fail" "$T/preflight-active"
+if D2K_HEAL_SOURCE=watchdog sh "$init" reapply auto 2>"$T/error"; then fail "bad automatic restart reported ready"; fi
+grep -q 'startup-failed .*action=reapply-auto-watchdog ' "$T/service.log" || fail "wrong watchdog action"
+wait_for '^5$' "$T/delays"
+touch "$T/go.5"
+wait_for '^10$' "$T/delays"
+rm "$T/fw-fail"
+touch "$T/go.10"
+wait_for '^1554$' "$T/ct"
+wait_for dispatched "$T/retried"
+test -f "$T/dp" && test -f "$T/want" || fail "missing daemons after automatic retry"
+if grep -Eq '^(tg|panel)$' "$T/calls"; then fail "firewall recovery relaunched unrelated services"; fi
+sh "$init" engine-stop
+rm -f "$T/retried" "$T/go.5" "$T/delays"
+sh "$init" engine-start || fail "engine retry cancellation fixture"
+touch "$T/fw-fail" "$T/preflight-active"
+if D2K_HEAL_SOURCE=ndm sh "$init" reapply auto 2>"$T/error"; then fail "missing automatic failure"; fi
+grep -q 'startup-failed .*action=reapply-auto-ndm ' "$T/service.log" || fail "wrong NDM action"
+wait_for '^5$' "$T/delays"
+sh "$init" engine-stop
+rm "$T/fw-fail"
+touch "$T/go.5"
+wait_for dispatched "$T/retried"
+test ! -f "$T/dp" && test ! -f "$T/ct" || fail "timer undid engine-stop"
+echo '#97 failed automatic restart retains a cancellable engine-only retry: PASS'
 echo 'S99 cold start retry and cancellation: PASS'

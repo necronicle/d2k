@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # Active transport probe for the TCP Telegram relay. HTTP error status is
@@ -49,6 +49,24 @@ refresh_general_map() {
     return 1
 }
 
+# Telegram can run with the engine stopped. Handle its own NDM events
+# between probes without counting an extra transport failure or restart.
+wait_for_nat() {
+    if [ ! -x /opt/etc/ndm/netfilter.d/001-d2k.sh ]; then
+        sleep 60
+        return
+    fi
+    pending=${D2K_RUNTIME_DIR:-/tmp/d2k}/ndm-tg.pending
+    elapsed=0
+    while [ "$elapsed" -lt 60 ]; do
+        if [ -f "$pending" ] && rm "$pending" 2>/dev/null; then
+            "$INIT" telegram-reapply >/dev/null 2>&1 || true
+        fi
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+}
+
 failures=0
 unavailable_rc=
 while :; do
@@ -92,5 +110,5 @@ while :; do
                 ;;
         esac
     fi
-    sleep 60
+    wait_for_nat
 done

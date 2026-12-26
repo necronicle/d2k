@@ -678,14 +678,54 @@ int main(void) {
     {
         d2k_plantab *t = d2k_plantab_new(1);
         char name[64];
-        for (size_t i = 0; i < D2K_PLAN_SUFFIX_MAX; i++) {
+        const uint8_t exact[] = "own.g0.example.com", child[] = "child.g0.example.com";
+        d2k_plan *own = mktcp();
+        CHECK(!d2k_plantab_set_name_family(t,exact,sizeof exact-1,1,own,1,0,4),
+              "fill the exact table independently of learned areas");
+        for (size_t i = 0; i < 130; i++) {
             snprintf(name, sizeof name, "g%zu.example.com", i);
-            CHECK(!d2k_plantab_set_suffix_family(t, (const uint8_t *)name, strlen(name), 1, mkplan(), 1, 4),
-                "bounded area insertion");
+            if (d2k_plantab_set_suffix_family(t, (const uint8_t *)name, strlen(name), 1, mkplan(), 1, 4)) {
+                CHECK(0, "#97: cannot grow beyond 64 learned families");
+                break;
+            }
         }
-        CHECK(d2k_plantab_set_suffix_family(t, (const uint8_t *)"overflow.example.com", 20, 1, mkplan(), 1, 4) == -1,
-            "area overflow refuses without eviction");
-        CHECK(d2k_plantab_find(t, (const uint8_t *)"new.g0.example.com", 18, 0, 2, 1), "old group survives overflow");
+        CHECK(d2k_plantab_find(t,(const uint8_t *)"c.g129.example.com",18,0,2,1),
+              "last family is usable after growth");
+        for (size_t i = 0; i < 512; i++) {
+            snprintf(name, sizeof name, "b%zu.g0.example.com", i);
+            if (d2k_plantab_set_bypass_family(t,(const uint8_t *)name,strlen(name),6,1,4)) {
+                CHECK(0, "#97: cannot grow beyond 256 exceptions");
+                break;
+            }
+        }
+        CHECK(!d2k_plantab_set_bypass_family(t,child,sizeof child-1,6,1,4),
+              "add exception after growth");
+        CHECK(d2k_plantab_suffix_count(t)==130 && d2k_plantab_bypass_count(t)==513,
+              "reported area sizes are independent of the full exact table");
+        CHECK(!d2k_plantab_find(t,child,sizeof child-1,0,2,1) &&
+              !d2k_plantab_find(t,(const uint8_t *)"B511.G0.EXAMPLE.COM",19,0,2,1),
+              "late exceptions bypass inherited plans, including mixed-case input");
+        CHECK(d2k_plantab_find(t,exact,sizeof exact-1,0,2,1)==own && d2k_plantab_count(t)==1,
+              "growing both area tables cannot evict the exact binding");
+        for (size_t i = 0; i < 512; i++) {
+            snprintf(name,sizeof name,"b%zu.g0.example.com",i);
+            if (d2k_plantab_del_bypass_family(t,(const uint8_t *)name,strlen(name),6,1,4)!=1) {
+                CHECK(0,"all exceptions removable after growth"); break;
+            }
+        }
+        CHECK(!d2k_plantab_find(t,child,sizeof child-1,0,2,1) &&
+              d2k_plantab_del_bypass_family(t,child,sizeof child-1,6,1,4)==1 &&
+              d2k_plantab_find(t,child,sizeof child-1,0,2,1),
+              "only removing the matching exception restores inheritance");
+        for(size_t i=1;i<130;i++) {
+            snprintf(name,sizeof name,"G%zu.example.com",i);
+            if(d2k_plantab_del_suffix_family(t,(const uint8_t *)name,strlen(name),6,1,4)!=1) {
+                CHECK(0,"all matching suffixes removable after growth");break;
+            }
+        }
+        CHECK(d2k_plantab_find(t, (const uint8_t *)"new.g0.example.com", 18, 0, 2, 1), "old group survives growth and shrink");
+        CHECK(d2k_plantab_suffix_count(t)==1 && !d2k_plantab_bypass_count(t),
+              "area diagnostics report live rows after shrinking");
         CHECK(d2k_plantab_set_suffix_family(t, (const uint8_t *)"bad..example.com", 16, 1, mkplan(), 1, 4) == -2,
             "invalid labels rejected");
         CHECK(d2k_plantab_set_suffix_family(t, (const uint8_t *)"example.com", 11, 1, mkplan(), 0, 4) == -2,
