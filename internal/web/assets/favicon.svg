@@ -1,13 +1,12 @@
 <!--
   SPDX-FileCopyrightText: 2026 Necronicle
-  SPDX-License-Identifier: MIT
+  SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
   D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-  MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+  MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
   See LICENSE and THIRD_PARTY_NOTICES.md.
 -->
 
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="7" fill="#17160f"/>
-  <path d="M4 20h7c2 0 3-1.2 3.6-3l.8-2.4C16 12.8 17 12 18.6 12c1.6 0 2.6.8 3.2 2.6l.8 2.4c.6 1.8 1.6 3 3.6 3H28" fill="none" stroke="#f1eee6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="14.5" y="17.5" width="8" height="6" rx="1" fill="#e8470f"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 36">
+  <rect width="38" height="36" rx="8" fill="#151518"/>
+  <path fill="#ff8054" fill-rule="evenodd" transform="translate(8 5) skewX(-10)" d="M0 0h13c9 0 14 5 14 13S22 26 13 26H0V10h7.4v10H13c4 0 6.4-2.4 6.4-7S17 6 13 6H0Z"/>
 </svg>

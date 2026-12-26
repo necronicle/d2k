@@ -1,16 +1,16 @@
 <!doctype html>
 <!--
   SPDX-FileCopyrightText: 2026 Necronicle
-  SPDX-License-Identifier: MIT
+  SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
   D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-  MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+  MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
   See LICENSE and THIRD_PARTY_NOTICES.md.
 -->
 
-<html lang="ru">
+<html lang="ru" data-theme="dark">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>D2K</title>
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
@@ -19,83 +19,393 @@
   <script src="/assets/gsap.js" defer></script>
   <script src="/assets/panel.js" defer></script>
 </head>
-<body>
-  <a class="skip" href="#now">К текущему состоянию</a>
-
+<body data-view="now">
+  <a class="skip" href="#app">Перейти к содержимому</a>
   <header class="mast" id="mast">
-    <div class="mast-id">
-      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
-        <rect class="mark-ground" width="32" height="32" rx="7"/>
-        <path class="mark-line" d="M4 20h7c2 0 3-1.2 3.6-3l.8-2.4C16 12.8 17 12 18.6 12h0c1.6 0 2.6.8 3.2 2.6l.8 2.4c.6 1.8 1.6 3 3.6 3H28"/>
-        <rect class="mark-block" x="14.5" y="17.5" width="8" height="6" rx="1"/>
+    <a class="mast-id" href="#now" aria-label="D2K, обзор">
+      <svg class="mark" viewBox="0 0 89 30" aria-hidden="true">
+        <g id="d2k-glyph" transform="translate(6 2) skewX(-10)" fill="currentColor" fill-rule="evenodd">
+          <path d="M0 0h13c9 0 14 5 14 13S22 26 13 26H0V10h7.4v10H13c4 0 6.4-2.4 6.4-7S17 6 13 6H0Z"/>
+          <path d="M29 8.5C29 2.6 33.4-.5 40.7-.5 48-.5 52 2.8 52 8.2c0 4.2-2.8 6.6-7.2 8.4l-7.6 3.3H52V26H29v-5c0-3.9 2.9-6 6.9-7.7l5.8-2.4c2-.9 2.8-1.6 2.8-2.8 0-1.7-1.4-2.8-4.1-2.8-2.8 0-4.2 1.1-4.2 3.2Z" fill="var(--signal, #ff784f)"/>
+          <path d="M55 0h7.4v10.4L72.6 0h9L69.9 11.6 82 26h-9.5l-7.9-9.5-2.2 2.1V26H55Z"/>
+        </g>
       </svg>
-      <span class="wordmark">D2K</span>
-      <span class="mast-host" id="host"></span>
+      <svg class="drawing holiday winter-hat" viewBox="0 0 44 32" aria-hidden="true">
+        <defs>
+          <linearGradient id="hat-velvet" x1=".12" x2=".9" y1=".04" y2=".8">
+            <stop stop-color="#ff9960"/><stop offset=".45" stop-color="#ff5729"/><stop offset="1" stop-color="#ca2a13"/>
+          </linearGradient>
+          <linearGradient id="hat-trim" x2=".15" y2="1">
+            <stop stop-color="#fff"/><stop offset=".55" stop-color="#fffaf3"/><stop offset="1" stop-color="#c2c8df"/>
+          </linearGradient>
+        </defs>
+        <path fill="url(#hat-velvet)" d="M4 16Q13 2 25 2C33 2 38 9 39 17L30 12L29 24Z"/>
+        <path fill="#ac2616" d="M28 21Q31 11 28 7Q31 11 38 15L38 19L31 14L30 24Z"/>
+        <path fill="#ffb76d" d="M9 12Q15 3 27 3Q18 4 9 12Z"/>
+        <path fill="url(#hat-trim)" stroke="#55495e" stroke-opacity=".21" stroke-width=".8" d="M2 19C1 17 3 13 6 13Q18 13 30 21C34 24 31 31 28 30Q15 22 4 22Q1 22 2 19Z"/>
+        <circle cx="38" cy="19" r="5" fill="url(#hat-trim)" stroke="#55495e" stroke-opacity=".16" stroke-width=".8"/>
+      </svg>
+    </a>
+    <a href="#diagnostics" class="router">
+      <span id="host"></span><span id="build"></span>
+    </a>
+    <div class="holiday garland" aria-hidden="true">
+      <svg class="drawing" viewBox="0 0 440 72">
+        <defs>
+          <radialGradient id="winter-glow">
+            <stop stop-color="currentColor" stop-opacity=".9"/><stop offset=".26" stop-color="currentColor" stop-opacity=".32"/>
+            <stop offset="1" stop-color="currentColor" stop-opacity="0"/>
+          </radialGradient>
+          <radialGradient id="light-halo">
+            <stop stop-color="white" stop-opacity=".88"/><stop offset=".30" stop-color="white" stop-opacity=".31"/>
+            <stop offset=".65" stop-color="white" stop-opacity=".075"/>
+            <stop offset="1" stop-color="white" stop-opacity="0"/>
+          </radialGradient>
+          <mask id="light-falloff"><circle cy="9" r="15" fill="url(#light-halo)"/></mask>
+          <g id="winter-light">
+            <circle cy="9" r="15" fill="currentColor" mask="url(#light-falloff)"/>
+            <path d="M-1 0H1V4H-1Z" fill="var(--cord)"/>
+            <path d="M-2 3H2L2.4 6H-2.4Z" fill="#b58e5e"/>
+            <ellipse cy="9" rx="3.25" ry="4.9" fill="currentColor"/>
+            <path d="M-1 7Q-2 9 .2 11" stroke="#fff" stroke-opacity=".88" stroke-linecap="round" fill="none" stroke-width="1.2"/>
+          </g>
+          <path id="winter-ray" d="M0 0V-10M-3.6-7.8L0-4.5L3.6-7.8" fill="none"/>
+          <g id="winter-ice" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round">
+            <use href="#winter-ray"/><use href="#winter-ray" transform="rotate(60)"/>
+            <use href="#winter-ray" transform="rotate(120)"/><use href="#winter-ray" transform="rotate(180)"/>
+            <use href="#winter-ray" transform="rotate(240)"/><use href="#winter-ray" transform="rotate(300)"/>
+          </g>
+          <g id="winter-point">
+            <path fill="#ffe199" d="M0-15L3-4L0 0Z"/>
+            <path fill="#cb8b3e" d="M0-15L-3-4L0 0Z"/>
+            <path fill="#ffca69" d="M-3-4L0 0L-4-3L-8-8Z"/>
+            <path fill="#fff6d5" d="M3-4L0 0L4-3L8-8Z"/>
+          </g>
+        </defs>
+        <path d="M4-6Q112 63 220 12Q328 63 436-6M220 0V28M80 28V42M360 28V42" fill="none" stroke="var(--cord)" stroke-width="1.1"/>
+        <circle cx="220" cy="12" r="2" fill="#dbac6a"/>
+        <g class="festoon">
+          <use href="#winter-light" class="ginger" transform="translate(23.1 5.2) rotate(20)"/>
+          <use href="#winter-light" class="amber" transform="translate(48.5 17.3) rotate(15)"/>
+          <use href="#winter-light" class="ice" transform="translate(73.9 26.1) rotate(11)"/>
+          <use href="#winter-light" class="rose" transform="translate(99.3 31.5) rotate(6)"/>
+          <use href="#winter-light" class="amber" transform="translate(124.7 33.6) rotate(1)"/>
+          <use href="#winter-light" class="ice" transform="translate(150.1 32.4) rotate(-4)"/>
+          <use href="#winter-light" class="ginger" transform="translate(175.5 27.9) rotate(-9)"/>
+          <use href="#winter-light" class="amber" transform="translate(200.9 20.1) rotate(-14)"/>
+          <use href="#winter-light" class="ice" transform="translate(239.1 20.1) rotate(14)"/>
+          <use href="#winter-light" class="amber" transform="translate(264.5 27.9) rotate(9)"/>
+          <use href="#winter-light" class="ginger" transform="translate(289.9 32.4) rotate(4)"/>
+          <use href="#winter-light" class="ice" transform="translate(315.3 33.6) rotate(-1)"/>
+          <use href="#winter-light" class="amber" transform="translate(340.7 31.5) rotate(-6)"/>
+          <use href="#winter-light" class="rose" transform="translate(366.1 26.1) rotate(-11)"/>
+          <use href="#winter-light" class="ice" transform="translate(391.5 17.3) rotate(-15)"/>
+          <use href="#winter-light" class="ginger" transform="translate(416.9 5.2) rotate(-20)"/>
+        </g>
+        <use class="ice" href="#winter-ice" x="80" y="52"/>
+        <use class="ice" href="#winter-ice" x="360" y="52"/>
+        <g class="winter-star" transform="translate(220 43)">
+          <circle r="34" class="amber" fill="url(#winter-glow)" opacity=".45"/>
+          <use href="#winter-point"/><use href="#winter-point" transform="rotate(90)"/>
+          <use href="#winter-point" transform="rotate(180)"/><use href="#winter-point" transform="rotate(270)"/>
+          <circle r="1.6" fill="#fff"/>
+        </g>
+      </svg>
     </div>
-
-    <div class="mast-state" id="engine-state" aria-live="polite">
+    <div class="mast-state" id="engine-state" role="status" aria-atomic="true">
       <span class="lamp" data-tone="idle"></span>
       <span class="mast-state-text">Получаем состояние…</span>
     </div>
-
     <div class="mast-actions" id="engine-actions" role="group" aria-label="Управление движком"></div>
   </header>
 
-  <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
+  <nav class="index" id="index" aria-label="Разделы">
+    <button type="button" class="jump" id="jump" aria-keyshortcuts="/">
+      <span data-icon="find"></span><span class="jump-text">Найти цель</span><kbd>/</kbd>
+    </button>
+    <div class="index-main">
+      <a href="#now" data-nav="now" aria-current="page">
+        <span data-icon="grid"></span>Обзор<b id="nav-now"></b>
+      </a>
+      <a href="#flows" data-nav="flows">
+        <span data-icon="pulse"></span>Потоки
+      </a>
+      <a href="#catalog" data-nav="catalog">
+        <span data-icon="stack"></span>Каталог
+      </a>
+      <button type="button" id="more" aria-haspopup="dialog" aria-controls="menu" aria-expanded="false">
+        <span data-icon="more"></span>Ещё
+      </button>
+    </div>
+    <div id="secondary">
+      <div class="index-more">
+        <a href="#policies" data-nav="policies"><span data-icon="sliders"></span>Политики</a>
+        <a href="#telegram" data-nav="telegram"><span data-icon="send"></span>Telegram<b id="nav-telegram"></b></a>
+        <a href="#updates" data-nav="updates"><span data-icon="update"></span>Обновления<b id="nav-updates"></b></a>
+        <a href="#diagnostics" data-nav="diagnostics"><span data-icon="scope"></span>Диагностика<b id="nav-diagnostics"></b></a>
+      </div>
+      <div class="nav-foot">
+        <div class="themes" role="group" aria-label="Оформление">
+          <button type="button" data-theme-choice="light" title="Светлая тема" aria-label="Светлая тема"><span data-icon="sun"></span></button>
+          <button type="button" data-theme-choice="auto" title="Как в системе" aria-label="Как в системе"><span data-icon="screen"></span></button>
+          <button type="button" data-theme-choice="dark" title="Тёмная тема" aria-label="Тёмная тема"><span data-icon="moon"></span></button>
+        </div>
+      </div>
+    </div>
+  </nav>
+  <dialog class="menu" id="menu" aria-labelledby="menu-title">
+    <div class="menu-head">
+      <h2 id="menu-title">Управление</h2>
+      <button type="button" class="icon-button" id="menu-close" aria-label="Закрыть меню"><span data-icon="cross"></span></button>
+    </div>
+    <nav id="menu-links" aria-label="Управление"></nav>
+  </dialog>
 
-  <div class="frame">
-    <nav class="index" aria-label="Разделы">
-      <a href="#now" data-nav="now"><span>Сейчас</span><b id="nav-now"></b></a>
-      <a href="#families" data-nav="families"><span>Семейства</span><b id="nav-families"></b></a>
-      <a href="#boxes" data-nav="boxes"><span>Коробки</span><b id="nav-boxes"></b></a>
-      <a href="#policies" data-nav="policies"><span>Политика обработки</span></a>
-      <a href="#telegram" data-nav="telegram"><span>Telegram-туннель</span><b id="nav-telegram"></b></a>
-      <a href="#updates" data-nav="updates"><span>Обновления</span><b id="nav-updates"></b></a>
-      <a href="#diagnostics" data-nav="diagnostics"><span>Диагностика</span><b id="nav-diagnostics"></b></a>
-    </nav>
+  <main id="app" tabindex="-1">
+    <div class="notice" id="notice" role="status" aria-atomic="true" hidden></div>
+    <div class="page-head" id="page-head">
+      <h1 id="page-title" tabindex="-1">Обзор</h1>
+      <div class="snapshot" id="snapshot">
+        <span id="preview" title="Демонстрационные данные локального стенда" hidden>Демо</span>
+        <span class="visually-hidden">Время снимка панели</span><time id="snapshot-time"></time>
+        <button type="button" id="refresh" class="icon-button" aria-label="Получить свежий снимок" title="Получить свежий снимок">
+          <span data-icon="restart"></span>
+        </button>
+      </div>
+    </div>
+    <noscript>Для получения данных от роутера включите JavaScript в браузере.</noscript>
 
-    <main id="app">
-      <section class="sheet sheet-now" id="now" aria-labelledby="now-title">
-        <h1 class="statement" id="now-title">Получаем состояние…</h1>
-        <p class="lede" id="now-lede"></p>
-        <div class="slots" id="slots"></div>
-        <ol class="searches" id="searches" aria-label="Текущие поиски"></ol>
+    <div class="page" data-page="now" id="now">
+      <section class="hero" id="hero" aria-labelledby="now-title" data-tone="idle">
+        <div class="hero-copy">
+          <div class="kicker">
+            <svg viewBox="0 0 24 18" aria-hidden="true"><path d="M2 8v3M7 5v9M12 1v16M17 5v9M22 8v3"/></svg>
+            <span id="now-caption">Состояние движка</span>
+          </div>
+          <div class="state-copy">
+            <h2 id="now-title">Получаем состояние…</h2>
+            <p id="now-lede">Ждём первый снимок движка.</p>
+            <a id="mobile-traffic" href="#flows" hidden><span id="mobile-count"></span><span data-icon="arrow"></span></a>
+          </div>
+          <dl id="stats" class="stats" hidden>
+            <div><dt>Подтверждения</dt><dd id="confirms">—</dd></div>
+            <div><dt>Зонды</dt><dd id="probes">—</dd></div>
+            <div><dt><a href="#catalog">Цели в каталоге<span data-icon="corner"></span></a></dt><dd id="targets">—</dd></div>
+          </dl>
+          <a class="review-link" id="review-link" href="#diagnostics" hidden>Открыть диагностику<span data-icon="arrow"></span></a>
+          <div id="stamp"></div>
+        </div>
+        <figure class="orbit" id="orbit" aria-label="Входящий трафик наблюдаемых потоков">
+          <svg class="drawing holiday snowfall" viewBox="0 0 480 436" aria-hidden="true">
+            <defs>
+              <g id="snow-dust">
+                <path d="M162 17h.1M231 43h.1M304 12h.1M212 82h.1M132 92h.1M363 68h.1M314 111h.1M392 136h.1M257 150h.1M185 132h.1M64 166h.1M107 198h.1M300 194h.1M150 232h.1M387 219h.1M172 301h.1M214 264h.1M276 316h.1M414 327h.1M355 273h.1M377 360h.1M324 387h.1M99 349h.1M152 401h.1M251 376h.1M277 428h.1" stroke-width="2"/>
+                <path d="M329 56h.1M72 88h.1M270 62h.1M146 155h.1M392 179h.1M84 246h.1M355 235h.1M319 298h.1M117 304h.1M158 357h.1M233 422h.1M336 422h.1" stroke-width="3.6"/>
+                <path d="M103 22h.1M177 67h.1M383 26h.1M341 99h.1M240 118h.1M131 194h.1M291 236h.1M50 241h.1M388 302h.1M196 384h.1M86 411h.1" stroke-width="5" opacity=".38"/>
+              </g>
+              <g id="snow-stars">
+                <use href="#winter-ice" transform="translate(135 48) rotate(-18) scale(.7)"/>
+                <use href="#winter-ice" transform="translate(350 155) rotate(24) scale(.82)"/>
+                <use href="#winter-ice" transform="translate(109 274) rotate(8) scale(.9)"/>
+                <use href="#winter-ice" transform="translate(296 342) rotate(-12) scale(.64)"/>
+              </g>
+            </defs>
+            <g class="snow-far" stroke="currentColor" stroke-linecap="round">
+              <use href="#snow-dust" y="-436"/><use href="#snow-dust"/>
+            </g>
+            <g class="snow-close">
+              <use href="#snow-stars" y="-436"/><use href="#snow-stars"/>
+            </g>
+          </svg>
+          <canvas id="signal" aria-hidden="true"></canvas>
+          <svg class="drawing holiday bauble" viewBox="0 0 480 436" aria-hidden="true">
+            <defs>
+              <linearGradient id="gold-wire">
+                <stop stop-color="#9f6330"/><stop offset=".22" stop-color="#ffd887"/>
+                <stop offset=".39" stop-color="#ffefb8"/><stop offset=".58" stop-color="#e0a354"/>
+                <stop offset=".82" stop-color="#ac6b27"/><stop offset=".95" stop-color="#ffda84"/>
+                <stop offset="1" stop-color="#b67735"/>
+              </linearGradient>
+              <linearGradient id="winter-glass" x2=".58" y2="1">
+                <stop stop-color="#d2efff"/><stop offset=".45" stop-color="#adceff" stop-opacity="0"/>
+                <stop offset=".7" stop-color="#adceff" stop-opacity="0"/><stop offset="1" stop-color="#ffcca4" stop-opacity=".45"/>
+              </linearGradient>
+              <path id="winter-glint" d="M0-9Q.6-1 6 0Q.6 1 0 9Q-.6 1-6 0Q-.6-1 0-9Z"/>
+            </defs>
+            <g class="frost">
+              <circle fill="url(#winter-glass)" cx="240" cy="218" r="195"/>
+              <path fill="currentColor" d="M69 157Q90 79 183 49Q108 84 69 157Z"/>
+              <path fill="currentColor" d="M373 345Q395 322 408 284Q399 323 373 345Z"/>
+            </g>
+            <g class="crystals">
+              <use href="#winter-glint" transform="translate(57 64) scale(1.25)"/>
+              <use href="#winter-glint" transform="translate(34 87) scale(.5)"/>
+              <use href="#winter-glint" transform="translate(407 385)"/>
+              <use href="#winter-glint" transform="translate(428 366) scale(.5)"/>
+            </g>
+            <g transform="translate(240 -2.7)" stroke="url(#gold-wire)" stroke-linejoin="round">
+              <path class="suspension" d="M0-180V-7" stroke="#e4b475" stroke-width="1.2"/>
+              <circle cy="-1" r="7" stroke-width="2.5" fill="none"/>
+              <path d="M-20 20L-18 6Q-18 4-15 4H15Q18 4 18 6L20 20L15 18L10 21L5 18L0 21L-5 18L-10 21L-15 18Z" fill="url(#gold-wire)"/>
+              <path d="M-16 10L-17 16M-11 10L-12 16M-6 10L-6.5 16M0 10V16M6 10L6.5 16M11 10L12 16M16 10L17 16" stroke="#7f4f1b" stroke-opacity=".55" stroke-width="1.7" stroke-linecap="round"/>
+              <path d="M-18 8H18" stroke="#774613" stroke-opacity=".6"/>
+              <path d="M-17 6H17" stroke="#fff2c7" stroke-opacity=".9"/>
+            </g>
+          </svg>
+          <figcaption>
+            <span class="orbit-caption" id="orbit-caption">Входящие</span>
+            <strong id="orbit-value">—</strong>
+            <span id="orbit-unit"></span>
+          </figcaption>
+        </figure>
+        <section id="traffic-preview" aria-labelledby="traffic-title" hidden>
+          <header>
+            <h2 id="traffic-title">Потоки</h2>
+            <a href="#flows" class="text-button" id="all-flows">Все потоки<span data-icon="arrow"></span></a>
+          </header>
+          <div id="top-flows"></div>
+        </section>
       </section>
 
-      <div class="filter-bar">
-        <label class="filter" for="filter">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg>
-          <span class="visually-hidden">Найти цель</span>
-          <input id="filter" type="search" placeholder="Найти домен или адрес в семействах и коробках" autocomplete="off" spellcheck="false">
-        </label>
-        <p class="filter-count" id="filter-count" aria-live="polite"></p>
+      <div class="overview">
+        <div class="activity" id="activity-column">
+          <section class="surface" aria-labelledby="activity-title" id="activity">
+            <header class="block-head">
+              <h2 id="activity-title">Ход подбора</h2>
+              <button type="button" id="details-all" class="text-button" aria-controls="searches" hidden>Развернуть все</button>
+            </header>
+            <ol class="searches" id="searches" aria-label="Текущие поиски и наблюдение">
+              <li class="quiet">Загружаем поиски…</li>
+            </ol>
+            <a href="#diagnostics" id="client-unfit" hidden></a>
+          </section>
+          <section class="surface health" id="health" aria-labelledby="health-title" hidden>
+            <header class="block-head">
+              <h2 id="health-title">Состояние служб</h2>
+              <a href="#diagnostics" class="text-button">Диагностика<span data-icon="arrow"></span></a>
+            </header>
+            <dl id="health-body"></dl>
+          </section>
+        </div>
+        <aside class="summary" aria-label="Роутер и службы">
+          <section id="resources" class="surface resources" aria-labelledby="resource-title">
+            <header class="block-head">
+              <h2 id="resource-title">Ресурсы роутера</h2>
+              <span class="history-range" title="История показаний в этой вкладке">60 с</span>
+              <button type="button" class="icon-button" id="help" title="Как читать показатели" aria-label="Как читать показатели" aria-expanded="false" aria-controls="help-text"><span data-icon="info"></span></button>
+            </header>
+            <div id="help-text" hidden>
+              <p>Движок выбирает число одновременных замеров по доступным ресурсам. Conntrack показывает, какая доля таблицы соединений занята.</p>
+              <p>Линии показывают нагрузку от 0 до 100% за последнюю минуту в этой вкладке. Справа — свежий снимок. Разрыв означает, что показаний не было.</p>
+              <p>Подтверждения и зонды считаются с запуска контроллера. В каталоге учитываются все привязки целей, включая разные протоколы.</p>
+            </div>
+            <div id="slots"><p class="empty">Загружаем показатели…</p></div>
+          </section>
+          <section class="surface shortcuts" aria-labelledby="library-title">
+            <header class="block-head"><h2 id="library-title">Каталог</h2></header>
+            <a href="#families"><span data-icon="family"></span>Семейства<b id="nav-families">—</b><span data-icon="right"></span></a>
+            <a href="#boxes"><span data-icon="box"></span>Коробки<b id="nav-boxes">—</b><span data-icon="right"></span></a>
+          </section>
+          <a href="#telegram" class="surface service">
+            <span data-icon="send"></span><span>Telegram-туннель<small id="tg-short">Получаем состояние…</small></span><span data-icon="right"></span>
+          </a>
+        </aside>
       </div>
+    </div>
 
-      <section class="sheet" id="families" aria-labelledby="families-title">
+    <div class="page" data-page="flows" id="flows" hidden>
+      <section class="flow-summary" id="flow-summary" aria-label="Состояния потоков"></section>
+      <div class="tools" id="flow-tools">
+        <label class="filter">
+          <span data-icon="find"></span>
+          <span class="visually-hidden">Найти поток по имени, адресу или службе</span>
+          <input id="flow-filter" type="search" placeholder="Имя, адрес или служба" autocomplete="off" spellcheck="false">
+        </label>
+        <select id="flow-order" aria-label="Порядок потоков">
+          <option value="speed">По скорости</option>
+          <option value="size">По объёму</option>
+          <option value="name">По имени</option>
+        </select>
+      </div>
+      <div id="flow-result" class="filter-result" hidden>
+        <span id="flow-count" role="status"></span>
+        <button type="button" id="reset-flows" class="text-button" aria-label="Сбросить фильтры потоков">Сбросить<span data-icon="cross"></span></button>
+      </div>
+      <div id="flow-rows"></div>
+      <p id="flow-limit" class="footnote" hidden></p>
+    </div>
+
+    <div class="page" data-page="catalog" id="catalog" hidden>
+      <p id="catalog-note" class="lead" hidden></p>
+      <div class="tools">
+        <label class="filter">
+          <span data-icon="find"></span>
+          <span class="visually-hidden">Найти в каталоге домен или IP-адрес</span>
+          <input id="filter" type="search" placeholder="Домен или IP-адрес" autocomplete="off" spellcheck="false">
+          <kbd>/</kbd>
+        </label>
+        <select id="protocol" aria-label="Фильтр каталога по протоколу">
+          <option value="">Все протоколы</option>
+        </select>
+      </div>
+      <div class="catalog-tabs">
+        <nav class="segment" aria-label="Содержимое каталога">
+          <a href="#catalog" data-cat="catalog" aria-current="page">Все</a>
+          <a href="#families" data-cat="families">Семейства</a>
+          <a href="#boxes" data-cat="boxes">Коробки</a>
+        </nav>
+        <div id="filter-result" class="filter-result" hidden>
+          <span id="filter-count" role="status"></span>
+          <button type="button" id="reset-filter" class="text-button" aria-label="Сбросить фильтры каталога">Сбросить<span data-icon="cross"></span></button>
+        </div>
+      </div>
+      <section class="box-index" id="box-index" aria-label="Перейти к коробке" hidden>
+        <div class="rack-caption">
+          <h2 id="rack-total"></h2>
+          <span id="rack-size"></span>
+          <div class="rack-skip" hidden>
+            <button type="button" class="icon-button" id="rack-prev" aria-label="Предыдущие коробки"><span data-icon="right"></span></button>
+            <span id="rack-page" role="status"></span>
+            <button type="button" class="icon-button" id="rack-next" aria-label="Следующие коробки"><span data-icon="right"></span></button>
+          </div>
+        </div>
+        <div id="rack" class="rack"></div>
+      </section>
+      <section id="families" aria-labelledby="families-title">
         <header class="sheet-head">
           <h2 id="families-title">Семейства</h2>
-          <p>Обход, подтверждённый на нескольких доменах одного суффикса, применяется ко всему семейству. Исключения остаются отдельными.</p>
+          <p>Общий план для доменов одного суффикса. Исключения проверяются отдельно.</p>
         </header>
         <div id="families-body"></div>
       </section>
-
-      <section class="sheet" id="boxes" aria-labelledby="boxes-title">
+      <section id="boxes" aria-labelledby="boxes-title">
         <header class="sheet-head">
           <h2 id="boxes-title">Коробки</h2>
-          <p>Коробка — измеренное поведение блокировки. Для совместимой коробки сначала проверяется уже найденный план.</p>
+          <p>Каждая коробка объединяет цели с одинаковым поведением блокировки и найденные для них планы.</p>
         </header>
         <div id="boxes-body"></div>
       </section>
+    </div>
 
-      <section class="sheet" id="policies" aria-labelledby="policies-title">
+    <div class="page" data-page="policies" id="policies" hidden>
+      <section class="settings policy-layout" aria-labelledby="policies-title">
         <header class="sheet-head">
-          <h2 id="policies-title">Политика обработки</h2>
-          <p>Выберите, трафик каких устройств может обрабатывать D2K. На Keenetic выберите политику доступа. На OpenWrt выберите метку группы устройств или таблицу маршрутизации PBR.</p>
+          <div class="policy-heading">
+            <h2 id="policies-title">Политика обработки</h2>
+            <span id="policy-preview" hidden></span>
+          </div>
+          <figure class="policy-map" id="policy-map" hidden>
+            <div id="policy-art"></div>
+            <figcaption>
+              <div><span>Через D2K</span><b id="policy-through"></b></div>
+              <div id="outside-row"><span>Без D2K</span><b id="policy-outside"></b></div>
+            </figcaption>
+          </figure>
         </header>
         <form id="policy-form" class="policy-form">
           <div class="policy-field">
             <label for="policy-select">Устройства для D2K</label>
-            <select id="policy-select" aria-describedby="policy-note policy-status" disabled><option>Получаем политики…</option></select>
+            <select id="policy-select" aria-describedby="policy-note policy-status policy-source" disabled><option>Получаем политики…</option></select>
           </div>
           <div class="policy-field" id="policy-mode-field" hidden>
             <label for="policy-mode">Режим обработки</label>
@@ -108,35 +418,49 @@
             <button class="btn" data-variant="primary" id="policy-apply" type="submit" disabled>Сохранить и применить</button>
             <button class="btn" data-variant="ghost" id="policy-refresh" type="button">Обновить список</button>
           </div>
-          <p class="policy-note" id="policy-note">Выбор действует на движок. Telegram-туннель и общие DNS-записи остаются для всей сети. Применение перезапустит движок. Соединения могут кратковременно прерваться.</p>
+          <p class="policy-note" id="policy-note">При применении политики движок перезапустится. Соединения могут ненадолго прерваться. Telegram-туннель и общие DNS-записи остаются для всей сети.</p>
           <p class="policy-status" id="policy-status" role="status" aria-live="polite">Получаем политики роутера…</p>
+          <p id="policy-source">Для Keenetic выберите политику доступа. Для OpenWrt доступны метки групп устройств и таблицы маршрутизации PBR.</p>
         </form>
       </section>
-
-      <section class="sheet sheet-telegram" id="telegram" aria-labelledby="telegram-title">
+      <section class="settings" id="keen-access" aria-labelledby="keen-title" hidden>
         <header class="sheet-head">
-          <h2 id="telegram-title">Telegram-туннель</h2>
-          <p>Отдельная служба со своим состоянием. Обходы D2K через неё не идут.</p>
+          <h2 id="keen-title">Доступ к панели</h2>
+          <p>Вход через KeenDNS защищён паролем роутера.</p>
         </header>
-        <div class="tunnel" id="telegram-body"></div>
+        <div class="update-night">
+          <label class="upd-switch" for="keen-only"><input type="checkbox" role="switch" id="keen-only" disabled aria-describedby="keen-help"><span class="upd-knob" aria-hidden="true"></span><span>Только через KeenDNS</span></label>
+          <p id="keen-help">Закрывает прямой вход по адресу роутера даже в домашней сети.</p>
+        </div>
+        <p class="upd-meta" id="keen-result" role="status"></p>
       </section>
+    </div>
 
-      <section class="sheet sheet-updates" id="updates" aria-labelledby="updates-title">
-        <header class="sheet-head">
-          <h2 id="updates-title">Обновления</h2>
-          <p>Новые выпуски D2K. Настройки, регистрация Telegram и найденные обходы сохраняются.</p>
-        </header>
-        <div id="updates-body" class="upd" data-mode="loading">
+    <div class="page" data-page="telegram" id="telegram" hidden>
+      <p class="lead">Туннель работает независимо от движка. D2K не направляет через него остальные соединения.</p>
+      <div class="surface tunnel" id="telegram-body"><p class="empty">Получаем состояние туннеля…</p></div>
+    </div>
+
+    <div class="page" data-page="updates" id="updates" hidden>
+      <div id="updates-body" class="upd" data-mode="loading">
+        <div class="update-version-info">
+          <div class="release-info">
+            <div id="release-art" aria-hidden="true"></div>
+            <div class="release-title">
+              <span class="release-label">Установленная версия</span>
+              <strong class="mono" id="update-current">—</strong>
+              <span id="update-checked">запрашиваем статус</span>
+            </div>
+          </div>
           <div class="upd-line" aria-live="polite" aria-atomic="true">
             <span class="lamp" id="update-lamp" data-tone="idle" aria-hidden="true"></span>
             <div class="upd-text update-status">
-              <h3 id="update-state">Обновления ещё не проверялись</h3>
-              <p class="upd-meta"><span class="update-installed">Версия <span id="update-current" class="mono">—</span></span><span class="upd-sep" aria-hidden="true"> · </span><span id="update-checked">проверка при открытии панели</span></p>
+              <h2 id="update-state">Получаем сведения об обновлениях…</h2>
               <p id="update-reason" hidden></p>
             </div>
             <div class="update-actions">
               <button type="button" class="btn" id="update-install" data-variant="primary" hidden>Установить сейчас</button>
-              <button type="button" class="btn" id="update-check" data-variant="ghost">Проверить</button>
+              <button type="button" class="btn" id="update-check" data-variant="ghost" disabled>Проверить</button>
             </div>
           </div>
           <div class="update-release" id="update-release" hidden>
@@ -150,59 +474,61 @@
             <p class="upd-meta" id="update-progress-text" hidden></p>
           </div>
           <p class="upd-meta" id="update-warning" hidden></p>
+          <p class="upd-meta release-note">Настройки, регистрация Telegram и найденные обходы сохранятся.</p>
           <p class="update-action" id="update-action" role="status" aria-live="polite" hidden></p>
-          <div class="update-night">
-            <label class="upd-switch" for="update-auto"><input type="checkbox" role="switch" id="update-auto" disabled><span class="upd-knob" aria-hidden="true"></span><span>Автообновление</span></label>
-            <p id="update-schedule" aria-live="polite">03:00–05:00 по времени роутера</p>
-          </div>
-          <div class="update-time-row">
-            <label for="update-time">Время проверки</label>
-            <input type="time" id="update-time" required disabled aria-describedby="update-schedule">
-            <button type="button" class="btn" id="update-time-save" data-variant="primary" disabled>Сохранить</button>
-            <button type="button" class="btn" id="update-time-default" data-variant="ghost" hidden>Вернуть 03:00–05:00</button>
-          </div>
           <p class="upd-meta update-result" id="update-result" hidden></p>
         </div>
-      </section>
-
-      <section class="sheet" id="keen-access" aria-labelledby="keen-title" hidden>
-        <header class="sheet-head">
-          <h2 id="keen-title">Доступ к панели</h2>
-          <p>Вход через KeenDNS защищён паролем роутера.</p>
-        </header>
-        <div class="update-night">
-          <label class="upd-switch" for="keen-only"><input type="checkbox" role="switch" id="keen-only" disabled aria-describedby="keen-help"><span class="upd-knob" aria-hidden="true"></span><span>Только через KeenDNS</span></label>
-          <p id="keen-help">Закрывает прямой вход по адресу роутера даже в домашней сети.</p>
-        </div>
-        <p class="upd-meta" id="keen-result" role="status"></p>
-      </section>
-
-      <section class="sheet" id="diagnostics" aria-labelledby="diagnostics-title">
-        <header class="sheet-head">
-          <h2 id="diagnostics-title">Диагностика</h2>
-          <p>Что движок может подтвердить сам, чего не измеряет, и с какими настройками запущен.</p>
-        </header>
-        <section class="diag-history" aria-labelledby="diagnostic-history-title">
-          <div class="diag-history-head">
-            <div>
-              <h3 id="diagnostic-history-title">Журналы D2K</h3>
-              <p>Скачайте файл сразу после сбоя. В нём есть состояние служб и доступные журналы, включая домены и IP-адреса. Перед отправкой проверьте содержимое.</p>
+        <div class="update-plan">
+          <div class="update-night">
+            <label class="upd-switch" for="update-auto"><input type="checkbox" role="switch" id="update-auto" disabled><span class="upd-knob" aria-hidden="true"></span><span>Автообновление</span></label>
+            <p id="update-schedule" aria-live="polite">Получаем расписание…</p>
+            <div class="schedule-track" id="schedule-track" hidden>
+              <div id="schedule-dial" role="slider" tabindex="-1" aria-disabled="true"
+                aria-label="Время проверки по часам роутера" aria-describedby="update-schedule"
+                aria-valuemin="0" aria-valuemax="1439" aria-valuenow="240"
+                title="Нажмите на шкалу или перетащите метку. Стрелки меняют минуты."></div>
+              <div class="dial-readout" aria-hidden="true">
+                <span id="dial-mode"></span>
+                <span id="dial-draft"></span>
+                <strong id="dial-preview"></strong>
+                <strong class="dial-time" id="dial-time"></strong>
+                <span class="dial-zone">Время роутера</span>
+              </div>
             </div>
-            <button type="button" class="btn" data-variant="primary" id="diagnostic-download">Скачать журналы</button>
           </div>
-          <p id="diagnostic-status" class="diag-history-note" role="status"></p>
-        </section>
-        <div id="diagnostics-body"></div>
-      </section>
+          <p class="update-action" id="auto-error" role="status" aria-live="polite" hidden></p>
+          <div class="update-time-row">
+            <div class="time-caption">
+              <label for="update-time">Точное время проверки</label>
+              <span id="time-confirm" role="status"></span>
+            </div>
+            <input type="time" id="update-time" required disabled aria-describedby="update-schedule">
+            <button type="button" class="btn" id="update-time-save" data-variant="primary" disabled>Сохранить</button>
+            <button type="button" class="btn" id="update-time-revert" data-variant="ghost" hidden>Отменить</button>
+            <button type="button" class="btn" id="update-time-default" data-variant="ghost" hidden>Вернуть 03:00–05:00</button>
+          </div>
+        </div>
+      </div>
+    </div>
 
+    <div class="page" data-page="diagnostics" id="diagnostics" hidden>
+      <div id="diagnostics-body"></div>
+      <div class="diag">
+        <div class="diag-side">
+          <section class="diag-history" aria-labelledby="diagnostic-history-title">
+            <h2 id="diagnostic-history-title">Журналы D2K</h2>
+            <p>Сохраните журналы сразу после сбоя. Файл содержит состояние служб, домены и IP-адреса. Проверьте его перед отправкой.</p>
+            <button type="button" class="btn" data-variant="primary" id="diagnostic-download"><span data-icon="download"></span>Скачать журналы</button>
+            <p id="diagnostic-status" class="diag-history-note" role="status"></p>
+          </section>
+          <div id="observations"></div>
+        </div>
+        <section id="diagnostic-facts" aria-label="Запуск и настройки"></section>
+      </div>
       <footer class="colophon" id="colophon"></footer>
-    </main>
-  </div>
+    </div>
+  </main>
 
-  <!-- Необратимую операцию подтверждает ДИАЛОГ, а не второе нажатие кнопки:
-       предупреждение обязано быть прочитано целиком, а в подпись кнопки оно
-       не влезает. Текст ставит panel.js (CONFIRM), разметка пустая — иначе
-       предупреждение о несуществующей операции мелькнуло бы без JS. -->
   <dialog class="ask" id="ask" aria-labelledby="ask-title" aria-describedby="ask-text">
     <h2 id="ask-title"></h2>
     <p id="ask-text"></p>

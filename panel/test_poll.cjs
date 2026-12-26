@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -17,12 +17,13 @@ async function main() {
   const intervals = [], timers = new Map(); let next = 0;
   const stub = () => ({
     get ownerDocument() { return document; },
-    addEventListener() {}, setAttribute() {}, removeAttribute() {}, replaceChildren() {}, appendChild() {},
+    addEventListener() {}, setAttribute() {}, removeAttribute() {}, replaceChildren() {}, appendChild(child) { return child; },
     querySelector: () => stub(), querySelectorAll: () => [], contains: () => false, children: [], style: { setProperty() {} },
   });
   const document = {
     hidden: false, readyState: 'complete', body: stub(),
-    getElementById: id => id === "policy-form" ? null : stub(), createElement: () => stub(), createTextNode: () => stub(),
+    getElementById: id => id === "policy-form" ? null : stub(),
+    createElement: stub, createElementNS: stub, createTextNode: stub,
     querySelector: () => null,
     querySelectorAll: () => [],
     addEventListener(name, fn) { if (name === 'visibilitychange') visibility = fn; },
@@ -103,7 +104,26 @@ async function verifyPolicyConfirmation(requested, saved, exclude = false, saved
   }
   assert.equal(app.policyBusy, false);
   assert.equal(select.value, saved, 'show the policy the engine actually applied');
-  assert.equal(app.$('policy-status').textContent.includes('Выбранная политика применена'), requested === saved && exclude === savedExclude);
+  const confirmed = requested === saved && exclude === savedExclude;
+  assert.equal(app.$('policy-status').textContent.includes('Выбранная политика применена'), confirmed);
+  if (confirmed) {
+    const map = app.$('policy-map');
+    map.dataset = {};
+    app.$('policy-art').firstChild = {};
+    app.$('policy-form').dataset = {};
+    app.m = {linked:true};
+    app.drawPolicy();
+    assert.equal(map.dataset.state, 'applied');
+    app.m.linked = false;
+    app.drawPolicy();
+    assert.equal(map.dataset.state, 'saved');
+    assert.doesNotMatch(app.$('policy-status').textContent,/политика применена/,'do not claim current application without a fresh snapshot');
+    app.m.linked = true;
+    app.drawPolicy();
+    assert.equal(map.dataset.state, 'saved','a new status snapshot alone does not confirm policy application');
+    await app.loadPolicies();
+    assert.equal(map.dataset.state, 'applied');
+  }
 }
 main().then(async () => {
   for (const requested of ['', 'Policy7']) {

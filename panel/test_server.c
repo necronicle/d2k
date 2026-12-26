@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -13,6 +13,7 @@
 #include "server.h"
 
 #include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -480,13 +481,24 @@ static void test_root_serves_static_offline_panel_shell(void) {
         .live_path = "/absent",
         .asset_dir = "../internal/web/assets",
     };
-    char response[8192];
-    (void)request(&cfg, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
-                  response, sizeof response);
+    /* request() drains bytes past the buffer. Keep the entire HTML plus headers. */
+    struct stat st;
+    assert(stat("../internal/web/assets/index.html", &st) == 0);
+    assert(st.st_size > 0 && (uintmax_t)st.st_size <= SIZE_MAX - 8192);
+    size_t cap = (size_t)st.st_size + 8192;
+    char *response = malloc(cap);
+    assert(response != NULL);
+    size_t n = request(&cfg, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                       response, cap);
     assert(strstr(response, "HTTP/1.1 200 OK") != NULL);
     assert(strstr(response, "Content-Type: text/html; charset=utf-8") != NULL);
-    assert(strstr(response, "id=\"app\"") != NULL);
-    assert(strstr(response, "src=\"/assets/panel.js\"") != NULL);
+    const char *body = strstr(response, "\r\n\r\n");
+    assert(body != NULL);
+    body += 4;
+    assert(n - (size_t)(body - response) == (size_t)st.st_size);
+    assert(strstr(body, "id=\"app\"") != NULL);
+    assert(strstr(body, "src=\"/assets/panel.js\"") != NULL);
+    free(response);
 }
 
 static void test_panel_javascript_is_served_same_origin(void) {

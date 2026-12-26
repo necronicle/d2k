@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -11,9 +11,9 @@
 // команды службы /api/control/update-*; без роутера.
 const assert = require('node:assert/strict');
 const { App } = require('../internal/web/assets/panel.js');
-const ids = ['updates-body','nav-updates','update-current','update-state','update-reason','update-checked','update-release','update-version','update-notes','update-notes-text','update-progress','update-progress-text','update-check','update-install','update-warning','update-auto','update-schedule','update-time','update-time-save','update-time-default','update-result','update-action','update-lamp'];
+const ids = ['updates-body','nav-updates','update-current','update-state','update-reason','update-checked','update-release','update-version','update-notes','update-notes-text','update-progress','update-progress-text','update-check','update-install','update-warning','update-auto','update-schedule','update-time','update-time-save','update-time-default','update-result','update-action','auto-error','update-lamp','schedule-track','dial-time','dial-mode','dial-preview','dial-draft','update-time-revert','time-confirm'];
 function fixture(reply) {
-  const nodes = Object.fromEntries(ids.map(id => [id, {textContent:'',hidden:false,disabled:false,checked:false,style:{},attrs:{},listeners:{},parentElement:{setAttribute(){}},setAttribute(k,v){this.attrs[k]=v;},getAttribute(k){return this.attrs[k];},addEventListener(k,v){this.listeners[k]=v;}}]));
+  const nodes = Object.fromEntries(ids.map(id => [id, {textContent:'',hidden:false,disabled:false,checked:false,style:{setProperty(k,v){this[k]=v;}},attrs:{},listeners:{},parentElement:{setAttribute(){}},setAttribute(k,v){this.attrs[k]=v;},getAttribute(k){return this.attrs[k];},addEventListener(k,v){this.listeners[k]=v;}}]));
   const requests = [];
   const document = {hidden:false,getElementById:id=>nodes[id]};
   const window = {setTimeout,clearTimeout,fetch:async (url,opts={})=>{requests.push({url,method:opts.method});return reply(url,opts);}};
@@ -36,17 +36,105 @@ const json = (data, status=200) => ({ok:status<300,status,json:async()=>data});
       if (url.includes('update-time-')) saved = url.endsWith('default') ? '' : '00:00';
       return json(state({auto_time:saved}));
     });
-    await app.pollUpdates();
     const input = nodes['update-time'];
+    const dial = nodes['schedule-dial'] = {...input,attrs:{},listeners:{},focus(){}};
+    app.setupTimeDial(dial,input);
+    const key = (key,shiftKey=false)=>dial.listeners.keydown({key,shiftKey,preventDefault(){}});
+    await app.pollUpdates();
     assert.equal(input.value,'08:09');
+    assert.equal(dial.getAttribute('aria-valuenow'),489);
+    key('End');
+    assert.equal(input.value,'23:59');
+    key('Home');
+    key('ArrowUp',true);
+    assert.equal(input.value,'00:15');
+    key('Escape');
+    assert.equal(input.value,'08:09');
+    key('ArrowLeft');
+    assert.equal(input.value,'08:08');
+    nodes['update-time-revert'].listeners.click();
+    assert.equal(input.value,'08:09');
+    assert.equal(nodes['updates-body'].getAttribute('data-release'),'new');
     input.value='00:00';input.listeners.input();
     await app.pollUpdates();
     assert.equal(input.value,'00:00');
+    const track=nodes['schedule-track'];
+    assert.equal(track.getAttribute('data-exact'),'true');
+    assert.equal(nodes['dial-time'].textContent,'08:09');
+    assert.equal(nodes['dial-preview'].textContent,'00:00');
+    assert.equal(track.getAttribute('data-draft'),'true');
+    assert.equal(dial.getAttribute('aria-valuenow'),0);
+    assert.equal(requests.filter(r=>r.method==='POST').length,0,'editing and canceling are local');
+    assert.equal(track.style['--bearing'],(8*60+9)/8+'deg','the draft must not move the saved marker');
     await nodes['update-time-save'].listeners.click();
     assert(requests.some(r=>r.method==='POST' && r.url==='/api/control/update-time-00:00'));
     assert.match(nodes['update-schedule'].textContent,/00:00/);
+    assert.equal(track.style['--bearing'],'0deg');
+    assert.equal(nodes['dial-time'].textContent,'00:00');
+    assert.equal(track.getAttribute('data-draft'),'false');
+    assert.equal(requests.filter(r=>r.method==='POST').length,1);
+    assert.equal(nodes['time-confirm'].textContent,'Сохранено');
+    assert.equal(nodes['update-action'].hidden,true,'time confirmation must not add a paragraph above the dial');
     await nodes['update-time-default'].listeners.click();
     assert.match(nodes['update-schedule'].textContent,/03:00 до 05:00/);
+    assert.equal(track.getAttribute('data-exact'),'false');
+    assert.equal(track.style['--bearing'],'22.5deg');
+    assert.equal(nodes['dial-time'].textContent,'03:00–05:00');
+    assert.equal(input.value,'','the default window is not a fixed 03:00 appointment');
+    assert.equal(nodes['update-time-save'].disabled,true);
+    assert.equal(nodes['time-confirm'].textContent,'Сохранено');
+    key('PageUp');
+    assert.equal(nodes['time-confirm'].textContent,'');
+  }
+  // Потеря захвата без pointercancel не означает отмену. Следующий
+  // участок жеста может пройти вне шкалы. Координаты берём от её начала.
+  {
+    const {app,nodes,requests} = fixture(()=>json(state({auto_time:'04:00'})));
+    const events = new Map();
+    const handlers = {
+      addEventListener(name,fn){ events.set(name,fn); },
+      removeEventListener(name,fn){ assert.equal(events.get(name),fn);events.delete(name); }
+    };
+    Object.assign(app.win,handlers);
+    const input = nodes['update-time'];
+    let top=0, captured=false;
+    const dial=nodes['schedule-dial']={...input,attrs:{},listeners:{},ownerDocument:handlers,
+      focus(){},setPointerCapture(){captured=true;},hasPointerCapture(){return captured;},
+      releasePointerCapture(){captured=false;},removeAttribute(name){delete this.attrs[name];},
+      getBoundingClientRect(){return {left:0,top,width:440,height:230};}};
+    app.setupTimeDial(dial,input);
+    await app.pollUpdates();
+    const contact={pointerId:17,pointerType:'mouse',button:0,buttons:1,isPrimary:true,
+      preventDefault(){},target:{closest:()=>true},clientX:73,clientY:121};
+    dial.listeners.pointerdown(contact);
+    events.get('pointermove')({...contact,clientX:220,clientY:36});
+    assert.equal(input.value,'12:00');
+    captured=false;
+    dial.listeners.lostpointercapture?.(contact);
+    await app.pollUpdates();
+    assert.equal(input.value,'12:00');
+    top=51;
+    events.get('pointermove')({...contact,pointerId:23});
+    assert.equal(input.value,'12:00','ignore a second pointer');
+    events.get('pointerup')({...contact,clientX:340,clientY:86,buttons:0});
+    assert.equal(input.value,'18:00');
+    assert.equal(nodes['dial-time'].textContent,'04:00');
+    assert.equal(events.size,0,'end gesture tracking on release');
+    top=0;
+    dial.listeners.pointerdown(contact);
+    events.get('pointercancel')(contact);
+    assert.equal(input.value,'18:00','native cancellation restores the draft before this gesture');
+    assert.equal(events.size,0);
+    assert(!requests.some(r=>r.method==='POST'));
+  }
+  // Время проверки и повторное чтение не должны изображать установку.
+  {
+    const {app,nodes} = fixture(() => json(state()));
+    for (const action of ['check','time-16:30','auto-on','auto-off','install']) {
+      app.updatePending = {action,at:Date.now()};
+      app.renderUpdates(state());
+      assert.equal(nodes['updates-body'].getAttribute('data-release'),action==='install'?'busy':'new',action);
+    }
   }
   // В простое — один запрос в минуту; действия и восстановление остаются быстрыми.
   {
@@ -134,6 +222,69 @@ const json = (data, status=200) => ({ok:status<300,status,json:async()=>data});
     assert.equal(nodes['update-install'].textContent, 'Повторить установку вручную');
     assert.match(nodes['update-result'].textContent, /^Последний результат: выпуск r2/);
   }
+  // Старое состояние службы ещё не подтверждает сохранение переключателя.
+  {
+    let saved = true;
+    const {app,nodes,requests} = fixture(() => json(state({auto:saved, auto_time:"23:59"})));
+    const transitions = [];
+    app.showAutoMotion = on => transitions.push(on);
+    await app.pollUpdates();
+    const title = nodes['update-state'].textContent;
+    nodes['update-auto'].checked = false;
+    await nodes['update-auto'].listeners.change();
+    assert.equal(nodes['update-auto'].disabled,true);
+    assert.equal(nodes['update-auto'].checked,false);
+    assert.equal(nodes['schedule-track'].hidden,false,'the dial stays in place while the service answers');
+    assert.equal(nodes['update-auto'].getAttribute('aria-busy'),'true');
+    assert.equal(nodes['schedule-track'].getAttribute('data-auto'),'on','no change until confirmed');
+    assert.match(nodes['update-schedule'].textContent,/Ждём подтверждения/);
+    assert.equal(nodes['update-state'].textContent,title,'no wrapping title above the dial on mobile');
+    assert.equal(nodes['update-install'].disabled,true);
+    await app.pollUpdates();
+    assert.deepEqual(transitions,[],'a stale reply cannot start the animation');
+    saved = false;
+    await app.pollUpdates();
+    assert.equal(nodes['update-auto'].disabled,false);
+    assert.match(nodes['update-schedule'].textContent,/Только проверка/);
+    assert.equal(nodes['dial-mode'].textContent,'Только проверка');
+    assert.equal(nodes['schedule-track'].getAttribute('data-auto'),'off');
+    assert.equal(nodes['update-auto'].getAttribute('aria-busy'),'false');
+    assert.equal(nodes['update-action'].hidden,true,'a second confirmation above the dial shifts it on mobile');
+    assert.equal(requests.filter(r=>r.method==='POST').length,1);
+    await app.pollUpdates();
+    assert.deepEqual(transitions,[false],'a repeated status must not play the transition twice');
+    nodes['update-auto'].checked = true;
+    await nodes['update-auto'].listeners.change();
+    saved = true;
+    await app.pollUpdates();
+    assert.deepEqual(transitions,[false,true]);
+    assert.equal(nodes['dial-time'].textContent,'23:59');
+    assert.equal(nodes['schedule-track'].getAttribute('data-auto'),'on');
+    nodes['update-auto'].checked = false;
+    await nodes['update-auto'].listeners.change();
+    app.updatePending.at -= 16000;
+    await app.pollUpdates();
+    assert.deepEqual(transitions,[false,true],'a timeout must not play the transition');
+    assert.equal(nodes['update-auto'].checked,true);
+    assert.match(nodes['auto-error'].textContent,/не подтвердила/);
+    assert.equal(nodes['update-action'].hidden,true);
+  }
+  // При первой потере связи режим и время ещё неизвестны.
+  {
+    const {app,nodes} = fixture(() => { throw Error('offline'); });
+    await app.pollUpdates();
+    assert.match(nodes['update-state'].textContent,/Нет связи/);
+    assert.doesNotMatch(nodes['update-schedule'].textContent,/03:00|установка|Только проверка/);
+    assert.equal(nodes['schedule-track'].hidden,true,'no scheduled check may be inferred without a response');
+    assert.equal(nodes['update-auto'].disabled,true);
+    assert.equal(nodes['update-time'].disabled,true);
+  }
+  {
+    const {app,nodes} = fixture(() => json(state({latest:null})));
+    await app.pollUpdates();
+    assert.doesNotMatch(nodes['update-state'].textContent,/последняя версия/);
+    assert.notEqual(nodes['update-lamp'].attrs['data-tone'],'ok');
+  }
   // Нет утилиты — «не подключено», действия выключены; не проверялось — сказано.
   {
     const {app,nodes} = fixture(() => json({absent:true}));
@@ -141,7 +292,25 @@ const json = (data, status=200) => ({ok:status<300,status,json:async()=>data});
     assert.equal(nodes['update-state'].textContent, 'Автообновление не подключено');
     assert.equal(nodes['update-check'].disabled, true);
     assert.equal(nodes['update-auto'].disabled, true);
+    assert.equal(nodes['update-auto'].checked, false, 'missing utility must not look enabled');
     assert.equal(nodes['updates-body'].attrs['data-mode'], 'absent');
+  }
+  {
+    let available = true;
+    const {app,nodes} = fixture(() => {
+      if (!available) throw Error('offline');
+      return json(state());
+    });
+    await app.pollUpdates();
+    available = false;
+    await app.pollUpdates();
+    assert.match(nodes['update-state'].textContent,/Нет связи/);
+    assert.equal(nodes['update-install'].disabled, true, 'a stale release must not be offered for installation');
+    assert.equal(nodes['update-auto'].disabled, true);
+    available = true;
+    await app.pollUpdates();
+    assert.equal(nodes['update-install'].disabled, false);
+    assert.equal(nodes['update-auto'].disabled, false);
   }
   {
     const {app,nodes} = fixture(() => json({never:true}));
@@ -199,11 +368,17 @@ const json = (data, status=200) => ({ok:status<300,status,json:async()=>data});
   // Отказ службы объясняется, тумблер шлёт on/off.
   {
     const {app,nodes,requests} = fixture((url,opts) => opts.method === 'POST' ? json({ok:false},409) : json(state()));
+    const transitions = [];
+    app.showAutoMotion = on => transitions.push(on);
     await app.pollUpdates();
     nodes['update-auto'].checked = false;
     await nodes['update-auto'].listeners.change();
     assert.equal(requests.filter(r=>r.method==='POST')[0].url, '/api/control/update-auto-off');
-    assert.match(nodes['update-action'].textContent, /другую команду/);
+    assert.match(nodes['auto-error'].textContent, /другую команду/);
+    assert.equal(nodes['update-action'].hidden,true);
+    assert.deepEqual(transitions,[]);
+    assert.equal(nodes['update-auto'].checked,true);
+    assert.equal(nodes['schedule-track'].getAttribute('data-auto'),'on');
   }
   console.log('panel updates: state file, commands, install restart, toggle: PASS');
 })().catch(error => { console.error(error); process.exit(1); });
