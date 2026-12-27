@@ -6,7 +6,7 @@
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
-/* STUN-only regression: intentionally contains no QUIC vectors or assertions. */
+/* STUN and Discord voice regressions, independent of QUIC. */
 #include <stdio.h>
 #include <string.h>
 #include <arpa/inet.h>
@@ -214,6 +214,93 @@ static void live_trial(void) {
 
 /* STUN на медиапортах Discord получает общий план, прочий — только адресный. */
 #include "test_media_hint.h"
+
+/* Keep the same wire format as plan_voice, but distinguish the two plans
+   by the number of copies actually prepared for the outgoing packet. */
+static d2k_plan *voice_copies(uint8_t copies) {
+    uint8_t wire[sizeof plan_voice];
+    memcpy(wire,plan_voice,sizeof wire);
+    wire[47]=copies; /* REC_FAKE.repeats */
+    d2k_plan *p=NULL;
+    char err[160];
+    CHECK(!d2k_plan_load(wire,sizeof wire,&p,err,sizeof err),"load voice plan");
+    return p;
+}
+
+static int voice_result(const d2k_result *r,size_t copies,const uint8_t id[16]) {
+    /* Each of these plans emits its copies followed by the original. */
+    return r->applied && r->first_payload==copies && r->n_out==copies+1 &&
+           !memcmp(r->trial_id,id,16);
+}
+
+/* A restored class lease (A) coexists with an endpoint trial (B).
+   The next call must use the acknowledged endpoint even after DEL_ADDR_PROBE. */
+static void discord_endpoint_rejoin(int discovery) {
+    d2k_session *s=d2k_session_new(16,64);
+    CHECK(s,"Discord rejoin session");
+    if (!s) return;
+    d2k_plantab *tab=d2k_session_plans(s);
+    const uint8_t class_id[16]={1},trial[16]={2},token[16]={3};
+    d2k_addr_probe_flow all={.family=4,.transport=17};
+    d2k_addr_probe_flow server={.family=4,.transport=17,.src_ip4={192,168,1,67},
+        .dst_ip4={1,2,3,4},.dst_port_be=htons(50004)};
+    CHECK(!d2k_plantab_set_addr_probe(tab,&all,class_id,1,1000000,voice_copies(1)),
+          "restore class A");
+    CHECK(!d2k_plantab_set_addr_probe(tab,&server,trial,2,1000000,voice_copies(6)),
+          "start scoped trial B");
+    uint8_t req[74]={0,1,0,70,0,0,0,7},resp[74]={0,2,0,70,0,0,0,7};
+    uint8_t pkt[128],buf[2048];
+    size_t nr=sizeof req,ns=sizeof resp;
+    if (discovery) {
+        memcpy(resp+8,"192.0.2.1",9);
+        wr16(resp+72,64000);
+    } else {
+        const uint8_t txid[12]={1,2,3};
+        nr=binding(req,1,txid);
+        ns=binding_response(resp,txid,4);
+        media_tls(s,"ams.discord.media",67,4,3);
+    }
+    g_server_port=50004;
+    d2k_session_set_hook(s,D2K_HOOK_POSTROUTING);
+    d2k_result r;
+    size_t n=udp_packet(pkt,0,64000,req,nr);
+    d2k_session_packet(s,pkt,n,4,buf,sizeof buf,&r);
+    CHECK(voice_result(&r,6,trial),"trial B precedes A");
+    d2k_session_set_hook(s,D2K_HOOK_FORWARD);
+    n=udp_packet(pkt,1,64000,resp,ns);
+    d2k_session_packet(s,pkt,n,5,buf,sizeof buf,&r);
+    CHECK(journal_kind(s,D2K_JRN_EXCHANGE,discovery ? D2K_UDP_PROOF_VOICE_DISCOVERY :
+          D2K_UDP_PROOF_STUN)==1,"client response proves the trial");
+
+    /* SET_ENDPOINT_BOUND uses this setter and returns the installed binding. */
+    d2k_plan *b=voice_copies(6);
+    d2k_binding_context ack={0};
+    CHECK(!d2k_plantab_set_endpoint_trial(tab,server.dst_ip4,4,server.dst_port_be,6,b,
+          D2K_PLAN_SHAPE_VOICE,token) && d2k_plantab_binding(tab,b,&ack) &&
+          ack.kind==D2K_BIND_ADDR && !ack.temporary,"acknowledge endpoint B");
+    d2k_session_set_hook(s,D2K_HOOK_POSTROUTING);
+    n=udp_packet(pkt,0,64001,req,nr);
+    d2k_session_packet(s,pkt,n,7,buf,sizeof buf,&r);
+    CHECK(voice_result(&r,6,trial) && r.binding.temporary,
+          "active trial precedes the installed endpoint");
+    CHECK(d2k_plantab_del_addr_probe(tab,&server,trial)==1,"retire only the scoped trial");
+    n=udp_packet(pkt,0,64002,req,nr);
+    d2k_session_packet(s,pkt,n,8,buf,sizeof buf,&r);
+    CHECK(voice_result(&r,6,token) && d2k_binding_equal(&r.binding,&ack),
+          discovery ? "Discovery rejoin lost endpoint B" :
+          "STUN rejoin lost endpoint B");
+    n=udp_packet(pkt,0,64003,req,nr);
+    pkt[19]++;
+    d2k_session_packet(s,pkt,n,9,buf,sizeof buf,&r);
+    CHECK(voice_result(&r,1,class_id),"other IP keeps A");
+    g_server_port=50005;
+    n=udp_packet(pkt,0,64004,req,nr);
+    d2k_session_packet(s,pkt,n,10,buf,sizeof buf,&r);
+    CHECK(voice_result(&r,1,class_id),"other port keeps A");
+    g_server_port=3478;
+    d2k_session_free(s);
+}
+
 static void discord_edge_ports(void) {
     static const uint16_t ports[] = {19293, 19294, 19331, 19344, 19345};
     const uint8_t txid[12] = {1};
@@ -770,6 +857,8 @@ int main(void) {
     stun_suspect_direction();
     live_trial();
     generic_stun();
+    discord_endpoint_rejoin(0);
+    discord_endpoint_rejoin(1);
     discord_edge_ports();
     discord_rotating_transactions();
     discord_continuous_ice();
