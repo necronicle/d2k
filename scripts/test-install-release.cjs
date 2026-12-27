@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -389,11 +389,11 @@ exit 0`));
   assert.match(bad.stdout + bad.stderr, /нет сборки для amd64/, bad.stdout + bad.stderr);
 
   // 5. Места в /tmp хватает на раскладку, но не на выпуск: отказ ДО загрузки.
-  //    Установка выпуска держит там распакованное дерево и раскладку поверх
-  //    него, то есть вдвое больше, чем установка из каталога.
+  //    28 МиБ хватало для прежнего выпуска. Для дерева MIPS64EL с новой
+  //    панелью и одновременной раскладки проверка архива дала 28 724 КиБ.
   publish();
   reset();
-  bad = run({ DF_AVAIL: '12000' });
+  bad = run({ DF_AVAIL: '28672' });
   assert.notEqual(bad.status, 0, 'нехватка места под выпуск обязана отказать');
   assert.match(bad.stdout + bad.stderr, /мало места для загрузки/, bad.stdout + bad.stderr);
   assert.equal(read(log('curl')), '', 'отказ до первого байта выпуска');
