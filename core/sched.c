@@ -962,7 +962,6 @@ typedef struct {
     uint8_t     addr_probe_dst_ip[16];
     uint16_t    addr_probe_dst_port_be;
     int         voice_class_lease;
-    int         voice_class_recheck;
     int         voice_class_ack_pending;
     int64_t     voice_class_until_ms;
     int64_t     voice_lease_ms;   /* когда опыт голоса последний раз (пере)ставлен */
@@ -3937,7 +3936,9 @@ static task *task_free_slot(d2k_sched *s) {
    освобождала место сразу. */
 static task *task_watching_slot(d2k_sched *s) {
     for (size_t i = 0; i < s->task_count; i++) {
-        if (s->tasks[i]->state == T_WATCHING) { return s->tasks[i]; }
+        /* A voice watcher also owns the live class lease and its renewal. */
+        if (s->tasks[i]->state == T_WATCHING && !s->tasks[i]->voice_class_lease)
+            return s->tasks[i];
     }
     return NULL;
 }
@@ -12231,6 +12232,14 @@ static void stun_finish(d2k_sched *s, task *t, int64_t now_ms) {
     task_done(s, t);
 }
 
+/* Retire the borrowed generation only when the check is over. Reload
+   from the catalog so a disabled or superseded plan cannot come back. */
+static void voice_recheck_done(d2k_sched *s, task *t) {
+    uint8_t family=t->family;
+    task_done(s,t);
+    restore_voice_catalog(s,family);
+}
+
 static void voice_start(d2k_sched *s, task *t) {
     t->voice_known_prefix_valid=0;
     for(size_t i=0;i<s->cat->n_boxes && !t->voice_known_prefix_valid;i++) {
@@ -12257,7 +12266,8 @@ static void voice_start(d2k_sched *s, task *t) {
     t->state = T_VOICE_MEASURE;
     if (start_worker(s, t, JOB_VOICE) != 0) {
         say(s, "по %s голосовой C-замер не запустился", t->name);
-        task_reset(s, t);
+        if (t->voice_class_lease) voice_recheck_done(s,t);
+        else task_reset(s, t);
         return;
     }
     say(s, "по %s (голос) запускаю C-замер живого потока и перебор исходных приманок",
@@ -12284,15 +12294,12 @@ static void voice_finish_measure(d2k_sched *s, task *t, int64_t now_ms) {
             r.verdict == D2K_VOICE_CLEAR
                 ? "голосовой замер показал чистый путь"
                 : "голосовой замер не подтвердил блокировку: временный план не ставлю");
-        /* A reply on this endpoint does not invalidate the verified class
-           for the next call. The old watcher retired its lease before the
-           recheck. Reconcile from the eligible catalog without promoting
-           the probe to proof or putting the entire class into RESTING. */
-        if (t->voice_class_recheck && r.verdict == D2K_VOICE_CLEAR) {
-            uint8_t family=t->family;
-            say(s,"по %s сервер отвечает, заново проверяю сохранённый план класса",t->name);
-            task_done(s,t);
-            restore_voice_catalog(s,family);
+        /* Neither a reply nor a vanished call disproves a confirmed
+           class. Keep the actual outcome above, including inconclusive. */
+        if (t->voice_class_lease) {
+            say(s,"по %s заново проверяю сохранённый план класса (%s)",t->name,
+                r.reason[0] ? r.reason : "блокировка не подтверждена");
+            voice_recheck_done(s,t);
             return;
         }
         if (t->voice_known_prefix_valid && r.verdict == D2K_VOICE_CLEAR) {
@@ -12301,6 +12308,17 @@ static void voice_finish_measure(d2k_sched *s, task *t, int64_t now_ms) {
                "блокировку (%s)", t->name, r.reason[0] ? r.reason : "нет причины");
         task_fail(s, t, now_ms);
         return;
+    }
+    /* A blocked verdict starts a distinct, endpoint-scoped trial. Never
+       overwrite the class generation while we still own its wildcard. */
+    if (t->voice_class_lease) {
+        char err[160]={0};
+        if (addr_probe_remove(s,t,err,sizeof err)) {
+            say(s,"по %s не удалось снять класс-план голоса: %s",t->name,err);
+            voice_recheck_done(s,t);
+            return;
+        }
+        t->voice_class_lease=0;
     }
     /* СВЕРЯЕМ ТОЛЬКО СТОРОНУ СЕРВЕРА (поле 03.12.2026): клиент Discord берёт
        новый исходный порт на каждой попытке, и за двадцать секунд замера он
@@ -12948,7 +12966,7 @@ static int make_response_queue_room(d2k_sched *s, task *incoming) {
     task *victim=NULL;
     for (size_t i=0;i<s->task_count;i++) {
         task *waiting=s->tasks[i];
-        if (waiting==incoming || waiting->state!=T_QUEUED ||
+        if (waiting==incoming || waiting->state!=T_QUEUED || waiting->voice_class_lease ||
             waiting->search_started || waiting->probes || waiting->hot_event ||
             can_measure_silent_tls(waiting) || dns_task_registered(s,waiting) ||
             family_recovery_eligible(s,waiting)) continue;
@@ -13068,11 +13086,12 @@ static int launch_or_queue(d2k_sched *s, task *t) {
     if (active >= s->meas_limit || start_gap) {
         if (queued_measurements(s) >= SCHED_MAX_QUEUED_MEASUREMENTS &&
             !make_response_queue_room(s,t)) {
-            if (defer_suspicion(s, t)) return 0;
+            if (!t->voice_class_lease && defer_suspicion(s, t)) return 0;
             say(s, "по %s измерение не поставлено: ограниченная очередь заполнена; "
                    "следующий поток снова сможет поднять подозрение", t->name);
             search_report(s, t, s->now_ms, "queue-full", "none", "ограниченная очередь измерений заполнена, зондов не было");
-            task_reset(s, t);
+            if (t->voice_class_lease) voice_recheck_done(s,t);
+            else task_reset(s, t);
             return 0;
         }
         t->state = T_QUEUED;
@@ -14508,7 +14527,8 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         return 0;
     }
     task *t = task_of(s, name, ev->transport, ev->family);
-    int voice_class_recheck=0;
+    int64_t voice_until=0;
+    uint8_t voice_trial[D2K_TRIAL_ID_LEN];
     /* #75/#86. A fresh data retransmission admitted by cooldown_blocks
        supersedes a weak close with an inconclusive probe. Keep active
        and deferred work, actual challenge backoff and measured cuts. */
@@ -14765,8 +14785,14 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         }
         say(s, "по %s подозрение при подтверждённом плане — запускаю повторный замер",
             t->name);
-        voice_class_recheck=t->voice_class_lease && is_voice_class(name,ev->transport) &&
-                            t->voice_class_until_ms>s->now_ms;
+        /* Transfer ownership of the acknowledged wildcard across the slot
+           reset. Other calls can still use it while the worker is running. */
+        if (t->voice_class_lease && t->addr_probe_identity_valid &&
+            is_voice_class(name,ev->transport) && t->voice_class_until_ms>s->now_ms) {
+            voice_until=t->voice_class_until_ms;
+            memcpy(voice_trial,t->addr_probe_trial_id,sizeof voice_trial);
+            t->addr_probe_identity_valid=0;
+        }
         task_done(s, t);
         t = NULL;
     }
@@ -14786,7 +14812,12 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     t->by_addr = by_addr;
     t->rx_endpoint_changed=endpoint_changed;
     t->stun_target = stun_target;
-    t->voice_class_recheck = voice_class_recheck;
+    if (voice_until) {
+        /* The freshly reset slot already has zero addresses and ports. */
+        memcpy(t->addr_probe_trial_id,voice_trial,sizeof voice_trial);
+        t->voice_class_lease=t->addr_probe_identity_valid=1;
+        t->voice_class_until_ms=voice_until;
+    }
     t->trigger_code = ev->code;
     t->flow_data_retry = ev->transport == 6 && ev->code == D2K_SUSPECT_LATE_SILENCE && ev->num;
     t->trigger_planned = ev->planned;
@@ -19322,6 +19353,13 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
 
         if (t->state == T_QUEUED) {
             if (t->queued_ms == 0) { t->queued_ms = now_ms; }
+            if (t->voice_class_lease && now_ms >= t->voice_class_until_ms-SCHED_VOICE_LEASE_RENEW_MS) {
+                search_report(s,t,now_ms,"inconclusive","none",
+                              "до срока продления класса голосовой замер не начался");
+                voice_recheck_done(s,t);
+                moved++;
+                continue;
+            }
             if (!encrypted_dns_task(t) && queued_family_ready(s,t)) {
                 say(s,"по %s прежнюю очередь снимаю: новое семейство уже установлено; "
                       "следующий поток наследует обход без отдельного замера",t->name);
@@ -19493,6 +19531,12 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     say(s, "по %s голосовой замер не уложился в %d мин — "
                            "результат не применяется",
                         t->name, SCHED_TASK_LIFE_MS / 60000);
+                    if (t->voice_class_lease) {
+                        search_report(s,t,now_ms,"interrupted","none","истёк срок голосового замера");
+                        voice_recheck_done(s,t);
+                        moved++;
+                        continue;
+                    }
                 }
                 if (t->search_started || t->probes > 0) {
                     cooldown_record(s, t, 2);
