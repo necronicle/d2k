@@ -168,6 +168,7 @@ static int fails;
 
 static int tcp_calls, quic_calls;
 static int voice_calls;
+static int voice_clear_fixture;
 static int voice_discovery_fixture;
 static int voice_seen_known;
 static d2k_verdict tcp_answer = D2K_V_OPAQUE;
@@ -220,6 +221,7 @@ static d2k_voice_res stub_voice(const d2k_voice_opt *opt) {
     d2k_voice_res r;
     memset(&r, 0, sizeof r);
     voice_calls++;
+    if (voice_clear_fixture) { r.verdict = D2K_VOICE_CLEAR; return r; }
     if (opt && opt->known_discovery_prefix) { voice_seen_known=1; return r; }
     if (!opt || opt->mark != 0x2d || !opt->flow_port_a || !opt->flow_port_b ||
         (voice_discovery_fixture && !opt->discovery)) { return r; }
@@ -3293,6 +3295,47 @@ static void test_voice_restart(int fd, const d2k_catalog *catalog) {
                 d2k_sched_event(s,&su);
                 spin(s,20);
                 CHECK(voice_calls == calls + !accepted,"первое подозрение неверно обработано после ACK");
+                if (accepted) {
+                    /* A responding call on one endpoint must not strand the
+                       next region without its already verified class lease. */
+                    forget_sent();
+                    voice_clear_fixture=1;
+                    su.code=D2K_SUSPECT_SILENT;
+                    su.planned=D2K_LINK_PLANNED_YES;
+                    su.client_shape=D2K_LINK_SHAPE_VOICE;
+                    d2k_sched_event(s,&su);
+                    spin(s,30);
+                    drain();
+                    voice_clear_fixture=0;
+                    CHECK(voice_calls==calls+1,"planned voice suspicion was not rechecked");
+                    CHECK(sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key)==1 &&
+                          sent_has_bytes(arm,sizeof arm),"clear recheck lost the confirmed voice lease");
+                    CHECK(!sent_command_count(D2K_CMD_SET_ENDPOINT_BOUND,NULL,0),
+                          "clear recheck confirmed a new service plan");
+                    uint8_t before[D2K_TRIAL_ID_LEN];
+                    memcpy(before,ack.trial_id,sizeof before);
+                    CHECK(last_addr_probe_endpoint(src,&sport,ack.trial_id) &&
+                          memcmp(before,ack.trial_id,sizeof before),
+                          "recheck reused the retired voice trial");
+                    d2k_sched_event(s,&ack);
+                    forget_sent();
+                    skip_ahead(s,D2K_ADDR_PROBE_LEASE_MAX_MS/2);
+                    CHECK(sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key)==1,
+                          "recovered class lease did not renew");
+                    /* A catalog edit during a call must remain authoritative. */
+                    for(size_t i=0;i<loaded.n_boxes;i++)
+                        for(size_t j=0;j<loaded.boxes[i].n_binds;j++)
+                            if(&loaded.boxes[i].binds[j]==bd)loaded.boxes[i].binds[j].enabled=0;
+                    d2k_sched_event(s,&ack);
+                    forget_sent();
+                    voice_clear_fixture=1;
+                    d2k_sched_event(s,&h);
+                    d2k_sched_event(s,&su);
+                    spin(s,30);
+                    voice_clear_fixture=0;
+                    CHECK(voice_calls==calls+2 && !sent_command_prefix_count(
+                          D2K_CMD_SET_ADDR_PROBE,key,sizeof key),"recheck revived disabled voice plan");
+                }
             }
             d2k_sched_free(s);
         }

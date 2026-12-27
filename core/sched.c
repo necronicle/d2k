@@ -962,6 +962,7 @@ typedef struct {
     uint8_t     addr_probe_dst_ip[16];
     uint16_t    addr_probe_dst_port_be;
     int         voice_class_lease;
+    int         voice_class_recheck;
     int         voice_class_ack_pending;
     int64_t     voice_class_until_ms;
     int64_t     voice_lease_ms;   /* когда опыт голоса последний раз (пере)ставлен */
@@ -9803,7 +9804,7 @@ static int preflight_lease_event(d2k_sched *s,const d2k_ev *ev) {
    датапату некуда сказать про живой трафик. */
 #define SYNC_CHUNK 8
 
-static void restore_voice_catalog(d2k_sched *s);
+static void restore_voice_catalog(d2k_sched *s, uint8_t only_family);
 
 int d2k_sched_sync(d2k_sched *s) {
     if (!s || !s->cat) { return -1; }
@@ -9821,7 +9822,7 @@ int d2k_sched_sync(d2k_sched *s) {
     s->area_phase = AREA_BEGIN;
     if (!s->initial_sync_done) {
         s->initial_sync_done = 1;
-        restore_voice_catalog(s);
+        restore_voice_catalog(s,0);
     }
     return 0;
 }
@@ -11902,12 +11903,13 @@ static int restore_voice_class(d2k_sched *s, const d2k_cat_box *box,
 
 /* 03.12.2026: отправляем класс до разбора первых клиентских событий,
    иначе подозрение может опередить порционный проход большого каталога. */
-static void restore_voice_catalog(d2k_sched *s) {
+static void restore_voice_catalog(d2k_sched *s, uint8_t only_family) {
     for (size_t i = 0; i < s->cat->n_boxes; i++) {
         const d2k_cat_box *box = &s->cat->boxes[i];
         for (size_t j = 0; j < box->n_binds; j++) {
             const d2k_cat_binding *bd = &box->binds[j];
-            if (!is_voice_class(bd->target,bd->transport) || strcmp(bd->kind,"name") ||
+            if ((only_family && bd->family!=only_family) ||
+                !is_voice_class(bd->target,bd->transport) || strcmp(bd->kind,"name") ||
                 bd->shape != D2K_LINK_SHAPE_VOICE || bd->verified_by != D2K_VERBY_VOICE_CONNTRACK ||
                 !bd->enabled || !bd->confirmed || bd->recheck_since || bd->level < 3 || bd->server_port ||
                 (bd->family != 4 && bd->family != 6) || newer_target_binding(s->cat,bd) ||
@@ -12282,6 +12284,17 @@ static void voice_finish_measure(d2k_sched *s, task *t, int64_t now_ms) {
             r.verdict == D2K_VOICE_CLEAR
                 ? "голосовой замер показал чистый путь"
                 : "голосовой замер не подтвердил блокировку: временный план не ставлю");
+        /* A reply on this endpoint does not invalidate the verified class
+           for the next call. The old watcher retired its lease before the
+           recheck. Reconcile from the eligible catalog without promoting
+           the probe to proof or putting the entire class into RESTING. */
+        if (t->voice_class_recheck && r.verdict == D2K_VOICE_CLEAR) {
+            uint8_t family=t->family;
+            say(s,"по %s сервер отвечает, заново проверяю сохранённый план класса",t->name);
+            task_done(s,t);
+            restore_voice_catalog(s,family);
+            return;
+        }
         if (t->voice_known_prefix_valid && r.verdict == D2K_VOICE_CLEAR) {
             say(s, "по %s (голос) сохраняю подтверждённый приём: %s", t->name, r.reason);
         } else say(s, "по %s (голос) временный Plan не ставлю: измерение не подтвердило "
@@ -14495,6 +14508,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         return 0;
     }
     task *t = task_of(s, name, ev->transport, ev->family);
+    int voice_class_recheck=0;
     /* #75/#86. A fresh data retransmission admitted by cooldown_blocks
        supersedes a weak close with an inconclusive probe. Keep active
        and deferred work, actual challenge backoff and measured cuts. */
@@ -14751,6 +14765,8 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         }
         say(s, "по %s подозрение при подтверждённом плане — запускаю повторный замер",
             t->name);
+        voice_class_recheck=t->voice_class_lease && is_voice_class(name,ev->transport) &&
+                            t->voice_class_until_ms>s->now_ms;
         task_done(s, t);
         t = NULL;
     }
@@ -14770,6 +14786,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     t->by_addr = by_addr;
     t->rx_endpoint_changed=endpoint_changed;
     t->stun_target = stun_target;
+    t->voice_class_recheck = voice_class_recheck;
     t->trigger_code = ev->code;
     t->flow_data_retry = ev->transport == 6 && ev->code == D2K_SUSPECT_LATE_SILENCE && ev->num;
     t->trigger_planned = ev->planned;
