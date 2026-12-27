@@ -2340,6 +2340,29 @@ static void short_cdn_reply(void) {
 
 /* #36: a verified TLS path can deliver an interactive challenge to the
    browser. The probe alone must never create a successful binding. */
+static void challenge_live(d2k_sched *s,const char *expected) {
+    char path[]="/tmp/d2k-challenge-XXXXXX";
+    int fd=mkstemp(path);
+    CHECK(fd>=0);
+    if(fd<0)return;
+    close(fd);
+    CHECK(!d2k_sched_write_live(s,path,""));
+    FILE *fp=fopen(path,"rb");
+    CHECK(fp!=NULL);
+    if(fp){
+        char line[4096];
+        int phase=0,candidate=0;
+        while(fgets(line,sizeof line,fp)){
+            if(strstr(line,"\"phase\": \"сайт запросил проверку Cloudflare\""))phase++;
+            if(expected && strstr(line,expected))candidate++;
+        }
+        CHECK(phase==(expected!=NULL));
+        CHECK(candidate==(expected!=NULL));
+        fclose(fp);
+    }
+    unlink(path);
+}
+
 static void challenge_client_trial(void) {
     for(int mode=0;mode<6;mode++) {
         int fd[2];
@@ -2363,6 +2386,7 @@ static void challenge_client_trial(void) {
         CHECK(!strstr(rows,"outcome=failed"));
         CHECK((t->state==T_CLIENT_WAIT)==(mode<2));
         if(t->state==T_CLIENT_WAIT) {
+            if(mode==1)challenge_live(s,"ждём установки временного плана");
             d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_NAME_BOUND,.num=256};
             ack.execution_binding=(d2k_binding_context){.kind=D2K_BIND_NAME,.family=4,
                 .shape=D2K_SHAPE_MODERN,.generation=8};
@@ -2394,8 +2418,12 @@ static void challenge_client_trial(void) {
             on_exchange(s,&ev);
             CHECK(s->confirms==1 && binding_for(s,"summary.example",6,4));
         } else if(t->state==T_CLIENT_WAIT) {
+            challenge_live(s,"откройте страницу в браузере, осталось 120 с");
+            (void)d2k_sched_tick(s,t->blind_until_ms-999);
+            challenge_live(s,"откройте страницу в браузере, осталось 1 с");
             (void)d2k_sched_tick(s,t->blind_until_ms+1);
             CHECK(!cat.n_boxes && !s->confirms && strstr(rows,"outcome=inconclusive"));
+            challenge_live(s,NULL);
         }
         d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
     }
@@ -2736,7 +2764,7 @@ out:
 /* #86. SUSPECT counts packets, including possible pure ACKs. Only an
    observed data retry on the stalled connection may skip the root probe. */
 static void client_packet_boundary(void) {
-    enum { GOOD, LOW, RETRY_LATER, GREASE, KNOWN, HIGH, ACK_ONLY, SERVER, WRONG_TOKEN,
+    enum { GOOD, LOW, RETRY_LATER, GREASE, KNOWN, CDN_MOVE, HIGH, ACK_ONLY, SERVER, WRONG_TOKEN,
            OTHER_PORT, REUSED, RESUMED, CLOSED, DROPPED, NO_REPEAT, COUNTERS_RESET,
            LATE_RESULT, REFUSED, NO_EVENT,
            BELOW, ABOVE, SMALL, OLD_FLOW, FIN };
@@ -2829,6 +2857,46 @@ static void client_packet_boundary(void) {
                     CHECK(!t->rx_client_applied && !s->confirms && cat.n_boxes==(mode==KNOWN));
                     if(mode==KNOWN)CHECK(t->n_known==1 && t->n_plans>1 && !strcmp(t->plans[0],known.text));
                     if(mode==GREASE)CHECK(t->blind_shape==D2K_LINK_SHAPE_ECH_TCP);
+                    if(mode==CDN_MOVE) {
+                        /* #78. A confirmed retransmission arms a trial without
+                           the root-403 cooldown. No packets use it before a
+                           new independently stalled flow to another CDN IP. */
+                        d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_RX_TRIAL,.num=256,
+                            .execution_binding={.kind=D2K_BIND_NAME,.family=4,.shape=t->trigger_shape,
+                                                .generation=78,.temporary=1,.epoch={1}}};
+                        memcpy(ack.trial_id,t->challenge_token,16);
+                        d2k_sched_event(s,&ack);
+                        CHECK(t->challenge_binding.generation==78 && !cooldown_find(s,e.name,6,4));
+                        s->now_ms+=18000; /* #78. The second connection was not an immediate burst. */
+                        d2k_ev move=e;
+                        memset(move.trial_id,0,sizeof move.trial_id);
+                        move.low_ip[3]=80;move.high_port++;move.flow_incarnation++;
+                        move.kind=D2K_EV_HELLO;move.code=0;move.num=0;
+                        flowwatch_add(s,&move,move.name,0);
+                        move.kind=D2K_EV_SHAPE;d2k_sched_event(s,&move);
+                        flow_watch *other=flowwatch_find_ev(s,&move,NULL);
+                        CHECK(other && other!=w);
+                        move.kind=D2K_EV_SUSPECT;move.code=D2K_SUSPECT_TCP_STALL;move.num=25;
+                        close_counters.reply_bytes=3000;
+                        on_suspect_as(s,&move,move.name,0);
+                        CHECK(t->rx_client_wait && !t->rx_endpoint_changed);
+                        close_counters.reply_bytes=24000;
+                        close_counters.tcp_state_known=0;
+                        on_suspect_as(s,&move,move.name,0);
+                        CHECK(t->rx_client_wait && !t->rx_endpoint_changed);
+                        close_counters.tcp_state_known=1;
+                        move.flow_incarnation++;
+                        on_suspect_as(s,&move,move.name,0);
+                        CHECK(t->rx_client_wait && !t->rx_endpoint_changed);
+                        move.flow_incarnation--;
+                        on_suspect_as(s,&move,move.name,0);
+                        t=task_of(s,move.name,6,4);
+                        CHECK(t && !t->rx_client_wait && t->rx_endpoint_changed &&
+                              !strcmp(t->ip,"192.0.2.80") && t->state==T_RX_BOUNDARY &&
+                              t->boundary.reply_bytes==24000 && !t->rx_client_goal);
+                        CHECK(other && other->obs_asked_ms && !s->confirms &&
+                              strstr(rows,"outcome=inconclusive"));
+                    }
                 } else {
                     if(!captured_worker)d2k_sched_tick(s,31001+SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS);
                     CHECK(!t->rx_client_wait && !t->flow_data_retry && captured_worker);
@@ -3075,7 +3143,8 @@ static void client_after_cut(int repeat,int grease,uint8_t trigger) {
 /* #86. The browser received data. Both independent requests to '/' stalled
    before HEADERS. A later TLS failure cannot make that a test of the file. */
 static void missing_https_resource(void) {
-    for(int i=0;i<7;i++) {
+    enum { SHORT_RST=7, OTHER_FLOW, PLANNED, LAST };
+    for(int i=0;i<LAST;i++) {
         d2k_catalog cat={0};
         d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
         task *t=fixture(s);
@@ -3085,6 +3154,15 @@ static void missing_https_resource(void) {
         strcpy(t->plans[0],"tcp split pos=1");
         t->trigger_code=D2K_SUSPECT_RST_AFTER_APP;t->flow_cut_kb=i==1?0:22;
         t->vol.rx_cut=t->vol.rx_wire_basis=t->vol.rx_silent_after_handshake=1;
+        if(i>=SHORT_RST) {
+            /* #566: the first RST followed only 1591 bytes. We have the
+               client's TLS shape, but no measured transfer threshold. */
+            t->flow_cut_kb=0;
+            t->trigger_planned=i==PLANNED?D2K_LINK_PLANNED_YES:D2K_LINK_PLANNED_NO;
+            t->trig_own=i!=OTHER_FLOW;t->trig_snapped=1;
+            t->trigger_shape=D2K_LINK_SHAPE_ECH_TCP;t->ech_grease=1;
+            CHECK(!retry_offer(t->name,144,t->trig,sizeof t->trig,&t->trig_len));
+        }
         if(i==2)strcpy(t->measure_path,"/board.png");
         t->ver.level=D2K_VER_HANDSHAKE;t->ver.local_port=41922;
         t->ver.name_ok=1;t->ver.http_request_sent=i!=3;t->ver.header_eof=i==4;
@@ -3101,12 +3179,34 @@ static void missing_https_resource(void) {
             memset(&t->ver,0,sizeof t->ver);t->ver.fd=-1;t->ver.level=D2K_VER_TRANSPORT;
             (void)d2k_sched_tick(s,1100);
         }
-        CHECK((strstr(rows,"GET / не проверил передачу")!=NULL)==(i==0));
-        if(!i) {
+        CHECK((strstr(rows,"GET / не проверил передачу")!=NULL)==(i==0 || i==SHORT_RST));
+        if(!i || i==SHORT_RST) {
             CHECK(t->state==T_RESTING && !t->trial_installed && !cat.n_boxes);
             CHECK(strstr(rows,"outcome=inconclusive") && !strstr(rows,"outcome=failed"));
             target_cooldown *c=cooldown_find(s,t->name,6,4);
             CHECK(c && c->exhausted && c->late_rst_only);
+            d2k_ev late={.kind=D2K_EV_SUSPECT,.family=4,.transport=6,.high_port=443,.low_port=50009,
+                .client_side=D2K_CLIENT_SIDE_LOW,.client_shape=D2K_SHAPE_MODERN,
+                .planned=D2K_LINK_PLANNED_NO,.code=D2K_SUSPECT_LATE_SILENCE};
+            strcpy(late.name,t->name);
+            inet_pton(AF_INET,t->ip,late.high_ip);
+            inet_pton(AF_INET,"192.0.2.33",late.low_ip);
+            uint64_t first=t->report_id;
+            s->now_ms+=1000;
+            capture_spawn=1;captured_worker=NULL;
+            on_suspect_as(s,&late,late.name,0);
+            CHECK(t->state==T_RESTING && t->report_id==first && !captured_worker);
+            late.num=1;
+            s->pending_flow_cut_kb=D2K_VOL_MIN_KB-1;
+            on_suspect_as(s,&late,late.name,0);
+            CHECK(t->state==T_RESTING && t->report_id==first && !captured_worker);
+            s->pending_flow_cut_kb=23;
+            on_suspect_as(s,&late,late.name,0);
+            task *next=task_of(s,late.name,6,4);
+            CHECK(next && next->report_id!=first && next->flow_data_retry &&
+                  next->flow_cut_kb==23 && !next->rx_client_wait && !s->confirms);
+            if(next && captured_worker)next->th_live=0;
+            capture_spawn=0;captured_worker=NULL;
         }
         d2k_sched_free(s);d2k_catalog_free(&cat);
     }
@@ -3648,6 +3748,37 @@ static void late_quic_plan(void) {
 }
 
 #include "test_quic_pq.h"
+/* #102: identical baseline, but the last question may have been omitted
+ * for lack of addresses, exhausted budget, or a local error. */
+static void quic_incomplete_summary(void) {
+    for(int omitted=0;omitted<=3;omitted++) {
+        int partial=omitted!=0;
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0);
+        d2k_sched_set_say(s,collect,NULL);
+        task *t=fixture(s);
+        t->transport=17;t->trig_snapped=1;t->own_first=3;
+        t->state=T_ASKING;t->job=JOB_CLASSIFY;t->res_ready=1;
+        t->res.verdict=D2K_V_OPAQUE;
+        t->arm_ready=1;t->arm.original=1;t->arm.kind=D2K_QA_NOT_FOUND;
+        t->arm.incomplete=partial;t->arm.n_trace=1;
+        t->arm.trace[0].not_measured=omitted;
+        t->arm.trace[0].sent=partial?0:3;
+        d2k_sched_tick(s,1100);
+        CHECK(t->state==T_RESTING && !s->confirms && !cat.n_boxes);
+        target_cooldown *cd=cooldown_find(s,t->name,17,4);
+        CHECK(cd && cd->until_ms==1100+SCHED_INCOMPLETE_BACKOFF_MS);
+        CHECK((strstr(rows,"outcome=failed")!=NULL)==!partial);
+        CHECK((strstr(rows,"outcome=inconclusive")!=NULL)==partial);
+        CHECK((strstr(rows,"кандидаты кончились")!=NULL)==!partial);
+        CHECK(s->unknowns[0].used==partial);
+        if(partial)CHECK(s->unknowns[0].transport==17 && s->unknowns[0].count==1 &&
+                         strstr(s->unknowns[0].why,"QUIC") &&
+                         (strstr(s->unknowns[0].why,"адрес")!=NULL)==(omitted==1));
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
 static void split_forms(void) {
     static task t;
     t.transport=17;
@@ -3825,6 +3956,7 @@ int main(void) {
     parallel_client_forms();
     ordinary_client_form();
     local_plan_order();
+    quic_incomplete_summary();
     split_forms();
     late_quic_plan();
     bound_h3_stall();

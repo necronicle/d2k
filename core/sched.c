@@ -9291,7 +9291,8 @@ static const char *task_phase(const task *t) {
     case T_VERIFY_WAIT:   return t->next_plan <= t->n_known
                                      ? "проверяем готовое узнанной коробки"
                                      : "проверяем выведенный план";
-    case T_CLIENT_WAIT:   return "ждём ответа на клиентском потоке";
+    case T_CLIENT_WAIT:   return t->challenge_wait ? "сайт запросил проверку Cloudflare"
+                                                  : "ждём ответа на клиентском потоке";
     case T_DOH_HEALTH:    return "проверка работоспособности DoH";
     case T_DNS_PLAIN_TRIAL:return "изолированная проба обычного DNS";
     case T_WATCHING:      return "подтверждено, смотрим живой трафик";
@@ -9457,7 +9458,19 @@ int d2k_sched_publish_live(d2k_sched *s, const char *path, const char *catalog_p
         fputs("\"question\": ", f);
         json_str(f, question);
         fputs(", \"candidate\": ", f);
-        json_str(f, t->next_plan > 0 ? "план поставлен" : "");
+        if (t->state == T_CLIENT_WAIT && t->challenge_wait) {
+            if (!d2k_binding_known(&t->challenge_binding)) {
+                json_str(f, "ждём установки временного плана");
+            } else {
+                int64_t left = t->blind_until_ms - s->now_ms;
+                char action[160];
+                snprintf(action, sizeof action, "откройте страницу в браузере, осталось %lld с",
+                         (long long)(left > 0 ? (left + 999) / 1000 : 0));
+                json_str(f, action);
+            }
+        } else {
+            json_str(f, t->next_plan > 0 ? "план поставлен" : "");
+        }
         /* Откуда план, КОТОРЫЙ ИСПЫТЫВАЕМ — только пока он испытывается. У
            задачи в очереди или в замере плана нет, и «выведен из замера» там
            читалось как «цель исключена». */
@@ -14458,11 +14471,23 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     }
     int endpoint_changed=0;
     int blocked=cooldown_blocks(s,name,ev->transport,ev->family,ev->code,ev,&cooldown_left_ms);
-    if (blocked && ev->transport==6 && ev->code==D2K_SUSPECT_TCP_STALL) {
-        target_cooldown *previous=cooldown_find(s,name,ev->transport,ev->family);
+    if (ev->transport==6 && ev->code==D2K_SUSPECT_TCP_STALL) {
         task *waiting=task_of(s,name,ev->transport,ev->family);
-        if(previous && previous->late_rst_only && !previous->challenge &&
-           rx_endpoint_change(s,waiting,ev)) {
+        int move=0;
+        if(rx_endpoint_change(s,waiting,ev)) {
+            if(blocked) {
+                target_cooldown *previous=cooldown_find(s,name,ev->transport,ev->family);
+                move=previous && previous->late_rst_only && !previous->challenge;
+            } else if(waiting->rx_client_goal && s->ct_query) {
+                /* #78. A data retry arms a client trial without a 403 cooldown.
+                   Retire an unused trial only for a newly measured stall on
+                   the same client's new endpoint, never on a new hello alone. */
+                flow_watch *w=flowwatch_find_ev(s,ev,NULL);
+                d2k_ct_info ci={0};
+                move=w && !s->ct_query(&w->tuple,&ci) && rx_stall_sample(w,name,ev,&ci);
+            }
+        }
+        if(move) {
             search_report(s,waiting,s->now_ms,"inconclusive",NULL,
                           "на другом адресе обнаружена остановка, применение плана на прежнем адресе не подтверждено");
             task_done(s,waiting);
@@ -14501,7 +14526,10 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     if (t && t->state == T_RESTING && !t->deferred && ev->transport == 6 &&
         ev->code == D2K_SUSPECT_LATE_SILENCE && ev->num &&
         is_late_volume_suspicion(t->trigger_code) && t->trigger_code != ev->code &&
-        !t->vol.rx_cut && (t->vol.rx_short || t->vol.rx_challenge || fin_only_with_alert(t))) {
+        ((!t->vol.rx_cut && (t->vol.rx_short || t->vol.rx_challenge || fin_only_with_alert(t))) ||
+         (t->root_unmeasured && !t->measure_path[0] && t->vol.rx_silent_after_handshake &&
+          !t->vol.rx_from_client && !t->flow_data_retry &&
+          s->pending_flow_cut_kb>=D2K_VOL_MIN_KB))) {
         task_reset(s,t);
         t = NULL;
     }
@@ -20421,8 +20449,22 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                 }
             }
             if (t->n_plans == 0) {
-                /* Блок доказан, а кандидатов нет — тот же исход, что
-                   исчерпание: повтор через десять минут, не через два. */
+                /* #102. The baseline may prove the interruption even when
+                   the subsequent measurement ran out of eligible addresses.
+                   Report it once, including the reason in the live snapshot.
+                   Keep the same retry and trial cleanup as a completed run. */
+                if (t->transport == 17 && t->arm_ready && t->arm.incomplete &&
+                    t->arm.kind == D2K_QA_NOT_FOUND) {
+                    const char *why = "Не все проверки QUIC завершены, план не подтверждён";
+                    for (size_t i=0; i<t->arm.n_trace && i<D2K_QUIC_ARM_STEPS; i++) {
+                        if (t->arm.trace[i].not_measured == 1) {
+                            why = "Для части проверок QUIC не хватило подходящих адресов";
+                            break;
+                        }
+                    }
+                    snprintf(t->res.reason, sizeof t->res.reason, "%s", why);
+                    search_report(s, t, now_ms, "inconclusive", NULL, why);
+                }
                 cooldown_record(s, t, 2);
                 say(s, "по %s кандидатов нет — новый поиск отложен на %lld мин",
                     t->name, (long long)(SCHED_INCOMPLETE_BACKOFF_MS / 60000));
@@ -20795,15 +20837,20 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                        стартует сразу: на живой линии зонд успевает уйти
                        раньше, чем датапат прочитал команду, и идёт голым. */
                     int touched = verify_flow_applied(t);
-                    /* A late cutoff after real data and two headerless GETs
-                       to the default root describe different observations.
+                    /* A late client close and two headerless GETs to the
+                       default root describe different observations. In #566
+                       the first RST came before a cutoff could be measured.
+                       Require the original unplanned flow's own snapshot there.
                        Continue trying candidates. If they run out, this is
                        not evidence that the file could not be carried. */
                     if (touched && t->trial_installed && !t->exec_nak && !t->unsent_code &&
                         s->dropped_seen==t->ver_dropped0 && named_tls_probe(t) &&
                         t->port!=80 && !t->ech_offer && !t->measure_path[0] &&
                         is_late_volume_suspicion(t->trigger_code) &&
-                        t->flow_cut_kb>=D2K_VOL_MIN_KB && t->vol.rx_cut &&
+                        (t->flow_cut_kb>=D2K_VOL_MIN_KB ||
+                         (t->trigger_code==D2K_SUSPECT_RST_AFTER_APP &&
+                          t->trigger_planned==D2K_LINK_PLANNED_NO && t->trig_own &&
+                          t->trig_snapped && !t->measure_contract)) && t->vol.rx_cut &&
                         t->vol.rx_silent_after_handshake && !t->vol.rx_from_client &&
                         d2k_volume_rx_silent_after_handshake(&t->ver))
                         t->root_unmeasured=1;
