@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -17,6 +17,7 @@
  * client's recent A reply. Never infer an SNI or start a plan. */
 struct dns_syn_entry {
     uint8_t client[4],ip[4],seq[4],port[2];
+    unsigned via6; /* 0 for native IPv4, otherwise the matching A reply generation */
     int64_t until,first,last,quiet;
     unsigned attempts,ambiguous;
     int64_t answered_until;
@@ -31,6 +32,7 @@ struct dns_client {
 };
 struct dns_retry {
     uint8_t mac[6],ip[16],client[16],seq[4],sport[2];
+    unsigned via6;
     unsigned width,port,attempts;
     int64_t until,first,last,quiet;
     char name[256];
@@ -39,7 +41,8 @@ struct dns_syn_table {
     struct dns_syn_entry row[64][4];
     struct dns_client clients[32];
     struct dns_retry recent[64];
-    unsigned next_client,next;
+    unsigned next_client,next,serial;
+    int64_t via6_until;
     d2k_syn_timeout_fn on_timeout;
     void *timeout_ctx;
 };
@@ -63,11 +66,27 @@ static inline void dns_client_seen(struct dns_syn_table *t,int family,const uint
 static inline int dns_chat_name(const char *name) {
     return !strcasecmp(name,"g.whatsapp.net") || !strcasecmp(name,"chat.cdn.whatsapp.net");
 }
+/* Refreshing a live answer preserves its SYNs. An evicted or withdrawn
+ * address that reappears, even under the same name, starts a new series. */
+static inline void dns_retry_refresh(struct dns_syn_table *t,struct dns_retry *e,
+                                      int via6,int64_t until) {
+    e->until=until;
+    if(!via6){e->via6=0;return;}
+    if(!e->via6){
+        if(++t->serial==0)++t->serial;
+        e->via6=t->serial;
+    }
+    if(t->via6_until<until)t->via6_until=until;
+}
 static inline void dns_retry_answer(struct dns_syn_table *t,const d2k_dns_answer *a,int64_t now) {
     unsigned w=a->type==28?16:4;
-    if(!a->question[0] || (w==4 && !dns_chat_name(a->question)))return;
+    if(!a->question[0] || (a->type!=1 && a->type!=28))return;
+    int via6=w==4 && a->family==6;
+    int keep=via6 || w==16 || dns_chat_name(a->question);
+    if(!keep && now>=t->via6_until)return;
     struct dns_client *c=dns_client_get(t,a->family,a->client,now);
     if(!c)return;
+    int64_t until=now+1000*(a->ttl<60?a->ttl:60);
     unsigned present=0;
     for(unsigned i=0;i<64;i++){
         struct dns_retry *e=&t->recent[i];
@@ -75,15 +94,15 @@ static inline void dns_retry_answer(struct dns_syn_table *t,const d2k_dns_answer
            strcasecmp(e->name,a->question))continue;
         size_t k=0;
         while(k<a->count && memcmp(a->addresses[k],e->ip,w))k++;
-        if(k==a->count || !a->ttl)e->until=0;
-        else {present|=1u<<k;e->until=now+1000*(a->ttl<60?a->ttl:60);}
+        if(!keep || k==a->count || !a->ttl)e->until=0;
+        else {present|=1u<<k;dns_retry_refresh(t,e,via6,until);}
     }
-    if(!a->ttl)return;
+    if(!keep || !a->ttl)return;
     for(size_t k=0;k<a->count;k++){
         if(present&(1u<<k))continue;
         struct dns_retry *e=&t->recent[t->next++%64];
         memset(e,0,sizeof *e);e->width=w;
-        e->until=now+1000*(a->ttl<60?a->ttl:60);
+        dns_retry_refresh(t,e,via6,until);
         memcpy(e->mac,c->mac,6);memcpy(e->ip,a->addresses[k],w);
         strcpy(e->name,a->question);
     }
@@ -198,20 +217,53 @@ static inline void dns_syn_answer(struct dns_syn_table *t,const d2k_dns_answer *
     for(size_t i=0;i<a->count;i++) {
         struct dns_syn_entry *e=dns_syn_find(t,a->client,a->addresses[i],now,a->question);
         if(!e)continue;
+        if(e->via6){e->attempts=0;e->via6=0;}
         if(!e->name[0])strcpy(e->name,a->question);
         else if(strcasecmp(e->name,a->question))e->ambiguous=1;
         e->until=now+1000*(a->ttl<60?a->ttl:60);
     }
 }
-static inline const char *dns_syn_packet(struct dns_syn_table *t,const uint8_t *p,
-                                        size_t n,int reply,int64_t now) {
+/* #98: an A record received over IPv6 has no client IPv4 in its envelope.
+ * Bind the first SYN using the MAC seen on this LAN's DNS request. Recheck
+ * that evidence on retries, without extending the lifetime of a DNS answer.
+ * The normal IPv4 tuple remains responsible for SYN-ACK and RST handling. */
+static inline struct dns_syn_entry *dns_syn_origin(struct dns_syn_table *t,
+        const uint8_t *client,const uint8_t *ip,int64_t now,const uint8_t *mac) {
+    struct dns_syn_entry *e=dns_syn_find(t,client,ip,now,NULL);
+    if(e && e->ambiguous)return NULL;
+    const struct dns_retry *hit=NULL;
+    if(mac && now<t->via6_until)for(unsigned i=0;i<64;i++) {
+        const struct dns_retry *r=t->recent+i;
+        if(!r->via6 || r->until<=now || memcmp(r->mac,mac,6) || memcmp(r->ip,ip,4))continue;
+        if(hit)return NULL;
+        hit=r;
+    }
+    if(e && !e->via6)return hit && strcasecmp(e->name,hit->name) ? NULL:e;
+    if(!hit)return NULL;
+    if(e && e->via6!=hit->via6) {
+        e->until=0;
+        e=NULL;
+    }
+    if(!e) {
+        e=dns_syn_find(t,client,ip,now,hit->name);
+        if(!e)return NULL;
+        e->via6=hit->via6;
+        strcpy(e->name,hit->name);
+    }
+    e->until=hit->until;
+    return e;
+}
+static inline const char *dns_syn_packet_from(struct dns_syn_table *t,const uint8_t *p,
+                                        size_t n,int reply,int64_t now,const uint8_t *mac) {
     if(n<40||p[0]>>4!=4||p[9]!=6||(p[6]&63)||p[7])return NULL;
     unsigned h=(p[0]&15)*4,total=p[2]*256u+p[3];
     if(h<20||h+20>n||total>n)return NULL;
     const uint8_t *tcp=p+h,*service=tcp+(reply?0:2),*port=tcp+(reply?2:0);
     if(service[0]!=1||service[1]!=187||tcp[12]>>4<5||
        total!=h+4u*(tcp[12]>>4))return NULL;
-    struct dns_syn_entry *e=dns_syn_find(t,p+(reply?16:12),p+(reply?12:16),now,NULL);
+    if(!reply && (tcp[13]&0x3f)!=2)return NULL;
+    struct dns_syn_entry *e=reply ? dns_syn_find(t,p+16,p+12,now,NULL)
+                                  : dns_syn_origin(t,p+12,p+16,now,mac);
     if(!e||e->ambiguous||now<e->quiet)return NULL;
     if(reply) {
         /* A delayed reply belongs to the original opening, even when
@@ -230,7 +282,6 @@ static inline const char *dns_syn_packet(struct dns_syn_table *t,const uint8_t *
         }
         return NULL;
     }
-    if((tcp[13]&0x3f)!=2)return NULL;
     int same_open=!memcmp(e->port,port,2)&&!memcmp(e->seq,tcp+4,4);
     if(same_open && now<e->answered_until)return NULL;
     if(!e->attempts||now-e->last>8000) {

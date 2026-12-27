@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -326,7 +326,8 @@ void d2k_dns_capture_drain_full(struct d2k_dns_capture *c,int64_t now,d2k_dns_ca
             dns_retry_packet(c->syn,packet,(size_t)n,source.sll_addr,now,c->failure,c->failure_ctx);
         if(watch && (outgoing||source.sll_pkttype==PACKET_HOST) &&
            n>=40 && packet[9]==6 && packet[0]>>4==4) {
-            const char *name=dns_syn_packet(c->syn,packet,(size_t)n,outgoing,now);
+            const uint8_t *mac=!outgoing && source.sll_halen==6 ? source.sll_addr : NULL;
+            const char *name=dns_syn_packet_from(c->syn,packet,(size_t)n,outgoing,now,mac);
             char ip[INET_ADDRSTRLEN];
             if(name && inet_ntop(AF_INET,packet+16,ip,sizeof ip))
             {

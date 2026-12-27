@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -30,6 +30,10 @@ size_t d2k_dns_address_memory_bound(size_t max_records,size_t capacity);
  * OK; a valid negative/empty answer commits zero addresses, never a guess. */
 enum d2k_dns_address_status d2k_dns_answer_addresses(const uint8_t *,size_t,
     const uint8_t *,size_t,struct d2k_dns_address *,size_t,size_t *,size_t max_records);
+/* Optional terminal hostname of this answer's nonempty CNAME chain. Empty
+ * for direct addresses, non-host labels, negative answers and errors. */
+enum d2k_dns_address_status d2k_dns_answer_addresses_owner(const uint8_t *,size_t,
+    const uint8_t *,size_t,struct d2k_dns_address *,size_t,size_t *,size_t,char owner[254]);
 /* out has at least4*((length+2)/3)+1 bytes. */
 size_t d2k_dns_base64url(const uint8_t *,size_t,char *);
 #endif

@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -94,6 +94,10 @@ static void exercise_answer(int v6,int tcp) {
 }
 
 #include "include/d2k_dns_syn.h"
+static const char *dns_syn_packet(struct dns_syn_table *t,const uint8_t *p,
+                                  size_t n,int reply,int64_t now) {
+    return dns_syn_packet_from(t,p,n,reply,now,NULL);
+}
 static void exercise_timeout(void) {
     struct dns_syn_table t={0};
     d2k_dns_answer a={.family=4,.type=1,.ttl=30,.count=1,.client={192,168,1,90},
@@ -167,6 +171,73 @@ static void exercise_whatsapp_shared(void) {
     a.ttl=30; strcpy(a.question,"notwhatsapp.net"); dns_syn_answer(&t,&a,4012);
     assert(!dns_syn_names(&t,p,4012,names));
     assert(!dns_syn_names(&t,p,40000,names));
+}
+
+/* The resolver transport and the address family used by the app are
+ * independent. Only the host that received this A may report its timeout. */
+static void exercise_a_over_ipv6(void) {
+    const uint8_t mac[6]={2,1},other[6]={2,2};
+    enum { ORDINARY, OTHER_CLIENT, NO_QUESTION, ALIAS, WITHDRAW, REPLACE,
+           ANSWER, MOVED, NO_MAC, NEW_SEQ, EXPIRED, RESTORE, RETURN_IP,
+           NATIVE_AFTER_WITHDRAW, REFRESH, RESET };
+    for(int mode=ORDINARY;mode<=RESET;mode++) {
+        struct dns_syn_table t={0};
+        d2k_dns_answer a={.family=6,.type=1,.ttl=9,.count=1,.client={0xfd,1},
+            .addresses={{192,0,2,37}},.question="assets.example"};
+        uint8_t p[40]={0x45,0,0,40,0,0,0,0,64,6};
+        memcpy(p+12,(uint8_t[]){192,168,1,90},4);
+        memcpy(p+16,a.addresses[0],4);
+        put16(p+20,50123);put16(p+22,443);put32(p+24,91);p[32]=0x50;p[33]=2;
+        if(mode!=NO_QUESTION)dns_client_seen(&t,6,a.client,mac,100);
+        dns_syn_answer(&t,&a,200);
+        dns_retry_answer(&t,&a,200);
+        if(mode==ALIAS) {
+            strcpy(a.question,"other.example");
+            dns_retry_answer(&t,&a,300);
+        }
+        const uint8_t *src=mode==OTHER_CLIENT ? other:mac;
+        assert(!dns_syn_packet_from(&t,p,40,0,1000,src));
+        assert(!dns_syn_packet_from(&t,p,40,0,2000,src));
+        if(mode==WITHDRAW || mode==REPLACE || mode==RESTORE ||
+           mode==RETURN_IP || mode==NATIVE_AFTER_WITHDRAW) {
+            d2k_dns_answer changed=a;
+            if(mode==REPLACE || mode==RETURN_IP)changed.addresses[0][3]++;
+            else changed.ttl=0;
+            dns_retry_answer(&t,&changed,2100);
+        }
+        if(mode==RESTORE || mode==RETURN_IP || mode==REFRESH)
+            dns_retry_answer(&t,&a,2200);
+        if(mode==NATIVE_AFTER_WITHDRAW) {
+            a.family=4;memcpy(a.client,p+12,4);
+            dns_client_seen(&t,4,a.client,mac,2150);
+            dns_syn_answer(&t,&a,2200);
+            dns_retry_answer(&t,&a,2200);
+        }
+        if(mode==ANSWER || mode==RESET) {
+            uint8_t r[40];memcpy(r,p,40);
+            memcpy(r+12,p+16,4);memcpy(r+16,p+12,4);
+            put16(r+20,443);put16(r+22,50123);r[33]=mode==RESET?0x14:0x12;put32(r+28,92);
+            assert(!dns_syn_packet_from(&t,r,40,1,2200,NULL));
+        }
+        if(mode==MOVED)src=other;
+        if(mode==NO_MAC)src=NULL;
+        if(mode==NEW_SEQ)put32(p+24,120);
+        int64_t now=mode==EXPIRED?9200:3100;
+        const char *name=dns_syn_packet_from(&t,p,40,0,now,src);
+        if(mode==RESTORE || mode==RETURN_IP || mode==NATIVE_AFTER_WITHDRAW) {
+            /* The earlier two attempts must not count after withdrawal. */
+            assert(!name);
+            assert(!dns_syn_packet_from(&t,p,40,0,now+1000,src));
+            assert(dns_syn_packet_from(&t,p,40,0,now+2000,src));
+        }
+        else if(mode!=ORDINARY && mode!=REFRESH)assert(!name);
+        else {
+            assert(name && !strcmp(name,"assets.example"));
+            const char *names[4];
+            assert(dns_syn_names(&t,p,now,names)==1 && !strcmp(names[0],name));
+            assert(!dns_syn_packet_from(&t,p,40,0,now+1000,src));
+        }
+    }
 }
 static void stalled(void *ctx,const char *name,const char *addr,uint16_t port) {
     assert((!strcmp(name,"g.whatsapp.net") || !strcmp(name,"chat.cdn.whatsapp.net")) && !strcmp(addr,"2a03:2880::1") && port==5222);
@@ -267,6 +338,7 @@ static void exercise_retry_guard(void) {
 }
 
 int main(void) {
+    exercise_a_over_ipv6();
     exercise_retry_guard();
     exercise_open_retry();
     test_chat();

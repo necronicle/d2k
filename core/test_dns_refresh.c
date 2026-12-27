@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 #include "d2k_dns_refresh.h"
@@ -31,7 +31,86 @@ static void service_zones(void) {
     CHECK(!d2k_dns_refresh_start(&j,"x-netseer-ipaddr-assoc.xx.fbcdn.net",old,1,1,buf,sizeof buf));
 }
 
+/* A resolver may keep a CNAME much longer than its address and refresh the
+ * terminal RRset by its own name. Echo a compressed A owner in the ECS reply. */
+static void cname_lease(const char *target,int same_zone) {
+    const char *host="www.instagram.com";
+    uint8_t query[512],reply[512],key[512],answer[512],old[]={157,240,224,60};
+    d2k_dns_cache *c=d2k_dns_cache_new();
+    d2k_dns_refresh j;
+    d2k_meta_ranges ranges;
+    CHECK(c && d2k_dns_meta_ranges_load(&ranges,"../files/meta-ranges.txt"));
+    size_t q=d2k_dns_meta_start(&j,host,old,17,33,query,sizeof query);
+    size_t k=d2k_dns_question(target,1,51,key,sizeof key);
+    CHECK(q>22 && k>16);
+    size_t n=q-22, offset=n+12;
+    uint8_t cname[]={192,12,0,5,0,1,0,0,0,18,0,(uint8_t)(k-16)};
+    uint8_t rr[]={192,(uint8_t)offset,0,1,0,1,0,0,0,60,0,4,57,144,34,192};
+    memcpy(answer,query,n);answer[2]=0x81;answer[3]=0x80;answer[7]=2;
+    memcpy(answer+n,cname,sizeof cname);memcpy(answer+offset,key+12,k-16);
+    size_t pos=offset+k-16;
+    memcpy(answer+pos,rr,sizeof rr);memcpy(answer+pos+sizeof rr,query+n,22);
+    size_t len=pos+sizeof rr+22;
+    CHECK(!d2k_dns_meta_answer(&j,18,answer,len,10,&ranges));
+    CHECK(d2k_dns_meta_answer(&j,17,answer,len,10,&ranges));
+    CHECK(!d2k_dns_refresh_confirm(&j,17,target,rr+12,20,100));
+    CHECK(!d2k_dns_refresh_commit(&j,17,c,11));
+    CHECK(!d2k_dns_cache_reply(c,key,k,reply,sizeof reply,12));
+    CHECK(d2k_dns_refresh_confirm(&j,17,host,rr+12,20,100));
+    CHECK(d2k_dns_refresh_commit(&j,17,c,12));
+    query[11]=0;
+    CHECK(d2k_dns_cache_reply(c,query,n,reply,sizeof reply,13)==n+16 && reply[n+9]==15);
+    if(same_zone) {
+        char name[254];
+        d2k_dns_origin due={0};
+        key[k-3]=28;
+        CHECK(!d2k_dns_cache_reply(c,key,k,reply,sizeof reply,14));
+        key[k-3]=1;
+        size_t other=d2k_dns_question("sibling.instagram.com",1,51,query,sizeof query);
+        CHECK(!d2k_dns_cache_reply(c,query,other,reply,sizeof reply,14));
+        CHECK(d2k_dns_cache_lookup(c,key,k,reply,sizeof reply,22,name,&due)==k+16);
+        CHECK(!memcmp(reply+12,key+12,k-12) && reply[k+9]==6 && !memcmp(reply+k+12,rr+12,4));
+        CHECK(due.port==443 && !strcmp(name,host) && !memcmp(due.ip,old,4));
+        CHECK(d2k_dns_cache_reply(c,key,k,reply,sizeof reply,27)==k+16 && reply[k+9]==1);
+        CHECK(!d2k_dns_cache_reply(c,key,k,reply,sizeof reply,28));
+    }else{
+        CHECK(!d2k_dns_cache_reply(c,key,k,reply,sizeof reply,14));
+    }
+    d2k_dns_cache_free(c);
+}
+
+static void cname_replacement(void) {
+    const char *host="www.instagram.com",*alias="edge.c10r.instagram.com";
+    const d2k_dns_origin origin={.ip={157,240,224,60},.width=4,.port=443};
+    const uint8_t ip[]={57,144,34,192},other[]={57,144,34,193};
+    uint8_t q[512],out[512];
+    size_t n=d2k_dns_question(alias,1,1,q,sizeof q);
+    d2k_dns_cache *c=d2k_dns_cache_new();
+    CHECK(c && n && d2k_dns_store_answer(c,host,ip,1,60,1,&origin,alias));
+    CHECK(d2k_dns_cache_reply(c,q,n,out,sizeof out,2)==n+16);
+    CHECK(d2k_dns_store(c,host,other,1,60,3,&origin));
+    CHECK(!d2k_dns_cache_reply(c,q,n,out,sizeof out,4));
+    CHECK(d2k_dns_store_answer(c,host,ip,1,60,5,&origin,alias));
+    CHECK(d2k_dns_cache_store(c,alias,other,1,60,6));
+    CHECK(d2k_dns_store_answer(c,host,ip,1,60,7,&origin,alias));
+    CHECK(d2k_dns_cache_reply(c,q,n,out,sizeof out,8)==n+16 && !memcmp(out+n+12,other,4));
+    d2k_dns_cache_clear(c);
+    /* Four other names in the original's bucket force slot reuse. */
+    CHECK(d2k_dns_store_answer(c,host,ip,1,60,9,&origin,alias));
+    const char *const occupied[]={"f47.instagram.com","f116.instagram.com",
+                                 "f163.instagram.com","f220.instagram.com"};
+    for(size_t i=0;i<4;i++)CHECK(d2k_dns_cache_store(c,occupied[i],other,1,60,10));
+    CHECK(!d2k_dns_cache_reply(c,q,n,out,sizeof out,11));
+    d2k_dns_cache_free(c);
+}
+
 int main(void) {
+    cname_lease("Edge.c10r.Instagram.com",1);
+    cname_lease("not_a_hostname.instagram.com",0);
+    cname_lease("edge.facebook.com",0);
+    cname_lease("edge.instagram.com.example",0);
+    cname_lease("x-netseer-ipaddr-assoc.instagram.com",0);
+    cname_replacement();
     service_zones();
     {
         d2k_dns_pending *p=d2k_dns_pending_new();

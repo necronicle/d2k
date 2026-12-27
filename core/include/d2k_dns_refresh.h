@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 #ifndef D2K_DNS_REFRESH_H
@@ -21,7 +21,7 @@ typedef struct {
 /* One outstanding lookup per name and policy. Replace the job on retry.
  * generation identifies both the network and the attempt. No client prefixes. */
 typedef struct {
-    char name[254];
+    char name[254],canonical[254];
     uint64_t generation,committed_until;
     uint16_t id;
     uint8_t meta;

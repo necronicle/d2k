@@ -402,6 +402,9 @@ static void complete(d2k_dns_runtime *r,int64_t now) {
        now<r->deadline && now>=r->started &&
        (r->job.meta ? d2k_dns_meta_answer(&r->job,gen,result.wire,result.len,start,&r->ranges)
                     : d2k_dns_refresh_answer(&r->job,gen,result.wire,result.len,start))) {
+        /* A static pin bypasses this cache. Do not let its queries renew
+         * the original HTTPS name through a secondary key either. */
+        if(r->job.canonical[0] && reserved(r,r->job.canonical))r->job.canonical[0]=0;
         for(unsigned i=0;i<result.count;i++) {
             if(!result.verified[i].lifetime) continue;
             d2k_dns_refresh_confirm(&r->job,gen,r->job.name,result.verified[i].ip,

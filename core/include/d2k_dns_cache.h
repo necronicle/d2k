@@ -31,6 +31,10 @@ typedef struct {
 } d2k_dns_origin;
 int d2k_dns_public(const uint8_t *,unsigned);
 int d2k_dns_store(d2k_dns_cache *,const char *,const uint8_t *,size_t,uint32_t,uint64_t,const d2k_dns_origin *);
+/* A validated terminal CNAME owner may point to this same lease. It never
+ * supplies a second TLS identity, expiration, or renewal job. */
+int d2k_dns_store_answer(d2k_dns_cache *,const char *,const uint8_t *,size_t,uint32_t,uint64_t,
+                         const d2k_dns_origin *,const char *canonical);
 uint64_t d2k_dns_cache_timer(d2k_dns_cache *,uint64_t,char [254],d2k_dns_origin *);
 size_t d2k_dns_cache_lookup(d2k_dns_cache *,const uint8_t *,size_t,uint8_t *,size_t,uint64_t,char [254],d2k_dns_origin *);
 #endif

@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -112,9 +112,32 @@ static uint32_t dns32(const uint8_t *p) {
 static int same_name(const uint8_t *a,size_t an,const uint8_t *b,size_t bn) {
     return an==bn && !memcmp(a,b,an);
 }
+/* dns_name has already expanded, lowercased and bounded this wire name.
+ * Never turn a literal dot or NUL in a label into a new hostname. */
+static void copy_host(char out[254],const uint8_t *wire) {
+    size_t n=0;
+    while(*wire) {
+        unsigned len=*wire++;
+        if(n)out[n++]='.';
+        for(unsigned i=0;i<len;i++) {
+            unsigned char ch=wire[i];
+            if(!((ch>='a' && ch<='z') || (ch>='0' && ch<='9') ||
+                 (ch=='-' && i && i+1<len))) {out[0]=0;return;}
+            out[n++]=(char)ch;
+        }
+        wire+=len;
+    }
+    out[n]=0;
+}
 enum d2k_dns_address_status d2k_dns_answer_addresses(const uint8_t *q,size_t qn,
     const uint8_t *b,size_t n,struct d2k_dns_address *out,size_t capacity,size_t *count,
     size_t max_records) {
+    return d2k_dns_answer_addresses_owner(q,qn,b,n,out,capacity,count,max_records,NULL);
+}
+enum d2k_dns_address_status d2k_dns_answer_addresses_owner(const uint8_t *q,size_t qn,
+    const uint8_t *b,size_t n,struct d2k_dns_address *out,size_t capacity,size_t *count,
+    size_t max_records,char owner[254]) {
+    if(owner)owner[0]=0;
     if(!count || (capacity && !out) || capacity>SIZE_MAX/sizeof *out ||
         d2k_dns_question_valid(q,qn) || !b || n<12 || n>UINT16_MAX)
         return D2K_DNS_ADDRESS_INVALID;
@@ -186,6 +209,7 @@ enum d2k_dns_address_status d2k_dns_answer_addresses(const uint8_t *q,size_t qn,
             memcpy(pending[used].address,b+r->offset,r->length);used++;
         }
         if(used)memcpy(out,pending,used*sizeof *out);
+        if(used && hops && owner)copy_host(owner,current);
         *count=used;status=D2K_DNS_ADDRESS_OK;goto done;
     }
     /* More alias transitions than answer records implies a cycle. */

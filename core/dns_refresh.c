@@ -27,7 +27,7 @@ static int meta_zone(const char *host) {
     static const char *const zones[]={"instagram.com","cdninstagram.com","fbcdn.net",
         "facebook.com","whatsapp.com","whatsapp.net"};
     for(size_t i=0;i<sizeof zones/sizeof *zones;i++)
-        if(in_zone(host,zones[i]))return 1;
+        if(in_zone(host,zones[i]))return (int)i+1;
     return 0;
 }
 
@@ -62,7 +62,7 @@ size_t d2k_dns_begin(int meta,d2k_dns_refresh *j,const char *host,const uint8_t 
     static const char *const local[]={"localhost","local","lan","home.arpa",
         "internal","invalid","onion","in-addr.arpa","ip6.arpa"};
     for(size_t i=0;i<sizeof local/sizeof *local;i++) if(in_zone(name,local[i]))return 0;
-    if(meta!=meta_zone(name) || (meta && strstr(name,"-netseer-ipaddr-assoc.")))return 0;
+    if(meta!=(meta_zone(name)!=0) || (meta && strstr(name,"-netseer-ipaddr-assoc.")))return 0;
     if(meta) for(size_t i=0;i<n;i++) {
         char ch=name[i];
         if(!((ch>='a'&&ch<='z')||(ch>='0'&&ch<='9')||ch=='.'||ch=='-'))return 0;
@@ -141,8 +141,13 @@ static int accept_answer(d2k_dns_refresh *j,uint64_t gen,const uint8_t *b,size_t
     struct d2k_dns_address rr[D2K_DNS_CHOICES];
     size_t count=0;
     if(!len || !d2k_dns_ecs_matches(b,n,ecs+sizeof ecs-3) ||
-       d2k_dns_answer_addresses(plain,len,b,n,rr,D2K_DNS_CHOICES,&count,64)!=D2K_DNS_ADDRESS_OK)
+       d2k_dns_answer_addresses_owner(plain,len,b,n,rr,D2K_DNS_CHOICES,&count,64,
+                                      j->canonical)!=D2K_DNS_ADDRESS_OK)
         return 0;
+    /* Only link the terminal A actually supplied for this name, inside
+     * the same service zone. TLS verification always uses j->name. */
+    if(!ranges || j->width!=4 || j->port!=443 || meta_zone(j->name)!=meta_zone(j->canonical) ||
+       strstr(j->canonical,"-netseer-ipaddr-assoc."))j->canonical[0]=0;
     for(size_t i=0;i<count;i++) {
         if(!rr[i].ttl || rr[i].ttl>UINT64_MAX-now ||
            !d2k_dns_public(rr[i].address,j->width) || !memcmp(j->failed,rr[i].address,j->width)) continue;
@@ -201,8 +206,8 @@ static int commit(d2k_dns_refresh *j,uint64_t gen,d2k_dns_cache *cache,uint64_t 
     /* A 5222 connect is only a short trial, never evidence for renewal. */
     d2k_dns_origin origin={.width=w,.port=j->port==5222?0:j->port,.renewal=renewal};
     memcpy(origin.ip,j->failed,w);
-    if(until-now>INT32_MAX || !d2k_dns_store(cache,j->name,ips,second?2:1,
-                                                   (uint32_t)(until-now),now,&origin)) return 0;
+    if(until-now>INT32_MAX || !d2k_dns_store_answer(cache,j->name,ips,second?2:1,
+                                (uint32_t)(until-now),now,&origin,j->canonical))return 0;
     j->committed_until=until;
     j->generation=0;
     return 1;

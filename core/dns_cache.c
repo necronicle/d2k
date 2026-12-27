@@ -15,12 +15,13 @@
 enum { BUCKETS=64, WAYS=4, MAX_WIRE=255, MAX_Q=12+MAX_WIRE+4 };
 typedef struct {
     uint64_t expires, used, refresh, renew_until;
-    uint8_t key[MAX_WIRE], ip[32], width, length, count, attempts;
+    uint8_t key[MAX_WIRE], ip[32], length, count, attempts;
     d2k_dns_origin origin;
+    uint16_t peer; /* 1-based, between the original and its optional count=0 key */
 } entry;
 struct d2k_dns_cache {
     uint64_t tick, next;
-    entry slots[BUCKETS][WAYS];
+    entry slots[BUCKETS*WAYS];
 };
 
 d2k_dns_cache *d2k_dns_cache_new(void) { return calloc(1,sizeof(d2k_dns_cache)); }
@@ -48,12 +49,18 @@ int d2k_dns_public(const uint8_t *ip,unsigned width) {
 static entry *slot(d2k_dns_cache *c,const uint8_t *key,size_t n,unsigned width,uint64_t now,int create) {
     uint32_t hash=2166136261u^width;
     for(size_t i=0;i<n;i++) hash=(hash^key[i])*16777619u;
-    entry *row=c->slots[hash%BUCKETS], *victim=row;
+    entry *row=c->slots+(hash%BUCKETS)*WAYS, *victim=row;
     for(int i=0;i<WAYS;i++) {
         entry *e=row+i;
-        if(e->width==width && e->length==n && !memcmp(e->key,key,n))
+        if(e->origin.width==width && e->length==n && !memcmp(e->key,key,n))
             return create || e->expires>now ? e : NULL;
-        if(e->expires<=now || (victim->expires>now && e->used<victim->used)) victim=e;
+        if(!create)continue;
+        /* Reclaim expired slots, then optional keys, then the oldest lease. */
+        if(e->expires<=now)victim=e;
+        else if(victim->expires>now) {
+            if(!e->count && victim->count)victim=e;
+            else if((!e->count)==(!victim->count) && e->used<victim->used)victim=e;
+        }
     }
     return create ? victim : NULL;
 }
@@ -89,6 +96,41 @@ static void schedule_refresh(d2k_dns_cache *c,entry *e,uint64_t now,int demand,i
 
 int d2k_dns_store(d2k_dns_cache *c,const char *name,const uint8_t *ips,
                   size_t count,uint32_t ttl,uint64_t now,const d2k_dns_origin *origin) {
+    return d2k_dns_store_answer(c,name,ips,count,ttl,now,origin,NULL);
+}
+
+static void detach(d2k_dns_cache *c,entry *e) {
+    if(!e->peer)return;
+    entry *other=&c->slots[e->peer-1];
+    if(e->count)memset(other,0,sizeof *other);
+    else other->peer=0;
+    e->peer=0;
+}
+
+static void link_owner(d2k_dns_cache *c,entry *e,const char *owner,uint64_t now) {
+    uint8_t q[MAX_Q];
+    size_t len=d2k_dns_question(owner,1,0,q,sizeof q);
+    if(!len)return;
+    size_t n=len-16;
+    lower(q+12,n);
+    entry *key=slot(c,q+12,n,4,now,1);
+    /* An optional second key cannot replace a live answer or a pending
+     * renewal. If its bucket is full, keep using the native resolver. */
+    if(key->expires>now || key->renew_until>now)return;
+    detach(c,key);
+    memset(key,0,sizeof *key);
+    memcpy(key->key,q+12,n);
+    key->length=(uint8_t)n;
+    key->origin.width=4;
+    key->expires=e->expires;
+    key->used=e->used;
+    key->peer=(uint16_t)(e-c->slots+1);
+    e->peer=(uint16_t)(key-c->slots+1);
+}
+
+int d2k_dns_store_answer(d2k_dns_cache *c,const char *name,const uint8_t *ips,
+                         size_t count,uint32_t ttl,uint64_t now,const d2k_dns_origin *origin,
+                         const char *canonical) {
     unsigned w=origin->width;
     if(!c || !name || !ips || !count || count>2 || !ttl || ttl>INT32_MAX ||
        now>UINT64_MAX-ttl) return 0;
@@ -102,14 +144,14 @@ int d2k_dns_store(d2k_dns_cache *c,const char *name,const uint8_t *ips,
     entry *e=slot(c,q+12,n,w,now,1);
     /* A late refresh must not revive an evicted or superseded origin.
      * A lookup while the worker was busy may have moved renew_until. */
-    if(origin->renewal && (e->width!=w || e->length!=n || memcmp(e->key,q+12,n) ||
+    if(origin->renewal && (!e->count || e->origin.width!=w || e->length!=n || memcmp(e->key,q+12,n) ||
        e->origin.port!=origin->port || memcmp(e->origin.ip,origin->ip,w)))return 0;
     int wait_ttl=origin->renewal && now+ttl<=e->expires;
+    detach(c,e);
     memcpy(e->key,q+12,n);
     memcpy(e->ip,ips,w*count);
     e->length=(uint8_t)n;
     e->count=(uint8_t)count;
-    e->width=w;
     e->origin=*origin;
     e->refresh=0;
     e->attempts=0;
@@ -117,6 +159,7 @@ int d2k_dns_store(d2k_dns_cache *c,const char *name,const uint8_t *ips,
     if(!origin->renewal)e->renew_until=0;
     schedule_refresh(c,e,now,!origin->renewal,wait_ttl);
     e->used=++c->tick;
+    if(canonical && *canonical && w==4 && origin->port==443)link_owner(c,e,canonical,now);
     return 1;
 }
 
@@ -147,6 +190,12 @@ size_t d2k_dns_cache_lookup(d2k_dns_cache *c,const uint8_t *q,size_t len,
     lower(key,n);
     entry *e=slot(c,key,n,w,now,0);
     if(!e)return 0;
+    if(!e->count) {
+        if(!e->peer)return 0;
+        entry *source=&c->slots[e->peer-1];
+        if(!source->count || source->origin.width!=w || source->peer!=e-c->slots+1)return 0;
+        e=source;
+    }
     if(e->expires<=now || cap<len+(12+w)*e->count) return 0;
     if(name && failed){
         schedule_refresh(c,e,now,1,0);
@@ -193,8 +242,8 @@ static int due(entry *e,uint64_t now,char name[254],d2k_dns_origin *failed) {
 uint64_t d2k_dns_cache_timer(d2k_dns_cache *c,uint64_t now,char name[254],d2k_dns_origin *failed) {
     if(!c->next || c->next>now)return c->next;
     c->next=0;
-    for(unsigned i=0;i<BUCKETS;i++)for(unsigned k=0;k<WAYS;k++){
-        entry *e=&c->slots[i][k];
+    for(unsigned i=0;i<BUCKETS*WAYS;i++){
+        entry *e=&c->slots[i];
         if(!e->refresh)continue;
         if(e->renew_until<=now){e->refresh=0;continue;}
         if(!failed->width)(void)due(e,now,name,failed);

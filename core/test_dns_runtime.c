@@ -74,13 +74,18 @@ static int verify(const char *name,const uint8_t ip[4],uint32_t *ms,void *ctx) {
 }
 /* The client still has its original address for 68 s. No cache lookup
  * occurs before then. Each worker reply needs fresh DNS and HTTPS proof. */
-static void late_client(d2k_dns_runtime *r,int fd,int u,const d2k_meta_ranges *ranges,int countdown) {
-    T(d2k_dns_runtime_scope(r,"other.example\n"));
-    int start=countdown?500:150;
+enum late_case { DIRECT, COUNTDOWN, CANONICAL, PROTECTED };
+static void late_client(d2k_dns_runtime *r,int fd,int u,const d2k_meta_ranges *ranges,enum late_case mode) {
+    T(d2k_dns_runtime_scope(r,mode==PROTECTED?"edge.instagram.com\n":"other.example\n"));
+    int start=150+350*mode;
     d2k_dns_pending *p=d2k_dns_runtime_queue(r);
     d2k_dns_pending_failed(p,"i.instagram.com","57.144.244.192",443);
     uint8_t q[512],answer[512],wire[512];
     size_t n=d2k_dns_question("i.instagram.com",1,81,q,sizeof q);
+    size_t asked=mode==CANONICAL || mode==PROTECTED ?
+        d2k_dns_question("edge.instagram.com",1,81,q,sizeof q):n;
+    /* The canonical owner is compressed against the original question. */
+    const uint8_t cn[]={192,12,0,5,0,1,0,0,3,132,0,7,4,'e','d','g','e',192,14};
     const uint8_t rr[]={192,12,0,1,0,1,0,0,0,60,0,4,57,144,34,192};
     struct pollfd worker={.fd=fd,.events=POLLIN};
     int last=-1,valid_until=0;
@@ -96,29 +101,46 @@ static void late_client(d2k_dns_runtime *r,int fd,int u,const d2k_meta_ranges *r
             T(!memcmp(request.failed,"\x39\x90\xf4\xc0",4));
             memcpy(wire,request.query,n);
             wire[2]=0x81;wire[3]=0x80;wire[7]=1;
-            memcpy(wire+n,rr,sizeof rr);
+            size_t at=n;
+            if(mode==CANONICAL || mode==PROTECTED) {
+                wire[7]=2;
+                memcpy(wire+at,cn,sizeof cn);
+                at+=sizeof cn;
+            }
+            memcpy(wire+at,rr,sizeof rr);
+            if(at!=n)wire[at+1]=(uint8_t)(n+12);
             /* A recursive resolver can return the same record with a
              * decreasing TTL until it obtains a new authoritative answer. */
-            int ttl=countdown?60-sec%60:60;
-            wire[n+9]=(uint8_t)ttl;
+            int ttl=mode==COUNTDOWN?60-sec%60:60;
+            wire[at+9]=(uint8_t)ttl;
             valid_until=sec+(ttl<30?ttl:30);
-            memcpy(wire+n+sizeof rr,request.query+n,22);
-            T(d2k_dns_worker_answer(&request,wire,n+sizeof rr+22,ranges,verify,r,&result));
+            memcpy(wire+at+sizeof rr,request.query+n,22);
+            T(d2k_dns_worker_answer(&request,wire,at+sizeof rr+22,ranges,verify,r,&result));
             T(write(fd,&result,sizeof result)==sizeof result);
             step(r,ms);
             last=sec;
         }
         if(sec==68 || sec==136){
+            if(mode==PROTECTED && sec==136) {
+                T(!d2k_dns_runtime_lease(r,ms));
+                continue;
+            }
             T(d2k_dns_runtime_lease(r,ms)>0);
-            T(write(u,q,n)==(ssize_t)n);
+            if(mode==PROTECTED) {
+                /* A static name must not create demand for another lease
+                 * even before the final native-resolver routing decision. */
+                T(!d2k_dns_pending_reply(p,q,asked,answer,sizeof answer,start+sec));
+                continue;
+            }
+            T(write(u,q,asked)==(ssize_t)asked);
             pump(r,u,ms);
-            T(read(u,answer,sizeof answer)==(ssize_t)n+16);
-            T(!memcmp(answer+n+12,rr+12,4));
-            T(last>sec-30 && answer[n+9]==valid_until-sec);
+            T(read(u,answer,sizeof answer)==(ssize_t)asked+16);
+            T(!memcmp(answer+asked+12,rr+12,4));
+            T(last>sec-30 && answer[asked+9]==valid_until-sec);
         }
     }
     T(!d2k_dns_runtime_lease(r,(start+300)*1000));
-    T(!d2k_dns_pending_reply(p,q,n,answer,sizeof answer,start+300));
+    T(!d2k_dns_pending_reply(p,q,asked,answer,sizeof answer,start+300));
 }
 static char jpeg_cmd[512];
 static FILE *jpeg_open(const char *cmd, const char *mode) {
@@ -377,8 +399,10 @@ int main(void) {
     T(!poll(&no_query,1,0));
     T(!d2k_dns_runtime_lease(r,102000));
     close(notify[0]);close(notify[1]);
-    late_client(r,pair[1],u,&ranges,0);
-    late_client(r,pair[1],u,&ranges,1);
+    late_client(r,pair[1],u,&ranges,DIRECT);
+    late_client(r,pair[1],u,&ranges,COUNTDOWN);
+    late_client(r,pair[1],u,&ranges,CANONICAL);
+    late_client(r,pair[1],u,&ranges,PROTECTED);
     close(pair[1]);
     d2k_dns_runtime_close(r);
     close(u);
