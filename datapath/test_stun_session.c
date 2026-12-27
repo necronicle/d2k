@@ -223,7 +223,7 @@ static void discord_edge_ports(void) {
     wr16(req + 20, 0x8022); /* SOFTWARE, synthetic 100-byte Binding request */
     wr16(req + 22, 76);
     memset(req + 24, 'a', 76);
-    d2k_session *s = d2k_session_new(32, 64);
+    d2k_session *s = d2k_session_new(64, 128);
     CHECK(s != NULL, "edge STUN session allocation");
     if (!s) return;
     d2k_session_set_hook(s, D2K_HOOK_POSTROUTING);
@@ -259,13 +259,13 @@ static void discord_edge_ports(void) {
     for(unsigned i=0;i<3;i++) {
         uint64_t now=90000000000ull+i*101;
         size_t hints=d2k_session_with_sni(s);
-        media_tls_parts(s,"ams.discord.media",i==1?68:67,5,now,i?443:8443,64);
+        media_tls_parts(s,"ams.discord.media",i==1?68:67,5,now,i?443:8080,64);
         CHECK(d2k_session_with_sni(s)==hints+1,"missing SNI from reassembled test ClientHello");
         size_t before=d2k_session_hellos(s);
         size_t n=udp_packet(pkt,0,64140+i,req,sizeof req);
         d2k_result r;
         d2k_session_packet(s,pkt,n,now+2,outbuf,sizeof outbuf,&r);
-        CHECK(!!r.applied==(i==2),"split media TLS must match only the same client on 443");
+        CHECK(!!r.applied==(i==2),"split media TLS must match only the same client and a signalling port");
         CHECK(d2k_session_hellos(s)==before+(i==2),"wrong class after split TLS");
     }
     /* ICE may start before the TLS hint. Retry the previously unnamed
@@ -289,6 +289,25 @@ static void discord_edge_ports(void) {
         d2k_session_packet(s, pkt, n, 181000001000ull + i, outbuf, sizeof outbuf, &result);
         CHECK(!!result.applied == expected, "wrong Discord class plan for STUN port");
         CHECK(d2k_session_hellos(s) == before + expected, "wrong Discord HELLO count");
+    }
+    /* A fresh client can get a non-default WSS port from Discord. No
+       previous hint may mask a missed observation on the next port. */
+    static const uint16_t signalling[] = {2053,2083,2087,2096,8443};
+    for(size_t i=0;i<sizeof signalling/sizeof signalling[0];i++) {
+        uint64_t now=250000000000ull+i*61000000001ull;
+        g_server_port=19320;
+        size_t hints=d2k_session_with_sni(s);
+        media_tls_parts(s,"c-ams23-example.discord.media",67,5,now,signalling[i],i%2?0:64);
+        CHECK(d2k_session_with_sni(s)==hints+1,"missing alternate-port SNI");
+        d2k_result r;
+        size_t n=udp_packet(pkt,0,64200+i,req,sizeof req);
+        d2k_session_packet(s,pkt,n,now+2,outbuf,sizeof outbuf,&r);
+        if(!r.applied)fprintf(stderr,"Discord TCP %u: %s\n",signalling[i],r.skipped?r.skipped:"no result");
+        CHECK(r.applied,"missed Discord media hint on an alternate TLS port");
+        g_server_port=19302;
+        n=udp_packet(pkt,0,64210+i,req,sizeof req);
+        d2k_session_packet(s,pkt,n,now+3,outbuf,sizeof outbuf,&r);
+        CHECK(!r.applied,"alternate TLS port bypassed the exact peer check for shared STUN");
     }
     g_server_port = 3478;
     d2k_session_free(s);
