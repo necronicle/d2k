@@ -1608,6 +1608,18 @@ static const d2k_plan *find_probe(d2k_plantab *t, const d2k_addr_probe_flow *flo
         }
     }
     if (class_plan) {
+        /* A scoped trial already won above. Once it is retired, an
+           acknowledged voice endpoint outranks the still-live class lease.
+           Never attach the class generation to the endpoint's execution. */
+        uint8_t family = flow->family ? flow->family : 4;
+        const uint8_t *addr = family == 6 ? flow->dst_ip6 : flow->dst_ip4;
+        entry *endpoint = find_endpoint(t, addr, family,
+                                        flow->dst_port_be, D2K_PLAN_SHAPE_VOICE, 17);
+        if (endpoint) {
+            endpoint->last_used_ns = now_ns;
+            if (trial_id_out) d2k_plantab_trial(t, endpoint->plan, trial_id_out);
+            return endpoint->plan;
+        }
         if (trial_id_out) memcpy(trial_id_out, class_plan->trial_id, D2K_TRIAL_ID_LEN);
         return class_plan->plan;
     }

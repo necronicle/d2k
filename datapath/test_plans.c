@@ -205,6 +205,22 @@ static void test_voice_class_probe(void) {
     flow.transport=17;
     CHECK(!d2k_plantab_find_voice_probe(t,&flow,100,NULL,1), "истёкший класс-план");
     CHECK(d2k_plantab_set_addr_probe(t,&key,trial,101,200,mkdeny())==-2, "шаблон QUIC принят");
+
+    /* A restored service has no install token. Do not copy the class token
+       into its execution, or match just the first bytes of an IPv6 address. */
+    d2k_addr_probe_flow key6={.family=6,.transport=17};
+    d2k_addr_probe_flow flow6={.family=6,.transport=17,.src_ip6={0x20,1,0xd,0xb8,1},
+        .dst_ip6={0x20,1,0xd,0xb8,2},.src_port_be=htons(48000),.dst_port_be=htons(50004)};
+    d2k_plan *class6=voice_plan(), *service6=voice_plan();
+    uint8_t id[16]={1};
+    CHECK(!d2k_plantab_set_addr_probe(t,&key6,trial,102,200,class6),"restore IPv6 class");
+    CHECK(!d2k_plantab_set_endpoint(t,flow6.dst_ip6,6,flow6.dst_port_be,103,service6,
+          D2K_PLAN_SHAPE_VOICE),"restore IPv6 voice endpoint");
+    CHECK(d2k_plantab_find_voice_probe(t,&flow6,104,id,1)==service6 &&
+          !memcmp(id,(const uint8_t[16]){0},16),"restored endpoint inherited class token");
+    flow6.dst_ip6[15]++;
+    CHECK(d2k_plantab_find_voice_probe(t,&flow6,105,id,1)==class6 &&
+          !memcmp(id,trial,16),"another IPv6 endpoint lost the class");
     d2k_plantab_free(t);
 }
 

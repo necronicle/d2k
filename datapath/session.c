@@ -756,7 +756,10 @@ static int media_peer_matches(const struct media_peer *m,uint8_t family,
 }
 
 static void media_observe(d2k_session *s,const uint8_t *name,size_t len,uint8_t family,
-                          const uint8_t *client,const uint8_t *server,uint64_t now) {
+                          const uint8_t *client,const uint8_t *server,uint16_t port,uint64_t now) {
+    /* Discord can announce a non-default WSS endpoint. Limit hints to
+       the HTTPS ports of its edge and still require the media SNI. */
+    if(port!=443 && port!=2053 && port!=2083 && port!=2087 && port!=2096 && port!=8443)return;
     static const uint8_t suffix[]=".discord.media";
     size_t n=sizeof suffix-1;
     if(len<=n || !name_same(name+len-n,n,suffix,n))return;
@@ -3748,6 +3751,11 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
                                        hello_len > fl->tcp_initial_server_window));
                 }
                 if (!fl->controller_probe) {
+                    /* A split ClientHello can reveal the media SNI only
+                       after TCP reassembly, including observation-only mode. */
+                    if (complete.have_sni)
+                        media_observe(s,hello+complete.sni_off,complete.sni_len,ip.family,
+                                      ip.src.bytes,ip.dst.bytes,rd16(t+2),now_ns);
                     memcpy(s->last_hello[k], hello, hello_len);
                     s->last_hello_len[k] = hello_len;
                     /* Опции — с ЭТОГО пакета: они у потока одни на все сегменты. */
@@ -3954,9 +3962,9 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
         memcpy(&sport_be, t + 0, 2);
         size_t tcp_misses_before = d2k_plantab_shape_misses(s->plans);
         memcpy(&dport_be, t + 2, 2);
-        if(!controller_probe && tls.have_sni && t[2]==1 && t[3]==187)
+        if(!fl->controller_probe && tls.have_sni)
             media_observe(s,pkt+payload_off+tls.sni_off,tls.sni_len,ip.family,
-                          ip.src.bytes,ip.dst.bytes,now_ns);
+                          ip.src.bytes,ip.dst.bytes,rd16(t+2),now_ns);
         if(!controller_probe && tls.have_sni && tls.sni_len<256 && seen_shape!=D2K_PLAN_SHAPE_ANY) {
             d2k_pf_scope scope={.family=ip.family,.shape=seen_shape,.server_port=dport_be,
                 .path=s->packet_path};
