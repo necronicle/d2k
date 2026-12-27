@@ -3748,6 +3748,11 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
                                        hello_len > fl->tcp_initial_server_window));
                 }
                 if (!fl->controller_probe) {
+                    /* A split ClientHello can reveal the media SNI only
+                       after TCP reassembly, including observation-only mode. */
+                    if (complete.have_sni && rd16(t+2)==443)
+                        media_observe(s,hello+complete.sni_off,complete.sni_len,ip.family,
+                                      ip.src.bytes,ip.dst.bytes,now_ns);
                     memcpy(s->last_hello[k], hello, hello_len);
                     s->last_hello_len[k] = hello_len;
                     /* Опции — с ЭТОГО пакета: они у потока одни на все сегменты. */

@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -253,6 +253,20 @@ static void discord_edge_ports(void) {
         d2k_session_packet(s,pkt,n,now,outbuf,sizeof outbuf,&r);
         CHECK(!!r.applied==cases[i].expected,"wrong Discord media hint decision");
         CHECK(d2k_session_hellos(s)==before+cases[i].expected,"STUN classification leaked");
+    }
+    /* SNI starts at byte 61. The second TCP segment completes the name. */
+    g_server_port=19300;
+    for(unsigned i=0;i<3;i++) {
+        uint64_t now=90000000000ull+i*101;
+        size_t hints=d2k_session_with_sni(s);
+        media_tls_parts(s,"ams.discord.media",i==1?68:67,5,now,i?443:8443,64);
+        CHECK(d2k_session_with_sni(s)==hints+1,"missing SNI from reassembled test ClientHello");
+        size_t before=d2k_session_hellos(s);
+        size_t n=udp_packet(pkt,0,64140+i,req,sizeof req);
+        d2k_result r;
+        d2k_session_packet(s,pkt,n,now+2,outbuf,sizeof outbuf,&r);
+        CHECK(!!r.applied==(i==2),"split media TLS must match only the same client on 443");
+        CHECK(d2k_session_hellos(s)==before+(i==2),"wrong class after split TLS");
     }
     media_tls(s,"a.discord.media",67,4,181000000001ull);
     for (size_t i = 0; i < sizeof ports / sizeof ports[0]; i++) {
