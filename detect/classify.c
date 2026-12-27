@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -1047,6 +1047,7 @@ static void merge_known_box(const d2k_box_props *k, d2k_dprops *pr)
     if (pr->hop_ttl <= 0 && k->hops > 0) { pr->hop_ttl = k->hops; }
 }
 
+/* 1 hit, 0 no hit, -1 unfinished because the deadline was reached. */
 static int sweep_poisons(const char *host, const char *port, const d2k_trigger *tr,
                          const d2k_opts *opt, d2k_result *res, d2k_poison *hit,
                          int64_t limit_ms)
@@ -1129,6 +1130,8 @@ static int sweep_poisons(const char *host, const char *port, const d2k_trigger *
                 int nc = d2k_compose_composite_needed(&eff, comp, 2);
                 const d2k_trigger *dm = d2k_opts_decoy(opt);
                 for (int ci = 0; ci < nc && dm && dm->len >= 10; ci++) {
+                    /* Keep the property hit if there is no time for a refinement. */
+                    if (limit_ms > 0 && d2k_now_ms() >= limit_ms) break;
                     if (d2k_opts_skipped(opt, comp[ci].name) ||
                         !d2k_opts_acceptable(opt, &comp[ci])) { continue; }
                     comp[ci].decoy = dm->payload;
@@ -1168,6 +1171,7 @@ static int sweep_poisons(const char *host, const char *port, const d2k_trigger *
                 return 1;
             }
         }
+        if (limit_ms > 0 && d2k_now_ms() >= limit_ms) return -1;
         if (raw_doubted(res) &&
             !raw_recheck(ip4, family, pnum, opt, res, &props0, d2k_trigger_offers_ts(tr))) {
             return 0;
@@ -1185,7 +1189,7 @@ static int sweep_poisons(const char *host, const char *port, const d2k_trigger *
                 break;
             }
             if (limit_ms > 0 && d2k_now_ms() >= limit_ms) {
-                break;
+                return -1;
             }
             if (!d2k_poison_supports_family(&cands[k], family) ||
                 d2k_opts_skipped(opt, cands[k].name)) {
@@ -1226,9 +1230,10 @@ static int sweep_poisons(const char *host, const char *port, const d2k_trigger *
             obs->fail = done - pass;
             candidate_save(opt, &cands[k], obs);
             obs_done(opt, obs);
-            if (raw_doubted(res) &&
-            !raw_recheck(ip4, family, pnum, opt, res, &props0, d2k_trigger_offers_ts(tr))) {
-                return 0;
+            if (raw_doubted(res)) {
+                if (limit_ms > 0 && d2k_now_ms() >= limit_ms) return -1;
+                if (!raw_recheck(ip4, family, pnum, opt, res, &props0, d2k_trigger_offers_ts(tr)))
+                    return 0;
             }
             if (pass == opt->repeats && d2k_opts_acceptable(opt, &cands[k])) {
                 *hit = cands[k];
@@ -1262,6 +1267,7 @@ static int sweep_poisons(const char *host, const char *port, const d2k_trigger *
         if (answered_by_props(res, &p)) {
             continue;
         }
+        if (limit_ms > 0 && d2k_now_ms() >= limit_ms) return -1;
         snprintf(pname, sizeof(pname), "poison:%s", p.name);
         obs = d2k_trace_add(res, pname);
         obs->delay_ms = p.gap_ms;
@@ -1289,9 +1295,10 @@ static int sweep_poisons(const char *host, const char *port, const d2k_trigger *
         }
         candidate_save(opt, &p, obs);
         obs_done(opt, obs);
-        if (raw_doubted(res) &&
-            !raw_recheck(ip4, family, pnum, opt, res, &props0, d2k_trigger_offers_ts(tr))) {
-            return 0;
+        if (raw_doubted(res)) {
+            if (limit_ms > 0 && d2k_now_ms() >= limit_ms) return -1;
+            if (!raw_recheck(ip4, family, pnum, opt, res, &props0, d2k_trigger_offers_ts(tr)))
+                return 0;
         }
         /* Единогласие обязательно: одна случайная удача назначила бы
          * стратегией то, что не работает. */
@@ -1422,7 +1429,8 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
      * полного ожидания ответа: поле 04.12.2026, googlevideo
      * rr1---sn-u14g55-cc — 3,5 минуты на одну цель, из них восемь вопросов о
      * свойствах по ~13 с, все с нулём. Работающая цель кончается за 20–30 с,
-     * поэтому срок 60 с не отсекает найденного. Срок объявляется в вердикте и
+     * но при молчащем контроле один только вход в замер может занять
+     * свыше минуты (#90). Срок объявляется в вердикте и
      * трассе («срок замера истёк»), а не выдаётся за измеренное «нет»; замер
      * после этого откладывается обычным порядком. joint_budget_ms проверки
      * подменяет срок целиком — им пользуется стенд. */
@@ -1612,6 +1620,8 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
         int control_ok = 1;
         d2k_poison hit;
         if (opt->control.len > 0) {
+            if (D2K_CLASSIFY_EXPIRED())
+                D2K_CLASSIFY_STOP("срок замера истёк до контроля, повтор позже");
             /* Контроль засчитывается по ОДНОМУ проходу (control_ok ниже), так
              * что после первого прохода повторы его не изменят. */
             d2k_tally ctl = measure(host, port, &opt->control, opt, "control", NULL, 0,
@@ -1630,6 +1640,10 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
          * ДОКАЗЫВАЕТ, что решение принимается по содержимому. Поэтому идём
          * дальше, а вердикт без базы просто не будет утверждать лишнего. */
         if (!control_ok) {
+            /* The default silent-control branch gets one chance to establish
+             * reachability. A caller-supplied deadline includes this step. */
+            if (opt->joint_budget_ms && D2K_CLASSIFY_EXPIRED())
+                D2K_CLASSIFY_STOP("срок замера истёк до проверки подтверждения данных, повтор позже");
             /* 2б. ПРИНИМАЕТ ЛИ АДРЕС ДАННЫЕ ВООБЩЕ (задача 54). Молчание
              * контроля без поручительства двусмысленно: сервер может не
              * обслуживать имя приманки (googlevideo). Но подтверждение байта
@@ -1673,6 +1687,12 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
                 obs->fail++;
             }
             obs_done(opt, obs);
+            /* #90. A positive neutral ACK after silent TLS and control is
+             * the first proof that the peer accepts data. Allow the existing
+             * property interval from that point once. Never renew it on a
+             * failed question, or override an explicit whole-run deadline. */
+            if (observed && obs->pass && !opt->joint_budget_ms)
+                limit_ms = d2k_now_ms() + D2K_CLASSIFY_LIMIT_MS;
             if (observed && obs->pass == 0 && obs->fail == opt->repeats) {
                 res->verdict = D2K_DV_ADDRESS;
                 snprintf(res->reason, sizeof(res->reason),
@@ -1687,7 +1707,10 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
             D2K_CLASSIFY_STOP("срок замера истёк до перебора — ни свойства, ни гипотезы "
                               "не досказаны; повтор позже");
         if (!opt->no_raw && d2k_raw_supported()) {
-            if (sweep_poisons(host, port, tr, opt, res, &hit, limit_ms)) {
+            int found = sweep_poisons(host, port, tr, opt, res, &hit, limit_ms);
+            if (found < 0)
+                D2K_CLASSIFY_STOP("срок замера истёк — проверены не все свойства и гипотезы; повтор позже");
+            if (found) {
                 res->verdict = D2K_DV_POISONABLE;
                 res->boundary = 0;
                 res->hit = hit;

@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -505,8 +505,9 @@ static void known_into(d2k_dprops *pr, prop_set s, int8_t v)
  * (повторы разошлись либо зонд не ушёл). */
 static int hop_step(const uint8_t *ip4, uint8_t family, uint16_t port,
                     const d2k_trigger *tr, const d2k_opts *opt, d2k_result *res,
-                    int ttl, int reps, int badsum)
+                    int ttl, int reps, int badsum, int64_t limit_ms)
 {
+    if (limit_ms > 0 && d2k_now_ms() >= limit_ms) return -1;
     d2k_poison p;
     d2k_obs *obs;
     char err[160];
@@ -562,8 +563,9 @@ static int hop_step(const uint8_t *ip4, uint8_t family, uint16_t port,
     return -1; /* повторы разошлись — шаг не решён */
 }
 
-int d2k_hop_search(const uint8_t *ip4, uint8_t family, uint16_t port,
-                   const d2k_trigger *tr, const d2k_opts *opt, d2k_result *res)
+static int hop_search_until(const uint8_t *ip4, uint8_t family, uint16_t port,
+                            const d2k_trigger *tr, const d2k_opts *opt, d2k_result *res,
+                            int64_t limit_ms)
 {
     /* Сумму коробка сверяет — битую фальшивку не возьмёт; иначе берём её и
        получаем монотонный проход. «Не измерено» здесь читается как «можно
@@ -575,16 +577,16 @@ int d2k_hop_search(const uint8_t *ip4, uint8_t family, uint16_t port,
         if (d2k_detect_stopped(&opt->cancel)) { return 0; }
         /* Потолок обязан проходить: иначе фальшивку с битой суммой не глотает
            ни коробка (и тогда лестница ниже бесполезна), ни путь. */
-        if (hop_step(ip4, family, port, tr, opt, res, hi, 1, 1) == 1) {
+        if (hop_step(ip4, family, port, tr, opt, res, hi, 1, 1, limit_ms) == 1) {
             while (hi - lo > 1) {
                 int mid = (lo + hi) / 2;
                 int rc;
                 if (d2k_detect_stopped(&opt->cancel)) { return 0; }
-                rc = hop_step(ip4, family, port, tr, opt, res, mid, 1, 1);
+                rc = hop_step(ip4, family, port, tr, opt, res, mid, 1, 1, limit_ms);
                 if (rc < 0) { return 0; }
                 if (rc > 0) { hi = mid; } else { lo = mid; }
             }
-            if (hop_step(ip4, family, port, tr, opt, res, hi, opt->repeats, 1) != 1) { return 0; }
+            if (hop_step(ip4, family, port, tr, opt, res, hi, opt->repeats, 1, limit_ms) != 1) { return 0; }
             res->props.hop_ttl = hi;
             /* Сумму коробка не сверяет — это тот же факт, добытый этим же
                зондом, и терять его незачем (§2.4: пишем только по проходу). */
@@ -633,7 +635,7 @@ int d2k_hop_search(const uint8_t *ip4, uint8_t family, uint16_t port,
     for (k = 0; k < sizeof ladder / sizeof ladder[0]; k++) {
         int rc;
         if (d2k_detect_stopped(&opt->cancel)) { return 0; }
-        rc = hop_step(ip4, family, port, tr, opt, res, ladder[k], 1, 0);
+        rc = hop_step(ip4, family, port, tr, opt, res, ladder[k], 1, 0, limit_ms);
         if (rc < 0) { return 0; }
         if (rc > 0) { hi = ladder[k]; break; }
         /* ПРОМАХ НА ЛЕСТНИЦЕ НИЧЕГО НЕ ГОВОРИТ О ГРАНИЦЕ. Он объясняется и
@@ -648,20 +650,26 @@ int d2k_hop_search(const uint8_t *ip4, uint8_t family, uint16_t port,
         int mid = (lo + hi) / 2;
         int rc;
         if (d2k_detect_stopped(&opt->cancel)) { return 0; }
-        rc = hop_step(ip4, family, port, tr, opt, res, mid, 1, 0);
+        rc = hop_step(ip4, family, port, tr, opt, res, mid, 1, 0, limit_ms);
         if (rc < 0) { return 0; }
         if (rc > 0) { hi = mid; } else { lo = mid; }
     }
     /* НАЙДЕННОЕ ЧИСЛО ПРОВЕРЯЕТСЯ ПОВТОРАМИ: до этой строки был поиск, здесь
        — замер. Не прошло единогласно — расстояние НЕ ИЗМЕРЕНО (§2.4), и
        гипотезы из него не берутся. */
-    if (hop_step(ip4, family, port, tr, opt, res, hi, opt->repeats, 0) != 1) { return 0; }
+    if (hop_step(ip4, family, port, tr, opt, res, hi, opt->repeats, 0, limit_ms) != 1) { return 0; }
     res->props.hop_ttl = hi;
     return hi;
 }
 
 /* runProperties задаёт вопросы и заполняет вектор. Возвращает первую
  * гипотезу, которая сама по себе сработала, если такая была. */
+int d2k_hop_search(const uint8_t *ip4, uint8_t family, uint16_t port,
+                   const d2k_trigger *tr, const d2k_opts *opt, d2k_result *res)
+{
+    return hop_search_until(ip4, family, port, tr, opt, res, 0);
+}
+
 int d2k_run_properties(const uint8_t ip4[4], uint16_t port,
     const d2k_trigger *tr, const d2k_opts *opt, d2k_result *res, d2k_poison *hit)
 {
@@ -711,7 +719,7 @@ int d2k_run_properties_family(const uint8_t *ip4, uint8_t family, uint16_t port,
             snprintf(o->err, sizeof(o->err),
                      "срок замера истёк — вопросы о свойствах не досказаны");
             if (opt->on_obs) { opt->on_obs(opt->on_obs_ctx, o); }
-            break;
+            return 0; /* No distance probes after expiry. */
         }
         if (d2k_opts_skipped(opt, p.name)) {
             continue;
@@ -968,11 +976,11 @@ int d2k_run_properties_family(const uint8_t *ip4, uint8_t family, uint16_t port,
            векторе: оно знание из каталога, а не находка этого зонда. */
         if (!d2k_opts_skipped(opt, kp.name) && !d2k_detect_stopped(&opt->cancel) &&
             hop_step(ip4, family, port, tr, opt, res, opt->known.hops, opt->repeats,
-                     kb) > 0) {
+                     kb, limit_ms) > 0) {
             if (d2k_opts_acceptable(opt, &kp)) { *hit = kp; return 1; }
         }
     } else if (!d2k_detect_stopped(&opt->cancel)) {
-        int hops = d2k_hop_search(ip4, family, port, tr, opt, res);
+        int hops = hop_search_until(ip4, family, port, tr, opt, res, limit_ms);
         if (hops > 0) {
             /* Последний шаг поиска прошёл единогласно — это и есть
                доказательство на проводе, второй раз его не покупаем. */

@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -314,12 +314,38 @@ typedef struct {
 /* Фильтр находок, как plannable_hit в bridge.c: NULL — берётся любая. */
 static int (*g_accept)(const d2k_poison *p, void *ctx);
 
+/* Move the classifier's existing monotonic test clock at completed question
+ * boundaries. No slow external peer or wall-clock sleeps in #90 / #102. */
+static const char *expire_at;
+static int clock_gate, expired_questions;
+static void timed_observation(void *ctx, const d2k_obs *o)
+{
+    (void)ctx;
+    const char *q = o->probe;
+    if (clock_gate) {
+        if (!strcmp(q, "whole")) d2k_clock_offset_ms += 18000;
+        else if (!strcmp(q, "split")) d2k_clock_offset_ms += 19000;
+        else if (!strcmp(q, "response-gate")) d2k_clock_offset_ms += 9000;
+        else if (!strcmp(q, "control")) d2k_clock_offset_ms += 18000;
+        else if (!strcmp(q, "neutral-ack")) d2k_clock_offset_ms += 100;
+        else if (!strcmp(q, "свойство:плотная серия")) d2k_clock_offset_ms += 43000;
+    }
+    if (expire_at && !strncmp(q, expire_at, strlen(expire_at))) {
+        expired_questions++;
+        d2k_clock_offset_ms += 61000;
+    }
+}
+
 static void run(const scenario *s, d2k_result *res)
 {
     d2k_opts opt;
     d2k_trigger t;
     memset(&opt, 0, sizeof opt);
     opt.joint_budget_ms = g_budget_ms;
+    if (clock_gate || expire_at) {
+        opt.preflight_auto = clock_gate;
+        opt.on_obs = timed_observation;
+    }
     opt.allow_loopback = 1;
     opt.run_cache = g_run_cache;
     if (g_checkpoint_stop_enabled) {
@@ -363,6 +389,10 @@ static void run(const scenario *s, d2k_result *res)
     memcpy(t.payload, PAY, sizeof(PAY) - 1);
     t.len = sizeof(PAY) - 1;
     t.accept = D2K_ACCEPT_ANY;
+    if (clock_gate) {
+        char err[100];
+        CHECK(!d2k_trigger_tls("gate.example", 1, &t, err, sizeof err), "timed TLS fixture");
+    }
 
     g_script = s->script;
     g_default = s->dflt ? s->dflt : "-";
@@ -1826,21 +1856,21 @@ static void test_hop_checkpoint_scope(void) {
     opt.run_cache = &cache;
     g_res = &result; g_script = NULL; g_default = "+";
     g_poison_calls = 0; g_hop_box = 0; g_composed_error = 0;
-    CHECK(hop_step(ip, 4, 443, &trigger, &opt, &result, 12, 1, 1) == 1,
+    CHECK(hop_step(ip, 4, 443, &trigger, &opt, &result, 12, 1, 1, 0) == 1,
           "initial hop sample");
-    CHECK(hop_step(ip, 4, 443, &trigger, &opt, &result, 12, 3, 1) == 1 &&
+    CHECK(hop_step(ip, 4, 443, &trigger, &opt, &result, 12, 3, 1, 0) == 1 &&
           g_poison_calls == 4, "one sample cannot satisfy three-repeat confirmation");
-    CHECK(hop_step(ip, 4, 443, &trigger, &opt, &result, 12, 3, 1) == 1 &&
+    CHECK(hop_step(ip, 4, 443, &trigger, &opt, &result, 12, 3, 1, 0) == 1 &&
           g_poison_calls == 4, "completed identical hop question repeated");
     context++;
     CHECK(d2k_run_cache_bind(&cache, &context, sizeof context), "rebind hop context");
-    CHECK(hop_step(ip, 4, 443, &trigger, &opt, &result, 12, 3, 1) == 1 &&
+    CHECK(hop_step(ip, 4, 443, &trigger, &opt, &result, 12, 3, 1, 0) == 1 &&
           g_poison_calls == 7, "changed context reused old hop evidence");
     g_default = "e";
-    CHECK(hop_step(ip, 4, 443, &trigger, &opt, &result, 13, 1, 1) == -1,
+    CHECK(hop_step(ip, 4, 443, &trigger, &opt, &result, 13, 1, 1, 0) == -1,
           "local hop error not reported");
     g_default = "+";
-    CHECK(hop_step(ip, 4, 443, &trigger, &opt, &result, 13, 1, 1) == 1 &&
+    CHECK(hop_step(ip, 4, 443, &trigger, &opt, &result, 13, 1, 1, 0) == 1 &&
           g_poison_calls == 9, "local error was cached as a network answer");
     d2k_run_cache_clear(&cache);
     g_default = "-"; g_res = NULL;
@@ -1930,6 +1960,61 @@ static void test_classify_time_limit(void) {
     fresh_process();
 }
 
+static void test_deadline_boundaries(void)
+{
+    static const script_ent pass[] = {{"badsum-x7", "+"}, {NULL, NULL}};
+    const scenario delayed = {"90", pass, "-", NULL, "-", 0, "+", 0, NULL, NULL, 0};
+    const scenario quiet = {"102", NULL, "-", NULL, "-", 0, "+", 0, NULL, NULL, 0};
+    const char *at[] = {"свойство:перекрытие слева", "свойство:расстояние до коробки", "poison:"};
+    const int64_t saved = d2k_clock_offset_ms;
+    d2k_result r;
+    fresh_process();
+    clock_gate = gate_silent = 1;
+    run(&delayed, &r);
+    CHECK(r.has_hit && !strcmp(r.hit.name, "badsum-x7") && r.duration_ms >= 107000,
+          "#90: first neutral ACK after a silent control lost the observation: %s", r.reason);
+    g_budget_ms = 60000;
+    fresh_process();
+    run(&delayed, &r);
+    CHECK(!r.has_hit && r.verdict == D2K_DV_INCONCLUSIVE &&
+          strstr(r.reason, "срок замера истёк") && !g_poison_calls,
+          "#90: explicit whole-run deadline was extended");
+    CHECK(!find_obs(&r, "neutral-ack"), "#90: ACK question started after hard deadline");
+    g_budget_ms = 43000;
+    fresh_process();
+    run(&delayed, &r);
+    CHECK(!find_obs(&r, "control") && !find_obs(&r, "neutral-ack") && !r.has_hit &&
+          r.verdict == D2K_DV_INCONCLUSIVE && strstr(r.reason, "срок замера истёк"),
+          "#90: control started after hard deadline");
+    g_budget_ms = 0;
+    fresh_process();
+    run(find_sc("addr-silent"), &r);
+    CHECK(!g_poison_calls && !r.has_hit && r.verdict==D2K_DV_ADDRESS,
+          "#90: silence extended the property interval");
+    clock_gate = gate_silent = 0;
+    fresh_process();
+    expired_questions = 0;
+    expire_at = "свойство:плотная серия";
+    run(&delayed, &r);
+    CHECK(expired_questions == 1 && r.has_hit && !strcmp(r.hit.name, "badsum-x7"),
+          "#102: lost completed observation at the deadline: %s", r.reason);
+    for (size_t i = 0; i < sizeof at / sizeof at[0]; i++) {
+        fresh_process();
+        expired_questions = 0;
+        expire_at = at[i];
+        run(&quiet, &r);
+        CHECK(expired_questions == 1 && !r.has_hit && r.verdict == D2K_DV_INCONCLUSIVE &&
+              strstr(r.reason, "срок замера истёк"),
+              "#102: %s ran %d times, reason %s", at[i], expired_questions, r.reason);
+        if (i == 0)
+            CHECK(!find_obs(&r, "свойство:расстояние до коробки, TTL 64") &&
+                  !find_obs(&r, "poison:badsum-x7"), "#102: continued after property deadline");
+    }
+    expire_at = NULL;
+    d2k_clock_offset_ms = saved;
+    fresh_process();
+}
+
 int main(void)
 
 {
@@ -1947,6 +2032,7 @@ int main(void)
     test_split_uses_runtime();
     test_split_recovers_only_unsent_transport_failure();
     test_classify_time_limit();
+    test_deadline_boundaries();
     bind_list_names();
     if (getenv("CAPTURE")) {
         int i;
