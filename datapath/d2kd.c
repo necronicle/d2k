@@ -1255,13 +1255,14 @@ static void http80_cut(void *ctx, const d2k_http80_res *r) {
 }
 
 static int http80_step(d2k_nfq *q, d2k_raw *raw, d2k_ctl *ctl, uint32_t id,
-                       const uint8_t *p, size_t n, uint64_t t, uint64_t kstamp, d2k_http80_res *observation) {
+                       const uint8_t *p, size_t n, uint64_t t, uint64_t kstamp,
+                       uint32_t route_gate, d2k_http80_res *observation) {
     if (!http80) { return 0; }
     static uint8_t out[D2K_HTTP80_TARGET_MAX + 1024];
     static uint8_t rst[128];
     char err[200];
     d2k_http80_res r;
-    d2k_http80_packet(http80, p, n, t, kstamp, raw ? out : NULL, raw ? sizeof out : 0,
+    d2k_http80_packet(http80, p, n, t, kstamp, route_gate, raw ? out : NULL, raw ? sizeof out : 0,
                       rst, sizeof rst, &r);
     *observation=r;
     if (r.response == D2K_HTTP80_CUT) { http80_cut(ctl, &r); }
@@ -3065,7 +3066,7 @@ int main(int argc, char **argv) {
                         !(probe_mark && np.have_mark && np.mark == probe_mark) &&
                         http80_step(q, mode == MODE_APPLY ? raw : NULL, ctl, np.id,
                                     np.payload, np.payload_len, t,
-                                    np.have_tstamp ? np.tstamp_ns : 0, &http_observation)) {
+                                    np.have_tstamp ? np.tstamp_ns : 0, route_gate, &http_observation)) {
                         continue;
                     }
 
@@ -3596,7 +3597,7 @@ int main(int argc, char **argv) {
                         if (d2k_preflight_path_complete_on(sess,np.payload,np.payload_len,t,&pf_io,preflight_path))
                             fprintf(stderr,"d2kd: preflight cleanup send failed\n");
                     }
-                    if(!controller_probe && np.have_payload && !np.truncated) {
+                    if(!route_gate && !controller_probe && np.have_payload && !np.truncated) {
                         d2k_http80_delivered(http80,np.payload,np.payload_len,
                             !original_failed && !delayed_originals && verdict==D2K_NF_ACCEPT,
                             &http_observation);
@@ -3612,7 +3613,7 @@ int main(int argc, char **argv) {
                     }
                     /* One live-request result after the actual raw sends and
                        NFQUEUE verdict. PREPARED alone is never success. */
-                    if (!controller_probe && np.have_payload && !np.truncated) {
+                    if (!route_gate && !controller_probe && np.have_payload && !np.truncated) {
                         d2k_http_trace_outcome outcome = {
                             .apply = mode == MODE_APPLY,
                             .output_failed = output_failed,

@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -417,7 +417,7 @@ static void split_release(void *ctx,uint32_t id,const uint8_t *pkt,size_t n,
     }
 }
 static void split_observe(d2k_http80 *h,const uint8_t *p,size_t n,uint64_t time,d2k_http80_res *r) {
-    uint8_t out[4096],rst[128];d2k_http80_packet(h,p,n,time,0,out,sizeof out,rst,sizeof rst,r);
+    uint8_t out[4096],rst[128];d2k_http80_packet(h,p,n,time,0,0,out,sizeof out,rst,sizeof rst,r);
 }
 static void live_split_identity(void) {
     for(int family=4;family<=6;family+=2)for(int later=0;later<2;later++)for(int expiry=0;expiry<2;expiry++) {

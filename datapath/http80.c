@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -357,7 +357,7 @@ static void request_feed(flow *f,uint32_t seq,const uint8_t *p,size_t n) {
 }
 
 void d2k_http80_packet(d2k_http80 *h, const uint8_t *pkt, size_t len, uint64_t now,
-                       uint64_t ks,
+                       uint64_t ks, uint32_t route_gate,
                        uint8_t *out, size_t out_cap, uint8_t *rst, size_t rst_cap,
                        d2k_http80_res *r) {
     if (!r) { return; }
@@ -383,6 +383,12 @@ void d2k_http80_packet(d2k_http80 *h, const uint8_t *pkt, size_t len, uint64_t n
     size_t plen = v.total - v.l4 - thl;
 
     flow *f = find(h, v.family, client, cport, server, 80, now);
+    /* #95: replies can be unmarked. Never let an old request on a
+     * now excluded tuple trigger a portal action, retry or cut event. */
+    if (route_gate) {
+        if (f) { f->state = ST_FREE; }
+        return;
+    }
 
     if (to_server) {
         if ((flags & 0x12) == 0x02) {          /* SYN без ACK: новый поток */

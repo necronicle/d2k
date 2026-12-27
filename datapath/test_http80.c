@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "d2k_http80.h"
+#include "d2k_routemark.h"
 #include "d2k_wire.h"
 #include "d2k_httpup.h"
 #include "d2k_http_response.h"
@@ -90,7 +91,7 @@ static const char INJECT[] =
 #define SISN 5000000u
 
 static uint8_t b[4096];
-#define PKT(h, p, n, t, res) d2k_http80_packet((h), (p), (n), (t), 0, out, sizeof out, rst, sizeof rst, (res))
+#define PKT(h, p, n, t, res) d2k_http80_packet((h), (p), (n), (t), 0, 0, out, sizeof out, rst, sizeof rst, (res))
 static d2k_http80_res r;
 static uint8_t out[2048], rst[128];
 
@@ -124,6 +125,40 @@ static flow flow6(uint16_t cport) {
     f.server[0] = 0x2a; f.server[1] = 0x02; f.server[15] = 0x80;
     f.cport = cport; f.sport = 80;
     return f;
+}
+
+/* A policy mark belongs to the original direction. The return packets
+ * have no mark, even when a previously watched tuple is reused. */
+static void test_excluded_http(int v6) {
+    d2k_http80 *h = d2k_http80_new();
+    flow f = v6 ? flow6(51000) : flow4(51000);
+    flow other = v6 ? flow6(51001) : flow4(51001);
+    const uint32_t end = CISN + 1 + (uint32_t)strlen(GET);
+    const uint64_t t = 1000 * MS;
+    open_flow(h, &other, t, GET);
+    open_flow(h, &f, t, GET);
+    CHECK(!d2k_http80_set_https(h, "rutracker.org", 13, 2*t), "set HTTPS for policy test");
+    /* Old unmarked request is still pending. Marked retry must retire
+     * just this observation, otherwise a plain reply can trigger a 307. */
+    size_t n = pkt(&f, 1, F_ACK | F_PSH, CISN + 1, SISN + 1, GET, b);
+    d2k_http80_packet(h,b,n,t+99*MS,0,D2K_ROUTE_OUTSIDE,out,sizeof out,rst,sizeof rst,&r);
+    CHECK(!r.response && !r.injection && r.action == D2K_HTTP80_PASS, "excluded retry observed");
+    n = pkt(&f, 0, F_ACK | F_PSH | F_FIN, SISN + 1, end, INJECT, b);
+    PKT(h, b, n, t + 99 * MS + 700000ull, &r);
+    CHECK(!r.response && !r.injection && r.action == D2K_HTTP80_PASS, "excluded reply changed");
+    n = pkt(&other, 0, F_ACK | F_PSH | F_FIN, SISN + 1, end, INJECT, b);
+    PKT(h, b, n, t + 99 * MS + 700000ull, &r);
+    CHECK(r.injection && r.action == D2K_HTTP80_REPLACE, "other request lost");
+    n = pkt(&f, 1, F_SYN, CISN, 0, NULL, b);
+    d2k_http80_packet(h,b,n,2*t,0,D2K_ROUTE_OUTSIDE,out,sizeof out,rst,sizeof rst,&r);
+    n = pkt(&f, 0, F_SYN | F_ACK, SISN, CISN + 1, NULL, b);
+    PKT(h, b, n, 2*t + 98 * MS, &r);
+    n = pkt(&f, 1, F_ACK | F_PSH, CISN + 1, SISN + 1, GET, b);
+    d2k_http80_packet(h,b,n,2*t+99*MS,0,D2K_ROUTE_OUTSIDE,out,sizeof out,rst,sizeof rst,&r);
+    CHECK(d2k_http80_get_stats(h).requests == 2, "excluded request counted");
+    open_flow(h, &f, 3*t, GET);
+    CHECK(d2k_http80_get_stats(h).requests == 3, "new allowed SYN ignored");
+    d2k_http80_free(h);
 }
 
 static void test_field_injection(int v6) {
@@ -386,26 +421,26 @@ static void test_kernel_clock(void) {
     flow f = flow4(59000);
     const uint64_t K = 1700000000ull * 1000000000ull;
     size_t n = pkt(&f, 1, F_SYN, CISN, 0, NULL, b);
-    d2k_http80_packet(h, b, n, 0, K, out, sizeof out, rst, sizeof rst, &r);
+    d2k_http80_packet(h, b, n, 0, K, 0, out, sizeof out, rst, sizeof rst, &r);
     n = pkt(&f, 0, F_SYN | F_ACK, SISN, CISN + 1, NULL, b);
-    d2k_http80_packet(h, b, n, 300 * MS, K + 98 * MS, out, sizeof out, rst, sizeof rst, &r);
+    d2k_http80_packet(h, b, n, 300 * MS, K + 98 * MS, 0, out, sizeof out, rst, sizeof rst, &r);
     n = pkt(&f, 1, F_ACK | F_PSH, CISN + 1, SISN + 1, GET, b);
-    d2k_http80_packet(h, b, n, 301 * MS, K + 99 * MS, out, sizeof out, rst, sizeof rst, &r);
+    d2k_http80_packet(h, b, n, 301 * MS, K + 99 * MS, 0, out, sizeof out, rst, sizeof rst, &r);
     n = pkt(&f, 0, F_ACK | F_PSH, SISN + 1, CISN + 1 + (uint32_t)strlen(GET), INJECT, b);
-    d2k_http80_packet(h, b, n, 361 * MS, K + 159 * MS, out, sizeof out, rst, sizeof rst, &r);
+    d2k_http80_packet(h, b, n, 361 * MS, K + 159 * MS, 0, out, sizeof out, rst, sizeof rst, &r);
     CHECK(!r.injection, "задержка d2kd превратила настоящий ответ во вставку");
     d2k_http80_free(h);
 
     /* Тот же поток, ответ через 0,7 мс по меткам ядра — вставка. */
     h = d2k_http80_new();
     n = pkt(&f, 1, F_SYN, CISN, 0, NULL, b);
-    d2k_http80_packet(h, b, n, 0, K, out, sizeof out, rst, sizeof rst, &r);
+    d2k_http80_packet(h, b, n, 0, K, 0, out, sizeof out, rst, sizeof rst, &r);
     n = pkt(&f, 0, F_SYN | F_ACK, SISN, CISN + 1, NULL, b);
-    d2k_http80_packet(h, b, n, 300 * MS, K + 98 * MS, out, sizeof out, rst, sizeof rst, &r);
+    d2k_http80_packet(h, b, n, 300 * MS, K + 98 * MS, 0, out, sizeof out, rst, sizeof rst, &r);
     n = pkt(&f, 1, F_ACK | F_PSH, CISN + 1, SISN + 1, GET, b);
-    d2k_http80_packet(h, b, n, 301 * MS, K + 99 * MS, out, sizeof out, rst, sizeof rst, &r);
+    d2k_http80_packet(h, b, n, 301 * MS, K + 99 * MS, 0, out, sizeof out, rst, sizeof rst, &r);
     n = pkt(&f, 0, F_ACK | F_PSH, SISN + 1, CISN + 1 + (uint32_t)strlen(GET), INJECT, b);
-    d2k_http80_packet(h, b, n, 302 * MS, K + 99 * MS + 700000ull, out, sizeof out, rst, sizeof rst, &r);
+    d2k_http80_packet(h, b, n, 302 * MS, K + 99 * MS + 700000ull, 0, out, sizeof out, rst, sizeof rst, &r);
     CHECK(r.injection && r.rtt_ns == 98 * MS && r.reply_ns == 700000ull,
           "вставка по меткам ядра не узнана или замер не по ядру");
     d2k_http80_free(h);
@@ -447,7 +482,7 @@ static void test_https_table(void) {
     f = flow4(57001);
     open_flow(h, &f, 0, GET);
     n = pkt(&f, 0, F_ACK | F_PSH, SISN + 1, CISN + 1 + (uint32_t)strlen(GET), INJECT, b);
-    d2k_http80_packet(h, b, n, 99 * MS + 700000ull, 0, out, 64, rst, sizeof rst, &r);
+    d2k_http80_packet(h, b, n, 99 * MS + 700000ull, 0, 0, out, 64, rst, sizeof rst, &r);
     CHECK(r.injection && r.action == D2K_HTTP80_PASS, "замена без места не прошла как есть");
     d2k_http80_free(h);
 }
@@ -876,6 +911,8 @@ static void test_retry_before_http_response(void) {
 }
 
 int main(void) {
+    test_excluded_http(0);
+    test_excluded_http(1);
     test_reset_before_http_response();
     test_retry_before_http_response();
     test_field_injection(0);

@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -120,9 +120,10 @@ int d2k_http80_https(const d2k_http80 *h, const char *host, uint64_t now_ns);
 /* kstamp_ns — метка приёма пакета ядром (NFQA_TIMESTAMP), 0 — нет. Если она
  * есть у SYN, SYN/ACK, запроса и ответа, RTT и задержка ответа считаются по
  * ней: задержка очереди и самого d2kd в замер не входит (ревью M1). Иначе —
- * по now_ns, как раньше. */
+ * по now_ns, как раньше. route_gate — решение маршрутизации до разбора
+ * запроса. Ненулевое значение снимает наблюдение только этого потока. */
 void d2k_http80_packet(d2k_http80 *h, const uint8_t *pkt, size_t len, uint64_t now_ns,
-                       uint64_t kstamp_ns,
+                       uint64_t kstamp_ns, uint32_t route_gate,
                        uint8_t *out, size_t out_cap, uint8_t *rst, size_t rst_cap,
                        d2k_http80_res *r);
 
