@@ -268,6 +268,17 @@ static void discord_edge_ports(void) {
         CHECK(!!r.applied==(i==2),"split media TLS must match only the same client on 443");
         CHECK(d2k_session_hellos(s)==before+(i==2),"wrong class after split TLS");
     }
+    /* ICE may start before the TLS hint. Retry the previously unnamed
+       64140 flow with a fresh transaction after the SNI becomes available. */
+    {
+        size_t before=d2k_session_hellos(s);
+        req[8]++; /* first byte of the STUN transaction ID */
+        size_t n=udp_packet(pkt,0,64140,req,sizeof req);
+        d2k_result r;
+        d2k_session_packet(s,pkt,n,90100000000ull,outbuf,sizeof outbuf,&r);
+        CHECK(r.applied && d2k_session_hellos(s)==before+1,
+              "existing STUN flow missed the late Discord media hint");
+    }
     media_tls(s,"a.discord.media",67,4,181000000001ull);
     for (size_t i = 0; i < sizeof ports / sizeof ports[0]; i++) {
         g_server_port = ports[i];
