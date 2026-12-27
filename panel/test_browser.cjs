@@ -194,7 +194,53 @@ async function main(){
    await evaluate('scrollTo(0,0)');await wait(120);
   }
   }
-  if(process.env.D2K_LAYOUT_ONLY){await checkLayout();return;}
+  async function checkTunnelLabels(){
+   assert.equal(await evaluate('document.querySelectorAll(".tunnel-scene button, .tunnel-scene [role=button]").length'),0,
+    'the tunnel drawing has no pause button');
+   assert.ok(await evaluate(`(()=>{
+    const labels=document.querySelector(".tun-labels").getBoundingClientRect();
+    const legend=document.querySelector(".tun-legend").getBoundingClientRect();
+    return legend.width>0 && Math.abs(legend.x+legend.width/2-labels.x-labels.width/2)<1;
+   })()`),'request and response are centered under the tunnel');
+  }
+  async function checkHomeScreen(){
+   // Имитируем только признак запуска с ярлыка iOS. При прокрутке документа
+   // WebKit может рисовать закреплённые панели в стороне от их DOM-координат.
+   await show('now');
+   await call('Emulation.setDeviceMetricsOverride',{width:393,height:852,deviceScaleFactor:1,mobile:true});
+   await call('Page.addScriptToEvaluateOnNewDocument',{source:'Object.defineProperty(navigator,"standalone",{value:true})'});
+   await call('Page.reload');
+   await until('navigator.standalone && document.querySelectorAll(".search").length===2','home screen startup');
+   await evaluate('document.fonts.ready');
+   await show('diagnostics');
+   await until('document.querySelector("#diagnostic-facts dd")','diagnostics ready');
+   const scrollToRow=async id=>evaluate(`document.getElementById("${id}").scrollIntoView({block:"center"})`);
+   const checkDock=async()=>{
+    const position=await evaluate(`(()=>{
+     const rect=id=>document.getElementById(id).getBoundingClientRect();
+     const mast=rect("mast"),main=rect("app"),dock=rect("index");
+     return {windowY:scrollY,contentY:document.getElementById("app").scrollTop,
+      top:mast.top,bottom:innerHeight-dock.bottom,above:main.top-mast.bottom,below:dock.top-main.bottom};
+    })()`);
+    assert.equal(position.windowY,0,'home screen scrolling must not move the window behind the menu');
+    assert.ok(position.contentY>0,'diagnostic rows must scroll between the two bars');
+    for(const edge of ['top','bottom','above','below'])assert.ok(Math.abs(position[edge])<1,edge+' gap at '+JSON.stringify(position));
+    return position.contentY;
+   };
+   await scrollToRow('colophon');
+   const end=await checkDock();
+   await scrollToRow('diagnostic-download');
+   const logs=await checkDock();
+   assert.ok(logs<end,'reverse scrolling reaches the logs');
+   await show('flows');
+   assert.equal(await evaluate('document.getElementById("app").scrollTop'),0,'new page starts at the top');
+   await evaluate('history.back()');
+   await until('document.body.dataset.view==="diagnostics"','back to diagnostics');
+   assert.equal(await checkDock(),logs,'back restores the log position');
+   await show('telegram');
+   await checkTunnelLabels();
+  }
+  if(process.env.D2K_LAYOUT_ONLY){await checkLayout();await checkHomeScreen();return;}
   assert.match(await evaluate('document.querySelector("#now-title").textContent'),/^3 поиска$/);
   assert.equal(await evaluate('document.querySelectorAll(".queue-list li").length'),1,'queued searches are listed compactly');
   assert.match(await evaluate('document.querySelector("#engine-state").textContent.trim()'),/^Движок работаетрежим: применение$/,
@@ -382,18 +428,11 @@ async function main(){
    }
   };
   const visiblePkts='[...document.querySelectorAll("#telegram-body .pkt")].filter(p=>+gsap.getProperty(p,"opacity")>0.5)';
+  const packetTweens='gsap.globalTimeline.getChildren(true,true,false).filter(t=>t.targets().some(el=>el.classList?.contains("pkt"))).length';
   await evaluate('window.tunScene=document.querySelector("#telegram-body .tun")');
   assert.equal(await evaluate('document.querySelector("#telegram-body").dataset.motion'),'live','tunnel runs its scene');
   await until(visiblePkts+'.length>=2','connected tunnel carries live traffic');
-  const toggleMotion='document.querySelector(".tun-motion").click()';
-  await evaluate(toggleMotion);
-  assert.equal(await evaluate('document.querySelector("#telegram-body").dataset.motion'),'still','the viewer can pause a running illustration');
-  assert.equal(await evaluate('document.querySelector("#telegram-body").dataset.state'),'connected','pausing the illustration does not switch off the tunnel');
-  assert.equal(await evaluate('getComputedStyle(document.querySelector(".tun-still-flow")).display'),'inline');
-  const packetTweens='gsap.globalTimeline.getChildren(true,true,false).filter(t=>t.targets().some(el=>el.classList?.contains("pkt"))).length';
-  assert.equal(await evaluate(packetTweens),0,'pause releases all packet animations');
-  await evaluate(toggleMotion);
-  await until(visiblePkts+'.length>=2','resume the same illustration');
+  await checkTunnelLabels();
   const widths=new Set();
   const visibleLengths=visiblePkts+`.map(packet=>{
    const wake=packet.querySelector(".wake");
@@ -413,6 +452,7 @@ async function main(){
   const severed='[...document.querySelectorAll(".tun-wall")].filter(w=>w.getAttribute("d").split("M").length===3).length';
   assert.equal(await evaluate(severed),32,'each wall is split into two paths');
   assert.equal(await evaluate('!!document.querySelector("#telegram-body").__tick'),false,'the stopped scene releases the clock');
+  assert.equal(await evaluate(packetTweens),0,'the stopped scene releases the final packet animations');
   assert.equal(await evaluate('getComputedStyle(document.querySelector(".tun-routes")).opacity'),'0','no path across the cut');
   await until(visiblePkts+'.length===0','traffic drains when the tunnel stops');
   await wait(400);await tunnelShot('3-stopped');
@@ -574,7 +614,7 @@ async function main(){
   // «Уменьшить движение» действует и в уже открытой вкладке.
   await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'}]});
   await until('document.querySelector("#telegram-body").dataset.motion==="still"','respect reduced motion changes in an open tab');
-  assert.equal(await evaluate('document.querySelector(".tun-motion").hidden'),true);
+  assert.equal(await evaluate(packetTweens),0,'reduced motion releases all packet animations');
   await call('Page.reload');
   await until('document.querySelectorAll(".search").length===2','reduced-motion page renders');
   await show('catalog');
@@ -583,6 +623,7 @@ async function main(){
   assert.equal(await evaluate('gsap.globalTimeline.getChildren(true,true,false).filter(t=>t.isActive()).length'),0,'reduced motion runs no tweens');
   await show('telegram');
   assert.equal(await evaluate('document.querySelector("#telegram-body").dataset.motion'),'still','reduced motion shows a still tunnel frame');
+  await checkTunnelLabels();
   assert.equal(await evaluate('getComputedStyle(document.querySelector(".tun-still-flow")).display'),'inline','the still frame still shows traffic');
   if(process.env.D2K_TUNNEL_SHOTS){await evaluate('document.querySelector("#telegram").scrollIntoView({block:"center"})');await wait(200);
    const b=await evaluate('(()=>{const r=document.querySelector("#telegram-body").getBoundingClientRect();return {x:r.x+scrollX,y:r.y+scrollY,width:r.width,height:r.height}})()');
@@ -599,6 +640,7 @@ async function main(){
   const download=path.join(profile,'d2k-logs.txt');
   for(let i=0;i<50 && !fs.existsSync(download);i++) await wait(100);
   assert.match(fs.readFileSync(download,'utf8'),/router_at_download[\s\S]*d2kc\.log/);
+  await checkHomeScreen();
   assert.deepEqual(exceptions,[]);
   console.log('Browser + C panel: rendering, honesty, polling, layout and all six commands passed.');
  }finally{await panel.close()}

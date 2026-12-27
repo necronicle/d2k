@@ -1529,10 +1529,10 @@ html:has(dialog[open]) { overflow: hidden; }
 .tun-still, .tun-still-flow, .tun-still-probe { display: none; }
 
 .tun-labels {
-  display: grid; grid-template-columns: 1fr auto auto 1fr; gap: 18px; min-height: 44px;
+  display: grid; grid-template-columns: 1fr auto 1fr; gap: 18px; min-height: 44px;
   align-items: center; font-size: 14px; color: var(--muted);
 }
-.tun-labels > :last-child { justify-self: end; }
+.tun-labels > :last-child { grid-column: -2; justify-self: end; }
 .tun-legend { font-size: 13px; display: flex; gap: 16px; }
 .tun-legend span { display: flex; align-items: center; gap: 7px; }
 .tun-legend span::before {
@@ -1541,10 +1541,6 @@ html:has(dialog[open]) { overflow: hidden; }
 }
 .tun-legend .received::before { background: linear-gradient(-90deg, transparent, var(--thread-1) 85%); }
 .tunnel:not([data-state="connected"]) .tun-legend { display: none; }
-.tun-labels > :last-child { grid-column: -2; }
-.tun-labels .tun-motion { grid-column: 3; }
-.tun-motion { background: var(--surface); border: 1px solid var(--line); border-radius: 50%; color: var(--muted); }
-.tun-motion svg { stroke-width: 2.8; }
 
 /* Подключается: свод ещё не держит, ретранслятор не ответил. */
 .tunnel[data-state="connecting"] .tun-rib { opacity: .5; }
@@ -1684,6 +1680,23 @@ html:has(dialog[open]) { overflow: hidden; }
   .page-head { margin-bottom: 13px; }
   .hero { padding-block: 12px; }
 }
+/* В окне с экрана «Домой» WebKit может сдвигать fixed и sticky при
+   прокрутке документа (webkit.org/b/301172). Прокручивается только середина. */
+html[data-standalone] {
+  height: 100%; overflow: hidden; scroll-padding-block: 0; --header: 0px;
+}
+[data-standalone] body {
+  display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr);
+  height: 100%; min-height: 0; padding-top: env(safe-area-inset-top); overflow: hidden;
+}
+[data-standalone] .mast, [data-standalone] .index { position: static; }
+[data-standalone] .index { grid-row: 3; backdrop-filter: none; }
+[data-standalone] #app {
+  overflow-y: auto; overscroll-behavior-y: contain;
+  scroll-padding-block: 16px 12px; padding-bottom: 24px;
+}
+[data-standalone]:has(dialog[open]) #app { overflow-y: hidden; }
+
 @media (max-width: 640px) {
   :root {
     --gutter: 20px; --pad: 16px; --gap: 14px; --radius: 10px;

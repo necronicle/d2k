@@ -325,7 +325,6 @@
   var SVG = "http://www.w3.org/2000/svg";
   var ICONS = {
     play: "M8 5.5v13l10.5-6.5z",
-    pause: "M8 5v14M16 5v14",
     stop: "M7 5.5h10A1.5 1.5 0 0 1 18.5 7v10a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 17V7A1.5 1.5 0 0 1 7 5.5Z",
     restart: "M20.5 13a8.5 8.5 0 1 1-2.4-7L21 9M21 3v6h-6",
     reapply: "M4 7h11M4 12h16M4 17h9M17 15l3 2-3 2",
@@ -4030,16 +4029,9 @@
     tunnelLayout(doc, s, link, left, right);
     fig.appendChild(s);
     var labels = el(doc, "figcaption", "tun-labels");
-    var pause = el(doc, "button", "icon-button tun-motion");
-    pause.type = "button";
-    pause.addEventListener("click", function () {
-      var body = fig.parentNode;
-      body.__paused = !body.__paused;
-      tunnelMotion(body, body.__sceneState, "");
-    });
     var legend = el(doc, "span", "tun-legend");
     add(legend, el(doc, "span", "sent", "Запрос"), el(doc, "span", "received", "Ответ"));
-    add(labels, el(doc, "span", "", "Этот роутер"), legend, pause, el(doc, "span", "", "Ретранслятор"));
+    add(labels, el(doc, "span", "", "Этот роутер"), legend, el(doc, "span", "", "Ретранслятор"));
     fig.setAttribute("aria-label", "Схема состояния туннеля");
     fig.appendChild(labels);
     return fig;
@@ -4274,7 +4266,7 @@
     tl.add(loop.tweenFromTo(0, L, { ease: "none" }), at)
       .add(loop.tweenFromTo(L, 2 * L, { ease: "none", repeat: -1 }), at + L);
     // tweenFromTo управляет временем отдельной шкалы. Саму шкалу надо снять
-    // с глобальной сцены при паузе и при выходе из состояния connected.
+    // с глобальной сцены при переходе к статичному кадру и выходе из connected.
     return loop;
   }
 
@@ -4306,17 +4298,13 @@
     if (body.__tl) { body.__tl.kill(); body.__tl = null; }
     if (body.__traffic) { body.__traffic.kill(); body.__traffic = null; }
     if (g && body.__tick) { g.ticker.remove(body.__tick); body.__tick = null; }
-    var svg = body.querySelector(".tun"), pause = body.querySelector(".tun-motion");
+    var svg = body.querySelector(".tun");
     var allowed = Motion.on() && body.ownerDocument.body.dataset.stale !== "true";
     var stopped = st === "stopped";
-    pause.hidden = !allowed || stopped;
-    if (!pause.hidden) {
-      pause.title = body.__paused ? "Продолжить анимацию" : "Приостановить анимацию";
-      pause.setAttribute("aria-label", pause.title);
-      pause.replaceChildren(icon(body.ownerDocument, body.__paused ? "play" : "pause"));
-    }
     function still() {
       if (body.__tick) { g.ticker.remove(body.__tick); body.__tick = null; }
+      // Шкалу ведём вручную. По завершении размыкания снимаем её и последние импульсы с общей шкалы.
+      if (body.__tl) body.__tl.kill();
       body.__tl = null;
       if (svg) tunnelFold(svg, stopped ? 1 : 0);
       var animated = g && svg && svg.querySelectorAll("[style], [data-svg-origin]");
@@ -4324,7 +4312,7 @@
       body.__rig = null;
       body.setAttribute("data-motion", "still");
     }
-    if (!allowed || body.__paused || !svg || (stopped && (!prev || prev === "not_configured"))) {
+    if (!allowed || !svg || (stopped && (!prev || prev === "not_configured"))) {
       still();
       tunnelWatch(body);
       return;
@@ -4652,7 +4640,7 @@
     var menu = this.$("menu");
     if (menu.open) menu.close();
     if (old && path !== old) {
-      this.scroll[old] = win.scrollY;
+      this.scroll[old] = this.scroller.scrollTop;
       if (!options.history) win.history.pushState(null, "", "#" + path);
       if (this.armed) { this.armed = null; this.renderActions(); }
     }
@@ -4703,7 +4691,7 @@
     }
     if (options.resize) return;
     if (!sameCatalog || options.history || options.search) {
-      win.scrollTo(0, options.history ? this.scroll[path] || 0 : 0);
+      this.scroller.scrollTo(0, options.history ? this.scroll[path] || 0 : 0);
       if (old && !options.search) this.$("page-title").focus({ preventScroll: true });
     }
     if (options.search) this.$("filter").focus();
@@ -4777,15 +4765,21 @@
     placeTraffic();
     compact.addEventListener("change", placeTraffic);
     this.small = win.matchMedia("(max-width: 860px)");
+    var standalone = win.navigator.standalone === true || win.matchMedia("(display-mode: standalone)").matches;
     this.scroll = Object.create(null);
     this.marker = el(doc, "span", "index-marker");
     this.marker.setAttribute("aria-hidden", "true");
     function layout() {
       if (menu.open) menu.close();
+      var previous = self.scroller, top = previous && previous.scrollTop;
+      var docked = standalone && self.small.matches;
+      doc.documentElement.toggleAttribute("data-standalone", docked);
+      self.scroller = docked ? self.$("app") : doc.scrollingElement;
       self.$(self.small.matches ? "menu-links" : "index").appendChild(self.$("secondary"));
       self.$("filter").placeholder = self.small.matches ? "Поиск" : "Домен или IP-адрес";
       self.$("flow-filter").placeholder = self.small.matches ? "Поиск" : "Имя, адрес или служба";
       self.go(win.location.hash, { history: true, resize: !!self.path });
+      if (previous && previous !== self.scroller) self.scroller.scrollTop = top;
     }
     if ("scrollRestoration" in win.history) win.history.scrollRestoration = "manual";
     layout();
