@@ -1174,10 +1174,9 @@
     ], { duration: 360, easing: "ease-out" }));
   };
 
-  var UPDATE_ACTIONS = {
-    check: "Проверяем обновления…",
-    install: "Устанавливаем обновление. Службы перезапустятся, панель подключится сама…"
-  };
+  function installElapsed(pending) {
+    return "Прошло " + clock(Date.now() - pending.at);
+  }
 
   App.prototype.updateCommand = function (action) {
     var self = this;
@@ -1278,7 +1277,19 @@
     var failedInstall = s.last_ok === false && num(s.last_utc) > 0 && str(s.last_release) && num(s.last_utc) >= num(s.checked_utc) - 5;
     var tone = "", reason = "", text;
     if (absent) { text = "Автообновление не подключено"; reason = "Для этой установки обновление доступно только через установщик."; }
-    else if (action && UPDATE_ACTIONS[action]) text = UPDATE_ACTIONS[action];
+    else if (action === "check") text = "Проверяем обновления…";
+    else if (action === "install") {
+      // Новая панель отвечает до конца проверки служб. Пока busy не снят,
+      // установщик ещё может вернуть прежнюю версию.
+      var snap = this.status && this.status.snapshot;
+      text = "Устанавливаем обновление…";
+      if (this.updateFailed) reason = "Связь с панелью прервалась. Подключимся автоматически.";
+      else if (busy === "installing" && newer && latest.version && snap && snap.version === latest.version &&
+          !this.failed && Date.now() - this.received < STALE_MS && (!pending || this.received >= pending.at)) {
+        text = "Новая панель на связи";
+        reason = "Ждём результата проверки служб. Обычно она занимает около минуты.";
+      } else reason = "Панель подключится сама. После перезапуска проверка служб займёт около минуты.";
+    }
     else if (this.updateFailed) {
       text = "Нет связи со службой обновлений";
       tone = "warn";
@@ -1313,6 +1324,8 @@
       }
     }
     body.__checking = check;
+    if (this.$("update-current-label")) write("update-current-label",
+      action === "install" && newer ? "Версия до обновления" : "Установленная версия");
     reading(this.$("update-current"), absent ? "без автообновления" : current || "не определена");
     var state = this.$("update-state"), changed = state.textContent !== text;
     write("update-state", text);
@@ -1324,7 +1337,8 @@
       Motion.g.fromTo(state, { opacity: .55, y: 3 }, { opacity: 1, y: 0, duration: .2, clearProps: "opacity,transform" });
     }
     write("update-reason", reason).hidden = !reason;
-    write("update-checked", num(s.checked_utc) > 0 ? "проверено " + localTime(num(s.checked_utc) * 1000) : "проверки ещё не было");
+    write("update-checked", pending && pending.action === "install" ? installElapsed(pending) :
+      num(s.checked_utc) > 0 ? "проверено " + localTime(num(s.checked_utc) * 1000) : "проверки ещё не было");
     this.$("update-release").hidden = !newer;
     write("update-version", newer ? "Что изменилось в " + (str(latest.version) || latest.release_id) : "");
     write("update-notes-text", str(latest && latest.notes) || "Описание изменений не опубликовано.");
@@ -1334,7 +1348,8 @@
     write("update-install", newer && str(latest.release_id) === str(s.bad_release) ? "Повторить установку вручную" : "Установить сейчас");
     this.$("update-check").disabled = !!action || absent || !!this.updateFailed;
     this.$("update-check").setAttribute("data-variant", "ghost");
-    write("update-warning", newer ? "Службы кратковременно перезапустятся. Закрытие вкладки не отменяет установку." : "").hidden = !newer;
+    write("update-warning", !newer ? "" : action === "install" ? "Закрытие вкладки не отменяет установку." :
+      "Службы кратковременно перезапустятся. Закрытие вкладки не отменяет установку.").hidden = !newer;
     this.$("update-progress").hidden = true;
     write("update-progress-text", "").hidden = true;
     var auto = this.$("update-auto");
@@ -1370,7 +1385,7 @@
       waiting ? "Ждём подтверждения от службы…" :
       (s.auto === false ? "Только проверка" : "Проверка и установка") +
       (saved ? " в " + saved : " с 03:00 до 05:00") + " по времени роутера");
-    var result = !absent && num(s.last_utc) > 0 && str(s.last_message) ?
+    var result = !absent && action !== "install" && num(s.last_utc) > 0 && str(s.last_message) ?
       "Последний результат: " + str(s.last_message) + " · " + localTime(num(s.last_utc) * 1000) : "";
     write("update-result", result).hidden = !result;
     var nav = write("nav-updates", absent ? "" : action ? "…" : tone ? "!" : newer ? "новая" : "");
@@ -2785,6 +2800,8 @@
     if (this.doc.hidden) return;
     this.updateSeason(new Date());
     this.renderNotice();
+    if (this.page === "updates" && this.updatePending && this.updatePending.action === "install")
+      write(this.$("update-checked"), installElapsed(this.updatePending));
     if (!this.m || this.page !== "now" || this.lost) return;
     var rows = this.$("searches").children;
     for (var i = 0; i < rows.length; i++) {

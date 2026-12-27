@@ -1150,6 +1150,8 @@ tbody tr + tr { border-top: 1px solid var(--line); }
 .update-plan { margin-top: -8px; container-type: inline-size; }
 #update-reason, .update-status[data-tone="warn"] h2 { color: var(--warn); }
 #update-reason, .update-release, .update-result, .update-action, .diag-history-note:not(:empty), #keen-result:not(:empty) { margin-top: 14px; }
+[data-job="install"] #update-reason { color: var(--muted); margin-top: 6px; }
+[data-job="install"] #update-checked { font-variant-numeric: tabular-nums; }
 .update-result { padding-top: 14px; border-top: 1px solid var(--line); }
 #update-warning { color: var(--warn); margin-top: 8px; }
 .update-notes { padding: 3px 14px; border-radius: 11px; background: var(--soft); }

@@ -6,7 +6,8 @@
   See LICENSE and THIRD_PARTY_NOTICES.md.
 -->
 
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 36">
-  <rect width="38" height="36" rx="8" fill="#151518"/>
-  <path fill="#ff8054" fill-rule="evenodd" transform="translate(8 5) skewX(-10)" d="M0 0h13c9 0 14 5 14 13S22 26 13 26H0V10h7.4v10H13c4 0 6.4-2.4 6.4-7S17 6 13 6H0Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="15" fill="#101012"/>
+  <path fill="#faf9f6" d="M16 12H37C52 12 58.5 19 56 32S46 52 31 52H8L10.5 39Q16 38 23 38L22 42H31C39 42 43 38 44 32S42 21 35 21H14Z"/>
+  <path fill="#ff784e" d="M4 36Q15 25 38 25L36 35Q18 32 4 36Z"/>
 </svg>

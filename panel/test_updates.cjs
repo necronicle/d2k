@@ -11,7 +11,7 @@
 // команды службы /api/control/update-*; без роутера.
 const assert = require('node:assert/strict');
 const { App } = require('../internal/web/assets/panel.js');
-const ids = ['updates-body','nav-updates','update-current','update-state','update-reason','update-checked','update-release','update-version','update-notes','update-notes-text','update-progress','update-progress-text','update-check','update-install','update-warning','update-auto','update-schedule','update-time','update-time-save','update-time-default','update-result','update-action','auto-error','update-lamp','schedule-track','dial-time','dial-mode','dial-preview','dial-draft','update-time-revert','time-confirm'];
+const ids = ['updates-body','nav-updates','update-current-label','update-current','update-state','update-reason','update-checked','update-release','update-version','update-notes','update-notes-text','update-progress','update-progress-text','update-check','update-install','update-warning','update-auto','update-schedule','update-time','update-time-save','update-time-default','update-result','update-action','auto-error','update-lamp','schedule-track','dial-time','dial-mode','dial-preview','dial-draft','update-time-revert','time-confirm'];
 function fixture(reply) {
   const nodes = Object.fromEntries(ids.map(id => [id, {textContent:'',hidden:false,disabled:false,checked:false,style:{setProperty(k,v){this[k]=v;}},attrs:{},listeners:{},parentElement:{setAttribute(){}},setAttribute(k,v){this.attrs[k]=v;},getAttribute(k){return this.attrs[k];},addEventListener(k,v){this.listeners[k]=v;}}]));
   const requests = [];
@@ -364,6 +364,61 @@ const json = (data, status=200) => ({ok:status<300,status,json:async()=>data});
     down = false; last = now - 120; current = 'r2'; await app.pollUpdates();
     assert.equal(nodes['update-state'].textContent, 'Установлена последняя версия');
     assert.equal(requests.filter(r=>r.method==='POST').length, 1, 'установка не отправляется повторно');
+  }
+  // Панель нового выпуска уже доступна, пока обновлятор ещё может вернуть прежний.
+  for (const success of [true, false]) {
+    const realNow = Date.now;
+    let seconds = 0, down = false, busy = '', result = {};
+    Date.now = () => (now + seconds) * 1000;
+    try {
+      const {app,nodes,requests} = fixture((url,opts) => {
+        if (opts.method === 'POST') { busy = 'installing'; return json({ok:true},202); }
+        if (down) throw Error('restarting');
+        return json(state({busy,install_seq:15,last_utc:now-7200,last_ok:true,
+          last_release:'r1',last_message:'установлен выпуск r1',...result}));
+      });
+      app.page = 'updates';
+      app.renderNotice = () => {};
+      app.status = {snapshot:{version:'предыдущая'}};
+      await app.pollUpdates();
+      await nodes['update-install'].listeners.click();
+      assert.match(nodes['update-reason'].textContent,/минут/);
+      assert.equal(nodes['update-current-label'].textContent,'Версия до обновления');
+      seconds = 20; down = true; await app.pollUpdates(true);
+      assert.match(nodes['update-reason'].textContent,/подключим|связь/i);
+      seconds = 51; down = false; await app.pollUpdates(true);
+      assert.doesNotMatch(nodes['update-state'].textContent,/Новая панель/);
+      app.status.snapshot.version = state().latest.version;
+      app.received = Date.now() - 30000;
+      await app.pollUpdates(true);
+      assert.doesNotMatch(nodes['update-state'].textContent,/Новая панель/,'устаревший снимок');
+      app.received = Date.now();
+      await app.pollUpdates(true);
+      assert.match(nodes['update-state'].textContent,/Новая панель на связи/);
+      assert.match(nodes['update-reason'].textContent,/проверки служб/);
+      assert.doesNotMatch(nodes['update-warning'].textContent,/перезапустятся/);
+      assert.equal(nodes['update-result'].hidden,true,'прошлый результат не относится к этой установке');
+      assert.equal(nodes['update-current'].textContent,'r1');
+      const count = requests.length;
+      seconds = 83; app.tick();
+      assert.match(nodes['update-checked'].textContent,/1:23/);
+      assert.equal(requests.length,count,'секундомер не опрашивает роутер');
+      assert.equal(nodes['update-install'].disabled,true);
+      assert.equal(nodes['update-check'].disabled,true);
+      seconds = 114; busy = '';
+      result = {current:success?'r2':'r1',last_ok:success,last_utc:now+seconds,
+        last_release:'r2',install_seq:16,last_message:success?'установлен выпуск r2':'возвращена прежняя версия'};
+      await app.pollUpdates(true);
+      assert.equal(nodes['update-state'].textContent,success?'Установлена последняя версия':'Не удалось установить обновление');
+      assert.equal(nodes['update-current-label'].textContent,'Установленная версия');
+      assert.equal(nodes['update-current'].textContent,result.current);
+      assert.equal(nodes['update-check'].disabled,false);
+      assert.equal(nodes['update-result'].hidden,false);
+      if (!success) assert.equal(nodes['update-reason'].textContent,result.last_message);
+      seconds++; app.tick();
+      assert.match(nodes['update-checked'].textContent,/^проверено/);
+      assert.equal(requests.filter(r=>r.method==='POST').length,1);
+    } finally { Date.now = realNow; }
   }
   // Отказ службы объясняется, тумблер шлёт on/off.
   {
