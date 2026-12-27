@@ -67,6 +67,14 @@ if [ "$tool" = ip6tables ] && [ "$table" = mangle ] && [ "${STUB_V6_MANGLE_BROKE
     exit 3
 fi
 case " $spec " in *" ${STUB_FAIL_MATCH:-@none@} "*) [ "$tool" = "${STUB_FAIL_TOOL:-ip6tables}" ] && [ "$op" = -A ] && exit 1;; esac
+# #106. Справку даёт библиотека iptables даже до регистрации матча в ядре.
+if [ "${STUB_COLD_U32:-0}" = 1 ] && [ "$op" = -A ]; then
+    case " $spec " in
+        *" -m u32 "*)
+            family=ip; [ "$tool" != ip6tables ] || family=ip6
+            grep -qx u32 "$FW_STATE/../proc/net/${family}_tables_matches" 2>/dev/null || exit 1 ;;
+    esac
+fi
 if [ "$tool:$table" = iptables:nat ] && [ -f "$FW_STATE/nat-fail-once" ]; then
     case "$op" in -A|-I) rm -f "$FW_STATE/nat-fail-once"; exit 4 ;; esac
 fi
@@ -920,6 +928,11 @@ EOF2
 cat > "$TMP/bin/insmod" <<'EOF2'
 #!/bin/sh
 echo "$1" >> "$INSMOD_LOG"
+case "$1" in
+    */xt_u32.ko)
+        [ "${STUB_BAD_U32:-0}" != 1 ] || exit 1
+        for family in ip ip6; do echo u32 >> "$FW_STATE/../proc/net/${family}_tables_matches"; done ;;
+esac
 EOF2
 cat > "$TMP/bin/lsmod" <<'EOF2'
 #!/bin/sh
@@ -933,6 +946,34 @@ for m in xt_addrtype xt_comment xt_conntrack nf_conntrack_netlink; do
 done
 ! grep -q "multiport\|connbytes\|NFQUEUE\|xt_mark" "$TMP/insmod.log" || fail "an already available module was reloaded"
 printf '%s\n' "$out" | grep -q "загружен модуль ядра xt_addrtype" || fail "module load not reported"
+
+# #106. Файл есть при первом запуске, modprobe Entware его не нашёл.
+u32_boot() {
+    s99 D2K_MODULES_DIR="$TMP/mods" D2K_SYS_MODULE_DIR="$TMP/sysmod" \
+        INSMOD_LOG="$TMP/insmod.log" STUB_COLD_U32=1 "$@"
+}
+: > "$TMP/mods/9.9-test/xt_u32.ko"
+S99_SNIPPET='MODE=apply; load_modules; fw_up && fw_installed' u32_boot >"$TMP/u32-first" 2>&1 ||
+    fail "first boot with xt_u32.ko"
+for tool in iptables ip6tables; do
+    [ "$(rules "$tool" mangle | grep -c -- '-m u32 --u32 ')" = 6 ] ||
+        fail "$tool: missing QUIC, STUN or Discovery rules on first boot"
+done
+S99_SNIPPET='load_modules; fw_down' u32_boot >/dev/null 2>&1 || fail "second module check"
+[ "$(grep -c '/xt_u32.ko$' "$TMP/insmod.log")" = 1 ] || fail "xt_u32 loaded twice"
+sed '/^u32$/d' "$TMP/proc/net/ip_tables_matches" > "$TMP/untouched"
+mv "$TMP/untouched" "$TMP/proc/net/ip_tables_matches"
+rm -f "$TMP/proc/net/ip6_tables_matches"
+S99_SNIPPET='load_modules' u32_boot FW_BACKEND=nft >/dev/null 2>&1 || fail "nft module check"
+[ "$(grep -c '/xt_u32.ko$' "$TMP/insmod.log")" = 1 ] || fail "nft requested xt_u32"
+for missing in refused absent; do
+    [ "$missing" != absent ] || rm -f "$TMP/mods/9.9-test/xt_u32.ko"
+    S99_SNIPPET='MODE=apply; load_modules; fw_up && fw_installed && fw_down' \
+        u32_boot STUB_BAD_U32=1 >"$TMP/u32-$missing" 2>&1 || fail "$missing xt_u32 broke basic startup"
+    grep -q "xt_u32.*$([ "$missing" = refused ] && echo insmod || echo 'не найден')" "$TMP/u32-$missing" ||
+        fail "no module diagnostic for $missing xt_u32"
+done
+ok "first boot loads xt_u32 once for both families, absent or refused module is optional"
 rm -f "$TMP/bin/uname" "$TMP/bin/modprobe" "$TMP/bin/insmod" "$TMP/bin/lsmod"
 ok "kernel modules present as files are loaded by the service itself"
 

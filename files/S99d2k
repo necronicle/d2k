@@ -759,7 +759,7 @@ voice_late_rules() {
     [ "${VOICE_LATE:-0}" = 1 ] || return 0
     local late_from late_cookie discovery
     if ! "$wt" -m u32 --help >/dev/null 2>&1; then
-        [ "$op" != -A ] || say "VOICE_LATE: модуля xt_u32 нет — поздние STUN и Discovery в очередь не идут, видимость только окно $VOICE_CONNBYTES"
+        [ "$op" != -A ] || say "VOICE_LATE: $wt не поддерживает -m u32 (xt_u32) — поздние STUN и Discovery в очередь не идут, видимость только окно $VOICE_CONNBYTES"
         return 0
     fi
     # IPv6 has no IPv4 IHL. The fixed offset is valid only with UDP directly
@@ -822,14 +822,14 @@ quic_initial_rules() {
     [ "$op" != -A ] || [ ! -f "$RUN/quic-initial-off.$wt" ] || return 0
     [ "$op" != -A ] || "$wt" -m u32 --help >/dev/null 2>&1 || {
         mkdir -p "$RUN" && : > "$RUN/quic-initial-off.$wt"
-        say "QUIC Retry/PTO: модуля xt_u32 нет — повторный Initial за окном в очередь не идёт"
+        say "QUIC Retry/PTO: $wt не поддерживает -m u32 (xt_u32) — повторный Initial за окном в очередь не идёт"
         return 0
     }
     quic_initial_rules_do "$wt" "$op" && return 0
     if [ "$op" = -A ]; then
         quic_initial_rules_do "$wt" -D >/dev/null 2>&1 || true
         mkdir -p "$RUN" && : > "$RUN/quic-initial-off.$wt"
-        say "QUIC Retry/PTO: ядро не приняло правило ($wt) — повторный Initial за окном в очередь не идёт"
+        say "QUIC Retry/PTO: ядро не приняло правило ($wt)${u32_load_error:+, $u32_load_error} — повторный Initial за окном в очередь не идёт"
         return 0
     fi
     return 1
@@ -2781,7 +2781,8 @@ MODULES_DIR=${D2K_MODULES_DIR:-/lib/modules}
 # nf_conntrack_netlink: счётчики потока по кортежу для детектора тишины QUIC
 # (d2kd); без него детектор выключен, остальное работает.
 SYS_MODULE_DIR=${D2K_SYS_MODULE_DIR:-/sys/module}
-D2K_MODULES="nfnetlink_queue xt_NFQUEUE xt_conntrack xt_connbytes xt_multiport xt_mark xt_connmark xt_CONNMARK xt_addrtype xt_comment ip6table_mangle nf_conntrack_netlink"
+# Справка iptables -m u32 доступна и без регистрации xt_u32 в ядре (#106).
+D2K_MODULES="nfnetlink_queue xt_NFQUEUE xt_conntrack xt_connbytes xt_multiport xt_mark xt_connmark xt_CONNMARK xt_addrtype xt_comment xt_u32 ip6table_mangle nf_conntrack_netlink"
 # nft сам подгружает модули выражений; очередь и ctnetlink — отдельные модули.
 [ "$FW_BACKEND" != nft ] || D2K_MODULES="nfnetlink_queue nft_queue nf_conntrack_netlink"
 module_present() {
@@ -2799,6 +2800,7 @@ module_present() {
 load_modules() {
     kver=$(uname -r 2>/dev/null)
     retry_module=
+    u32_load_error=
     if [ "${MODE:-}" = apply ] && [ "${FW_BACKEND:-}" = iptables ] && command -v ndmc >/dev/null; then
         retry_module=xt_time
     fi
@@ -2812,6 +2814,14 @@ load_modules() {
         [ -n "$ko" ] || ko=$(find "$MODULES_DIR" -name "$m.ko" -type f 2>/dev/null | head -1)
         if [ -n "$ko" ] && insmod "$ko" 2>/dev/null; then
             say "загружен модуль ядра $m"
+        elif [ "$m" = xt_u32 ]; then
+            # Встроенный матч на некоторых ядрах не виден через /proc и
+            # /sys. Выводим причину только при фактическом отказе правила.
+            if [ -n "$ko" ]; then
+                u32_load_error="xt_u32: insmod $ko завершился ошибкой"
+            else
+                u32_load_error="xt_u32: modprobe не подтвердил загрузку, файл xt_u32.ko не найден"
+            fi
         fi
     done
 }
