@@ -3268,7 +3268,7 @@ static void test_voice_restart(int fd, const d2k_catalog *catalog) {
         }
     }
     CHECK(matched,"каталог изменил байты, длину или число копий arm");
-    enum { REJECTED, BLOCKED, RECHECK };
+    enum { REJECTED, BLOCKED, CONFIRMED, RECHECK };
     for (int run=REJECTED;run<=RECHECK;run++) {
         int accepted=run!=REJECTED;
         int calls = voice_calls;
@@ -3302,15 +3302,63 @@ static void test_voice_restart(int fd, const d2k_catalog *catalog) {
                     su.planned=D2K_LINK_PLANNED_YES;
                     su.client_shape=D2K_LINK_SHAPE_VOICE;
                 }
+                if (run==CONFIRMED) {
+                    /* A successful scoped trial must not create another
+                       wildcard while the matching class is already live. */
+                    d2k_sched_set_voice_reply_query(s,query_voice_fixture);
+                    forget_sent();
+                    d2k_sched_event(s,&su);
+                    spin(s,30);
+                    d2k_ev ap=ev_applied(17,40214);
+                    CHECK(last_addr_probe_endpoint(src,&sport,ap.trial_id),
+                          "no scoped trial for recheck confirmation");
+                    voice_execution_fixture(&ap);
+                    d2k_sched_event(s,&ap);
+                    tick_frozen(s);
+                    ack_service_install(s);
+                    CHECK(!sent_command_prefix_count(D2K_CMD_DEL_ADDR_PROBE,key,sizeof key) &&
+                          !sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key) &&
+                          sent_command_count(D2K_CMD_DEL_ADDR_PROBE,NULL,0)==1,
+                          "confirming the scoped plan displaced the same class");
+                    forget_sent();
+                    skip_ahead(s,D2K_ADDR_PROBE_LEASE_MAX_MS/2);
+                    CHECK(sent_command_count(D2K_CMD_SET_ADDR_PROBE,NULL,0)==1 &&
+                          sent_has_bytes(ack.trial_id,sizeof ack.trial_id),
+                          "scoped confirmation left duplicate or missing class owners");
+                }
                 if (run==BLOCKED) {
                     forget_sent();
                     d2k_sched_event(s,&su);
                     spin(s,30);
+                    uint8_t scoped[D2K_TRIAL_ID_LEN]={0};
                     CHECK(voice_calls==calls+1 &&
-                          sent_command_prefix_count(D2K_CMD_DEL_ADDR_PROBE,key,sizeof key)==1 &&
+                          !sent_command_prefix_count(D2K_CMD_DEL_ADDR_PROBE,key,sizeof key) &&
                           sent_command_count(D2K_CMD_SET_ADDR_PROBE,NULL,0)==1 &&
-                          !sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key),
-                          "blocked recheck must replace the class with a scoped trial");
+                          !sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key) &&
+                          last_addr_probe_endpoint(src,&sport,scoped) &&
+                          memcmp(scoped,ack.trial_id,sizeof scoped),
+                          "one blocked endpoint displaced the confirmed class");
+                    forget_sent();
+                    skip_ahead(s,D2K_ADDR_PROBE_LEASE_MAX_MS/2);
+                    CHECK(sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key)==1 &&
+                          sent_has_bytes(ack.trial_id,sizeof ack.trial_id) &&
+                          sent_has_bytes(scoped,sizeof scoped),
+                          "the class and scoped trial must renew independently");
+                    d2k_sched_event(s,&ack);
+                    /* A region change must retire only the waiting trial. */
+                    forget_sent();
+                    h.low_ip[3]=su.low_ip[3]=2;
+                    h.low_port=su.low_port=19331;
+                    voice_fixture=D2K_VOICE_NO_CALL;
+                    d2k_sched_event(s,&h);
+                    d2k_sched_event(s,&su);
+                    spin(s,30);
+                    voice_fixture=D2K_VOICE_BLOCKED;
+                    CHECK(voice_calls==calls+2 &&
+                          sent_command_count(D2K_CMD_DEL_ADDR_PROBE,NULL,0)==1 &&
+                          sent_has_bytes(scoped,sizeof scoped) &&
+                          !sent_command_prefix_count(D2K_CMD_DEL_ADDR_PROBE,key,sizeof key),
+                          "switching regions retired the wrong voice lease");
                 }
                 if (run==RECHECK) {
                     /* One endpoint responding or disappearing during the
@@ -3332,37 +3380,38 @@ static void test_voice_restart(int fd, const d2k_catalog *catalog) {
                         drain();
                         calls++;
                         CHECK(voice_calls==calls,"planned voice suspicion was not rechecked");
-                        CHECK(sent_command_prefix_count(D2K_CMD_DEL_ADDR_PROBE,key,sizeof key)==1 &&
-                              sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key)==1 &&
-                              sent_has_bytes(arm,sizeof arm),"recheck lost the confirmed voice lease");
+                        CHECK(!sent_command_count(D2K_CMD_DEL_ADDR_PROBE,NULL,0) &&
+                              !sent_command_count(D2K_CMD_SET_ADDR_PROBE,NULL,0),
+                              "recheck replaced the live voice lease");
                         CHECK(!sent_command_count(D2K_CMD_SET_ENDPOINT_BOUND,NULL,0),
                               "recheck confirmed a new service plan");
-                        uint8_t before[D2K_TRIAL_ID_LEN];
-                        memcpy(before,ack.trial_id,sizeof before);
-                        CHECK(last_addr_probe_endpoint(src,&sport,ack.trial_id) &&
-                              memcmp(before,ack.trial_id,sizeof before),
-                              "recheck reused the retired voice trial");
-                        d2k_sched_event(s,&ack);
                     }
-                    /* A suspicion inside the launch gap is queued. A busy
-                       controller must not let it outlive the renewal point. */
+                    /* Queue the next check inside the launch gap. The
+                       independent watcher must still renew its own trial. */
                     forget_sent();
                     d2k_sched_event(s,&h);
                     d2k_sched_event(s,&su);
                     skip_ahead(s,D2K_ADDR_PROBE_LEASE_MAX_MS/2);
+                    spin(s,30);
+                    calls++;
                     CHECK(voice_calls==calls &&
                           sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key)==1 &&
-                          last_addr_probe_endpoint(src,&sport,ack.trial_id),
-                          "queued voice check outlived the renewal point");
+                          sent_has_bytes(ack.trial_id,sizeof ack.trial_id) &&
+                          !sent_command_count(D2K_CMD_DEL_ADDR_PROBE,NULL,0),
+                          "queued voice check interfered with class renewal");
                     d2k_sched_event(s,&ack);
                     forget_sent();
                     skip_ahead(s,D2K_ADDR_PROBE_LEASE_MAX_MS/2);
                     CHECK(sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key)==1,
                           "recovered class lease did not renew");
-                    /* A catalog edit during a call must remain authoritative. */
+                    /* The confirmation above may have added a binding in
+                       another box. Disable every eligible IPv4 class record. */
                     for(size_t i=0;i<loaded.n_boxes;i++)
-                        for(size_t j=0;j<loaded.boxes[i].n_binds;j++)
-                            if(&loaded.boxes[i].binds[j]==bd)loaded.boxes[i].binds[j].enabled=0;
+                        for(size_t j=0;j<loaded.boxes[i].n_binds;j++) {
+                            d2k_cat_binding *record=&loaded.boxes[i].binds[j];
+                            if(record->transport==17 && record->family==4 &&
+                               !strcmp(record->target,D2K_LINK_VOICE_CLASS))record->enabled=0;
+                        }
                     d2k_sched_event(s,&ack);
                     forget_sent();
                     voice_fixture=D2K_VOICE_NO_CALL;
@@ -3370,8 +3419,10 @@ static void test_voice_restart(int fd, const d2k_catalog *catalog) {
                     d2k_sched_event(s,&su);
                     spin(s,30);
                     voice_fixture=D2K_VOICE_BLOCKED;
-                    CHECK(voice_calls==calls+1 && !sent_command_prefix_count(
-                          D2K_CMD_SET_ADDR_PROBE,key,sizeof key),"recheck revived disabled voice plan");
+                    CHECK(voice_calls==calls+1 &&
+                          sent_command_prefix_count(D2K_CMD_DEL_ADDR_PROBE,key,sizeof key)==1 &&
+                          !sent_command_prefix_count(D2K_CMD_SET_ADDR_PROBE,key,sizeof key),
+                          "recheck revived disabled voice plan");
                 }
             }
             d2k_sched_free(s);
