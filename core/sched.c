@@ -6578,7 +6578,8 @@ static int rx_client_scope(const task *t,d2k_pf_scope *scope) {
     const d2k_flowkey *k=&t->trigger_flow;
     if(k->family!=t->family || (k->family!=4 && k->family!=6) || k->transport!=6 ||
        !k->a_port || !k->b_port || !t->port || !*t->name || strlen(t->name)>253 ||
-       (t->trigger_shape!=D2K_SHAPE_MODERN && t->trigger_shape!=D2K_LINK_SHAPE_ECH_TCP))return 0;
+       (t->trigger_shape!=D2K_SHAPE_MODERN && t->trigger_shape!=D2K_SHAPE_LEGACY &&
+        t->trigger_shape!=D2K_LINK_SHAPE_ECH_TCP))return 0;
     *scope=(d2k_pf_scope){.family=t->family,.server_port=htons(t->port),.shape=t->trigger_shape};
     if(inet_pton(t->family==6?AF_INET6:AF_INET,t->ip,scope->server)!=1)return 0;
     int a=k->a_port==t->port && !memcmp(k->a_ip,scope->server,16);
@@ -11636,6 +11637,30 @@ static int rx_client_arm(d2k_sched *s,task *t,int64_t now_ms,d2k_pf_scope scope,
     return 1;
 }
 
+/* #108. A TLS 1.2 reply to a modern offer cannot authorize a legacy trial.
+   Require the original client's snapshot and a matching probe. */
+static int rx_trial_tls_matches(const task *t) {
+    if(t->trigger_shape==D2K_SHAPE_LEGACY)
+        return t->trig_own && t->trig_snapped && tcp_hello_kind(t->trig,t->trig_len)==D2K_SHAPE_LEGACY &&
+               t->trial_shape==D2K_SHAPE_LEGACY && t->ver.negotiated_tls==0x0303;
+    return t->trial_shape==D2K_SHAPE_MODERN && t->ver.negotiated_tls==0x0304;
+}
+
+/* #78, #108. Whether the original snapshot or a later refusal showed the
+ * missing timestamp, only re-probe plans already selected by the measurement. */
+static int rx_retry_without_ts(d2k_sched *s,task *t) {
+    if(t->n_known>t->n_plans || t->n_plans>SCHED_MAX_PLANS)return 0;
+    size_t i=t->next_plan;
+    while(i<t->n_known && (strstr(t->plans[i]," tcpts") || preflight_text(t->plans[i])))i++;
+    if(i>=t->n_known)return 0;
+    trial_retire(s,t);
+    ver_close(t);
+    t->next_plan=i;
+    t->rx_retry_known_no_ts=1;
+    t->state=T_PLANNING;
+    return 1;
+}
+
 /* #75. Only a real download can cross this threshold. Never promote this
  * trial on EXCHANGE, even when the client receives a full TLS record. */
 static int rx_client_trial(d2k_sched *s,task *t,int64_t now_ms) {
@@ -11644,16 +11669,21 @@ static int rx_client_trial(d2k_sched *s,task *t,int64_t now_ms) {
        !t->vol.rx_cut || !t->vol.rx_from_client || !t->vol.rx_short || t->vol.rx_direct_complete ||
        t->flow_cut_kb<D2K_VOL_MIN_KB || !is_late_volume_suspicion(t->trigger_code) ||
        t->trigger_planned!=D2K_LINK_PLANNED_NO || t->vol.rx_short_status!=t->ver.status ||
-       !t->trial_installed || t->trial_shape!=D2K_SHAPE_MODERN || t->unsent_code || t->exec_nak ||
+       !t->trial_installed || !rx_trial_tls_matches(t) || t->unsent_code || t->exec_nak ||
        !t->next_plan || t->next_plan>t->n_known || t->next_plan>t->n_plans ||
        !t->ver.local_port || t->ver.unsupported || t->ver.peer_auth_failed || t->ver.name_ok!=1 ||
-       t->ver.negotiated_tls!=0x0304 || !t->ver.body_complete ||
+       !t->ver.body_complete ||
        t->ver.body_bytes>=(uint64_t)D2K_VOL_MIN_KB*1024 ||
        t->ver.http_outcome==D2K_HTTP_BLOCKED || t->ver.http_outcome==D2K_HTTP_LEGAL_DENIAL ||
        t->ver.status<400 || t->ver.status>599 ||
        !(t->state==T_VERIFY_WAIT ? t->ver_ok : verify_flow_applied(t)) ||
        binding_for(s,t->name,6,t->family) || !rx_client_scope(t,&scope))return 0;
 
+    if(!client_offers_ts(t) && strstr(t->plans[t->next_plan-1]," tcpts")) {
+        if(verify_challenge_response(t) || !rx_retry_without_ts(s,t))return 0;
+        say(s,"по %s у клиента нет метки TCP, проверяю следующий сохранённый план без неё",t->name);
+        return 1;
+    }
     return rx_client_arm(s,t,now_ms,scope,0);
 }
 
@@ -11664,6 +11694,7 @@ static int rx_client_after_cut(d2k_sched *s,task *t,int64_t now_ms) {
     d2k_pf_scope scope;
     int reference=t->flow_cut_kb?t->flow_cut_kb:t->rx_close_kb;
     if(!s->cat || t->transport!=6 || t->port==80 || t->by_addr || t->ech_offer ||
+       t->trigger_shape==D2K_SHAPE_LEGACY ||
        t->ech_replay || t->gate_active || t->plan_retry || encrypted_dns_task(t) ||
        t->measure_path[0] || t->measure_contract || !t->vol.rx_cut ||
        (!t->boundary.confirmed && (!t->vol.rx_silent_after_handshake || t->vol.rx_from_client)) ||
@@ -14200,6 +14231,7 @@ static int flowwatch_cut_kb(d2k_sched *s,const d2k_ev *ev,task *admit,int *close
    ClientHello onto the probe (its worker can still be using that slot). */
 static int rx_probe_can_yield(d2k_sched *s,const task *t,const flow_watch *w) {
     if(!t || !t->report_id || t->report_closed || t->transport!=6 || t->by_addr ||
+       t->trigger_shape==D2K_SHAPE_LEGACY ||
        t->family!=w->family || strcmp(t->name,w->target) ||
        t->port==80 || t->gate_active || t->plan_retry || t->family_reuse ||
        t->measure_contract || t->flow_data_retry ||
@@ -17313,14 +17345,7 @@ static int rx_client_unfit(d2k_sched *s,task *t,const d2k_ev *ev) {
     memset(t->challenge_token,0,sizeof t->challenge_token);
     t->blind_plan_id[0]=0;
     t->blind_until_ms=0;
-    /* Оставляем только уже отобранные замером известные планы. Новую
-       гипотезу по одному короткому HTTP-ответу на клиенте не испытываем. */
-    while(t->next_plan<t->n_known && (strstr(t->plans[t->next_plan]," tcpts") ||
-          preflight_text(t->plans[t->next_plan])))t->next_plan++;
-    if(t->next_plan<t->n_known && !binding_for(s,t->name,6,t->family)) {
-        t->rx_retry_known_no_ts=1;
-        t->state=T_PLANNING;
-    } else {
+    if(binding_for(s,t->name,6,t->family) || !rx_retry_without_ts(s,t)) {
         search_report(s,t,s->now_ms,"inconclusive",NULL,"план несовместим с потоком клиента");
         task_done(s,t);
     }

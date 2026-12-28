@@ -2135,7 +2135,9 @@ static void plan_news_scope(void) {
  * No observation from a real browser yet. */
 static void short_cdn_reply(void) {
     enum { SHORT_403, SHORT_404, UNKNOWN_PLAN, NON_CLIENT, PARTIAL_BODY,
-           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503, XBOX_403, CDN_MOVE,
+           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503,
+           TLS12_404, TLS12_WRONG_VERSION, TLS12_WRONG_PLAN, TLS12_OTHER_FLOW,
+           TLS12_NO_RECEIPT, TLS12_NO_TS, TLS12_NO_FIT, MODERN_DOWNGRADE, XBOX_403, CDN_MOVE,
            RX_UNFIT, RX_UNFIT_LAST, CASES };
     for (int mode=0; mode<CASES; ++mode) {
         const int challenge=mode==SHORT_403 || mode==LATE_503 || mode==TIMEOUT_503;
@@ -2171,6 +2173,27 @@ static void short_cdn_reply(void) {
         t->ver.local_port=55001;t->ver_seen=mode!=MISSING_RECEIPT;
         t->ver_early[0]=(d2k_flowkey){.family=4,.transport=6,.a_port=55001,.b_port=443};
         inet_pton(AF_INET,t->ip,t->ver_early[0].b_ip);
+        /* #108. FIN retries after 16 KiB on the original TLS 1.2 flow.
+           Both requests to the anonymous root returned a complete 9-byte 404. */
+        if(mode>=TLS12_404 && mode<=MODERN_DOWNGRADE) {
+            t->trigger_code=D2K_SUSPECT_FIN_RETRY;
+            t->trigger_shape=mode==MODERN_DOWNGRADE?D2K_SHAPE_MODERN:D2K_SHAPE_LEGACY;
+            t->trial_shape=mode==TLS12_WRONG_PLAN?D2K_SHAPE_MODERN:t->trigger_shape;
+            t->ver.negotiated_tls=mode==TLS12_WRONG_VERSION?0x0304:0x0303;
+            t->trig_own=mode!=TLS12_OTHER_FLOW;
+            t->trig_snapped=1;
+            CHECK(!d2k_hello_from_profile(t->trigger_shape,t->name,t->trig,sizeof t->trig,&t->trig_len));
+            if(mode==TLS12_NO_RECEIPT) {t->ver_seen=0;t->receipt_due_ms=899;}
+            if(mode==TLS12_NO_TS || mode==TLS12_NO_FIT) {
+                s->mark=0; /* local socket only, as in RX_UNFIT below */
+                t->client_opts_known=1;
+                t->n_plans=3;
+                t->n_known=mode==TLS12_NO_TS ? 2 : 1;
+                strcpy(t->plans[1],t->plans[0]);
+                CHECK(!d2k_rx_volume_plan_client(0,D2K_SHAPE_MODERN,1492,"example.org",1,
+                                                 t->plans[0],sizeof t->plans[0]));
+            }
+        }
         /* #78: the second saved plan received a complete, non-challenge
            403 after the client's FIN retry at 23 KiB. */
         if(mode>=XBOX_403) {
@@ -2198,6 +2221,12 @@ static void short_cdn_reply(void) {
             t->ver_plan_id[0]=2;
         }
         d2k_sched_tick(s,900);
+        if(mode==TLS12_NO_TS) {
+            CHECK(t->state==T_TRIAL_SETTLE && t->trial_installed);
+            CHECK(t->next_plan==2 && t->probes==1);
+            CHECK(t->trial_shape==D2K_SHAPE_LEGACY && !t->rx_client_wait);
+        }
+        if(mode==TLS12_NO_FIT)CHECK(t->state==T_FREE && strstr(rows,"outcome=inconclusive"));
         if(delayed && challenge) {
             CHECK(t->state==T_VERIFY && t->receipt_due_ms>900);
             if(mode==TIMEOUT_503) {
@@ -2214,9 +2243,11 @@ static void short_cdn_reply(void) {
             if(mode==LATE_404)CHECK(t->ver_ok);
             d2k_sched_tick(s,901);
         }
-        CHECK((t->state==T_CLIENT_WAIT)==(mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 || mode==LATE_503 || mode>=XBOX_403));
+        CHECK((t->state==T_CLIENT_WAIT)==(mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 ||
+                                         mode==LATE_503 || mode==TLS12_404 || mode>=XBOX_403));
         if(t->state==T_CLIENT_WAIT) {
             CHECK(t->rx_client_wait && !t->challenge_wait);
+            if(mode==TLS12_404)CHECK(t->blind_shape==D2K_SHAPE_LEGACY && !t->rx_client_goal);
             d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_PREFLIGHT_LEASE,.num=256};
             ack.execution_binding=(d2k_binding_context){.kind=D2K_BIND_NAME,.family=4,
                 .shape=t->trigger_shape,.generation=8,.temporary=1,.epoch={1}};
@@ -2327,7 +2358,7 @@ static void short_cdn_reply(void) {
             ev.kind=D2K_EV_EXCHANGE;
             on_exchange(s,&ev);
             CHECK(t->state==T_CLIENT_WAIT && !s->confirms);
-            if(mode) {
+            if(mode && mode!=TLS12_404) {
                 ack.num=0;
                 d2k_sched_event(s,&ack);
             } else d2k_sched_tick(s,t->blind_until_ms+1);

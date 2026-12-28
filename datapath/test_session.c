@@ -2517,6 +2517,42 @@ static size_t template_ts_plan(uint8_t *plan, size_t cap) {
     return n;
 }
 
+/* #108. Only the next connection with the original endpoints, SNI and
+   complete TLS 1.2 ClientHello may consume the temporary plan. */
+static void test_rx_legacy_retry(void) {
+    d2k_session *s=d2k_session_new(64,64);
+    d2k_pf_scope scope={.family=4,.client={192,168,1,67},.server={1,2,3,4},
+        .name="gateway-service.example",.server_port=htons16(443),.shape=D2K_PLAN_SHAPE_LEGACY};
+    uint8_t plan[1024],hello[2048],pkt[2200],buf[8192];
+    size_t plen=template_ts_plan(plan,sizeof plan);
+    d2k_plan *p=NULL;
+    char err[160];
+    CHECK(plen && !d2k_plan_load(plan,plen,&p,err,sizeof err),"legacy RX plan");
+    CHECK(!d2k_rx_trial_set(d2k_session_plans(s),&scope,0,1000,(uint8_t[16]){108},p),
+          "legacy RX trial install");
+    enum { MODERN, OTHER_NAME, OTHER_CLIENT, OTHER_SERVER, OTHER_PORT, PARTIAL, MATCH, AGAIN };
+    for(int i=MODERN;i<=AGAIN;i++) {
+        size_t hl=0;
+        CHECK(!d2k_hello_from_profile(i==MODERN?D2K_SHAPE_MODERN:D2K_SHAPE_LEGACY,
+              i==OTHER_NAME?"other.example":scope.name,hello,sizeof hello,&hl),"RX profile");
+        if(!hl)break;
+        const uint16_t port=(uint16_t)(47100+i);
+        d2k_result r;
+        for(int data=0;data<=1;data++) {
+            size_t n=build_pkt_ts(pkt,port,data?0x18:0x02,hello,data?hl-(i==PARTIAL):0);
+            if(data)wr32(pkt+24,1001);
+            if(i==OTHER_CLIENT)pkt[15]++;
+            if(i==OTHER_SERVER)pkt[19]++;
+            if(i==OTHER_PORT)wr16(pkt+22,8443);
+            d2k_session_packet(s,pkt,n,2*i+1+data,buf,sizeof buf,&r);
+        }
+        CHECK(r.applied==(i==MATCH),"only the first matching legacy client gets the RX trial");
+        if(i==MATCH)CHECK(r.trial_id[0]==108 && r.binding.temporary &&
+                          r.binding.shape==D2K_PLAN_SHAPE_LEGACY,"legacy RX receipt");
+    }
+    d2k_session_free(s);
+}
+
 static size_t count_refused_code(const d2k_journal *j, uint8_t code) {
     size_t n = d2k_journal_count(j), k = 0;
     for (size_t i = 0; i < n; i++) {
@@ -3328,6 +3364,7 @@ int main(void) {
     }
     test_flow_name_reaches_result();
     test_suspect_tells_planned();
+    test_rx_legacy_retry();
     test_rx_client_progress();
     test_exchange_carries_execution();
     test_acked_hello_reset_without_tls_reply();

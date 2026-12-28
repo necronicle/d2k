@@ -608,9 +608,8 @@ void d2k_ctlsrv_command(void *vctx, uint16_t type, const uint8_t *b, size_t len)
             d2k_plan_free(plan);ack(cx,type,0,D2K_ACK_BAD_PLAN);return;
         }
         if(!plan->preflight) {
-            if(scope.path || (scope.shape!=D2K_PLAN_SHAPE_MODERN &&
-                              scope.shape!=D2K_PLAN_SHAPE_ECH_TCP) ||
-               lease_ms>D2K_RX_LEASE_MAX_MS) {
+            /* The RX table validates the TLS shape together with the byte goal. */
+            if(scope.path || lease_ms>D2K_RX_LEASE_MAX_MS) {
                 d2k_plan_free(plan);ack(cx,type,0,D2K_ACK_BAD_ARGS);return;
             }
             int rc=d2k_rx_trial_set_goal(tab,&scope,cx->now_ns,cx->now_ns+(uint64_t)lease_ms*1000000,id,plan,goal);
