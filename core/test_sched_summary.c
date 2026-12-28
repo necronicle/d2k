@@ -2207,7 +2207,7 @@ static void short_cdn_reply(void) {
     enum { SHORT_403, SHORT_404, UNKNOWN_PLAN, NON_CLIENT, PARTIAL_BODY,
            MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503,
            TLS12_404, TLS12_WRONG_VERSION, TLS12_WRONG_PLAN, TLS12_OTHER_FLOW,
-           TLS12_NO_RECEIPT, TLS12_NO_TS, TLS12_NO_FIT, MODERN_DOWNGRADE, XBOX_403, CDN_MOVE,
+           TLS12_NO_RECEIPT, TLS12_NO_TS, TLS12_NO_FIT, MODERN_DOWNGRADE, MODERN_NO_TS, ECH_NO_TS, XBOX_403, CDN_MOVE,
            RX_UNFIT, RX_UNFIT_LAST, CASES };
     for (int mode=0; mode<CASES; ++mode) {
         const int challenge=mode==SHORT_403 || mode==LATE_503 || mode==TIMEOUT_503;
@@ -2263,6 +2263,21 @@ static void short_cdn_reply(void) {
                 CHECK(!d2k_rx_volume_plan_client(0,D2K_SHAPE_MODERN,1492,"example.org",1,
                                                  t->plans[0],sizeof t->plans[0]));
             }
+        }
+        /* #108 must not add probes to modern CDN connections. */
+        if(mode==MODERN_NO_TS || mode==ECH_NO_TS) {
+            s->mark=0;
+            if(mode==MODERN_NO_TS)t->trigger_shape=D2K_SHAPE_MODERN;
+            t->client_opts_known=1;
+            t->n_plans=t->n_known=2;
+            strcpy(t->plans[1],t->plans[0]);
+            CHECK(!d2k_rx_volume_plan_client(0,D2K_SHAPE_MODERN,1492,"example.org",1,
+                                             t->plans[0],sizeof t->plans[0]));
+            t->ver_flow=t->ver_early[0];
+            CHECK(!rx_client_trial(s,t,900));
+            CHECK(t->next_plan==1 && t->probes==0 && t->state==T_VERIFY);
+            d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+            continue;
         }
         /* #78: the second saved plan received a complete, non-challenge
            403 after the client's FIN retry at 23 KiB. */

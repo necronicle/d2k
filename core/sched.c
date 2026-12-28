@@ -11838,7 +11838,10 @@ static int rx_client_trial(d2k_sched *s,task *t,int64_t now_ms) {
        !(t->state==T_VERIFY_WAIT ? t->ver_ok : verify_flow_applied(t)) ||
        binding_for(s,t->name,6,t->family) || !rx_client_scope(t,&scope))return 0;
 
-    if(!client_offers_ts(t) && strstr(t->plans[t->next_plan-1]," tcpts")) {
+    /* #108: only the legacy snapshot warrants an early retry. Modern
+       clients still use the existing explicit refusal path (#78). */
+    if(t->trigger_shape==D2K_SHAPE_LEGACY && !client_offers_ts(t) &&
+       strstr(t->plans[t->next_plan-1]," tcpts")) {
         if(verify_challenge_response(t) || !rx_retry_without_ts(s,t))return 0;
         say(s,"по %s у клиента нет метки TCP, проверяю следующий сохранённый план без неё",t->name);
         return 1;
