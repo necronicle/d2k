@@ -201,8 +201,57 @@ static void routes(void) {
     assert(t16_route_id(&r6,6));
 }
 
+#ifdef __linux__
+/* The kernel can report both ends of a PPP link. Only the local address
+ * belongs to the line, regardless of the order of the attributes. */
+static void address_attr(struct nlmsghdr *h,unsigned type,const void *p,size_t n) {
+    struct rtattr *attr=(struct rtattr *)((uint8_t *)h+NLMSG_ALIGN(h->nlmsg_len));
+    attr->rta_type=type;
+    attr->rta_len=RTA_LENGTH(n);
+    memcpy(RTA_DATA(attr),p,n);
+    h->nlmsg_len=NLMSG_ALIGN(h->nlmsg_len)+RTA_ALIGN(attr->rta_len);
+}
+
+static void addresses(void) {
+    t16_source src[2]={{.index=7,.iface="ppp0",.base=101},
+                       {.index=9,.iface="wan6",.base=601}};
+    struct {struct nlmsghdr h;struct ifaddrmsg a;uint8_t attrs[96];} m={0};
+    m.h.nlmsg_len=NLMSG_LENGTH(sizeof m.a);
+    m.a.ifa_family=AF_INET;
+    m.a.ifa_index=8;
+    const uint8_t local[]={192,0,2,10}, peer[]={192,0,2,1};
+    address_attr(&m.h,IFA_LOCAL,local,4);
+    address_attr(&m.h,IFA_ADDRESS,peer,4);
+    assert(t16_address(src,&m.h) && !src[0].id);
+    m.a.ifa_index=7;
+    address_attr(&m.h,IFA_LABEL,"ppp0:1",7);
+    assert(t16_address(src,&m.h) && !src[0].id);
+    m.h.nlmsg_len=NLMSG_LENGTH(sizeof m.a);
+    address_attr(&m.h,IFA_ADDRESS,peer,4);
+    address_attr(&m.h,IFA_LOCAL,local,4);
+    address_attr(&m.h,IFA_LABEL,"ppp0",5);
+    assert(t16_address(src,&m.h) && src[0].id==t16_mix(101,local,4) && !src[1].id);
+    m.a.ifa_family=AF_INET6;
+    m.a.ifa_index=9;
+    const uint8_t ips[][16]={{0xfe,0x80,0,1},{0x20,1,0xd,0xb8,1},{0x20,1,0xd,0xb8,2}};
+    for(unsigned i=0;i<4;i++) {
+        m.h.nlmsg_len=NLMSG_LENGTH(sizeof m.a);
+        address_attr(&m.h,IFA_ADDRESS,ips[i%3],16);
+        assert(t16_address(src,&m.h));
+        if(i<2)assert(src[1].id==t16_mix(601,ips[i],16));
+    }
+    uint64_t x=t16_mix(601,ips[1],16),y=t16_mix(601,ips[2],16);
+    assert(src[1].id==(x<y?x:y) && src[0].id==t16_mix(101,local,4));
+    m.h.nlmsg_len--;
+    assert(!t16_address(src,&m.h));
+}
+#endif
+
 int main(void) {
     routes();
+#ifdef __linux__
+    addresses();
+#endif
     isolation();
     independent();
     outcomes();

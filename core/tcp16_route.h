@@ -12,8 +12,11 @@
 #include <stdio.h>
 #include <string.h>
 #ifdef __linux__
-#include <ifaddrs.h>
+#include <linux/rtnetlink.h>
+#include <net/if.h>
 #include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 typedef struct {
@@ -61,44 +64,110 @@ static inline uint64_t t16_route_id(const t16_route *r,int family) {
     return t16_mix(id,r->via,strlen(r->via));
 }
 
+#ifdef __linux__
+typedef struct {
+    unsigned index;
+    const char *iface;
+    uint64_t base, id;
+    int quality;
+} t16_source;
+
+static inline int t16_address(t16_source src[2],const struct nlmsghdr *h) {
+    if(h->nlmsg_len<NLMSG_LENGTH(sizeof(struct ifaddrmsg)))return 0;
+    const struct ifaddrmsg *a=NLMSG_DATA(h);
+    if(a->ifa_family!=AF_INET && a->ifa_family!=AF_INET6)return 1;
+    int v6=a->ifa_family==AF_INET6;
+    t16_source *s=&src[v6];
+    if(!s->index || a->ifa_index!=s->index)return 1;
+    size_t size=v6?16:4;
+    const void *ip=NULL;
+    int left=IFA_PAYLOAD(h);
+    for(const struct rtattr *r=IFA_RTA(a);RTA_OK(r,left);r=RTA_NEXT(r,left)) {
+        if(r->rta_type==IFA_LABEL && (RTA_PAYLOAD(r)!=strlen(s->iface)+1 ||
+           memcmp(RTA_DATA(r),s->iface,RTA_PAYLOAD(r))))return 1;
+        /* On point-to-point links IFA_ADDRESS can be the peer. */
+        if(r->rta_type==IFA_LOCAL || (r->rta_type==IFA_ADDRESS && !ip)) {
+            if(RTA_PAYLOAD(r)!=size)return 0;
+            ip=RTA_DATA(r);
+        }
+    }
+    if(left)return 0;
+    if(!ip)return 1;
+    int q=2;
+    if(v6) {
+        struct in6_addr addr;
+        memcpy(&addr,ip,sizeof addr);
+        if(IN6_IS_ADDR_LINKLOCAL(&addr))q=1;
+    }
+    uint64_t id=t16_mix(s->base,ip,size);
+    if(q>s->quality || (q==s->quality && id<s->id)) {
+        s->quality=q;
+        s->id=id;
+    }
+    return 1;
+}
+
+/* We only need addresses. The extra link dump in getifaddrs() can hang
+ * under big-endian QEMU before the controller reaches its main loop.
+ * Read a single nonblocking address dump and never use a partial result. */
+static inline int t16_addresses(int fd,t16_source src[2]) {
+    struct {struct nlmsghdr h;struct ifaddrmsg a;} req={0};
+    req.h.nlmsg_len=NLMSG_LENGTH(sizeof req.a);
+    req.h.nlmsg_type=RTM_GETADDR;
+    req.h.nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP;
+    req.h.nlmsg_seq=1;
+    struct sockaddr_nl kernel={.nl_family=AF_NETLINK};
+    if(sendto(fd,&req,req.h.nlmsg_len,0,(struct sockaddr *)&kernel,sizeof kernel)
+       !=(ssize_t)req.h.nlmsg_len)return 0;
+    for(;;) {
+        union {struct nlmsghdr h;uint8_t bytes[8192];} msg;
+        socklen_t len=sizeof kernel;
+        ssize_t got=recvfrom(fd,&msg,sizeof msg,MSG_TRUNC,(struct sockaddr *)&kernel,&len);
+        if(got<=0 || (size_t)got>sizeof msg || len<sizeof kernel || kernel.nl_pid)return 0;
+        int left=(int)got;
+        for(struct nlmsghdr *h=&msg.h;left>0 && NLMSG_OK(h,(unsigned)left);h=NLMSG_NEXT(h,left)) {
+            if(h->nlmsg_seq!=1 || (h->nlmsg_flags&NLM_F_DUMP_INTR))return 0;
+            if(h->nlmsg_type==NLMSG_DONE) {
+                if(h->nlmsg_len==NLMSG_HDRLEN)return 1;
+                int error;
+                if(h->nlmsg_len<NLMSG_LENGTH(sizeof error))return 0;
+                memcpy(&error,NLMSG_DATA(h),sizeof error);
+                return !error;
+            }
+            if(h->nlmsg_type!=RTM_NEWADDR || !t16_address(src,h))return 0;
+        }
+        if(left)return 0;
+    }
+}
+#endif
+
 /* No network probe. The interface name alone is not sufficient on PPP.
  * Bind the identity to the active address as well. Do not store WAN addresses. */
 static inline void t16_read_lines(uint64_t line[2]) {
     line[0]=line[1]=0;
 #ifdef __linux__
-    struct ifaddrs *list=NULL;
-    if(getifaddrs(&list)!=0)return;
+    t16_route routes[2]={0};
+    t16_source src[2]={0};
     for(int i=0;i<2;i++) {
-        t16_route r={0};
+        t16_route *r=&routes[i];
         FILE *f=fopen(i?"/proc/net/ipv6_route":"/proc/net/route","r");
         if(!f)continue;
         char buf[384];
-        while(fgets(buf,sizeof buf,f))t16_route_read(&r,i?6:4,buf);
-        if(ferror(f))r.ambiguous=1;
+        while(fgets(buf,sizeof buf,f))t16_route_read(r,i?6:4,buf);
+        if(ferror(f))r->ambiguous=1;
         fclose(f);
-        uint64_t base=t16_route_id(&r,i?6:4);
-        if(!base)continue;
-        int quality=0;
-        for(const struct ifaddrs *a=list;a;a=a->ifa_next) {
-            if(!a->ifa_addr || !a->ifa_name || strcmp(a->ifa_name,r.iface) ||
-               a->ifa_addr->sa_family!=(i?AF_INET6:AF_INET))continue;
-            uint64_t id;
-            int q=2;
-            if(i) {
-                const struct in6_addr *ip=&((const struct sockaddr_in6 *)a->ifa_addr)->sin6_addr;
-                if(IN6_IS_ADDR_LINKLOCAL(ip))q=1;
-                id=t16_mix(base,ip,sizeof *ip);
-            } else {
-                const struct in_addr *ip=&((const struct sockaddr_in *)a->ifa_addr)->sin_addr;
-                id=t16_mix(base,ip,sizeof *ip);
-            }
-            if(q>quality || (q==quality && id<line[i])) {
-                quality=q;
-                line[i]=id;
-            }
-        }
+        src[i].base=t16_route_id(r,i?6:4);
+        src[i].iface=r->iface;
+        if(src[i].base)src[i].index=if_nametoindex(r->iface);
     }
-    freeifaddrs(list);
+    if(!src[0].index && !src[1].index)return;
+    int fd=socket(AF_NETLINK,SOCK_RAW|SOCK_NONBLOCK|SOCK_CLOEXEC,NETLINK_ROUTE);
+    if(fd<0)return;
+    if(t16_addresses(fd,src)) {
+        line[0]=src[0].id;
+        line[1]=src[1].id;
+    }
+    close(fd);
 #endif
 }
 
