@@ -101,6 +101,10 @@ int d2k_tls_connect_probe(const d2k_tls_io *,const d2k_tls_probe_seed *,const ch
  * ходит своим приветствием, вчетверо короче браузерного, и план, чьи куски
  * помещаются в посылку на коротком приветствии, на длинном не помещается
  * вовсе — подтверждение достаётся зонду, а не человеку. */
+/* Independent public control with an outer GREASE offer (RFC 9849 §6.2.1).
+ * Never enables ECH negotiation or supplies a client connection's keys. */
+int d2k_tls_connect_grease(int fd,const char *sni,int deadline_ms,size_t want_wire,
+                           d2k_tls **out,char *err,size_t errcap);
 int d2k_tls_connect(int fd, const char *sni, int deadline_ms, size_t want_wire,
                     d2k_tls **out, char *err, size_t errcap);
 /* То же, но ALPN — список КЛИЕНТА как на проводе (protocol_name_list без

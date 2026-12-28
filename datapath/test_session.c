@@ -3301,6 +3301,42 @@ static void check_passive_shape(const uint8_t *hello, size_t len, int expected) 
     }
 }
 
+static void tcp16_initial_hello(void) {
+    const uint8_t dst[4]={172,67,70,222},id[16]={1};
+    const uint8_t versions[]={0,43,0,3,2,3,4};
+    d2k_session *s=d2k_session_new(64,64);
+    d2k_tcp16_scope scope={.family=4,.asn=13335,.shape=D2K_PLAN_SHAPE_MODERN};
+    d2k_plan *plan=NULL;
+    char err[128];
+    uint8_t bytes[sizeof plan_bytes+6],payload[256],pkt[1024],out[4096];
+    memcpy(bytes,plan_bytes,sizeof plan_bytes);
+    bytes[11]++;
+    memcpy(bytes+sizeof plan_bytes,(uint8_t[]){0,2,0,2,6,1},6);
+    CHECK(!d2k_plan_load(bytes,sizeof bytes,&plan,err,sizeof err) &&
+          !d2k_tcp16_install(d2k_session_plans(s),&scope,1,60000,id,plan),"TCP16 install");
+    for(unsigned i=0;i<6;i++) {
+        d2k_result r;
+        size_t len=i?build_hello(payload):build_hello_nosni(payload);
+        if(i && i!=3) {
+            /* Add supported_versions to the legacy fixture. */
+            memcpy(payload+len,versions,sizeof versions);
+            payload[4]+=sizeof versions;payload[8]+=sizeof versions;
+            payload[51]+=sizeof versions;len+=sizeof versions;
+        }
+        size_t n=build_pkt(pkt,(uint16_t)(45080+i),0x18,payload,len);
+        if(i!=2)memcpy(pkt+16,dst,4);
+        if(i==5)wr16(pkt+22,8443);
+        if(i==4)d2k_session_packet_probe(s,pkt,n,100+i,out,sizeof out,&r);
+        else d2k_session_packet(s,pkt,n,100+i,out,sizeof out,&r);
+        if(i<2) {
+            CHECK(r.n_out==2 && r.binding.kind==D2K_BIND_TCP16 && !r.binding.temporary,
+                  "TCP16 first packet with and without name");
+            CHECK(i?!strcmp(r.flow_name,"hetzner.com"):!r.flow_name[0],"original client identity");
+        } else CHECK(!r.n_out,"TCP16 leaked to unrelated IP/legacy/probe/port");
+    }
+    d2k_session_free(s);
+}
+
 int main(void) {
     test_record_endpoint_hold();
     test_record_guard_diagnostics();
@@ -3309,6 +3345,7 @@ int main(void) {
     /* First, as test_nat_stub.h requires: the host conntrack table (Linux,
        Docker) must not decide whether the measured trial executes. */
     D2K_TEST_NAT_NO_TABLE();
+    tcp16_initial_hello();
     test_bittorrent();
     test_dns_flow(0);
     test_dns_flow(1);

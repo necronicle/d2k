@@ -737,6 +737,12 @@ static int rx_terminal_reply(d2k_vol_result *res, const d2k_ver_result *r,
     return 1;
 }
 
+static void rx_account(d2k_vol_result *res,const d2k_ver_result *r) {
+    res->rx_body_bytes+=r->body_bytes+r->tcp_pair_bytes;
+    if(r->tcp_pair_sent)res->probes++;
+    if(r->tcp_pair)res->tcp_pair=r->tcp_pair;
+}
+
 static d2k_ver_result rx_probe(d2k_vol_result *res, const char *ip, uint16_t port, const char *sni,
                                size_t hello_wire, int tls12, int encoding,
                                uint32_t mark, const char *path, rx_retry *retry) {
@@ -746,6 +752,7 @@ static d2k_ver_result rx_probe(d2k_vol_result *res, const char *ip, uint16_t por
     d2k_ver_result r = d2k_verify_probe_path_range_on(-1, ip, port, sni, 6000,
                                                   hello_wire, tls12, encoding, mark, path,
                                                   vol_range_len(path));
+    rx_account(res,&r);
     if(volume_cancelled())return r;
     /* Тот же шум — и ответ, вставший раньше полосы (поле 17.10.2026, LR-rx8-1:
        «HTTP 200, тело 4497/0, complete=0»): ни обрыва в полосе, ни отрицания. */
@@ -772,6 +779,7 @@ static d2k_ver_result rx_probe(d2k_vol_result *res, const char *ip, uint16_t por
         r = d2k_verify_probe_path_range_on(-1, ip, port, sni, 6000,
                                      hello_wire, tls12, encoding, mark, path,
                                      vol_range_len(path));
+        rx_account(res,&r);
     }
     return r;
 }
@@ -1047,18 +1055,20 @@ static void probe_response_volume(d2k_vol_result *res, const char *ip,
 
 static d2k_vol_result volume_probe_path(const char *ip, uint16_t port, const char *sni,
                                 int plain, int tls12, size_t hello_wire,
-                                uint32_t mark, const char *path);
+                                uint32_t mark, const char *path,int tx_only,int grease,
+                                d2k_tls_ready_fn ready,void *context);
 d2k_vol_result d2k_volume_probe_path(const char *ip, uint16_t port, const char *sni,
                                 int plain, int tls12, size_t hello_wire,
                                 uint32_t mark, const char *path) {
-    d2k_vol_result res = volume_probe_path(ip, port, sni, plain, tls12, hello_wire, mark, path);
+    d2k_vol_result res = volume_probe_path(ip, port, sni, plain, tls12, hello_wire, mark, path,0,0,NULL,NULL);
     /* No RX measurement ran (plain HTTP, no address): reason is the TX outcome. */
     if (!res.tx_reason[0]) snprintf(res.tx_reason, sizeof res.tx_reason, "%s", res.reason);
     return res;
 }
 static d2k_vol_result volume_probe_path(const char *ip, uint16_t port, const char *sni,
                                 int plain, int tls12, size_t hello_wire,
-                                uint32_t mark, const char *path) {
+                                uint32_t mark, const char *path,int tx_only,int grease,
+                                d2k_tls_ready_fn ready,void *context) {
     d2k_vol_result res;
     memset(&res, 0, sizeof res);
     res.verdict = D2K_VOL_UNREACHABLE;
@@ -1073,6 +1083,11 @@ static d2k_vol_result volume_probe_path(const char *ip, uint16_t port, const cha
     res.probes++;
     int fd = connect_bounded(ip, port, mark, res.reason, sizeof res.reason);
     if (fd < 0) { return res; }
+    if(ready && !ready(context,fd)) {
+        close(fd);
+        snprintf(res.reason,sizeof res.reason,"TCP16 trial unavailable");
+        return res;
+    }
 
     d2k_tls *tls = NULL;
     d2k_tls12 *tls_legacy = NULL;
@@ -1082,8 +1097,11 @@ static d2k_vol_result volume_probe_path(const char *ip, uint16_t port, const cha
         int handshake = tls12
             ? d2k_tls12_connect(fd, name, HANDSHAKE_MS, hello_wire,
                                 &tls_legacy, err, sizeof err)
+            : grease ? d2k_tls_connect_grease(fd,name,HANDSHAKE_MS,hello_wire,
+                                               &tls,err,sizeof err)
             : d2k_tls_connect(fd, name, HANDSHAKE_MS, hello_wire,
                               &tls, err, sizeof err);
+        if (tx_only && !handshake) res.tx_tls=tls12?0x303:d2k_tls_version(tls);
         if (handshake != 0) {
             /* Причина обрезается по месту, а не тянет за собой размер буфера:
                «нет TLS: » плюс хвост — читателю нужна суть, а не полный текст
@@ -1092,7 +1110,7 @@ static d2k_vol_result volume_probe_path(const char *ip, uint16_t port, const cha
             close(fd);
             /* TX handshake failure is not a result of the independent
                GET-body measurement, which uses the client's own context. */
-            probe_response_volume(&res, ip, port, sni, tls12, hello_wire, mark, path);
+            if(!tx_only)probe_response_volume(&res, ip, port, sni, tls12, hello_wire, mark, path);
             return res;
         }
     }
@@ -1137,7 +1155,7 @@ static d2k_vol_result volume_probe_path(const char *ip, uint16_t port, const cha
             if (tls) { d2k_tls_free(tls); }
             if (tls_legacy) { d2k_tls12_free(tls_legacy); }
             close(fd);
-            if (!plain) {
+            if (!plain && !tx_only) {
                 probe_response_volume(&res, ip, port, sni, tls12, hello_wire, mark, path);
             }
             return res;
@@ -1164,6 +1182,7 @@ static d2k_vol_result volume_probe_path(const char *ip, uint16_t port, const cha
                 bad = 2;
             } else {
                 sent_bytes += (uint64_t)n;
+                res.tx_request_bytes=sent_bytes;
                 int response = drain_head_tls(tls, tls_legacy, fd, read_timeout, err, sizeof err);
                 if (response != 0) {
                     snprintf(res.reason, sizeof res.reason, "%s", err);
@@ -1175,6 +1194,7 @@ static d2k_vol_result volume_probe_path(const char *ip, uint16_t port, const cha
             int failed = volume_send_plain(fd, req, (size_t)n, read_timeout, &sent_now,
                                            err, sizeof err);
             sent_bytes += (uint64_t)sent_now;
+            res.tx_request_bytes=sent_bytes;
             if (failed != 0) {
                 snprintf(res.reason, sizeof res.reason, "%s", err);
                 bad = 2;
@@ -1187,6 +1207,7 @@ static d2k_vol_result volume_probe_path(const char *ip, uint16_t port, const cha
             }
         }
         if (bad) {
+            res.tx_reply_missing = bad == 1 && i > 0;
             res.at_kb = sent_bytes / 1024 > INT_MAX ? INT_MAX : (int)(sent_bytes / 1024);
             if (bad == 2) {
                 /* Server policy, protocol change, an incomplete request and
@@ -1203,7 +1224,7 @@ static d2k_vol_result volume_probe_path(const char *ip, uint16_t port, const cha
             if (tls) { d2k_tls_free(tls); }
             if (tls_legacy) { d2k_tls12_free(tls_legacy); }
             close(fd);
-            if (!plain) {
+            if (!plain && !tx_only) {
                 probe_response_volume(&res, ip, port, sni, tls12, hello_wire, mark, path);
             }
             return res;
@@ -1222,10 +1243,17 @@ static d2k_vol_result volume_probe_path(const char *ip, uint16_t port, const cha
     if (tls) { d2k_tls_free(tls); }
     if (tls_legacy) { d2k_tls12_free(tls_legacy); }
     close(fd);
-    if (!plain) {
+    if (!plain && !tx_only) {
         probe_response_volume(&res, ip, port, sni, tls12, hello_wire, mark, path);
     }
     return res;
+}
+
+d2k_vol_result d2k_volume_probe_tx(const char *ip,uint16_t port,const char *sni,d2k_control_tls form,
+    size_t hello_wire,uint32_t mark,d2k_tls_ready_fn ready,void *context) {
+    if((unsigned)form>D2K_CHECK_GREASE)return (d2k_vol_result){0};
+    return volume_probe_path(ip,port,sni,0,form==D2K_CHECK_TLS12,hello_wire,mark,NULL,
+                             1,form==D2K_CHECK_GREASE,ready,context);
 }
 
 d2k_vol_result d2k_volume_probe(const char *ip, uint16_t port, const char *sni,

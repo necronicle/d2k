@@ -3974,6 +3974,11 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             const d2k_plan *candidate=d2k_pf_lease_find(&s->preflight_leases,&scope,now_ns);
             if(preflight_outgoing_admitted(s,&key,fl,candidate))use=candidate;
         }
+        /* An armed measurement belongs to the marked connected socket.
+         * Ordinary verification must never inherit the LAN network lease. */
+        if(!use && fwd && controller_probe && !observe_only && !tls.exts_truncated && sport_be)
+            use=d2k_tcp16_find(s->plans,NULL,0,ip.src.bytes,ip.dst.bytes,ip.family,
+                               seen_shape,sport_be,dport_be,now_ns);
         if(!use)use = d2k_plantab_find_target_endpoint(s->plans,
                                      tls.have_sni ? pkt + payload_off + tls.sni_off : NULL,
                                      tls.have_sni ? tls.sni_len : 0,
@@ -3991,6 +3996,14 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             use=d2k_rx_trial_find(s->plans,&scope,sport_be,fl->flow_epoch,fl->incarnation,now_ns);
             if(use)fl->rx_client_goal=d2k_rx_trial_goal(s->plans,use);
         }
+        /* Exact plans, preflight, measured client trials and exemptions have
+         * priority. A network result requires only the destination and the
+         * actual complete TLS shape. An absent SNI stays absent. */
+        if(!use && fwd && !controller_probe && !fl->controller_probe && !observe_only &&
+           !tls.exts_truncated && !hrr_hello)
+            use=d2k_tcp16_find(s->plans,tls.have_sni?pkt+payload_off+tls.sni_off:NULL,
+                  tls.have_sni?tls.sni_len:0,ip.src.bytes,ip.dst.bytes,ip.family,
+                  seen_shape,0,dport_be,now_ns);
         /* Имя и отказ по форме — в результат, для журнала решений (24.10.2026).
            Та же пара, что на UDP выше: по ней видно, видел ли датапат этот
            поток и почему не применил план. */
@@ -5054,6 +5067,8 @@ int d2k_session_hold_candidate(d2k_session *s, const uint8_t *p, size_t n) {
     }
     int candidate = d2k_plan_stream_input(s->plan) ||
         d2k_plan_record_boundary(s->plan,NULL) ||
+        d2k_tcp16_collect(s->plans,p+(v.dst.family==4?12:8),v.dst.bytes,v.dst.family,
+            fl->controller_probe?v.sport_be:0,v.dport_be,fl->last_ns) ||
         (!fl->controller_probe && d2k_rx_trial_collect(s->plans,v.dst.family,
             p+(v.dst.family==4?12:8),v.dst.bytes,
             v.sport_be,v.dport_be,tls.have_sni?p+v.header+tls.sni_off:NULL,tls.sni_len,

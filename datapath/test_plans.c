@@ -588,7 +588,62 @@ static void rx_trial(void) {
     d2k_plantab_free(t);
 }
 
+static void tcp16_network(void) {
+    d2k_plantab *t=d2k_plantab_new(8);
+    const uint8_t first[16]={104,18,63,125}, other[16]={172,67,70,222}, unrelated[16]={192,0,2,3};
+    const uint8_t id[16]={1}, next[16]={2}, local[16]={192,0,2,22};
+    const uint8_t v6[16]={0x26,0x06,0x47,0x00,0x47,0x00,0,0,0,0,0,0,0,0,0x11,0x11};
+    const uint8_t name[]="new.example";
+    d2k_plan *p=mktcp();
+    uint16_t port=htons(443),sport=htons(41567);
+    d2k_tcp16_scope s={.family=4,.shape=D2K_PLAN_SHAPE_MODERN,.asn=13335};
+    CHECK(!d2k_tcp16_install(t,&s,1,100,id,p),"install TCP16");
+    CHECK(d2k_tcp16_find(t,name,sizeof name-1,local,other,4,1,0,port,2)==p,
+          "first new name in another prefix of AS13335");
+    CHECK(d2k_tcp16_find(t,NULL,0,local,other,4,1,0,port,2)==p,
+          "first no-SNI connection in another prefix of AS13335");
+    CHECK(d2k_tcp16_find(t,NULL,0,local,first,4,1,0,port,2)==p &&
+          !d2k_tcp16_find(t,NULL,0,local,unrelated,4,1,0,port,2),"AS boundaries");
+    CHECK(!d2k_tcp16_find(t,NULL,0,local,v6,6,1,0,port,2) &&
+          !d2k_tcp16_find(t,NULL,0,local,other,4,1,0,htons(80),2) &&
+          !d2k_tcp16_find(t,NULL,0,local,other,4,1,sport,port,2),"isolate family/port/controller");
+    for(unsigned k=0;k<=D2K_PLAN_SHAPE_DNS;k++)if(k!=D2K_PLAN_SHAPE_MODERN)
+        CHECK(!d2k_tcp16_find(t,NULL,0,local,other,4,k,0,port,2),"shape isolation");
+    d2k_binding_context binding;
+    CHECK(d2k_plantab_binding(t,p,&binding) && binding.kind==D2K_BIND_TCP16 && !binding.temporary &&
+          d2k_plantab_find_by_binding(t,&binding,2)==p,"network plan identity");
+    CHECK(!d2k_tcp16_find(t,NULL,0,local,other,4,1,0,port,100000001) &&
+          !d2k_plantab_find_by_binding(t,&binding,100000001),"expiry at lookup");
+    d2k_plan *newer=mktcp();
+    CHECK(!d2k_tcp16_install(t,&s,4,200,next,newer) && !d2k_plantab_find_by_binding(t,&binding,5) &&
+          !d2k_tcp16_install(t,&s,5,0,id,NULL) &&
+          d2k_tcp16_find(t,NULL,0,local,other,4,1,0,port,6)==newer,"late removal cannot clear newer");
+    s.family=6;
+    d2k_plan *ipv6=mktcp();
+    CHECK(!d2k_tcp16_install(t,&s,5,200,id,ipv6) &&
+          d2k_tcp16_find(t,NULL,0,local,v6,6,1,0,port,6)==ipv6,"IPv6 independent");
+    s.family=4;
+    s.sport_be=sport;
+    memcpy(s.src,local,16);
+    memcpy(s.dst,unrelated,16);
+    CHECK(d2k_tcp16_install(t,&s,6,10,id,mktcp())<0,"wrong trial AS");
+    memcpy(s.dst,first,16);
+    d2k_plan *probe=mktcp();
+    CHECK(!d2k_tcp16_install(t,&s,7,10,id,probe),"trial");
+    CHECK(d2k_tcp16_find(t,NULL,0,local,first,4,1,sport,port,7)==probe &&
+          !d2k_tcp16_find(t,NULL,0,local,other,4,1,sport,port,7) &&
+          !d2k_tcp16_find(t,NULL,0,unrelated,first,4,1,sport,port,7) &&
+          d2k_tcp16_find(t,NULL,0,local,first,4,1,0,port,7)==newer,"scoped trial");
+    CHECK(!d2k_tcp16_install(t,&s,8,0,id,NULL) &&
+          !d2k_tcp16_find(t,NULL,0,local,first,4,1,sport,port,9),"trial cleanup");
+    d2k_plantab_clear_probes(t);
+    CHECK(!d2k_tcp16_find(t,NULL,0,local,other,4,1,0,port,9) &&
+          !d2k_tcp16_find(t,NULL,0,local,v6,6,1,0,port,9),"disconnect clears network leases");
+    d2k_plantab_free(t);
+}
+
 int main(void) {
+    tcp16_network();
     rx_trial();
     test_record_endpoint_stream_candidate();
     test_endpoint_trial_cleanup();

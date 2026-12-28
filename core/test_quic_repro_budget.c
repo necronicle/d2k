@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -48,7 +48,11 @@ enum {
        Измеренная форма обоих известных цензоров QUIC: TSPU роняет пакеты
        in-path и держит остаточную блокировку 420 с по четвёрке, GFW — 180 с,
        оба ТОЛЬКО в исходящем направлении (FOCI 2026(2) §3; USENIX Sec 25). */
-    M_ONEWAY
+    M_ONEWAY,
+    M_BIG_THEN_CUT,      /* first response alone exceeds the packet target */
+    M_BIG_TWICE,
+    M_LATE_FIN,            /* data now, FIN by itself when the client probes */
+    M_CANCEL_WAIT          /* owner cancels on the first PING during the response */
 };
 
 typedef struct {
@@ -62,6 +66,8 @@ typedef struct {
     int oneway_on;  /* исходящее направление клиента заглушено */
     int dropped;    /* пакетов клиента отброшено «коробкой» */
     uint64_t oneway_sid;
+    int fin_offset;
+    volatile sig_atomic_t cancel;
 } stand;
 
 static void keys(d2k_qc *c) {
@@ -126,6 +132,9 @@ static void srv_request(stand *st, uint64_t sid) {
         if (srv_stream(st, sid, (uint64_t)(a + b), 0, 300, 1) > 0) st->responses++;
         break;
     }
+    case M_CANCEL_WAIT:
+        (void)srv_stream(st, sid, 0, 1, 100, 0);
+        break;
     case M_SECOND_451:
         if (st->responses < 200 && srv_stream(st, sid, 0, 1, 200, 1) > 0) st->responses++;
         break;
@@ -155,6 +164,27 @@ static void srv_request(stand *st, uint64_t sid) {
             if (a > 0 && srv_stream(st, sid, (uint64_t)a, 0, 500, 1) > 0) st->responses++;
         } else if (st->requests == 2 && st->mode == M_CUT_LATER) {
             (void)srv_stream(st, sid, 0, 1, 0, 0); /* HEADERS — и тишина */
+        }
+        break;
+    case M_BIG_THEN_CUT:
+    case M_BIG_TWICE:
+    case M_LATE_FIN:
+        if (st->requests == 1) {
+            uint64_t off = 0;
+            for (int k = 0; k < 56; k++) {
+                int n = srv_stream(st, sid, off, k == 0, 700, k == 55);
+                if (n <= 0) return;
+                off += (uint64_t)n;
+            }
+            st->responses++;
+        } else if (st->mode == M_LATE_FIN) {
+            if (st->requests == 2)
+                st->fin_offset = srv_stream(st, sid, 0, 1, 100, 0);
+            else if (srv_stream(st, sid, 0, 1, 100, 1) > 0)
+                st->responses++; /* bound the old loop and expose the extra request */
+        } else if (st->requests == 2) {
+            if (srv_stream(st, sid, 0, 1, 100, st->mode == M_BIG_TWICE) > 0 &&
+                st->mode == M_BIG_TWICE) st->responses++;
         }
         break;
     case M_ONE_BIG_CUT:
@@ -219,6 +249,15 @@ static void srv_frames(stand *st, const uint8_t *p, size_t n) {
             continue;
         }
         return;
+    }
+    if (ping && st->mode == M_CANCEL_WAIT)
+        __atomic_store_n(&st->cancel, 1, __ATOMIC_RELAXED);
+    if (ping && st->fin_offset > 0) {
+        /* PING follows a full RTO with no new bytes. Complete stream 4
+           within its own response deadline, without an artificial sleep. */
+        if (srv_stream(st, 4, (uint64_t)st->fin_offset, 0, 0, 1) == 0)
+            st->responses++;
+        st->fin_offset = 0;
     }
     if (ping) srv_ack(st);
 }
@@ -293,7 +332,9 @@ static d2k_quic_arm_data run(int mode, unsigned budget_pk, stand *out) {
 
     d2k_quic_arm_data d;
     memset(&d, 0, sizeof d);
+    if (mode == M_CANCEL_WAIT) d2k_quic_set_cancel(&st.cancel);
     d2k_quic_data_stage(c, "repro.example", "/", 1, budget_pk, 300, &d);
+    if (mode == M_CANCEL_WAIT) d2k_quic_set_cancel(NULL);
     st.stop = 1;
     pthread_join(th, NULL);
     d2k_qc_close(c);
@@ -336,6 +377,23 @@ int main(void) {
     d = run(M_ONE_BIG_CUT, 25, &st);
     CHECK(d.verdict == D2K_QAD_CUT, "большой ответ встал на 15 пакетах: обрыв");
     CHECK(st.pings >= 2, "PING тишины дошёл до сервера (один большой ответ)");
+
+    d = run(M_ONE_BIG_CUT, 4, &st);
+    CHECK(d.verdict == D2K_QAD_CUT && st.requests == 1 && d.packets > d.need,
+          "порог пройден внутри первого ответа, до FIN связь замолчала");
+    d = run(M_BIG_THEN_CUT, 25, &st);
+    CHECK(d.verdict == D2K_QAD_CUT && st.requests == 2 && st.responses == 1,
+          "первый ответ превысил 50 датаграмм, второй встал после заголовков");
+    d = run(M_BIG_TWICE, 25, &st);
+    CHECK(d.verdict == D2K_QAD_PASS && st.requests == 2 && st.responses == 2,
+          "полный второй ответ на той же связи подтверждает передачу");
+    d = run(M_LATE_FIN, 25, &st);
+    CHECK(d.verdict == D2K_QAD_PASS && d.packets >= 50 && st.pings > 0 &&
+          st.requests == 2 && st.responses == 2,
+          "отдельный FIN после PING завершает второй ответ без третьего запроса");
+    d = run(M_CANCEL_WAIT, 25, &st);
+    CHECK(st.cancel && st.pings == 1 && st.requests == 1 && d.verdict == D2K_QAD_NOT_RUN,
+          "отмена при чтении HTTP/3 завершает замер до второго PING без вердикта обрыва");
 
     /* Сервер жив (подтверждает PING), но на второй запрос не отвечает —
        это не обрыв: «не измерено». Отличает обрыв от медленного сервера

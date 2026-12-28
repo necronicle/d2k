@@ -1,12 +1,13 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
 #include "d2k_tls13.h"
+#include "d2k_hello.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -48,6 +49,24 @@ int main(void)
     sh[38]=0;sh[39]=0x13;sh[40]=4;sh[41]=0;
     sh[42]=0;sh[43]=6;sh[44]=0;sh[45]=43;sh[46]=0;sh[47]=2;
     sh[48]=3;sh[49]=4;
+    /* The visible offer must be real on the wire and must not leak into
+     * the ordinary control that follows it, even on the same thread. */
+    for(int test=0;test<4;test++) {
+        int fd[2];CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,fd));
+        record(fd[1],sh,sizeof sh);shutdown(fd[1],SHUT_WR);
+        char err[256]={0};d2k_tls *tls=NULL;
+        const char *name=test<2?"example.test":NULL;
+        int with_offer=!(test&1);
+        CHECK((with_offer?d2k_tls_connect_grease:d2k_tls_connect)
+            (fd[0],name,300,0,&tls,err,sizeof err)<0);
+        CHECK(strstr(err,"0x1304")!=NULL);
+        uint8_t sent[4096];ssize_t sent_len=recv(fd[1],sent,sizeof sent,MSG_DONTWAIT);
+        CHECK(sent_len>0 && d2k_hello_complete(sent,(size_t)sent_len));
+        CHECK(sent_len>0 && d2k_hello_ech_offer(sent,(size_t)sent_len,NULL)==with_offer);
+        size_t at=0,len=0;
+        CHECK(sent_len>0 && (!d2k_hello_sni(sent,(size_t)sent_len,&at,&len))==(name!=NULL));
+        d2k_tls_free(tls);close(fd[0]);close(fd[1]);
+    }
     d2k_tls_probe_seed *seed=d2k_tls_probe_seed_new();CHECK(seed!=NULL);
     uint8_t first[4096];size_t first_len=0;
     uint8_t prepared[4096];size_t prepared_len=d2k_tls_probe_hello(seed,"example.test",1200,NULL,0,prepared,sizeof prepared);

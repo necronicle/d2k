@@ -36,7 +36,8 @@ for bin in $(grep -oh '/opt/sbin/d2k[a-z]*' "$ROOT/files/S99d2k" "$ROOT"/files/*
 done
 echo "PASS: install.sh installs every file and binary the service references"
 
-fetched=$(sed -n 's/^fetch "\([^"]*\)".*/\1/p' "$INSTALL")
+# Include the optional OpenWrt menu in the largest possible download.
+fetched=$(sed -n 's/^fetch "\([^"]*\)".*/\1/p; s/.*fetch "\(files\/luci\/[^"]*\)".*/\1/p' "$INSTALL")
 [ -n "$fetched" ] || fail "no fetch lines in install.sh (layout changed?)"
 for path in $fetched; do
     case "$path" in
@@ -120,6 +121,9 @@ else
         fail "package-release.sh cannot package $worst_arch"
     mkdir "$stage/tree" || fail "no room to unpack"
     tar -xzf "$stage/out/d2k-$worst_arch.tar.gz" -C "$stage/tree" || fail "release archive does not unpack"
+    for asset in files/luci/d2k.uc files/luci/luci-app-d2k.json; do
+        cmp -s "$ROOT/$asset" "$stage/tree/$asset" || fail "release archive is missing or changes $asset"
+    done
     for notice in LICENSE LICENSE-BINARY.md THIRD_PARTY_NOTICES.md licenses/D2K-PL-1.0.en.txt licenses/D2K-PL-1.0.ru.txt licenses/D2K-PL-1.1.en.txt licenses/Apache-2.0.txt licenses/zlib.txt; do
         cmp -s "$ROOT/$notice" "$stage/tree/$notice" || fail "release archive is missing or changes $notice"
     done

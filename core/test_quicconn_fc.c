@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -118,6 +118,8 @@ int main(void) {
 
     const uint64_t total = 1048576;
     uint64_t sent = 0, stream_lim = 262144;
+    uint64_t got = 0;
+    int complete = 0;
     uint64_t max_stuck = 0;
     for (int iter = 0; iter < 4000 && sent < total; iter++) {
         /* Сервер: пачка кадров в пределах кредита. */
@@ -140,12 +142,15 @@ int main(void) {
             sent += l;
         }
         if (sent >= lim && sent < total) max_stuck++;
-        /* Клиент читает всё, что пришло. */
-        for (int k = 0; k < 200; k++) {
+        /* За пределами STREAM_BUF чтение может вернуть 0, хотя за эти
+           2 мс приняты новые данные. Осушаем пачку по счётчику потока. */
+        for (int k = 0; k < 200 && got < sent; k++) {
             long r = d2k_qc_stream_recv(c, &sid, buf, sizeof buf, 2, err, sizeof err);
-            if (r == 0) break;
-            CHECK(r > 0, "client read");
+            CHECK(r >= 0, "client read");
             if (r < 0) break;
+            uint64_t before = got;
+            d2k_qc_app_progress(c, &got, &complete);
+            if (r == 0 && got == before) break;
         }
         /* Сервер: кредит из пакетов клиента. */
         uint8_t pk[DGRAM_IN];
@@ -164,13 +169,13 @@ int main(void) {
         }
         if (max_stuck > 200) break;
     }
-    /* Добрать хвост. */
-    for (int k = 0; k < 400; k++) {
-        if (d2k_qc_stream_recv(c, &sid, buf, sizeof buf, 2, err, sizeof err) <= 0) break;
+    /* Хвост готов только после FIN и получения всех байтов без дыр. */
+    for (int k = 0; k < 400 && !complete; k++) {
+        long r = d2k_qc_stream_recv(c, &sid, buf, sizeof buf, 2, err, sizeof err);
+        CHECK(r >= 0, "client tail read");
+        if (r < 0) break;
+        d2k_qc_app_progress(c, &got, &complete);
     }
-    uint64_t got = 0;
-    int complete = 0;
-    d2k_qc_app_progress(c, &got, &complete);
     CHECK(sent == total, "сервер упёрся в окно 256 КБ: клиент не расширяет кредит");
     CHECK(complete && got == total, "ответ 1 МБ не завершился при честном кредите");
     CHECK(stream_lim > 262144 && conn_lim > 1048576 - 1, "MAX_STREAM_DATA не приходили");

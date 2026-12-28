@@ -581,7 +581,7 @@ int d2k_link_decode(uint16_t type,const uint8_t *body,size_t body_len,d2k_ev *ou
         }
         if((out->code==D2K_CMD_SET_NAME_BOUND || out->code==D2K_CMD_SET_ENDPOINT_BOUND || out->code==D2K_CMD_SET_PREFLIGHT_TRIAL ||
             out->code==D2K_CMD_SET_PREFLIGHT_LEASE || out->code==D2K_CMD_SET_RX_TRIAL ||
-            out->code==D2K_CMD_SET_DNS_ENDPOINT) &&
+            out->code==D2K_CMD_SET_DNS_ENDPOINT || out->code==D2K_CMD_TCP16) &&
            (rlen!=4+D2K_TRIAL_ID_LEN+D2K_CTL_BINDING_LEN ||
             d2k_ctl_binding_read(&out->execution_binding,rest+4+D2K_TRIAL_ID_LEN,D2K_CTL_BINDING_LEN))) return -1;
         break;
@@ -1154,6 +1154,31 @@ static int lease_command(uint16_t command,int fd,const d2k_pf_scope *scope,uint3
     if(write_all(fd,g_scratch,o)){say(err,cap,"preflight lease command: %s",strerror(errno));return -1;}
     return 0;
 }
+int d2k_link_tcp16(int fd,const d2k_tcp16_scope *s,uint32_t ms,const uint8_t id[16],
+                    const uint8_t *tlv,size_t len,char *err,size_t cap) {
+    if(fd<0 || !s || !id || (s->family!=4 && s->family!=6) ||
+       (!!len!=!!ms) || (len && !tlv) || len>sizeof g_scratch-HDR-D2K_TCP16_FIXED ||
+       len>D2K_CTL_FRAME_MAX-2-D2K_TCP16_FIXED)return -1;
+    uint8_t *b=g_scratch+HDR;
+    b[0]=s->family;
+    b[1]=s->shape;
+    memcpy(b+2,&s->sport_be,2);
+    memcpy(b+4,s->src,16);
+    memcpy(b+20,s->dst,16);
+    d2k_rm_put32(b+36,s->asn);
+    d2k_rm_put32(b+40,ms);
+    memcpy(b+44,id,16);
+    if(len)memcpy(b+D2K_TCP16_FIXED,tlv,len);
+    d2k_rm_put32(g_scratch,(uint32_t)(2+D2K_TCP16_FIXED+len));
+    g_scratch[4]=(uint8_t)(D2K_CMD_TCP16>>8);
+    g_scratch[5]=(uint8_t)D2K_CMD_TCP16;
+    if(write_all(fd,g_scratch,HDR+D2K_TCP16_FIXED+len)) {
+        say(err,cap,"TCP16 command: %s",strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
 int d2k_link_set_preflight_lease(int fd,const d2k_pf_scope *scope,uint32_t lease_ms,
     const char *plan,const uint8_t id[16],char *err,size_t cap) {
     return lease_command(D2K_CMD_SET_PREFLIGHT_LEASE,fd,scope,lease_ms,plan,id,err,cap);

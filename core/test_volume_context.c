@@ -92,6 +92,12 @@ int d2k_tls_connect(int fd, const char *sni, int ms, size_t wire,
     }
     snprintf(err, cap, "TX reset"); return -1;
 }
+uint16_t d2k_tls_version(const d2k_tls *t){CHECK(t==(const d2k_tls *)&tx_session);return 0x304;}
+int d2k_tls_connect_grease(int fd,const char *sni,int ms,size_t wire,
+                           d2k_tls **out,char *err,size_t cap) {
+    CHECK(0);
+    return d2k_tls_connect(fd,sni,ms,wire,out,err,cap);
+}
 int d2k_tls12_connect(int fd, const char *sni, int ms, size_t wire,
                       d2k_tls12 **out, char *err, size_t cap) {
     (void)fd; (void)sni; (void)ms; *out = NULL;
@@ -512,6 +518,15 @@ static void plain_ladder_test(void) {
 }
 
 /* TLS path: FIN, RST and a close between responses on a real loopback TCP. */
+static int tx_ready_calls;
+static int tx_ready(void *arg,int fd) {
+    struct sockaddr_in a;
+    socklen_t len=sizeof a;
+    CHECK(arg==&tx_ready_calls && !tx_writes && fd>=0);
+    CHECK(!getpeername(fd,(struct sockaddr *)&a,&len) && a.sin_port);
+    tx_ready_calls++;
+    return 1;
+}
 static d2k_vol_result run_tls(int how, int step) {
     int ls = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a; memset(&a, 0, sizeof a);
@@ -524,14 +539,28 @@ static d2k_vol_result run_tls(int how, int step) {
     memset(tx_pad_sum, 0, sizeof tx_pad_sum);
     expected_legacy = 0; expected_wire = 1489; expected_path = NULL;
     baseline_calls = 0; expected_gzip_call = 2; expected_gzip_call2 = -1;
-    d2k_vol_result r = d2k_volume_probe("127.0.0.1", ntohs(a.sin_port), "context.test", 0, 0, 1489, 0x2f);
+    d2k_vol_result r;
+    if(step<0) {
+        tx_fail_step=-step;
+        r=d2k_volume_probe_tx("127.0.0.1",ntohs(a.sin_port),"context.test",0,1489,0x2f,
+                              tx_ready,&tx_ready_calls);
+    } else r=d2k_volume_probe("127.0.0.1", ntohs(a.sin_port), "context.test", 0, 0, 1489, 0x2f);
     if (tx_server >= 0) close(tx_server);
     tx_server = -1; tx_script = 0; tx_client = -1; close(ls);
     return r;
 }
 
 static void tls_ladder_test(void) {
-    d2k_vol_result r = run_tls(0, 0);
+    d2k_vol_result r=run_tls(0,-1);
+    CHECK(r.verdict==D2K_VOL_PASSED && r.tx_tls==0x304 && tx_ready_calls==1 && !baseline_calls &&
+          tx_writes==D2K_VOL_STEPS && r.probes==1);
+    r=run_tls(1,-5);
+    CHECK(r.verdict==D2K_VOL_SHORT && tx_ready_calls==2 && !baseline_calls && r.probes==1);
+    CHECK(!r.tx_reply_missing);
+    r=run_tls(2,-2);
+    CHECK(r.verdict==D2K_VOL_SHORT && r.tx_reply_missing && tx_ready_calls==3 &&
+          r.tx_request_bytes>0 && r.tx_request_bytes<(uint64_t)D2K_VOL_MIN_KB*1024);
+    r = run_tls(0, 0);
     CHECK(r.verdict == D2K_VOL_PASSED && tx_writes == D2K_VOL_STEPS);
     CHECK(r.at_kb == (int)(tx_written / 1024) && tx_written > (uint64_t)(D2K_VOL_STEPS - 1) * D2K_VOL_CHUNK);
     for (int i = 1; i < D2K_VOL_STEPS; i++)
@@ -556,6 +585,7 @@ static void tls_ladder_test(void) {
     CHECK(strstr(r.reason, "FIN") != NULL);
 
     r = run_tls(2, 5);
+    CHECK(r.tx_request_bytes==tx_written && tx_written>0 && r.rx_body_bytes>=2u*23u*1024u);
     if (r.verdict != D2K_VOL_CUT) fprintf(stderr, "tls RST: verdict=%d: %s\n", r.verdict, r.reason);
     CHECK(r.verdict == D2K_VOL_CUT && r.at_kb == (int)(tx_written / 1024));
     CHECK(r.rx_cut && baseline_calls == 3);
@@ -599,6 +629,7 @@ int main(void) {
         CHECK(r.verdict == D2K_VOL_UNREACHABLE && r.rx_cut &&
               baseline_calls == 3 && r.rx_at_kb == 23);
         CHECK(r.probes == 1 + baseline_calls);
+        CHECK(r.rx_body_bytes>=2u*23u*1024u && !r.tcp_pair);
         /* Задача 26: доказанный обрыв обязан назвать свой путь наверх. Мерили
            по названному ресурсу — он и в результате; мерили по «/» — поле
            пусто, выдумывать «/» нечем. */

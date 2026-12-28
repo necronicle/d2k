@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -1910,6 +1910,16 @@ static d2k_quic_arm_data quic_arm_data(const d2k_quic_arm_question *q, const cha
 }
 d2k_quic_arm_data_wire_fn d2k_quic_arm_data_hook=quic_arm_data;
 
+static __thread const volatile sig_atomic_t *qp_cancel_flag;
+
+void d2k_quic_set_cancel(const volatile sig_atomic_t *flag) {
+    qp_cancel_flag = flag;
+}
+
+static int qp_cancelled(void) {
+    return qp_cancel_flag && __atomic_load_n(qp_cancel_flag, __ATOMIC_RELAXED);
+}
+
 /* Этап данных на уже установленном соединении c: управляющий поток HTTP/3,
  * запрос к sni по path и чтение ответа до вердикта. Соединение не
  * закрывает. Выделено из quic_arm_data ради стенда на петле (задача 50,
@@ -1921,6 +1931,7 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
     err[0] = '\0';
     uint8_t buf[4096];
     uint64_t sid = 0;
+    if (qp_cancelled()) goto cancelled;
     size_t cn = d2k_h3_control(buf, sizeof buf);
     if (cn == 0 || d2k_qc_stream_send(c, 2, buf, cn, 0, err, sizeof err) != 0) {
         d.verdict = D2K_QAD_NOT_RUN;
@@ -1930,6 +1941,7 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
     /* Та же пауза до вопроса, что у проверки плана (verify.c): сервер обязан
        увидеть SETTINGS раньше запроса. */
     (void)d2k_qc_stream_recv(c, &sid, buf, sizeof buf, 400, err, sizeof err);
+    if (qp_cancelled()) goto cancelled;
     size_t rn = d2k_h3_request(sni, path, buf, sizeof buf);
     if (rn == 0 || d2k_qc_stream_send(c, 0, buf, rn, 1, err, sizeof err) != 0) {
         /* ВЕРДИКТ СТАВИТСЯ ЯВНО, а не остаётся нулём от memset вызывающего.
@@ -1994,7 +2006,7 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
     while (repeat || (!(complete && status) &&
                       (need_complete || bytes < D2K_QUIC_ARM_DATA_BYTES || !status))) {
         int64_t now = qp_now_ms();
-        if (now - req_at >= limit) break;
+        if (qp_cancelled() || now - req_at >= limit) break;
         /* РАЗНЫЕ байты ответа за весь этап: внутри одного запроса их даёт
            app_progress, а при переходе на следующий поток счёт продолжается с
            done_bytes — иначе величина не монотонна и «ответ вырос» нечем
@@ -2010,7 +2022,13 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
             uint64_t tx = 0, rx = 0;
             d2k_qc_dgrams(c, &tx, &rx);
             pk = (tx - tx0) + (rx - rx0);
-            if (d2k_qbudget_ok(&bg, pk, prog, status, now, st.last_prog_ms, st.rto_ms)) {
+            /* A FIN-only frame can arrive after an RTO. For full responses
+               use the request deadline and the same growth proof as
+               budget_quic. Mark the threshold even before the first FIN. */
+            int grew = need_complete
+                ? d2k_qbudget_grew(&bg, pk, prog, status)
+                : d2k_qbudget_ok(&bg, pk, prog, status, now, st.last_prog_ms, st.rto_ms);
+            if (grew && (!need_complete || (complete && requests > 1))) {
                 budget = 1;
                 break;
             }
@@ -2063,6 +2081,7 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
         d2k_qc_dgrams(c, &tx, &rx);
         d.packets = pk = (tx - tx0) + (rx - rx0);
     }
+    if (qp_cancelled()) goto cancelled;
     /* Раунд 4 (M-n1): ошибка соединения — не молчание. CONNECTION_CLOSE
        сервера доказывает, что он жив; разбор и сокет — наша сторона. Обрыв —
        только тишина, доказанная PING (d2k_qstall). При воспроизведении по
@@ -2142,6 +2161,12 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
                      "; сервер молчит: два PING без ответа (RTO %lld мс)", (long long)st.rto_ms);
         }
     }
+    *out = d;
+    return;
+
+cancelled:
+    d.verdict = D2K_QAD_NOT_RUN;
+    snprintf(d.reason, sizeof d.reason, "замер HTTP/3 отменён");
     *out = d;
 }
 
@@ -3074,13 +3099,16 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                     dq.addr = pool[0];
                     dq.label = "прямой запрос HTTP/3";
                     dq.need_complete = 1;
-                    d2k_qsnap snap;
                     d2k_quic_form form;
-                    if (d2k_qsnap_parse(trigger.bytes, trigger.len, &snap) == 0 &&
-                        d2k_qsnap_form(&snap, &form) == 0) {
+                    if (trig_has_form) {
+                        /* A replay ends at ServerHello. For a named data stall
+                           use our own connection in the observed form, both
+                           directly and for the candidate and short control.
+                           The outer ECH name has no such HTTP/3 witness. */
+                        form = trig_form;
                         dq.form = &form;
-                        if (form.n > 1) {
-                            dq.snap = trigger.bytes;
+                        if (handshake_replay_only && trig_snap_ptr) {
+                            dq.snap = trig_snap_ptr;
                             dq.snap_len = trigger.len;
                         }
                     }
@@ -3133,8 +3161,7 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                                 .can_ask=arm_budget_left, .limit_user=&start, .spent=arm_budget_spent,
                                 .path=arm_path[0]?arm_path:NULL, .no_split=arm_split_unfit,
                                 .need_complete=1, .measured_only=multi_form ? 0 : 1,
-                                .form=trig_has_form?&trig_form:dq.form,
-                                .snap=trig_snap_ptr, .snap_len=trig_snap_ptr?trigger.len:0,
+                                .form=dq.form, .snap=dq.snap, .snap_len=dq.snap_len,
                                 .profile_blob=profile_blob, .profile_copies=profile_copies};
                             *arm = d2k_quic_strategy_measure(&context, port, trigger, control,
                                                              dyn_wait, mark);
@@ -3284,8 +3311,7 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                             .path=arm_path[0]?arm_path:NULL,
                             .no_split=arm_split_unfit,
                             .need_complete=1, .budget_pk=dq.budget_pk,
-                            .form=trig_has_form?&trig_form:dq.form,
-                            .snap=trig_snap_ptr, .snap_len=trig_snap_ptr?trigger.len:0};
+                            .form=dq.form, .snap=dq.snap, .snap_len=dq.snap_len};
                         arm->data_cut_seen = 1;
                         if (data_cut == 2) {
                             /* Перепроверка перед снятием запрета QUIC: нужен

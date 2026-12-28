@@ -284,14 +284,37 @@ static int has_cf_challenge(const uint8_t *buf, size_t hdr_len,
 typedef long (*read_fn)(void *sess, uint8_t *buf, size_t cap, int wait_ms,
                         char *err, size_t errcap);
 
+/* Limited to a single dedicated TCP16 control. Enforce a receive window
+ * even when a speed-test server ignores Range and returns the entire file.
+ * The local stop is never reported as an on-path cutoff. */
+typedef struct {
+    d2k_tls_ready_fn ready;
+    void *context;
+    size_t left;
+    int limited,grease;
+} control_window;
+static __thread control_window *range_control;
+
+static size_t control_room(size_t cap) {
+    if(!range_control || cap<=range_control->left)return cap;
+    if(!range_control->left)range_control->limited=1;
+    return range_control->left;
+}
+
 static long read13(void *sess, uint8_t *buf, size_t cap, int wait_ms,
                    char *err, size_t errcap) {
-    return d2k_tls_read((d2k_tls *)sess, buf, cap, wait_ms, err, errcap);
+    if(range_control && !(cap=control_room(cap)))return -1;
+    long n=d2k_tls_read((d2k_tls *)sess,buf,cap,wait_ms,err,errcap);
+    if(range_control && n>0)range_control->left-=(size_t)n;
+    return n;
 }
 
 static long read12(void *sess, uint8_t *buf, size_t cap, int wait_ms,
                    char *err, size_t errcap) {
-    return d2k_tls12_read((d2k_tls12 *)sess, buf, cap, wait_ms, err, errcap);
+    if(range_control && !(cap=control_room(cap)))return -1;
+    long n=d2k_tls12_read((d2k_tls12 *)sess,buf,cap,wait_ms,err,errcap);
+    if(range_control && n>0)range_control->left-=(size_t)n;
+    return n;
 }
 
 typedef struct {
@@ -939,6 +962,10 @@ static int https_redirect_response(int code, const char *location) {
    подписи зондов — крючки планировщика и тестов, а бюджет нужен ровно одному
    звонящему — испытанию кандидата (worker_run, JOB_VERIFY). */
 static __thread unsigned g_verify_budget;
+static __thread int g_verify_tcp_reuse;
+static __thread unsigned g_tcp_pair_min;
+void d2k_verify_tcp_pair_set(unsigned bytes) { g_tcp_pair_min=bytes; }
+void d2k_verify_tcp_reuse_set(int active) { g_verify_tcp_reuse = active != 0; }
 void d2k_verify_budget_set(unsigned budget_packets) { g_verify_budget = budget_packets; }
 unsigned d2k_verify_budget_get(void) { return g_verify_budget; }
 
@@ -1038,6 +1065,10 @@ static void budget_tcp(read_fn rd, write_fn wr, void *sess, const budget_io *io,
                        const char *req, size_t req_len, int deadline_ms,
                        unsigned budget, int conn_close, d2k_ver_result *r) {
     unsigned need = budget * 2;
+    /* The packet count can already be sufficient when the first page
+       finishes. Check that the next GET still works after that point. */
+    int reuse = g_verify_tcp_reuse && r->status >= 200 && r->status < 300 &&
+                (wr == page_h2_write || (req_len >= 4 && !memcmp(req, "GET ", 4)));
     r->budget_need = need;
     r->budget_requests = 1;
     long last = -1;
@@ -1051,7 +1082,8 @@ static void budget_tcp(read_fn rd, write_fn wr, void *sess, const budget_io *io,
             return;
         }
         r->budget_packets = (unsigned)pk;
-        if ((unsigned long)pk >= need) {
+        if ((unsigned long)pk >= need &&
+            (!reuse || (last >= 0 && (unsigned long)last >= need && pk > last))) {
             budget_say(r, D2K_BUDGET_PASSED, "поток перенёс %ld пакетов с данными из нужных %u "
                        "за %u запросов, сервер ответил на каждый", pk, need, r->budget_requests);
             return;
@@ -1099,8 +1131,50 @@ static void budget_tcp(read_fn rd, write_fn wr, void *sess, const budget_io *io,
             }
             return;
         }
+        if (reuse && (chal || code != r->status)) {
+            budget_say(r, D2K_BUDGET_NOT_APPLICABLE,
+                       "повтор %u вернул HTTP %d вместо %d, продолжение не подтверждено",
+                       r->budget_requests, code, r->status);
+            return;
+        }
         conn_close = cc;
     }
+}
+
+/* One control, after a complete direct response. No packet budget and no
+ * promotion of a successful first GET into a proof about the second GET. */
+static void tcp_pair_read(read_fn rd,write_fn wr,void *sess,const budget_io *io,
+                          const char *req,size_t len,int deadline,d2k_ver_result *first) {
+    if(!g_tcp_pair_min || !io || first->status<200 || first->status>=300 ||
+       !first->body_complete || first->body_bytes<g_tcp_pair_min || first->cloudflare_challenge ||
+       len<4 || memcmp(req,"GET ",4))return;
+    first->tcp_pair=D2K_PAIR_UNKNOWN;
+    char err[160]="";
+    int64_t start=verify_now_ms();
+    if(first->conn_close || wr(sess,(const uint8_t *)req,len,err,sizeof err))return;
+    first->tcp_pair_sent=1;
+    eof_reader reader={rd,sess,0,0,0};
+    d2k_ver_result other={0};
+    d2k_http_reply_result hint={0};
+    int code=read_status_rd(read_eof,&reader,deadline,&other.cloudflare_challenge,&other.body_bytes,
+        &other.body_expected,&other.body_complete,&other.body_has_length,&other.body_chunked,
+        &other.body_framing_valid,&other.body_encoding,NULL,0,NULL,NULL,&hint,&other.local_limit,
+        &other.conn_close,NULL,err,sizeof err,&other);
+    first->tcp_pair_bytes=other.body_bytes;
+    if(!code || !other.body_complete) {
+        if(!reader.eof && !other.local_limit && reader.failed &&
+           verify_now_ms()-start>=(int64_t)deadline-20 && !io->peer_spoke(io->ctx))
+            first->tcp_pair=D2K_PAIR_SILENT;
+        return;
+    }
+    if(code!=first->status || other.cloudflare_challenge || !other.body_framing_valid ||
+       other.body_bytes<g_tcp_pair_min || hint.outcome==D2K_HTTP_BLOCKED ||
+       hint.outcome==D2K_HTTP_LEGAL_DENIAL)return;
+    if(code==206 && (!first->has_content_range || !other.has_content_range ||
+       first->range_start!=other.range_start || first->range_end!=other.range_end ||
+       first->body_bytes!=other.body_bytes || first->range_total_known!=other.range_total_known ||
+       (first->range_total_known && first->range_total!=other.range_total)))return;
+    first->tcp_pair=D2K_PAIR_PASS;
 }
 
 /* Сервер что-то сделал с потоком (FIN/RST): сокет читаем без ожидания. Тишина
@@ -1529,6 +1603,8 @@ static void request_page_budget(read_fn rd, write_fn wr, void *sess,
                      (unsigned long long)r->body_bytes, tls12 ? " по TLS 1.2" : "");
             if (io && budget)
                 budget_tcp(rd, wr, sess, io, req, (size_t)n, deadline_ms, budget, r->conn_close, r);
+            else if(g_tcp_pair_min && !encoding)
+                tcp_pair_read(rd,wr,sess,io,req,(size_t)n,deadline_ms,r);
         } else if (code) {
             snprintf(r->reason, sizeof r->reason,
                      "HTTP %d, тело оборвалось (%llu/%llu байт): %.80s", code,
@@ -1584,8 +1660,16 @@ static int verify_contact(int use_fd, const char *ip, uint16_t port,
             return -2;
         }
     }
-    return d2k_props_contact_on_family(fd, ip, port, (d2k_hello){NULL, 0, NULL, 0, 0, 0}, family,
-                                local_addr, local_port, out_fd);
+    int rc=d2k_props_contact_on_family(fd,ip,port,(d2k_hello){NULL,0,NULL,0,0,0},family,
+                                        local_addr,local_port,out_fd);
+    if(!rc && range_control && range_control->ready &&
+       !range_control->ready(range_control->context,*out_fd)) {
+        close(*out_fd);
+        *out_fd=-1;
+        errno=EACCES;
+        return -1;
+    }
+    return rc;
 }
 
 #include "doh_h2.inc"
@@ -1749,6 +1833,8 @@ static d2k_ver_result verify_probe13_internal(int use_fd, const char *ip, uint16
     int tls_rc = client_form ? connect_client_form(r.fd,sni,deadline_ms,&t,err,sizeof err)
                      : ech ? d2k_tls_connect_ech(r.fd, sni, ech, deadline_ms,
                                           hello_wire, &t, err, sizeof err)
+                     : range_control && range_control->grease
+                     ? d2k_tls_connect_grease(r.fd,sni,deadline_ms,hello_wire,&t,err,sizeof err)
                      : d2k_tls_connect(r.fd, sni, deadline_ms, hello_wire, &t, err, sizeof err);
     if (tls_rc != 0) {
         snprintf(r.reason, sizeof r.reason, "нет TLS: %.150s", err);
@@ -2186,6 +2272,18 @@ d2k_ver_result d2k_verify_probe_path_range_on(int use_fd, const char *ip, uint16
                                    hello_wire, encoding, mark, path, NULL, 0, range_len);
 }
 
+d2k_ver_result d2k_verify_range_control(const char *ip,const char *sni,const char *path,
+    d2k_control_tls form,uint32_t mark,int bytes,d2k_tls_ready_fn ready,void *context) {
+    if(range_control || bytes<=0 || bytes>65536 || (unsigned)form>D2K_CHECK_GREASE)
+        return (d2k_ver_result){.fd=-1,.local_refusal=1};
+    control_window window={ready,context,(size_t)bytes+16384,0,form==D2K_CHECK_GREASE};
+    range_control=&window;
+    d2k_ver_result r=d2k_verify_probe_path_range_on(-1,ip,443,sni,6000,0,form==D2K_CHECK_TLS12,0,mark,path,bytes);
+    range_control=NULL;
+    if(window.limited)r.local_limit=1;
+    return r;
+}
+
 d2k_ver_result d2k_verify_fetch_tcp_on(int use_fd, const char *ip, uint16_t port,
     const char *sni, int deadline_ms, size_t hello_wire, int tls12,
     uint32_t mark, const char *path) {
@@ -2327,6 +2425,8 @@ static void budget_quic(const quic_budget_io *io, int64_t deadline_ms, unsigned 
     char err[160];
     err[0] = '\0';
     int64_t wait = deadline_ms > 0 ? deadline_ms : 5000;
+    const int full = g_verify_quic_full_wait_ms > 0;
+    int64_t response_until = 0;
     for (;;) {
         long pk = io->packets(io->ctx);
         if (pk < 0) {
@@ -2338,7 +2438,8 @@ static void budget_quic(const quic_budget_io *io, int64_t deadline_ms, unsigned 
         uint64_t bytes = 0;
         int complete = 0;
         io->progress(io->ctx, &bytes, &complete);
-        if (d2k_qbudget_grew(&bg, (uint64_t)pk, done + bytes, r->status ? r->status : 200)) {
+        if (d2k_qbudget_grew(&bg, (uint64_t)pk, done + bytes, r->status ? r->status : 200) &&
+            (!full || (complete && r->budget_requests > 1))) {
             budget_say(r, D2K_BUDGET_PASSED, "связь перенесла %ld датаграмм из нужных %u за %u "
                        "запросов HTTP/3, сервер ответил на каждый", pk, need, r->budget_requests);
             return;
@@ -2362,7 +2463,8 @@ static void budget_quic(const quic_budget_io *io, int64_t deadline_ms, unsigned 
             uint8_t hdr[4096];
             size_t got = 0;
             int status = 0, closed = 0;
-            (void)h3_read_headers(io->recv, io->ctx, hdr, sizeof hdr, verify_now_ms() + wait,
+            response_until = verify_now_ms() + wait;
+            (void)h3_read_headers(io->recv, io->ctx, hdr, sizeof hdr, response_until,
                                   &got, &status, &closed, err, sizeof err);
             long now = io->packets(io->ctx);
             if (now >= 0) r->budget_packets = (unsigned)now;
@@ -2384,10 +2486,20 @@ static void budget_quic(const quic_budget_io *io, int64_t deadline_ms, unsigned 
                            r->budget_packets, need);
                 return;
             }
+            if (full && (status < 200 || status >= 400)) {
+                budget_say(r, D2K_BUDGET_NOT_APPLICABLE, "на %u-й запрос HTTP/3 получен статус %d, "
+                           "передача не подтверждена", r->budget_requests, status);
+                return;
+            }
             continue;
         }
         /* Ответ ещё идёт — это и есть «сервер отвечает»; ждём следующих байт. */
-        int64_t until = verify_now_ms() + wait;
+        int64_t until = full && response_until ? response_until : verify_now_ms() + wait;
+        if (full && verify_now_ms() >= until) {
+            budget_say(r, D2K_BUDGET_NOT_APPLICABLE, "срок проверки истёк при чтении "
+                       "%u-го ответа HTTP/3", r->budget_requests);
+            return;
+        }
         int moved = 0;
         while (!moved && verify_now_ms() < until) {
             uint8_t sink[4096];

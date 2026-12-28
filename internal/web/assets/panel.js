@@ -668,7 +668,12 @@
     plate(tray,"M32 107L143 90V123L32 140Z",label,"#758394",.8);
     plate(tray,"M32 107L143 90","none","#d6e1f2",1.5);
     plate(tray,"M42 121l21-3m5-.8 5-.7","none","currentColor",3).setAttribute("class","release-led");
-    var rail = plate(tray,"M32 107L143 90","none","currentColor",2.5);
+    // Оставляем место для круглых концов на ребре. Ограничиваем и свечение
+    // после фильтра, в том числе вдоль скошенного правого угла.
+    var rim = defs.appendChild(svgEl(doc,"clipPath",{id:"release-rim"}));
+    plate(rim,"M32.5 90.5L125 76.6L142.5 90.2V122.6L32.5 139.5Z","#fff");
+    var strip = tray.appendChild(svgEl(doc,"g",{"clip-path":"url(#release-rim)"}));
+    var rail = plate(strip,"M34.5 106.62L140.5 90.38","none","currentColor",2.5);
     rail.setAttribute("class","release-pulse");
     rail.setAttribute("pathLength",1000);
     for(var j=0;j<7;j++) plate(tray,"M"+(101+j*5)+" "+(108-j*.76)+"v12","none","#0a111a",2.4);

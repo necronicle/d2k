@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -1588,6 +1588,36 @@ int main(void) {
         fails++;
         printf("ПРОВАЛОВ: %d\n", fails);
         return 1;
+    }
+
+    /* Round trip a TCP16 lease through the actual datapath command handler. */
+    {
+        const uint8_t tcp[]={ 'D','2','K','P',0,1,0,1,0,0,0,2,
+            0,2,0,2,6,1,1,3,0,1,0 };
+        d2k_tcp16_scope net={.family=4,.asn=13335,.shape=D2K_PLAN_SHAPE_MODERN};
+        uint8_t id[16]={7,2,3,4};
+        d2k_ev a;
+        for(unsigned k=0;k<3;k++) {
+            if(k==1) {
+                net.sport_be=htons(42321);
+                inet_pton(AF_INET,"192.0.2.10",net.src);
+                inet_pton(AF_INET,"104.18.63.125",net.dst);
+            }
+            if(k==2)net.asn=24940; /* wrong destination */
+            id[15]=(uint8_t)k;
+            CHECK(!d2k_link_tcp16(fd,&net,5000,id,tcp,sizeof tcp,err,sizeof err),"TCP16 send");
+            CHECK(!next_of_kind(fd,D2K_EV_ACK,5,&a,err,sizeof err) &&
+                a.code==D2K_CMD_TCP16 && !memcmp(id,a.trial_id,16) &&
+                (k==2?!(a.num>>8):a.num==0x100 &&
+                 d2k_binding_known(&a.execution_binding) && a.execution_binding.kind==D2K_BIND_TCP16 &&
+                 a.execution_binding.family==4 && a.execution_binding.temporary==k),
+                "TCP16 installation ACK is exact, scoped and origin checked");
+            if(k==2)break;
+            CHECK(!d2k_link_tcp16(fd,&net,0,id,NULL,0,err,sizeof err) &&
+                !next_of_kind(fd,D2K_EV_ACK,5,&a,err,sizeof err) && a.num==0x100 &&
+                a.code==D2K_CMD_TCP16 && !memcmp(id,a.trial_id,16) &&
+                !d2k_binding_known(&a.execution_binding),"TCP16 withdrawal ACK");
+        }
     }
 
     /* Full controller -> socket -> command handler -> decoder roundtrip.

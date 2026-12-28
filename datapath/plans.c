@@ -14,6 +14,7 @@
 
 #include "d2k_plans.h"
 #include "plan_internal.h"
+#include "tcp16_map.h"
 
 enum { KEY_FREE = 0, KEY_NAME = 1, KEY_ADDR = 2, KEY_ENDPOINT = 3, KEY_ENDPOINT_TRIAL = 4 };
 
@@ -109,7 +110,23 @@ typedef struct rx_entry {
     uint8_t watching,progress,kept;
 } rx_entry;
 
+typedef struct {
+    d2k_plan *plan;
+    uint64_t until;
+    uint8_t id[16];
+} net_lease;
+typedef struct {
+    net_lease lease;
+    d2k_tcp16_scope scope;
+} net_trial;
+typedef struct {
+    net_lease by_net[2][3][D2K_TCP16_COUNT+1];
+    net_trial trials[16];
+} net_table;
+static void net_clear(d2k_plantab *);
+
 struct d2k_plantab {
+    net_table *nets;
     rx_entry *rx;
     d2k_rx_watch_fn rx_watch;
     uint64_t revision;
@@ -196,6 +213,7 @@ void d2k_plantab_free(d2k_plantab *t) {
     if (!t) {
         return;
     }
+    net_clear(t);
     while(t->rx)rx_remove(t,&t->rx);
     /* Полная вместимость, а не used: свободный хвост v[used..cap) всегда
        занулён (см. инвариант выше), и d2k_plan_free(NULL) там — безопасный
@@ -377,6 +395,8 @@ static int area_bypassed(const d2k_plantab *t, const uint8_t *name, size_t len,
     uint8_t shape, uint8_t family) {
     return name && len && area_exact(&t->bypasses, name, len, shape, family, NULL);
 }
+
+#include "tcp16_table.h"
 
 static int rx_same(const d2k_pf_scope *a,const d2k_pf_scope *b) {
     return a->family==b->family && a->server_port==b->server_port && a->shape==b->shape &&
@@ -1367,6 +1387,7 @@ static void probe_drop(d2k_plantab *t, probe_entry *e) {
 
 void d2k_plantab_clear_probes(d2k_plantab *t) {
     if (!t) return;
+    net_clear(t);
     while(t->rx)rx_remove(t,&t->rx);
     for (size_t i = 0; i < t->used;) {
         /* Опыты контроллера и запрет QUIC (задача 50, раунд 4): ни то, ни
@@ -1934,6 +1955,7 @@ const d2k_plan *d2k_plantab_find_by_binding(const d2k_plantab *t,
                                             uint64_t now_ns) {
     if (!t || !d2k_binding_known(b)) { return NULL; }
     d2k_binding_context c;
+    if(b->kind==D2K_BIND_TCP16)return net_by_binding(t,b,now_ns);
     for(const rx_entry *e=t->rx;e;e=e->next)
         if(e->until>now_ns && d2k_plantab_binding(t,e->plan,&c) &&
            d2k_binding_equal(&c,b))return e->plan;

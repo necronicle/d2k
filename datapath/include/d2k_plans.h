@@ -97,6 +97,23 @@ typedef struct d2k_plantab d2k_plantab;
 #define D2K_BIND_ADDR 2
 #define D2K_BIND_SUFFIX 3
 #define D2K_BIND_FLOW 4
+#define D2K_BIND_TCP16 5
+
+/* Network leases cover TCP/443 only. A non-zero client port reserves a
+ * controller trial for just that connected socket, never a LAN client. */
+typedef struct {
+    uint8_t family,shape;
+    uint16_t sport_be;
+    uint8_t src[16],dst[16];
+    uint32_t asn;
+} d2k_tcp16_scope;
+int d2k_tcp16_install(d2k_plantab *,const d2k_tcp16_scope *,uint64_t now_ns,
+    uint32_t lease_ms,const uint8_t id[16],d2k_plan *);
+const d2k_plan *d2k_tcp16_find(const d2k_plantab *,const uint8_t *name,size_t len,
+    const uint8_t *src,const uint8_t *dst,uint8_t family,uint8_t shape,
+    uint16_t probe_sport_be,uint16_t dport_be,uint64_t now_ns);
+int d2k_tcp16_collect(const d2k_plantab *,const uint8_t *src,const uint8_t *dst,
+    uint8_t family,uint16_t probe_sport_be,uint16_t dport_be,uint64_t now_ns);
 typedef struct {
     uint64_t generation;
     uint8_t kind, family, shape, temporary;
