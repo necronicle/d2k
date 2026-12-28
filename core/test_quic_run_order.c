@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -11,6 +11,7 @@
 #include "d2k_quic_arms.h"
 #include "d2k_quichello.h"
 #include "d2k_quic.h"
+#include "test_quic_pq.h"
 static int silent_after_control;
 static int calls, fails, lose_base_mark, junk16_asks, all_pass;
 static int base_pass_short; /* прямой Initial отвечает 2/3 (поле 24.10.2026, katzauction.com) */
@@ -518,6 +519,49 @@ static void post_handshake_stall(void) {
     d2k_quic_arm_data_hook=saved;
 }
 
+/* A replay can see ServerHello even when request 2 on that connection stalls.
+   Exercise the real decision between replay and an independent HTTP/3 GET. */
+static d2k_quic_arm_data multi_data(const d2k_quic_arm_question *q,const char *sni,
+    const char *path,uint16_t port,uint32_t wait,uint32_t mark) {
+    if(q->snap && q->snap_len)
+        return (d2k_quic_arm_data){.verdict=D2K_QAD_SERVER_HELLO};
+    CHECK(q->form && q->form->n==2 && q->form->dgram_len==1200);
+    if(q->budget_pk) CHECK(path && !strcmp(path,"/public") && q->budget_pk==25);
+    return data_cut(q,sni,path,port,wait,mark);
+}
+
+static void multi_data_after_stall(void) {
+    uint8_t first[1500],second[1500],packed[3200],neutral[1500];
+    size_t n[2]={0},cn=0;
+    const uint8_t *dg[]={first,second};
+    CHECK(!d2k_test_pq_initials("target.example",first,n,second,n+1));
+    size_t len=d2k_qsnap_pack(dg,n,2,packed,sizeof packed);
+    CHECK(len && !d2k_quic_probe_initial("neutral.example",neutral,sizeof neutral,&cn));
+    d2k_quic_arm_data_wire_fn saved=d2k_quic_arm_data_hook;
+    d2k_quic_arm_data_hook=multi_data;
+    all_pass=1;
+    for(int mode=0;mode<4;mode++) {
+        calls=data_calls=direct_data_calls=ctl_calls=0;
+        direct_cut=mode!=1;
+        d2k_quic_arm arm={.data_cut=mode==2?2:1,.handshake_replay_only=mode==3,
+                          .budget_pk=25,.probe_path="/public"};
+        d2k_vres r=d2k_quic_run("::1",443,"target.example",
+            (d2k_hello){packed,len,NULL,0,0,0},(d2k_hello){neutral,cn,NULL,0,0,0},0,&arm);
+        if(mode==3) {
+            CHECK(r.verdict==D2K_V_INCONCLUSIVE && !arm.data_cut_seen);
+            CHECK(!direct_data_calls && !data_calls && !ctl_calls);
+        } else if(mode==1) {
+            CHECK(r.verdict==D2K_V_CLEAR && direct_data_calls==1 && !data_calls);
+        } else {
+            CHECK(r.verdict==D2K_V_OPAQUE && arm.data_cut_seen && direct_data_calls==2);
+            if(mode==2) CHECK(!data_calls && !ctl_calls);
+            else CHECK(data_calls && arm.n_trace && arm.trace[arm.n_trace-1].data==D2K_QAD_PASS);
+        }
+    }
+    all_pass=direct_cut=0;
+    d2k_quic_arm_data_hook=saved;
+}
+
 static int cancel_profile(uint32_t *paused) { *paused=0;return -1; }
 int main(void) {
     d2k_quic_arm_data_hook=data_pass;
@@ -630,6 +674,7 @@ int main(void) {
     post_handshake_stall();
     flaky_initial_keeps_data_question();
     initial_ack_without_handshake();
+    multi_data_after_stall();
     d2k_quic_yield_hook=cancel_profile;
     memset(&arm,0,sizeof arm);
     r=d2k_quic_run("127.0.0.1",443,"target.example",

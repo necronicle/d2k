@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -28,5 +28,6 @@
  * plan/trial/binding context. Both peers must preserve these new facts. */
 /* v32: staged preflight endpoint candidates; token-conditional cleanup and promotion. */
 /* v34: scoped, expiring preflight leases are authorized by client/DNS context. */
-#define D2K_CTL_PROTO_VERSION 34u
+/* v35: TCP16 network binding, trial scope and installation acknowledgement. */
+#define D2K_CTL_PROTO_VERSION 35u
 #endif

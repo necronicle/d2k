@@ -128,13 +128,13 @@ static void ack(d2k_ctlsrv *cx, uint16_t type, int ok, uint8_t reason) {
             type == D2K_CMD_SET_NAME_PROBE || type == D2K_CMD_SET_NAME_BOUND ||
             type == D2K_CMD_SET_ENDPOINT_BOUND || type == D2K_CMD_SET_PREFLIGHT_TRIAL ||
             type == D2K_CMD_SET_PREFLIGHT_LEASE || type == D2K_CMD_DEL_PREFLIGHT_LEASE ||
-            type == D2K_CMD_SET_RX_TRIAL || type == D2K_CMD_KEEP_RX_TRIAL ||
+            type == D2K_CMD_TCP16 || type == D2K_CMD_SET_RX_TRIAL || type == D2K_CMD_KEEP_RX_TRIAL ||
             type == D2K_CMD_SET_DNS_ENDPOINT) {
             memcpy(body+len, cx->area_id, D2K_TRIAL_ID_LEN); len += D2K_TRIAL_ID_LEN;
         }
         if(type==D2K_CMD_SET_NAME_BOUND || type==D2K_CMD_SET_ENDPOINT_BOUND ||
            type==D2K_CMD_SET_PREFLIGHT_TRIAL || type==D2K_CMD_SET_PREFLIGHT_LEASE ||
-           type==D2K_CMD_SET_RX_TRIAL ||
+           type==D2K_CMD_TCP16 || type==D2K_CMD_SET_RX_TRIAL ||
            type==D2K_CMD_SET_DNS_ENDPOINT) {
             d2k_ctl_binding_write(body+len,&cx->installed_binding); len+=D2K_CTL_BINDING_LEN;
         }
@@ -557,6 +557,28 @@ void d2k_ctlsrv_command(void *vctx, uint16_t type, const uint8_t *b, size_t len)
         else
             rc = d2k_plantab_del_bypass_family(tab, b+1, b[0], b[1u+b[0]], b[2u+b[0]], b[3u+b[0]]);
         ack(cx, type, rc >= 0, rc == -1 ? D2K_ACK_NO_ROOM : rc < 0 ? D2K_ACK_BAD_ARGS : D2K_ACK_OK);
+        return;
+    }
+    case D2K_CMD_TCP16: {
+        memset(cx->area_id,0,16);
+        if(len<D2K_TCP16_FIXED) { ack(cx,type,0,D2K_ACK_BAD_ARGS);return; }
+        d2k_tcp16_scope s={.family=b[0],.shape=b[1],.asn=d2k_rm_get32(b+36)};
+        memcpy(&s.sport_be,b+2,2);
+        memcpy(s.src,b+4,16);
+        memcpy(s.dst,b+20,16);
+        uint32_t ms=d2k_rm_get32(b+40);
+        memcpy(cx->area_id,b+44,16);
+        if(!!ms!=(len>D2K_TCP16_FIXED)) { ack(cx,type,0,D2K_ACK_BAD_ARGS);return; }
+        d2k_plan *p=NULL;
+        if(ms && (d2k_plan_load(b+D2K_TCP16_FIXED,len-D2K_TCP16_FIXED,&p,why,sizeof why) ||
+                  !d2k_plan_fits(p,cx->send_limits,cx->send_maxlen,why,sizeof why))) {
+            d2k_plan_free(p);
+            ack(cx,type,0,D2K_ACK_BAD_PLAN);
+            return;
+        }
+        int rc=d2k_tcp16_install(tab,&s,cx->now_ns,ms,cx->area_id,p);
+        if(!rc && p)d2k_plantab_binding(tab,p,&cx->installed_binding);
+        ack(cx,type,!rc,rc==-1?D2K_ACK_NO_ROOM:D2K_ACK_BAD_ARGS);
         return;
     }
     case D2K_CMD_SET_RX_TRIAL:

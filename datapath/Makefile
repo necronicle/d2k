@@ -66,6 +66,7 @@ HDR += ../runtime/d2k_rst_trace.h include/d2k_rst_log.h ctl_internal.h
 HDR += include/d2k_dns_family.h
 HDR += include/d2k_tls_record_boundary.h
 HDR += include/d2k_tls_record_tcp.h
+HDR += tcp16_map.h tcp16_ranges.inc tcp16_table.h
 HDR += include/d2k_record_reply_rules.h
 HDR += peer.h
 HDR += include/d2k_lowport.h include/d2k_lowport_rules.h

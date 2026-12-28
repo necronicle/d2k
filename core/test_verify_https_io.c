@@ -108,7 +108,7 @@ static void https_h2_cases(void) {
     d2k_verify_packets_fn old=d2k_verify_packets_hook;
     d2k_verify_packets_hook=h2_packets;
     enum { OK, SHORT, OVER, MISSING_END, RST, WRONG_RANGE, CHALLENGE, BAD_NAME,
-           GZIP, REPEAT, DENIED, LENGTHLESS, TRAILER, HUFF, BAD_FRAME, CASES };
+           GZIP, REPEAT, DENIED, LENGTHLESS, TRAILER, HUFF, BAD_FRAME, REUSE, REUSE_DENIED, CASES };
     for(int i=0;i<CASES;i++) {
         nrx=ntx=position=0;bad_name=i==BAD_NAME;
         frame(4,0,0,NULL,0);frame(4,1,0,NULL,0);
@@ -132,10 +132,16 @@ static void https_h2_cases(void) {
         frame(0,i==MISSING_END || i==RST || i==TRAILER?0:1,1,"hello!",i==SHORT?4:i==OVER?6:5);
         if(i==RST)frame(3,0,1,"\0\0\0\10",4);
         if(i==TRAILER)frame(1,5,1,NULL,0);
-        if(i==REPEAT){frame(1,4,3,block,size);frame(0,1,3,"hello",5);}
-        d2k_verify_budget_set(i==REPEAT?5:0);
+        int reuse=i==REUSE || i==REUSE_DENIED;
+        if(i==REPEAT || reuse) {
+            if(i==REUSE_DENIED)block[0]=0x8d; /* :status 404 */
+            frame(1,4,3,block,size);frame(0,1,3,"hello",5);
+        }
+        d2k_verify_budget_set(i==REPEAT?5:reuse?1:0);
+        d2k_verify_tcp_reuse_set(reuse);
         d2k_ver_result r=d2k_verify_probe_path_range_on(-1,"192.0.2.1",443,"example.com",
                 500,n,0,i==GZIP,0,"/file",i==OK || i==WRONG_RANGE?5:0);
+        d2k_verify_tcp_reuse_set(0);
         if(i==BAD_NAME){assert(r.level==D2K_VER_HANDSHAKE && !ntx && !r.http_request_sent);continue;}
         assert(r.http_version==2 && r.http_request_sent && contains("PRI * HTTP/2.0") &&
                contains("example.com") && contains("/file") && !contains("GET /file HTTP/1.1"));
@@ -150,7 +156,8 @@ static void https_h2_cases(void) {
         assert(r.level==D2K_VER_APPLICATION && r.body_complete && r.body_bytes==5);
         if(i==OK)assert(r.status==206 && r.has_content_range && contains("bytes=0-4"));
         if(i==GZIP)assert(r.body_encoding==1 && contains("gzip"));
-        if(i==REPEAT)assert(r.budget==D2K_BUDGET_PASSED && r.budget_requests==2);
+        if(i==REPEAT || i==REUSE)assert(r.budget==D2K_BUDGET_PASSED && r.budget_requests==2);
+        if(i==REUSE_DENIED)assert(r.budget==D2K_BUDGET_NOT_APPLICABLE && r.budget_requests==2);
     }
     d2k_verify_budget_set(0);d2k_verify_packets_hook=old;
     h2_mode=bad_name=0;

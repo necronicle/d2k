@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -460,6 +460,11 @@ int d2k_sched_contracts_set(d2k_sched *s, const char *text, int64_t now_unix);
 int d2k_sched_contracts_count(const d2k_sched *s);
 /* Absolute state path; the controller publishes measured, expiring leases. */
 void d2k_sched_family_path(d2k_sched *,const char *);
+/* Local TCP volume history next to the catalogue. No request during startup. */
+void d2k_sched_tcp16_open(d2k_sched *,const char *catalog,int64_t now_ms);
+struct t16_history;
+/* Borrowed on the controller thread only, including the current line generation. */
+const struct t16_history *d2k_sched_tcp16_history(const d2k_sched *);
 typedef d2k_ver_result (*d2k_sched_family_probe_fn)(int,const char *,uint16_t,
     const char *,int,size_t,int,uint32_t,const char *);
 extern d2k_sched_family_probe_fn d2k_sched_family_probe_hook;

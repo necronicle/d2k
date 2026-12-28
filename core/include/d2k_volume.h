@@ -78,6 +78,11 @@ typedef enum {
 
 typedef struct {
     int probes;
+    uint64_t tx_request_bytes; /* TX ladder request payload only */
+    uint16_t tx_tls;           /* negotiated version on a public control */
+    int tx_reply_missing;      /* complete request, prior reply, no final response or FIN */
+    uint64_t rx_body_bytes;    /* bodies seen by RX probes including one optional repeat */
+    int tcp_pair;              /* D2K_PAIR_* kept separate from the initial GET */
     d2k_vol_verdict verdict;
     int      at_kb;       /* накопленный объём, на котором всё кончилось */
     int      rx_cut;      /* paired identity/gzip response cut, domain given by rx_wire_basis */
@@ -166,6 +171,9 @@ uint64_t d2k_volume_range_for_path(const char *path);
 d2k_vol_result d2k_volume_probe(const char *ip, uint16_t port, const char *sni,
                                 int plain, int tls12, size_t hello_wire,
                                 uint32_t mark);
+/* A single control connection. No independent GET or automatic retry. */
+d2k_vol_result d2k_volume_probe_tx(const char *ip,uint16_t port,const char *sni,d2k_control_tls form,
+    size_t hello_wire,uint32_t mark,d2k_tls_ready_fn ready,void *context);
 d2k_vol_result d2k_volume_probe_path(const char *ip, uint16_t port, const char *sni,
     int plain, int tls12, size_t hello_wire, uint32_t mark, const char *path);
 

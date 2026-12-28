@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -262,7 +262,7 @@ static void real_h3_serve(int server, const struct sockaddr_in *to, const uint8_
    молчит (тайм-аут), peer_spoke = 0. close_after — сервер закрывает поток
    после стольких ответов (конец потока, peer_spoke = 1). */
 typedef struct {
-    const char *resp;
+    const char *resp, *next_resp;
     size_t mss;
     long pk, cut_at;
     int close_after, answered, eof;
@@ -279,7 +279,8 @@ static int ka_write(void *ctx, const uint8_t *b, size_t n, char *err, size_t err
     if (k->close_after && k->answered >= k->close_after) { k->eof = 1; return 0; }
     if (k->alert_after && k->answered >= k->alert_after) { k->alert = 1; return 0; }
     const char *resp = k->bad_after && k->answered >= k->bad_after
-        ? "XTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" : k->resp;
+        ? "XTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        : k->answered && k->next_resp ? k->next_resp : k->resp;
     size_t rl = strlen(resp), off = 0;
     while (off < rl) {
         if (k->cut_at && k->pk >= k->cut_at) break;  /* бюджет кончился посреди ответа */
@@ -482,6 +483,54 @@ static int budget_checks(void) {
         if (r.budget != D2K_BUDGET_PASSED || r.budget_requests != 1 || k.answered != 1) {
             fprintf(stderr, "budget big: budget %d req %u\n", r.budget, r.budget_requests); fails++;
         }
+        /* A page stalled on a reused connection. The request covering the
+           packet threshold can finish in full before the next one hangs. */
+        for (int mode = 0; mode < 5; mode++) {
+            memset(&k, 0, sizeof k);
+            k.resp = big; k.mss = 1400; k.pk = 6;
+            if (mode == 0) k.cut_at = 58;
+            if (mode == 1) k.close_after = 1;
+            if (mode == 2) k.next_resp = r403;
+            if (mode == 3) {
+                k.resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                k.pk = 46; k.cut_at = 50;
+            }
+            r = (d2k_ver_result){0};
+            d2k_verify_tcp_reuse_set(1);
+            request_page_budget(ka_read, ka_write, &k, "example.com", 0, NULL,
+                                60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0, 0);
+            d2k_verify_tcp_reuse_set(0);
+            int want = mode == 4 ? D2K_BUDGET_PASSED :
+                       mode == 0 || mode == 3 ? D2K_BUDGET_CUT : D2K_BUDGET_NOT_APPLICABLE;
+            if (r.budget != want || r.budget_requests != (mode == 3 ? 3u : 2u)) {
+                fprintf(stderr, "TCP reuse %d budget=%d req=%u pk=%u\n",
+                        mode, r.budget, r.budget_requests, r.budget_packets);
+                fails++;
+            }
+        }
+        /* A disputed direct measurement needs one more GET, independent
+         * of packet budget. Keep the first response even when the next fails. */
+        for(int mode=0;mode<5;mode++) {
+            memset(&k,0,sizeof k);
+            k.resp=big; k.mss=1400; k.pk=6;
+            if(mode==1)k.cut_at=58;
+            if(mode==2)k.close_after=1;
+            if(mode==3)k.next_resp=r403;
+            if(mode==4)k.next_resp="HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            r=(d2k_ver_result){0};
+            d2k_verify_tcp_pair_set(12288);
+            request_page_budget(ka_read,ka_write,&k,"example.com",0,NULL,60,0,&io,0,
+                                &r,err,sizeof err,0,0);
+            d2k_verify_tcp_pair_set(0);
+            int want=mode==0?D2K_PAIR_PASS:mode==1?D2K_PAIR_SILENT:D2K_PAIR_UNKNOWN;
+            if(r.tcp_pair!=want || !r.body_complete || r.body_bytes!=70000 || r.status!=200 ||
+               r.budget_requests || (mode==0 && (r.tcp_pair_bytes!=70000 || k.answered!=2))) {
+                fprintf(stderr,"TCP16 pair %d result=%d requests=%d first=%llu second=%llu\n",mode,
+                        r.tcp_pair,k.answered,(unsigned long long)r.body_bytes,
+                        (unsigned long long)r.tcp_pair_bytes);
+                fails++;
+            }
+        }
     }
     /* (5b) Не молчание коробки — не обрыв (ревью M-2): тревога TLS сразу
        после запроса и битый ответ на повтор — «не применимо». */
@@ -510,6 +559,26 @@ static int budget_checks(void) {
         if (r.budget != D2K_BUDGET_NOT_APPLICABLE || !r.budget_uncountable) {
             fprintf(stderr, "budget uncountable: budget %d flag %d\n", r.budget,
                     r.budget_uncountable); fails++;
+        }
+    }
+    /* First response complete beyond the threshold. The second stream
+       must prove its own status and reach FIN during a transfer check. */
+    for (int mode=0; mode<3; mode++) {
+        q_srv q = {.dg=3,.pk=80,.fin=1,.bytes=74200,.answered=1};
+        q.flen = h3_headers_frame(q.frame, 3);
+        if (mode==0) q.oneway_after=2;
+        if (mode==1) q.frame[q.flen-1]=0xdb; /* :status 404 */
+        quic_budget_io io={q_request,q_recv,q_progress,q_packets,&q};
+        d2k_ver_result r={.level=D2K_VER_APPLICATION,.status=200,.body_complete=1};
+        d2k_verify_quic_full_response_set(50);
+        budget_quic(&io,50,25,&r);
+        d2k_verify_quic_full_response_set(0);
+        int want=mode==0 ? D2K_BUDGET_CUT :
+                 mode==1 ? D2K_BUDGET_NOT_APPLICABLE : D2K_BUDGET_PASSED;
+        if (r.budget!=want || r.budget_requests!=2 || (mode==2 && !q.fin)) {
+            fprintf(stderr,"second HTTP/3 stream mode=%d budget=%d req=%u fin=%d\n",
+                    mode,r.budget,r.budget_requests,q.fin);
+            fails++;
         }
     }
     /* (6) QUIC: новые потоки той же связи. abc2b3eb (минимальная приманка):
@@ -998,6 +1067,6 @@ int main(void) {
     fails += nonhttp_protocol_checks();
     fails += partial_range_confirm_checks();
     if (fails) return 1;
-    puts("Production HTTP reader: 76 fragments + 4 stylesheet + 4 ECH + long-header (TCP 4+limit, H3 3) + 6 failure-reason + 15 flow-budget (TCP 11, QUIC 4) checks passed without sockets");
+    puts("Production HTTP reader: 76 fragments + 4 stylesheet + 4 ECH + long-header (TCP 4+limit, H3 3) + 6 failure-reason + 23 flow-budget (TCP 16, QUIC 7) checks passed without sockets");
     return 0;
 }

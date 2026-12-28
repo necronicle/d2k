@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -2010,7 +2010,11 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
             uint64_t tx = 0, rx = 0;
             d2k_qc_dgrams(c, &tx, &rx);
             pk = (tx - tx0) + (rx - rx0);
-            if (d2k_qbudget_ok(&bg, pk, prog, status, now, st.last_prog_ms, st.rto_ms)) {
+            /* One large page can cross the threshold before its FIN. Keep
+               measuring progress at that threshold, but for a transfer
+               check require the next stream on this connection to finish. */
+            if (d2k_qbudget_ok(&bg, pk, prog, status, now, st.last_prog_ms, st.rto_ms) &&
+                (!need_complete || (complete && requests > 1))) {
                 budget = 1;
                 break;
             }
@@ -3074,13 +3078,16 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                     dq.addr = pool[0];
                     dq.label = "прямой запрос HTTP/3";
                     dq.need_complete = 1;
-                    d2k_qsnap snap;
                     d2k_quic_form form;
-                    if (d2k_qsnap_parse(trigger.bytes, trigger.len, &snap) == 0 &&
-                        d2k_qsnap_form(&snap, &form) == 0) {
+                    if (trig_has_form) {
+                        /* A replay ends at ServerHello. For a named data stall
+                           use our own connection in the observed form, both
+                           directly and for the candidate and short control.
+                           The outer ECH name has no such HTTP/3 witness. */
+                        form = trig_form;
                         dq.form = &form;
-                        if (form.n > 1) {
-                            dq.snap = trigger.bytes;
+                        if (handshake_replay_only && trig_snap_ptr) {
+                            dq.snap = trig_snap_ptr;
                             dq.snap_len = trigger.len;
                         }
                     }
@@ -3133,8 +3140,7 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                                 .can_ask=arm_budget_left, .limit_user=&start, .spent=arm_budget_spent,
                                 .path=arm_path[0]?arm_path:NULL, .no_split=arm_split_unfit,
                                 .need_complete=1, .measured_only=multi_form ? 0 : 1,
-                                .form=trig_has_form?&trig_form:dq.form,
-                                .snap=trig_snap_ptr, .snap_len=trig_snap_ptr?trigger.len:0,
+                                .form=dq.form, .snap=dq.snap, .snap_len=dq.snap_len,
                                 .profile_blob=profile_blob, .profile_copies=profile_copies};
                             *arm = d2k_quic_strategy_measure(&context, port, trigger, control,
                                                              dyn_wait, mark);
@@ -3284,8 +3290,7 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                             .path=arm_path[0]?arm_path:NULL,
                             .no_split=arm_split_unfit,
                             .need_complete=1, .budget_pk=dq.budget_pk,
-                            .form=trig_has_form?&trig_form:dq.form,
-                            .snap=trig_snap_ptr, .snap_len=trig_snap_ptr?trigger.len:0};
+                            .form=dq.form, .snap=dq.snap, .snap_len=dq.snap_len};
                         arm->data_cut_seen = 1;
                         if (data_cut == 2) {
                             /* Перепроверка перед снятием запрета QUIC: нужен

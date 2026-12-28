@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -48,7 +48,9 @@ enum {
        Измеренная форма обоих известных цензоров QUIC: TSPU роняет пакеты
        in-path и держит остаточную блокировку 420 с по четвёрке, GFW — 180 с,
        оба ТОЛЬКО в исходящем направлении (FOCI 2026(2) §3; USENIX Sec 25). */
-    M_ONEWAY
+    M_ONEWAY,
+    M_BIG_THEN_CUT,      /* first response alone exceeds the packet target */
+    M_BIG_TWICE
 };
 
 typedef struct {
@@ -155,6 +157,21 @@ static void srv_request(stand *st, uint64_t sid) {
             if (a > 0 && srv_stream(st, sid, (uint64_t)a, 0, 500, 1) > 0) st->responses++;
         } else if (st->requests == 2 && st->mode == M_CUT_LATER) {
             (void)srv_stream(st, sid, 0, 1, 0, 0); /* HEADERS — и тишина */
+        }
+        break;
+    case M_BIG_THEN_CUT:
+    case M_BIG_TWICE:
+        if (st->requests == 1) {
+            uint64_t off = 0;
+            for (int k = 0; k < 56; k++) {
+                int n = srv_stream(st, sid, off, k == 0, 700, k == 55);
+                if (n <= 0) return;
+                off += (uint64_t)n;
+            }
+            st->responses++;
+        } else if (st->requests == 2) {
+            if (srv_stream(st, sid, 0, 1, 100, st->mode == M_BIG_TWICE) > 0 &&
+                st->mode == M_BIG_TWICE) st->responses++;
         }
         break;
     case M_ONE_BIG_CUT:
@@ -336,6 +353,16 @@ int main(void) {
     d = run(M_ONE_BIG_CUT, 25, &st);
     CHECK(d.verdict == D2K_QAD_CUT, "большой ответ встал на 15 пакетах: обрыв");
     CHECK(st.pings >= 2, "PING тишины дошёл до сервера (один большой ответ)");
+
+    d = run(M_ONE_BIG_CUT, 4, &st);
+    CHECK(d.verdict == D2K_QAD_CUT && st.requests == 1 && d.packets > d.need,
+          "порог пройден внутри первого ответа, до FIN связь замолчала");
+    d = run(M_BIG_THEN_CUT, 25, &st);
+    CHECK(d.verdict == D2K_QAD_CUT && st.requests == 2 && st.responses == 1,
+          "первый ответ превысил 50 датаграмм, второй встал после заголовков");
+    d = run(M_BIG_TWICE, 25, &st);
+    CHECK(d.verdict == D2K_QAD_PASS && st.requests == 2 && st.responses == 2,
+          "полный второй ответ на той же связи подтверждает передачу");
 
     /* Сервер жив (подтверждает PING), но на второй запрос не отвечает —
        это не обрыв: «не измерено». Отличает обрыв от медленного сервера

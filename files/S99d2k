@@ -3089,6 +3089,9 @@ spawn_controller() {
     elif [ "$MODE" = apply ] && [ "${D2K_RECORD_SHIFT:-0}" = 1 ]; then
         set -- --synthesis-record
     fi
+    if [ "$MODE" = apply ] && [ "${SYNTHESIS_ONLY:-0}" != 1 ]; then
+        set -- "$@" --tcp16-net
+    fi
     [ "${D2K_PREFLIGHT:-0}" != 1 ] || set -- "$@" --provider-ips "$RUNTIME_DIR/provider-ips"
     if [ "${SHADOW:-0}" = 1 ] && [ "${EXP_CONTROL:-0}" = 1 ]; then
         set -- "$@" --shadow-queue "$RUNTIME_DIR/shadow.queue"

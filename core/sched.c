@@ -112,6 +112,8 @@
 #include "d2k_domain.h"
 #include "d2k_meas.h"
 #include "d2k_synth.h"
+#include "tcp16_store.h"
+#include "tcp16_route.h"
 
 /* --------------------------------------------------------------------
  * Пределы. Перенесены с Go-стороны (internal/controller/controller.go, блок
@@ -1371,6 +1373,8 @@ typedef struct {
        но ТОЛЬКО для того же входа замера. Замер зависит от версии TLS
        приветствия, его длины на проводе, пути ресурса и адреса: обрыв,
        снятый TLS 1.3-заготовкой, не улика для снимка TLS 1.2 (§4). */
+    unsigned   tcp16_generation;
+    uint8_t    tcp16_background, tcp16_measured;
     int        vol_done;
     d2k_vol_result vol_measured;
     int        vol_tls12;
@@ -1672,6 +1676,7 @@ typedef struct {
     int        denied;      /* сервис отказал по закону (451): остывание как у антибота */
     int        exhausted;
     uint64_t   retry_silent_path;
+    unsigned   tcp16_generation; /* exact endpoint, TLS form and WAN of a volume retry */
     int        retry_base_clear; /* only suppress background checks for this observation */
     int        ech_input;
     uint8_t    trigger_shape;
@@ -1835,6 +1840,8 @@ typedef struct {
     uint8_t    obs_token[D2K_TRIAL_ID_LEN];   /* токен этого наблюдения */
     /* The first task for this host can belong to a different connection.
        Keep the baseline at observation time, not the latest host sample. */
+    unsigned   tcp16_generation;
+    uint8_t    tcp16_shape, tcp16_seen;
     uint8_t    direct_tls;
     uint32_t   direct_dropped;
     struct {
@@ -1985,7 +1992,30 @@ typedef struct {
     uint8_t opts[40], opts_len, opts_known;
 } tcp_observation;
 
+typedef struct {
+    t16_key key;
+    char ip[INET6_ADDRSTRLEN], path[1024];
+    uint32_t mark;
+    unsigned generation;
+    size_t hello_wire;
+    int running, ready, cancel, wake_fd, unresolved, pair, alternate, contract;
+    int64_t started_ms;
+    pthread_t thread;
+    d2k_vol_result result;
+} tcp16_job;
+
+typedef struct {
+    t16_history history;
+    tcp16_job job;
+    char file[512];
+    int64_t routes_at, save_at, poll_at;
+    unsigned restored, observations, stalls, progress, checks, probes, suppressed, failures;
+    unsigned cancelled, compared, preferred, promoted;
+    uint64_t tx_requests, rx_bodies;
+} tcp16_state;
+
 struct d2k_sched {
+    tcp16_state *tcp16;
     rank_sample history[SCHED_HISTORY];
     size_t history_next,history_count;
     dns_address_name dns_names[SCHED_SEEN];
@@ -3094,6 +3124,8 @@ static void flowwatch_add(d2k_sched *s, const d2k_ev *ev, const char *name, int 
                 c->passive = 0;
                 if (name[0]) flowwatch_target(s, c, name);
             }
+            if(s->tcp16 && ev->kind==D2K_EV_HELLO)
+                c->tcp16_generation=s->tcp16->history.generation[c->family==6];
             flowwatch_identity(c, ev);
             return;
         }
@@ -3123,6 +3155,8 @@ static void flowwatch_add(d2k_sched *s, const d2k_ev *ev, const char *name, int 
     memcpy(w->low_ip, ev->low_ip, 16); memcpy(w->high_ip, ev->high_ip, 16);
     w->low_port = ev->low_port; w->high_port = ev->high_port;
     w->client_side = ev->client_side;
+    if(s->tcp16 && ev->kind==D2K_EV_HELLO)
+        w->tcp16_generation=s->tcp16->history.generation[w->family==6];
     flowwatch_target(s, w, name);
     flowwatch_identity(w, ev);
 }
@@ -3280,6 +3314,8 @@ static int counter_reply(int proto,int family,uint64_t bytes,uint64_t packets) {
 }
 
 /* Шаг наблюдения: по каждому потоку — счётчики и вывод состояния. */
+static void tcp16_sample(d2k_sched *,flow_watch *,const d2k_ct_info *);
+
 static void flowwatch_tick(d2k_sched *s, int64_t now_ms) {
     if (!s->ct_query) return;
     if (s->flowwatch_ms && now_ms - s->flowwatch_ms < SCHED_FLOWWATCH_STEP_MS) return;
@@ -3385,7 +3421,10 @@ static void flowwatch_tick(d2k_sched *s, int64_t now_ms) {
         if (w->obs_asked_ms && w->pending_rx.search && w->pending_rx.short_watch &&
             now_ms-w->obs_asked_ms>=SCHED_RX_BOUNDARY_MS)
             late_obs_negative(s,w);
-        if(w->direct_tls)rx_watch_sample(s,w,&ci);
+        if(w->direct_tls) {
+            tcp16_sample(s,w,&ci);
+            rx_watch_sample(s,w,&ci);
+        }
         if (!raw_observing && w->obs_asked_ms && now_ms - w->obs_asked_ms > (SCHED_LATE_OBS_S + 15) * 1000) {
             late_obs_negative(s, w);
             say_quiet(s, w->target, "по %s поздняя тишина не подтверждена на самом потоке: итог наблюдения "
@@ -3572,8 +3611,12 @@ static int cooldown_blocks(d2k_sched *s, const char *name, uint8_t transport,
             return 0;
         }
     }
+    if(c->tcp16_generation && !c->challenge) {
+        if(!s->tcp16 || c->tcp16_generation!=s->tcp16->history.generation[family==6])return 0;
+        if(event && event->client_shape!=c->trigger_shape)return 0;
+    }
     /* A direct TCP result only covers the endpoint actually checked. */
-    if (event && transport == 6 && !c->challenge && !c->exhausted) {
+    if (event && transport == 6 && !c->challenge && (!c->exhausted || c->tcp16_generation)) {
         char ip[INET6_ADDRSTRLEN] = "";
         uint16_t port = 0;
         server_of(event, ip, sizeof ip, &port);
@@ -3663,6 +3706,8 @@ static void cooldown_note_tried(d2k_sched *s, const task *t) {
     if (!s || !t || !t->name[0] || !t->n_own_tried) { return; }
     c = cooldown_find(s, t->name, t->transport, t->family);
     if (!c) { return; }
+    if(c->tcp16_generation && (t->tcp16_generation!=c->tcp16_generation ||
+       t->trigger_shape!=c->trigger_shape || t->port!=c->port || strcmp(t->ip,c->ip)))return;
     cooldown_merge_tried(c, t);
 }
 
@@ -3689,6 +3734,8 @@ static int retry_clear_tls(const d2k_vres *r) {
            r->base.repeats > 0 && r->base.pass == r->base.repeats && !r->base.fail;
 }
 
+static int tcp16_task_key(const d2k_sched *,const task *,t16_key *);
+
 static void cooldown_record(d2k_sched *s, const task *t, int kind) {
     if (!s || !t || !t->name[0]) { return; }
     char raw_key[64];const char *key=t->name;
@@ -3698,6 +3745,18 @@ static void cooldown_record(d2k_sched *s, const task *t, int kind) {
         key=raw_key;
     }
     target_cooldown *c = cooldown_find(s, key, t->transport, t->family);
+    t16_key endpoint;
+    unsigned line=kind!=1 && kind!=4 && (is_late_volume_suspicion(t->trigger_code) ||
+        t->vol.rx_cut || t->vol.verdict==D2K_VOL_CUT) && tcp16_task_key(s,t,&endpoint)
+        ? t->tcp16_generation:0;
+    if(c && (c->tcp16_generation || line)) {
+        if(c->challenge && s->now_ms<c->until_ms && line)return;
+        if(c->tcp16_generation!=line || c->trigger_shape!=t->trigger_shape ||
+           c->port!=t->port || strcmp(c->ip,t->ip)) {
+            memset(c,0,sizeof *c);
+            c=NULL;
+        }
+    }
     if (!c) {
         c = cooldown_victim(s);
         memset(c, 0, sizeof *c);
@@ -3709,6 +3768,7 @@ static void cooldown_record(d2k_sched *s, const task *t, int kind) {
     /* Адрес — всегда последнего опыта: цель могла переехать. */
     snprintf(c->ip, sizeof c->ip, "%s", t->ip);
     c->port = t->port;
+    c->tcp16_generation=line;
     c->retry_base_clear = 0;
     c->trigger_shape = t->trigger_shape;
     c->ech_grease = t->ech_grease;
@@ -4441,6 +4501,7 @@ static void worker_volume(d2k_sched *s, task *t, d2k_hello trig) {
         }
         d2k_volume_set_cancel(NULL);
         if(form)d2k_verify_https_form_set(NULL,0,NULL,0);
+        t->tcp16_measured=0;
         t->vol_done = 1;
         t->vol_tls12 = tls12;
         t->vol_wire = trig.len;
@@ -4984,6 +5045,13 @@ static int quic_data_response(const d2k_ver_result *v) {
            !v->local_refusal && !v->local_limit && !v->peer_auth_failed;
 }
 
+static int recheck_https_reuse(const task *t) {
+    return t->transport == 6 && t->port == 443 && !t->by_addr &&
+           !encrypted_dns_task(t) && !t->proxy_port && !t->ech_replay &&
+           t->trigger_planned == D2K_LINK_PLANNED_YES &&
+           is_late_volume_suspicion(t->trigger_code);
+}
+
 static void *worker_run(void *vp) {
     /* Квота процессора: расход считается по всему процессу, поэтому держать её
        обязан каждый поток, который работает, а не только главный круг. */
@@ -5171,6 +5239,7 @@ static void *worker_run(void *vp) {
         /* Проверка бюджета потока (задача 55) — поточная настройка зонда:
            подписи крючков зонда не меняются. Снимается сразу после. */
         d2k_verify_budget_set(a_budget);
+        d2k_verify_tcp_reuse_set(a_budget && recheck_https_reuse(t));
         int client_form=worker_https_form(t,trig);
         /* ФОРМА КЛИЕНТА ДЛЯ ЗОНДА QUIC (задача 66): когда вход замера — пачка
            снятых датаграмм, собственный полёт зонда идёт тем же числом
@@ -5184,8 +5253,15 @@ static void *worker_run(void *vp) {
             a_form_ok = d2k_qsnap_parse(trig.bytes, trig.len, &a_pack) == 0 &&
                         d2k_qsnap_form(&a_pack, &a_form) == 0;
         }
+        /* Immediately after startup there may be no saved datagrams. The
+           symptom that called for a transfer check is still the same. */
+        int check_transfer = t->transport == 17 && !t->quic_ech && !t->by_addr &&
+            (t->quic_data_active || (t->port == 443 &&
+             t->trigger_planned == D2K_LINK_PLANNED_YES &&
+             (t->trigger_code == D2K_SUSPECT_QUIC_STALL ||
+              t->trigger_code == D2K_SUSPECT_SILENT)));
         int require_full_quic = t->transport == 17 &&
-            (t->arm.handshake_stall_seen || t->quic_data_active);
+            (t->arm.handshake_stall_seen || check_transfer);
         int quic_deadline = require_full_quic && t->arm.handshake_deadline_ms
             ? (int)t->arm.handshake_deadline_ms : SCHED_VERIFY_STEP_MS;
         if (require_full_quic && !a_form_ok) {
@@ -5308,7 +5384,8 @@ static void *worker_run(void *vp) {
            соединением каждый, без бюджета — он измерен первым зондом. Повтор
            пачки клиента (ECH) — один по природе, его не трогаем. */
         if (require_full_quic && vr.level == D2K_VER_APPLICATION &&
-            (!vr.body_complete || (t->quic_data_active && !quic_data_response(&vr))))
+            (!vr.body_complete || (check_transfer && (!quic_data_response(&vr) ||
+             (a_budget && vr.budget != D2K_BUDGET_PASSED && vr.budget != D2K_BUDGET_CUT)))))
             vr.level = D2K_VER_HANDSHAKE;
         if (t->transport == 17 && !t->quic_ech && vr.level >= D2K_VER_APPLICATION &&
             !vr.unsupported && !vr.local_refusal && vr.budget != D2K_BUDGET_CUT) {
@@ -5325,10 +5402,10 @@ static void *worker_run(void *vp) {
                     : verifier(fd, t->ip, t->port, 17, t->name, quic_deadline,
                                trig.len, (uint8_t)D2K_SHAPE_UNKNOWN);
                 if (require_full_quic && again.level == D2K_VER_APPLICATION &&
-                    (!again.body_complete || (t->quic_data_active && !quic_data_response(&again))))
+                    (!again.body_complete || (check_transfer && !quic_data_response(&again))))
                     again.level = D2K_VER_HANDSHAKE;
                 if (again.level < D2K_VER_APPLICATION ||
-                    (t->quic_data_active && !quic_data_response(&again))) {
+                    (check_transfer && !quic_data_response(&again))) {
                     char why[sizeof again.reason];
                     snprintf(why, sizeof why, "%s", again.reason);
                     /* Обрезка причины задумана: это текст диагностики. */
@@ -5350,6 +5427,7 @@ static void *worker_run(void *vp) {
             }
         }
         d2k_verify_budget_set(0);
+        d2k_verify_tcp_reuse_set(0);
         if(client_form) {
             d2k_verify_https_form_set(NULL,0,NULL,0);
             say(s,"по %s проверка по форме исходного TLS, %zu байт%s, TLS %04x, HTTP %u, статус %d",
@@ -6037,6 +6115,8 @@ static void join_worker(task *t);
 
 static int start_worker(d2k_sched *s, task *t, task_job job) {
     if(newchain_task(s,t))return -1;
+    if(s->tcp16 && t->transport==6 && !t->tcp16_generation)
+        t->tcp16_generation=s->tcp16->history.generation[t->family==6];
 
     /* Прежний поток задачи ещё не присоединён: присоединить его СЕЙЧАС.
        Иначе его pthread_t затирается, стек 1 МиБ не возвращается никогда, а
@@ -6182,6 +6262,8 @@ static d2k_cat_box *box_ensure(d2k_catalog *c, const char *id) {
 static int64_t wall_s(const d2k_sched *s, int64_t now_ms) {
     return s->wall_base_s + (now_ms - s->mono_base_ms) / 1000;
 }
+
+#include "tcp16_sched.h"
 
 /* ЗНАНИЕ О КОРОБКЕ — В ЕЁ ЗАПИСЬ, ПО ОСИ ФОРМЫ КЛИЕНТА (23.10.2026).
  *
@@ -7885,6 +7967,60 @@ static int same_wire_program(const char *a, const char *b) {
     return equal;
 }
 
+static size_t plan_text_max_emit(const char *text);
+
+/* Positive volume evidence on the new destination is mandatory. A nearby
+ * observation may promote one existing verified plan to the first trial.
+ * It cannot install that plan or change the source binding. */
+static size_t tcp16_preferred(d2k_sched *s,task *t) {
+    t16_key key;
+    if(!s->tcp16 || !s->cat || !vol_cut_measured(t) ||
+       (t->vol.rx_cut && t->vol.rx_direct_complete) ||
+       t->vol.rx_silent_after_handshake || t->vol.rx_challenge ||
+       (t->vol.rx_from_client && !t->boundary.confirmed) ||
+       !tcp16_task_key(s,t,&key))return 0;
+    int64_t now=wall_s(s,s->now_ms), newest=0;
+    unsigned side=t->vol.rx_cut?T16_RX:T16_TX;
+    const d2k_cat_plan *best=NULL;
+    const d2k_cat_box *owner=NULL;
+    int score=0;
+    for(size_t i=0;i<s->cat->n_boxes;i++) {
+        const d2k_cat_box *b=s->cat->boxes+i;
+        for(size_t j=0;j<b->n_binds;j++) {
+            const d2k_cat_binding *bd=b->binds+j;
+            if(!bd->enabled || bd->level<3 || bd->recheck_since || bd->ech_origin[0] ||
+               bd->transport!=6 || bd->family!=key.family || bd->shape!=key.shape ||
+               bd->server_port || strcmp(bd->kind,"name") || bd->dns_name[0] ||
+               bd->verified_by!=D2K_VERBY_PROBE || bd->budget==D2K_CAT_BUDGET_CUT ||
+               (side==T16_TX && bd->budget!=D2K_CAT_BUDGET_PASSED))continue;
+            int rank=t16_rank(&s->tcp16->history,&key,bd->target,bd->plan_id,side,now);
+            if(!rank || rank<score || (rank==score && bd->confirmed<=newest) ||
+               newer_target_binding(s->cat,bd))continue;
+            for(size_t k=0;k<b->n_plans;k++) {
+                const d2k_cat_plan *p=b->plans+k;
+                if(!p->enabled || !p->text || strcmp(p->id,bd->plan_id) || strcmp(p->proto,"tls") ||
+                   strlen(p->text)>=sizeof t->plans[0] || preflight_text(p->text) ||
+                   (!client_offers_ts(t) && strstr(p->text," tcpts")) ||
+                   (s->send_cap && plan_text_max_emit(p->text)>s->send_cap))continue;
+                uint32_t h=fnv1a(p->text);
+                int tried=0;
+                for(size_t l=0;l<t->n_tried;l++)if(t->tried[l]==h)tried=1;
+                for(size_t l=0;l<t->n_own_seen;l++)if(t->own_seen[l]==h)tried=1;
+                if(tried)continue;
+                best=p; owner=b; newest=bd->confirmed; score=rank;
+            }
+        }
+    }
+    if(!best)return 0;
+    strcpy(t->plans[0],best->text);
+    strcpy(t->plan_boxes[0],owner->id);
+    tried_add(t,fnv1a(best->text));
+    s->tcp16->preferred++;
+    say(s,"TCP16 first trial source=%s family=%u search=%llu",score==2?"exact":"prefix",
+        (unsigned)key.family,(unsigned long long)t->report_id);
+    return 1;
+}
+
 static void rank_batch(d2k_sched *,task *,size_t,const int *);
 static size_t known_plans(d2k_sched *s, task *t) {
     int tier[SCHED_MAX_PLANS];
@@ -7892,7 +8028,8 @@ static size_t known_plans(d2k_sched *s, task *t) {
     if (t->fp.n_sig == 0) { return 0; }
     /* Ambiguity yields candidates, not the identity of the first catalog
        entry. Order globally by positive evidence; retain each plan's owner. */
-    size_t took = 0;
+    size_t took = tcp16_preferred(s,t);
+    if(took)tier[0]=2;
     size_t cap = sizeof t->plans / sizeof t->plans[0];
     /* proto у плана каталога — протокол УРОВНЯ ПРИЛОЖЕНИЯ ("tls"/"quic"), а
        не транспорт: живой каталог роутера Марка (11.09, 14 коробок, 353
@@ -9381,6 +9518,7 @@ int d2k_sched_publish_live(d2k_sched *s, const char *path, const char *catalog_p
 
     fputs("{\n", f);
     d2k_newchain_json(&s->newchain,f);fputs(",\n",f);
+    if(s->tcp16)tcp16_write_live(s->tcp16,f);
     fputs("  \"linked\": true,\n  \"link_note\": \"\",\n  \"catalog_at\": ", f);
     json_str(f, catalog_path ? catalog_path : "");
     fputs(",\n  \"boxes\": [", f);
@@ -9661,12 +9799,18 @@ void d2k_sched_free(d2k_sched *s) {
         prop_close(s->tasks[i]);
         ver_close(s->tasks[i]);
     }
+    if(s->tcp16 && s->tcp16->job.running) {
+        __atomic_store_n(&s->tcp16->job.cancel,1,__ATOMIC_RELEASE);
+        pthread_join(s->tcp16->job.thread,NULL);
+    }
+    tcp16_flush(s,s->now_ms,1);
     pthread_cond_destroy(&s->question_cv);
     pthread_mutex_destroy(&s->mu);
     if (s->wake[0] >= 0) { close(s->wake[0]); }
     if (s->wake[1] >= 0) { close(s->wake[1]); }
     for(size_t i=0;i<s->shadow_count;i++)shadow_forget(s,&s->shadow_flows[i]);
     free(s->shadow_flows);
+    free(s->tcp16);
     task_pool_destroy(s);
     free(s->areas);
     free(s);
@@ -11375,6 +11519,8 @@ static void plan_news_tick(d2k_sched *s, int64_t now_ms) {
         target_cooldown *c = &s->cooldowns[i];
         if (!c->used || !c->exhausted || c->challenge || c->retry_base_clear) { continue; }
         if (c->transport != 6 || !c->ip[0]) { continue; }
+        if(c->tcp16_generation && (!s->tcp16 ||
+           c->tcp16_generation!=s->tcp16->history.generation[c->family==6]))continue;
         if (c->plan_gen == s->plan_gen) { continue; }
         /* #78: a short reply does not prove handshake failure or HTTP silence. */
         if (c->late_rst_only) { continue; }
@@ -11702,6 +11848,7 @@ static void rx_confirmed_retry(d2k_sched *s,task *t) {
     t->vol.rx_wire_basis=1;
     t->vol.rx_cut_packets=t->boundary.packets;
     t->vol.rx_at_kb=t->vol.at_kb=t->flow_cut_kb;
+    tcp16_client_result(s,t,T16_STALL);
     if(t->boundary.packets)
         say(s,"по %s клиент повторил данные без ответа на границе %u пакетов, %d КиБ, готовлю клиентскую пробу",
             t->name,(unsigned)t->boundary.packets,t->flow_cut_kb);
@@ -14247,6 +14394,16 @@ static void rx_watch_during_probe(d2k_sched *s,task *old,const d2k_ev *ev) {
     rx_watch_baseline(w,old,&ci,1,(uint8_t)ev->num);
 }
 
+static void probe_withdraw(d2k_sched *s,task *t) {
+    pthread_mutex_lock(&s->mu);
+    __atomic_store_n(&t->volume_cancel,1,__ATOMIC_RELAXED);
+    t->stop=1;
+    t->state=T_RX_DRAIN;
+    pthread_cond_broadcast(&s->question_cv);
+    pthread_mutex_unlock(&s->mu);
+    trial_retire(s,t);
+}
+
 static int rx_priority_retry(d2k_sched *s,task *old,flow_watch *w,const d2k_ct_info *sample) {
     int fast=w->pending_rx.packets!=0;
     if(!w->pending_rx.search || !old || w->pending_rx.search!=old->report_id ||
@@ -14278,6 +14435,7 @@ static int rx_priority_retry(d2k_sched *s,task *old,flow_watch *w,const d2k_ct_i
     t->trigger_code=fast?D2K_SUSPECT_TCP_STALL:D2K_SUSPECT_LATE_SILENCE;
     t->trigger_planned=D2K_LINK_PLANNED_NO;
     t->trigger_shape=old->trigger_shape;
+    t->tcp16_generation=w->tcp16_generation==old->tcp16_generation?w->tcp16_generation:0;
     t->rx_volume_only=1;t->flow_cut_kb=kb;
     pin_tcp_input(s,t);
     if(!t->trig_own || tcp_hello_kind(t->trig,t->trig_len)!=t->trigger_shape)goto skip;
@@ -14297,13 +14455,7 @@ static int rx_priority_retry(d2k_sched *s,task *old,flow_watch *w,const d2k_ct_i
 
     /* Withdraw only the old probe. Do not join from the event loop while
        the old worker is still blocked in network I/O. */
-    pthread_mutex_lock(&s->mu);
-    __atomic_store_n(&old->volume_cancel,1,__ATOMIC_RELAXED);
-    old->stop=1;
-    old->state=T_RX_DRAIN;
-    pthread_cond_broadcast(&s->question_cv);
-    pthread_mutex_unlock(&s->mu);
-    trial_retire(s,old);
+    probe_withdraw(s,old);
     say(s,"по %s повтор данных на порту клиента %u, conntrack %llu Б/%llu пакетов, "
           "клиентская проба search=%llu заменила замер search=%llu",
         t->name,(unsigned)(w->client_side==D2K_CLIENT_SIDE_LOW?w->low_port:w->high_port),
@@ -14905,6 +15057,8 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         d2k_cat_signal sig = signal_of(ev);
         fp_add(&t->fp, &sig);
     }
+    if(s->tcp16 && t->transport==6)
+        t->tcp16_generation=s->tcp16->history.generation[t->family==6];
     t->rx_volume_only = late_app_rst;
     if (is_voice_class(t->name, t->transport)) {
         uint8_t target_ip[4];
@@ -15420,6 +15574,13 @@ static void on_shape(d2k_sched *s, const d2k_ev *ev) {
         name[len] = '\0';
     }
     if (name[0] == '\0') { return; }
+    if(s->tcp16 && ev->transport==6 && ev->low_port && ev->high_port) {
+        flow_watch *w=flowwatch_find_ev(s,ev,NULL);
+        if(w && !w->passive && !w->port && !strcmp(w->target,name)) {
+            uint8_t shape=tcp_hello_kind(ev->shape,ev->shape_len);
+            w->tcp16_shape=(shape==D2K_SHAPE_MODERN || shape==D2K_SHAPE_LEGACY)?shape:0;
+        }
+    }
     d2k_flowkey tcp_origin={0};
     int64_t observed_ms=s->now_ms;
     if (ev->transport == 6) {
@@ -16202,6 +16363,15 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
        client flow is still using the old plan. Keep the event identity. */
     int planned_quic = t->transport == 17 && t->trigger_planned == D2K_LINK_PLANNED_YES;
     int planned_stall = planned_quic && t->trigger_code == D2K_SUSPECT_QUIC_STALL;
+    int check_h3 = planned_quic && (planned_stall || t->trigger_code == D2K_SUSPECT_SILENT) &&
+        !t->by_addr && !t->quic_ech && t->trig_snapped &&
+        quic_snap_is_multi(t->trig, t->trig_len) && !t->quic_data_active &&
+        t->ver.replay_proof && t->ver.level == D2K_VER_HANDSHAKE;
+    /* The current plan needs the same transfer check as a replacement.
+       A stale event or a replay without an execution receipt cannot
+       identify the plan that actually carried the stalled connection. */
+    int check_current = check_h3 && planned_stall && t->ver_ok &&
+        !strcmp(t->trigger_executed_plan, plan_id) && !strcmp(t->bound_plan_id, plan_id);
     if (planned_stall && t->trigger_executed_plan[0] &&
         !strcmp(t->trigger_executed_plan, plan_id) && strcmp(t->bound_plan_id, plan_id) &&
         t->ver.replay_proof && t->ver.level == D2K_VER_HANDSHAKE) {
@@ -16213,14 +16383,14 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     }
     /* A second discovery of the bound text does not make replay
        capable of proving data progress after a client stall. */
-    if (planned_stall && t->own_first != 2 &&
+    if (planned_stall && t->own_first != 2 && !check_current &&
         t->bound_plan_id[0] && !strcmp(t->bound_plan_id, plan_id) &&
         t->ver.replay_proof && t->ver.level == D2K_VER_HANDSHAKE &&
         t->ver.budget != D2K_BUDGET_PASSED) {
         quic_replay_inconclusive(s,t,now_ms);
         return;
     }
-    if (!t->partial_finishing &&
+    if (!t->partial_finishing && !check_current &&
         t->own_first == 2 && t->bound_plan_id[0] && !strcmp(t->bound_plan_id, plan_id) &&
         t->ver.budget != D2K_BUDGET_PASSED) {
         t->bound_replay_only = t->transport==17 && t->trig_snapped &&
@@ -16265,11 +16435,8 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     /* A silent Initial on a second address can also replace the working
        name binding. When rechecking planned traffic, replay proves only
        the opening flight. Verify data on a fresh socket with its own receipt. */
-    if (planned_quic && (planned_stall || t->trigger_code == D2K_SUSPECT_SILENT) &&
-        !t->by_addr && !t->quic_ech && t->trig_snapped &&
-        quic_snap_is_multi(t->trig, t->trig_len) && !t->quic_data_active &&
-        t->ver.replay_proof && t->ver.level == D2K_VER_HANDSHAKE) {
-        say(s, "по %s QUIC: %s прошёл повтор рукопожатия, проверяю полный HTTP/3 перед заменой плана",
+    if (check_h3) {
+        say(s, "по %s QUIC: %s прошёл повтор рукопожатия, проверяю полный HTTP/3 перед подтверждением плана",
             t->name, plan_id);
         trial_retire(s,t); ver_close(t);
         t->ver_seen = t->ver_ok = 0;
@@ -16729,6 +16896,7 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
        каталога ниже). Пробная запись порта зонда своё отслужила и снимается
        точно (задача 20): прежде trial_installed просто обнулялся, и запись
        по уже свободному порту стояла до LRU, вытесняя подтверждённое. */
+    tcp16_verified(s,t,plan_id,now_ms);
     rank_result(s,t,1,t->ver_ok,now_ms);
     search_report_plan(s, t, now_ms,
                   t->partial_finishing || t->ver.budget == D2K_BUDGET_CUT
@@ -18202,6 +18370,7 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
                 char why[240];
                 snprintf(why,sizeof why,"клиент подтвердил %u байт при исходном объёме %u КиБ, план временно оставлен этому клиенту, полнота файла неизвестна",
                          (unsigned)t->rx_client_bytes,(unsigned)(t->rx_client_goal/2048u));
+                tcp16_client_result(s,t,T16_PROGRESS);
                 search_report_plan(s,t,s->now_ms,"client-progress","client",why,t->blind_plan_id);
                 for(size_t k=0;k<SCHED_FLOWWATCH_SLOTS;k++) {
                     flow_watch *w=&s->flowwatch[k];
@@ -19276,6 +19445,8 @@ void d2k_sched_event_time(d2k_sched *s, int64_t now_ms) {
     s->now_ms = now_ms;
 }
 
+#include "tcp16_background.h"
+
 int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
     if (!s) { return 0; }
     d2k_sched_event_time(s, now_ms);
@@ -19288,6 +19459,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
         s->tasks[i]->stop=1;task_done(s,s->tasks[i]);
     }
     if(s->synthesis_only)return 0;
+    if(s->tcp16 && s->tcp16->routes_at && now_ms>=s->tcp16->routes_at)tcp16_refresh(s,now_ms);
     /* Retry exact cleanup separately from measurement tasks. A lost ACK or
        scheduler replacement must not release a still-targeted source port.
        One-second pacing limits control retries, not network measurement. */
@@ -19331,13 +19503,17 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
     for (size_t i = 0; i < s->task_count; i++) {
         task *t = s->tasks[i];
         if (t->state == T_FREE) { continue; }
+        if(t->tcp16_background && t->state!=T_RX_DRAIN && (!s->tcp16 ||
+           t->tcp16_generation!=s->tcp16->history.generation[t->family==6]))
+            probe_withdraw(s,t);
         if(t->state==T_RX_DRAIN) {
             pthread_mutex_lock(&s->mu);
             int ready=!t->th_live || t->worker_exited;
             pthread_mutex_unlock(&s->mu);
             if(!ready)continue;
             join_worker(t);
-            search_report(s,t,now_ms,"cancelled",NULL,"подтверждён повтор данных на потоке клиента");
+            search_report(s,t,now_ms,"cancelled",NULL,t->tcp16_background?
+                "сменилась линия фонового замера":"подтверждён повтор данных на потоке клиента");
             task_done(s,t);
             moved++;
             continue;
@@ -19802,6 +19978,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
             /* A published result is complete. Cancelling here would mark
                every completed HTTP retry as stopped before we read it. */
             finish_worker(t, 0);
+            tcp16_measured(s,t,now_ms);
             if (t->transport==17 && t->snap_stop && !t->reasked &&
                 !t->trig_snapped && t->snap_len && t->snap_len<=sizeof t->trig) {
                 t->yield_to_own_plan=0;
@@ -21622,5 +21799,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
     }
     quic_yield_tick(s,now_ms);
     moved += queued_release(s, now_ms);
+    moved += tcp16_tick(s,now_ms);
+    tcp16_flush(s,now_ms,0);
     return moved;
 }

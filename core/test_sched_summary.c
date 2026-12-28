@@ -10,6 +10,9 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #if defined(__linux__) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE
 #endif
@@ -2590,6 +2593,8 @@ static int client_at_close(const d2k_ct_tuple *tuple,d2k_ct_info *info) {
 /* #86, field search 35. A reset was already being measured when two
    other connections to the same name stalled. Only the one with the
    observed retransmission owns the trial and the receive threshold. */
+static t16_history *tcp16_fixture(d2k_sched *s);
+
 enum priority_case {
     PRIORITY_LATE, PRIORITY_EARLY, PRIORITY_COUNTERS, PRIORITY_GREASE, PRIORITY_VERIFY,
     PRIORITY_ACK, PRIORITY_TOKEN, PRIORITY_PROGRESS, PRIORITY_CLOSED,
@@ -2607,11 +2612,12 @@ static void client_retry_during_probe(enum priority_case mode) {
     cat.net.searched=1;strcpy(cat.net.name,"white.example");
     d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
     rows[0]=0;d2k_sched_set_say(s,collect,NULL);
+    t16_history *history=mode==PRIORITY_EARLY?tcp16_fixture(s):NULL;
     s->clock_seen=1;s->flowwatch_ms=s->now_ms=31000;
     d2k_sched_set_ct_query(s,client_at_close);
     d2k_ev e={.transport=6,.family=4,.low_port=443,.client_side=D2K_CLIENT_SIDE_HIGH};
     strcpy(e.name,"summary.example");
-    inet_pton(AF_INET,"192.0.2.22",e.low_ip);
+    inet_pton(AF_INET,history?"93.184.216.22":"192.0.2.22",e.low_ip);
     inet_pton(AF_INET,"192.168.1.3",e.high_ip);
     CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,e.name,e.shape,sizeof e.shape,&e.shape_len));
     const uint16_t ports[]={62558,54124,61191};
@@ -2739,6 +2745,8 @@ static void client_retry_during_probe(enum priority_case mode) {
         CHECK(t && t->state==T_CLIENT_WAIT && t->rx_client_wait);
         if(!t || !t->rx_client_wait)break;
         CHECK(t->report_id!=before && t->flow_data_retry && t->rx_client_goal==38912);
+        if(history)CHECK(history->count==1 && history->rows[0].stall &&
+                         !history->rows[0].rx_cut && !history->rows[0].confirmed);
         CHECK(t->trigger_flow.b_port==ports[1] && t->trig_own && t->trig[14]==41);
         CHECK(t->vol.rx_cut_packets==(mode==PRIORITY_LATE || mode==PRIORITY_COUNTERS?0:25));
         if(mode==PRIORITY_GREASE)CHECK(t->ech_grease && t->blind_shape==D2K_LINK_SHAPE_ECH_TCP);
@@ -2965,7 +2973,9 @@ static void client_after_cut(int repeat,int grease,uint8_t trigger) {
     d2k_catalog cat={0};
     d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
     d2k_sched_set_say(s,collect,NULL);
+    t16_history *history=!repeat?tcp16_fixture(s):NULL;
     task *t=fixture(s);
+    if(history) { strcpy(t->ip,"93.184.216.21"); t->tcp16_generation=history->generation[0]; }
     t->state=T_PLANNING;t->researched=1;t->started_ms=900;
     t->trigger_planned=D2K_LINK_PLANNED_NO;
     t->trigger_code=trigger;
@@ -3111,6 +3121,7 @@ static void client_after_cut(int repeat,int grease,uint8_t trigger) {
     }
     d2k_sched_event(s,&e);
     CHECK(t->rx_client_bytes==52000 && !strstr(rows,"outcome=client-progress"));
+    CHECK(history && !history->count);
     ack.code=D2K_CMD_KEEP_RX_TRIAL;
     ack.trial_id[0]^=1;
     d2k_sched_event(s,&ack);
@@ -3118,6 +3129,9 @@ static void client_after_cut(int repeat,int grease,uint8_t trigger) {
     ack.trial_id[0]^=1;
     d2k_sched_event(s,&ack);
     CHECK(strstr(rows,"outcome=client-progress") && !s->confirms && !cat.n_boxes);
+    CHECK(history && history->count==(grease?0u:1u));
+    if(history && !grease)CHECK(!history->rows[0].direct && !history->rows[0].confirmed &&
+        !history->rows[0].rx_pass && t16_fresh(&history->rows[0],wall_s(s,s->now_ms)));
     /* curl HTTP/2 closes with RST after the whole response. A second
        connection under the retained lease should not start a new search. */
     s->measure_start_seen=1;s->last_measure_start_ms=s->now_ms;
@@ -3329,12 +3343,16 @@ static void stalled_multi_case(int mode) {
     t->trigger_code=D2K_SUSPECT_QUIC_STALL;t->trigger_planned=D2K_LINK_PLANNED_YES;
     t->trig_snapped=1;t->state=T_VERIFY;t->own_first=2;
     t->trial_installed=t->ver_ok=t->next_plan=t->n_plans=1;
-    if(mode>=8) t->trigger_code=D2K_SUSPECT_SILENT;
+    if(mode==8 || mode==9) t->trigger_code=D2K_SUSPECT_SILENT;
     if(mode==9) t->trigger_planned=D2K_LINK_PLANNED_NO;
     strcpy(t->plans[0],"probe-after-stall");
     strcpy(t->bound_plan_id,"plan-01234567");
     char id[40];plan_ident(t->plans[0],id,sizeof id,t->ver_plan_id);
     strcpy(t->trigger_executed_plan,mode ? "plan-76543210" : id);
+    if(mode==10) {
+        strcpy(t->trigger_executed_plan,id);
+        strcpy(t->bound_plan_id,id);
+    }
     t->ver.replay_proof=1;t->ver.level=D2K_VER_HANDSHAKE;
     verify_confirm(s,t,1000);
     if(mode==9) {
@@ -3366,7 +3384,7 @@ static void stalled_multi_case(int mode) {
             t->ver_ok=mode!=4;
             if(mode==5)t->ver.budget=D2K_BUDGET_NOT_CHECKED;
             verify_confirm(s,t,2000);
-            if(mode==1 || mode==8) {
+            if(mode==1 || mode==8 || mode==10) {
                 CHECK(cat.n_boxes && strstr(rows,"outcome=probe-confirmed"));
             } else {
                 CHECK(!cat.n_boxes && !t->report_closed && t->state==T_PLANNING);
@@ -3374,6 +3392,72 @@ static void stalled_multi_case(int mode) {
         }
     }
     d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+/* No multi-datagram snapshot may be available immediately after startup.
+   A profile must still check the application after a planned-flow stall. */
+static int profile_mode;
+static d2k_ver_result profile_h3_probe(int fd,const char *ip,uint16_t port,
+    uint8_t transport,const char *name,int deadline,size_t wire,uint8_t shape) {
+    (void)generic_worker_probe(fd,ip,port,transport,name,deadline,wire,shape);
+    CHECK(transport==17 && wire==1200 && port==443);
+    return (d2k_ver_result){.fd=-1,.level=D2K_VER_APPLICATION,
+        .status=profile_mode==2 && generic_worker_calls==2 ? 403 : 200,
+        .body_complete=profile_mode!=0 && profile_mode!=1,
+        .budget=profile_mode==3 ? D2K_BUDGET_NOT_APPLICABLE : D2K_BUDGET_PASSED};
+}
+static void stalled_profile(void) {
+    d2k_sched_ver_fn saved=d2k_sched_ver_hook;
+    d2k_sched_ver_hook=profile_h3_probe;
+    for(profile_mode=0;profile_mode<5;profile_mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        t->transport=17;t->trigger_shape=D2K_LINK_SHAPE_QUIC;
+        t->trigger_code=profile_mode==1 ? D2K_SUSPECT_SILENT : D2K_SUSPECT_QUIC_STALL;
+        t->trigger_planned=D2K_LINK_PLANNED_YES;
+        t->state=T_VERIFY;t->job=JOB_VERIFY;t->trial_installed=1;
+        worker_arg *arg=calloc(1,sizeof *arg);
+        arg->s=s;arg->t=t;arg->use_fd=-1;arg->budget=25;
+        CHECK(!d2k_quic_probe_initial(t->name,arg->trig,sizeof arg->trig,&arg->trig_len));
+        generic_worker_calls=0;
+        worker_run(arg);free(arg);
+        CHECK((t->ver.level==D2K_VER_APPLICATION)==(profile_mode==4));
+        CHECK(generic_worker_calls==(profile_mode==4 ? D2K_QUIC_REPEATS : profile_mode==2 ? 2 : 1));
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+    d2k_sched_ver_hook=saved;
+}
+
+/* A new HTTPS connection is only asked for the extra response on a
+   previously planned flow that failed late. DNS has its own contract. */
+static void late_https_reuse_scope(void) {
+    task *t=calloc(1,sizeof *t);
+    CHECK(t!=NULL);
+    if(!t)return;
+    t->transport=6;t->port=443;
+    t->trigger_code=D2K_SUSPECT_FIN_RETRY;
+    t->trigger_planned=D2K_LINK_PLANNED_NO;
+    CHECK(!recheck_https_reuse(t));
+    t->trigger_planned=D2K_LINK_PLANNED_YES;
+    CHECK(recheck_https_reuse(t));
+    t->trigger_code=D2K_SUSPECT_RST_AFTER_APP;
+    CHECK(recheck_https_reuse(t));
+    t->trigger_code=D2K_SUSPECT_RST;
+    CHECK(!recheck_https_reuse(t));
+    t->trigger_code=D2K_SUSPECT_TCP_STALL;
+    t->ech_offer=1;t->ech_replay=1;
+    CHECK(!recheck_https_reuse(t));
+    t->ech_replay=0;strcpy(t->ech_origin,"witness.example");
+    CHECK(recheck_https_reuse(t));
+    t->ech_offer=0;t->ech_origin[0]=0;
+    t->dns_dot=1;
+    CHECK(!recheck_https_reuse(t));
+    t->dns_dot=0;t->by_addr=1;
+    CHECK(!recheck_https_reuse(t));
+    t->by_addr=0;t->transport=17;
+    CHECK(!recheck_https_reuse(t));
+    free(t);
 }
 
 static void repeated_quic_case(int mode) {
@@ -3950,7 +4034,340 @@ static void local_plan_order(void) {
     d2k_sched_free(s);
 }
 
+static t16_history *tcp16_fixture(d2k_sched *s) {
+    s->tcp16=calloc(1,sizeof *s->tcp16);
+    CHECK(s->tcp16);
+    t16_lines(&s->tcp16->history,101,601);
+    s->clock_seen=1; s->now_ms=31000;
+    s->wall_base_s=1798400000;
+    d2k_sched_set_say(s,collect,NULL);
+    return &s->tcp16->history;
+}
+
+static void tcp16_storage_cases(void) {
+    char dir[]="/tmp/d2k-t16-sched-XXXXXX",path[256],sub[256];
+    if(!mkdtemp(dir)){ CHECK(0);return; }
+    snprintf(path,sizeof path,"%s/catalog.json",dir);
+    snprintf(sub,sizeof sub,"%s/measurements",dir);
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    d2k_sched_tcp16_open(s,path,10);
+    CHECK(s->tcp16 && s->tcp16->file[0] && access(sub,F_OK)!=0);
+    t16_history *h=&s->tcp16->history;
+    t16_lines(h,101,601);
+    t16_key k;
+    CHECK(t16_key_make(h,&k,"example.org","93.184.216.17",443,6,4,1,0));
+    t16_client(h,&k,time(NULL),T16_STALL);
+    tcp16_flush(s,25,0);
+    CHECK(access(sub,F_OK)!=0);
+    d2k_sched_free(s);
+    s=d2k_sched_new(&cat,-1,0x2d);
+    d2k_sched_tcp16_open(s,path,30);
+    CHECK(s->tcp16 && s->tcp16->restored==1 && !s->tcp16->job.running);
+    h=&s->tcp16->history;
+    t16_lines(h,102,601);
+    CHECK(!t16_next(h,time(NULL)));
+    t16_lines(h,101,601);
+    CHECK(t16_next(h,time(NULL)) && !s->task_count);
+    CHECK(!unlink(s->tcp16->file));
+    d2k_sched_free(s);
+    CHECK(!rmdir(sub));
+    CHECK(!rmdir(dir));
+}
+
+static void tcp16_live_check(d2k_sched *s,const char *key) {
+    char file[]="/tmp/d2k-live-t16-XXXXXX";
+    int fd=mkstemp(file);
+    CHECK(fd>=0);
+    if(fd<0)return;
+    close(fd);
+    CHECK(!d2k_sched_write_live(s,file,""));
+    FILE *fp=fopen(file,"r");
+    int found=0;
+    char line[2048];
+    if(fp) {
+        while(fgets(line,sizeof line,fp))if(strstr(line,"\"tcp16\":") && strstr(line,key) &&
+             !strstr(line,".org") && !strstr(line,"93.184."))found++;
+        fclose(fp);
+    }
+    unlink(file);
+    CHECK(found==1);
+}
+
+static void tcp16_passive_cases(void) {
+    enum { CLEAN, ECH, DROPPED, APPLIED, MISSING_SHAPE, RETIRED, SHORT, NEW_LINE, STALE };
+    for(int mode=CLEAN;mode<=STALE;mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        CHECK(s);
+        t16_history *h=tcp16_fixture(s);
+        d2k_sched_set_ct_query(s,client_at_close);
+        d2k_ev e={.kind=D2K_EV_HELLO,.transport=6,.family=4,
+            .low_port=443,.high_port=46445,.client_side=D2K_CLIENT_SIDE_HIGH,
+            .planned=D2K_LINK_PLANNED_NO,.flow_incarnation=8,.flow_epoch={2}};
+        strcpy(e.name,"transfer.example.org");
+        inet_pton(AF_INET,"93.184.216.11",e.low_ip);
+        inet_pton(AF_INET,"192.168.1.3",e.high_ip);
+        d2k_sched_event(s,&e);
+        flow_watch *w=flowwatch_find_ev(s,&e,NULL);
+        CHECK(w);
+        if(mode==ECH)CHECK(!retry_offer(e.name,144,e.shape,sizeof e.shape,&e.shape_len));
+        else CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,e.name,e.shape,sizeof e.shape,&e.shape_len));
+        e.kind=D2K_EV_SHAPE;
+        if(mode!=MISSING_SHAPE)d2k_sched_event(s,&e);
+        e.kind=D2K_EV_EXCHANGE; e.server_hello=1; e.seen_types=8; e.num=1400;
+        if(mode==APPLIED) { e.planned=D2K_LINK_PLANNED_YES; e.execution_id=7; }
+        if(mode==STALE)e.flow_incarnation++;
+        flowwatch_direct_exchange(s,&e);
+        close_counters=(d2k_ct_info){.orig_bytes=2200,.orig_pkts=10,.reply_bytes=19500,
+            .reply_pkts=23,.counters_known=1,.tcp_state_known=1,.tcp_state=D2K_CT_TCP_ESTABLISHED};
+        if(mode==DROPPED)s->dropped_seen++;
+        if(mode==NEW_LINE)t16_lines(h,102,601);
+        if(mode==RETIRED)flowwatch_conn_reset(w,s->now_ms);
+        flowwatch_tick(s,s->now_ms);
+        CHECK(!h->count || !h->rows[0].direct);
+        if(mode!=SHORT) {close_counters.reply_pkts=63; close_counters.reply_bytes=71745;}
+        flowwatch_tick(s,s->now_ms+=SCHED_FLOWWATCH_STEP_MS);
+        if(mode==CLEAN) {
+            CHECK(h->count==1 && h->rows[0].direct && !h->rows[0].confirmed &&
+                  !h->rows[0].rx_pass && !h->rows[0].tx_pass && !t16_next(h,wall_s(s,s->now_ms)));
+            unsigned uses=h->rows[0].uses;
+        CHECK(uses==1);
+        tcp16_live_check(s,"\"direct\":1,");
+            flowwatch_tick(s,s->now_ms+=SCHED_FLOWWATCH_STEP_MS);
+            CHECK(h->rows[0].uses==uses);
+        } else CHECK(!h->count || !h->rows[0].direct);
+        CHECK(!s->confirms && !s->task_count && !cat.revision);
+        d2k_sched_free(s);
+    }
+}
+
+static int t16_probe_count;
+static d2k_vol_result t16_reply;
+static char t16_probe_path[1024];
+
+static d2k_vol_result tcp16_stub(const char *ip,uint16_t port,const char *sni,int plain,
+                                 int tls12,size_t wire,uint32_t mark) {
+    if(!ip || !*ip || !sni || !*sni || port!=443 || plain || tls12 || !wire || !mark)
+        return (d2k_vol_result){0};
+    t16_probe_count++;
+    return t16_reply;
+}
+
+static d2k_vol_result tcp16_path_stub(const char *ip,uint16_t port,const char *sni,int plain,
+                                     int tls12,size_t wire,uint32_t mark,const char *path) {
+    snprintf(t16_probe_path,sizeof t16_probe_path,"%s",path);
+    return tcp16_stub(ip,port,sni,plain,tls12,wire,mark);
+}
+
+static void tcp16_background_cases(void) {
+    d2k_sched_vol_fn saved=d2k_sched_vol_hook;
+    d2k_sched_vol_path_fn saved_path=d2k_sched_vol_path_hook;
+    d2k_sched_vol_hook=tcp16_stub; d2k_sched_vol_path_hook=tcp16_path_stub;
+    enum { PASSED, UNKNOWN, CHANGED, REPLACED, WARM, STORED, EXISTING, CHALLENGE, CLIENT,
+           CHANGE_SIDE, TX_AGAIN, TX_THEN_RX, DISCOVERED, BAD_PATH, NEW_CLIENT };
+    for(int mode=PASSED;mode<=NEW_CLIENT;mode++) {
+        d2k_cat_binding bd={.level=3,.shape=1,.family=4,.transport=6,.enabled=1};
+        d2k_cat_box box={.binds=&bd,.n_binds=1};
+        d2k_catalog cat={0};
+        strcpy(bd.target,"transfer.example.org"); strcpy(bd.kind,"name");
+        strcpy(bd.probe_path,"/image.png"); strcpy(bd.plan_id,"p");
+        if(mode==EXISTING) {cat.boxes=&box;cat.n_boxes=1;}
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        t16_history *h=tcp16_fixture(s);
+        t16_key k;
+        CHECK(t16_key_make(h,&k,bd.target,"93.184.216.11",443,6,4,1,0));
+        int64_t now=wall_s(s,s->now_ms);
+        if(mode!=TX_AGAIN && mode!=TX_THEN_RX)t16_client(h,&k,now-1200,T16_STALL);
+        if(mode==TX_AGAIN || mode==TX_THEN_RX)
+            t16_measure(h,&k,&(d2k_vol_result){.verdict=D2K_VOL_CUT,.at_kb=18},now-1199);
+        else t16_measure_resource(h,&k,&(d2k_vol_result){.rx_cut=1},now-1199,
+                                  mode==STORED?"/history.jpg":NULL,0);
+        t16_reply=(d2k_vol_result){.rx_cut=1,.rx_at_kb=17,.probes=3,.rx_compressed_complete=1};
+        if(mode==PASSED)t16_reply=(d2k_vol_result){.rx_direct_complete=1,.verdict=D2K_VOL_PASSED,.probes=2};
+        if(mode==UNKNOWN)t16_reply=(d2k_vol_result){.rx_unmeasured=1,.probes=1};
+        if(mode==CHALLENGE)t16_reply.rx_challenge=1;
+        if(mode==DISCOVERED || mode==BAD_PATH) {
+            /* A complete small root provided a same-host public path. Only
+             * the measured path and range may be used for the new probe. */
+            strcpy(t16_reply.measured_path,mode==DISCOVERED?"/learned.css":"/private?token=1");
+            t16_reply.range_len=32768;
+        }
+        if(mode==CHANGE_SIDE || mode==TX_AGAIN)
+            t16_reply=(d2k_vol_result){.verdict=D2K_VOL_CUT,.at_kb=18,.probes=3,
+                                      .rx_direct_complete=mode==TX_AGAIN};
+        if(mode==CLIENT)t16_client(h,&k,now,T16_PASS);
+        s->measure_mark=0x2d;
+        t16_probe_path[0]=0; t16_probe_count=0;
+        task *pending=test_task_at(s,0);
+        pending->state=T_QUEUED;
+        real_spawn=1;
+        CHECK(!tcp16_tick(s,s->now_ms) && !s->tcp16->job.running);
+        pending->state=T_FREE;
+        s->tcp16->poll_at=0; s->limiter=MEAS_LIM_CPU;
+        CHECK(!tcp16_tick(s,s->now_ms) && !s->tcp16->job.running);
+        s->tcp16->poll_at=0; s->limiter=0;
+        tcp16_tick(s,s->now_ms);
+        if(mode==CLIENT) {
+            CHECK(!s->tcp16->job.running && !t16_probe_count);
+            d2k_sched_free(s); real_spawn=0; continue;
+        }
+        CHECK(s->tcp16->job.running && !measurements_in_flight(s));
+        for(int i=0;i<100 && !__atomic_load_n(&s->tcp16->job.ready,__ATOMIC_ACQUIRE);i++)
+            poll(NULL,0,5);
+        CHECK(__atomic_load_n(&s->tcp16->job.ready,__ATOMIC_ACQUIRE));
+        if(mode==CHANGED)t16_lines(h,102,601);
+        if(mode==REPLACED)pending->state=T_QUEUED;
+        if(mode==NEW_CLIENT)t16_client(h,&k,now+1,T16_PASS);
+        real_spawn=0; capture_spawn=1; captured_worker=NULL;
+        s->now_ms+=2000;
+        tcp16_tick(s,s->now_ms);
+        CHECK(!s->tcp16->job.running && t16_probe_count==1 && !cat.revision && !s->confirms);
+        const t16_row *r=t16_find(h,&k);
+        if(mode==CHANGED || mode==REPLACED || mode==NEW_CLIENT)CHECK(r && r->checked==now-1199);
+        else CHECK(r && r->checked==now+2 && r->retry>now+2);
+        if(mode==EXISTING)CHECK(!strcmp(t16_probe_path,"/image.png") && bd.enabled && bd.level==3);
+        if(mode==BAD_PATH)CHECK(!*r->resource);
+        if(mode==WARM || mode==STORED || mode==TX_AGAIN || mode==DISCOVERED) {
+            tcp16_live_check(s,"\"probes\":3,");
+            CHECK(captured_worker && captured_worker->t->state==T_ASKING &&
+                captured_worker->t->vol_done && (mode==TX_AGAIN?
+                    captured_worker->t->vol_measured.verdict==D2K_VOL_CUT:captured_worker->t->vol_measured.rx_cut));
+            if(captured_worker) {
+                task *warm=captured_worker->t;
+                warm->th_live=0;
+                if(mode==STORED)CHECK(!strcmp(warm->measure_path,"/history.jpg") &&
+                                       !strcmp(t16_probe_path,warm->measure_path));
+                worker_volume(s,warm,(d2k_hello){.bytes=warm->trig,.len=warm->trig_len});
+                CHECK(t16_probe_count==1 && (mode==TX_AGAIN?warm->vol.verdict==D2K_VOL_CUT:warm->vol.rx_cut));
+                if(mode==DISCOVERED)CHECK(!*t16_probe_path && !strcmp(warm->vol_path,"/learned.css") &&
+                    !strcmp(warm->measure_path,warm->vol_path) && warm->measure_range==32768);
+                t16_lines(h,102,601);
+                d2k_sched_tick(s,s->now_ms+1);
+                CHECK(warm->state==T_FREE && !cat.n_boxes && !s->confirms);
+            }
+        } else {
+            CHECK(!captured_worker);
+            if(captured_worker)captured_worker->t->th_live=0;
+        }
+        capture_spawn=0; captured_worker=NULL;
+        d2k_sched_free(s);
+    }
+    d2k_sched_vol_hook=saved; d2k_sched_vol_path_hook=saved_path;
+}
+
+static void tcp16_ordinary_close_cases(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    t16_history *h=tcp16_fixture(s);
+    task *t=fixture(s);
+    strcpy(t->name,"clean.example.org"); strcpy(t->ip,"93.184.216.11");
+    t->trigger_shape=D2K_SHAPE_MODERN; t->tcp16_generation=h->generation[0];
+    t->vol_done=1; t->vol_port=443; strcpy(t->vol_ip,t->ip);
+    t->trigger_code=D2K_SUSPECT_RST_AFTER_APP;
+    t->vol=t->vol_measured=(d2k_vol_result){.rx_direct_complete=1,.verdict=D2K_VOL_PASSED};
+    tcp16_measured(s,t,s->now_ms);
+    CHECK(h->count==1 && !h->rows[0].stall && !t16_next(h,wall_s(s,s->now_ms)+T16_REFRESH+1));
+    strcpy(t->ip,"93.184.216.12"); strcpy(t->vol_ip,t->ip);
+    t->tcp16_measured=0;
+    t->vol=t->vol_measured=(d2k_vol_result){.rx_challenge=1,.rx_short=1,.rx_unmeasured=1};
+    tcp16_measured(s,t,s->now_ms);
+    CHECK(h->count==2 && !h->rows[1].stall && !t16_next(h,wall_s(s,s->now_ms)+T16_RETRY+1));
+    d2k_sched_free(s);
+}
+
+static void tcp16_order_cases(void) {
+    d2k_cat_plan plan={.proto="tls",.text="line-approved",.enabled=1};
+    uint8_t wire[D2K_PLAN_ID_LEN];
+    plan_ident(plan.text,plan.id,sizeof plan.id,wire);
+    d2k_cat_binding bd={.enabled=1,.level=3,.family=4,.transport=6,.shape=1,
+        .verified_by=D2K_VERBY_PROBE,.budget=D2K_CAT_BUDGET_PASSED};
+    strcpy(bd.kind,"name"); strcpy(bd.target,"old.example.org"); strcpy(bd.plan_id,plan.id);
+    d2k_cat_box box={.plans=&plan,.n_plans=1,.binds=&bd,.n_binds=1};
+    strcpy(box.id,"source");
+    d2k_catalog cat={.boxes=&box,.n_boxes=1};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    t16_history *h=tcp16_fixture(s);
+    task *t=fixture(s);
+    strcpy(t->name,bd.target); strcpy(t->ip,"93.184.216.11");
+    t->trigger_shape=D2K_SHAPE_MODERN; t->tcp16_generation=h->generation[0];
+    t->vol_done=1; t->vol_port=443; strcpy(t->vol_ip,t->ip);
+    t->trigger_code=D2K_SUSPECT_TCP_STALL;
+    t->vol=t->vol_measured=(d2k_vol_result){.rx_cut=1,.rx_at_kb=17};
+    t->ver=(d2k_ver_result){.level=D2K_VER_APPLICATION,.body_complete=1,
+        .name_ok=1,.status=200,.budget=D2K_BUDGET_PASSED,.fd=-1};
+    tcp16_measured(s,t,s->now_ms);
+    CHECK(h->count==1 && h->rows[0].stall && h->rows[0].rx_cut);
+    tcp16_verified(s,t,plan.id,s->now_ms);
+    CHECK(!h->rows[0].confirmed);
+    t->ver_ok=1; t->partial_finishing=1;
+    tcp16_verified(s,t,plan.id,s->now_ms);
+    CHECK(!h->rows[0].confirmed);
+    t->partial_finishing=0; t->ver.status=403;
+    tcp16_verified(s,t,plan.id,s->now_ms);
+    CHECK(!h->rows[0].confirmed);
+    t->ver.status=200;
+    tcp16_verified(s,t,plan.id,s->now_ms);
+    CHECK(h->rows[0].confirmed && !strcmp(h->rows[0].plan,plan.id));
+    strcpy(t->ip,"93.184.216.99"); strcpy(t->name,"fresh.example.net");
+    t->fp=(d2k_cat_fp){.method=D2K_FP_METHOD,.n_sig=1};
+    strcpy(t->fp.sig[0].kind,"rx-volume"); t->fp.sig[0].volume=17;
+    t->ver_ok=0;
+    CHECK(known_plans(s,t)==1 && !strcmp(t->plans[0],plan.text) &&
+          !strcmp(t->plan_boxes[0],box.id) && !s->confirms && !cat.revision);
+    CHECK(!known_plans(s,t)); /* the next trial cannot repeat the same text */
+    t->n_tried=0;
+    t->ech_offer=1; CHECK(!known_plans(s,t)); t->ech_offer=0;
+    t->vol.rx_cut=0; t->vol.verdict=D2K_VOL_CUT;
+    CHECK(!known_plans(s,t));
+    t->vol.rx_cut=1;
+    bd.recheck_since=1; CHECK(!known_plans(s,t)); bd.recheck_since=0;
+    bd.enabled=0; CHECK(!known_plans(s,t)); bd.enabled=1;
+    bd.budget=D2K_CAT_BUDGET_CUT; CHECK(!known_plans(s,t)); bd.budget=D2K_CAT_BUDGET_PASSED;
+    strcpy(t->ip,"93.184.217.99"); CHECK(!known_plans(s,t));
+    strcpy(t->ip,"93.184.216.99");
+    t16_lines(h,102,601); t16_lines(h,101,601);
+    CHECK(!known_plans(s,t)); /* job from an earlier generation */
+    t->tcp16_generation=h->generation[0];
+    CHECK(known_plans(s,t)==1);
+    CHECK(cat.n_boxes==1 && box.n_binds==1 && !strcmp(bd.target,"old.example.org"));
+    d2k_sched_free(s);
+}
+
+static void tcp16_cooldown_cases(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    t16_history *h=tcp16_fixture(s);
+    task *t=fixture(s);
+    t->tcp16_generation=h->generation[0];
+    strcpy(t->ip,"93.184.216.11");
+    t->trigger_shape=D2K_SHAPE_MODERN; t->trigger_code=D2K_SUSPECT_TCP_STALL;
+    t->vol.rx_cut=1; t->vol.rx_at_kb=17;
+    d2k_ev ev={.kind=D2K_EV_SUSPECT,.transport=6,.family=4,.client_side=D2K_CLIENT_SIDE_HIGH,
+        .client_shape=D2K_SHAPE_MODERN,.high_port=41844,.low_port=443,.code=D2K_SUSPECT_TCP_STALL};
+    inet_pton(AF_INET,t->ip,ev.low_ip);
+    inet_pton(AF_INET,"192.168.1.20",ev.high_ip);
+    cooldown_record(s,t,2);
+    CHECK(cooldown_blocks(s,t->name,6,4,ev.code,&ev,NULL));
+    ev.low_ip[3]++;
+    CHECK(!cooldown_blocks(s,t->name,6,4,ev.code,&ev,NULL));
+    ev.low_ip[3]--; ev.client_shape=D2K_LINK_SHAPE_ECH_TCP;
+    CHECK(!cooldown_blocks(s,t->name,6,4,ev.code,&ev,NULL));
+    ev.client_shape=1; t16_lines(h,102,601);
+    CHECK(!cooldown_blocks(s,t->name,6,4,ev.code,&ev,NULL));
+    cooldown_record(s,t,1); /* challenge stays origin-scoped */
+    ev.low_ip[3]++;
+    CHECK(cooldown_blocks(s,t->name,6,4,ev.code,&ev,NULL));
+    d2k_sched_free(s);
+}
+
 int main(void) {
+    tcp16_storage_cases();
+    tcp16_cooldown_cases();
+    tcp16_ordinary_close_cases();
+    tcp16_order_cases();
+    tcp16_background_cases();
+    tcp16_passive_cases();
     snapshot_volume_reuse();
     cached_client_form();
     parallel_client_forms();
@@ -3976,7 +4393,9 @@ int main(void) {
     }
     survey_resume_cases();
     quic_family_evidence();
-    for(int mode=0;mode<10;mode++)stalled_multi_case(mode);
+    for(int mode=0;mode<=10;mode++)stalled_multi_case(mode);
+    stalled_profile();
+    late_https_reuse_scope();
     for(int mode=0;mode<4;mode++)repeated_quic_case(mode);
     fin_and_probe_alert();
     queued_late_observation();

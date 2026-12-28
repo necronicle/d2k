@@ -98,7 +98,7 @@ static inline void d2k_ctl_binding_write(uint8_t *p, const d2k_binding_context *
 }
 /* Accept every registered execution shape, including exact DNS endpoints. */
 static inline int d2k_ctl_binding_read(d2k_binding_context *b,const uint8_t *p,size_t n) {
-    if(n!=D2K_CTL_BINDING_LEN || p[8]>D2K_BIND_FLOW ||
+    if(n!=D2K_CTL_BINDING_LEN || p[8]>D2K_BIND_TCP16 ||
        (p[9] && p[9]!=4 && p[9]!=6) || p[10]>D2K_PLAN_SHAPE_DNS || p[11]>1)return -1;
     b->generation=0;
     for(unsigned i=0;i<8;i++)b->generation=(b->generation<<8)|p[i];
@@ -320,6 +320,11 @@ static inline int d2k_ctl_binding_read(d2k_binding_context *b,const uint8_t *p,s
 #define D2K_CMD_SET_PREFLIGHT_LEASE 0x00A1 /* scoped client/server/name/path/form + expiry + lease ID + Plan */
 #define D2K_CMD_DEL_PREFLIGHT_LEASE 0x00A2 /* scope + lease ID; wrong/absent ID is a no-op */
 #define D2K_CMD_SET_RX_TRIAL 0x00A3 /* lease format, bytes 34..37 = measured RX goal, no preflight path */
+/* v35. family, shape, controller sport (or zero), source/destination,
+ * ASN, lifetime in ms, installation ID, optional Plan. A zero lifetime
+ * withdraws only the matching installation. All integers are big endian. */
+#define D2K_CMD_TCP16 0x00A5
+#define D2K_TCP16_FIXED 60u
 #define D2K_CMD_KEEP_RX_TRIAL 0x00A4 /* same scope + token, only after progress, no TTL extension */
 /* Local bound for an ordinary TLS plan carrying the lease scope below. */
 #define D2K_RX_LEASE_MAX_MS 120000u

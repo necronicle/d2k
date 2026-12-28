@@ -461,6 +461,8 @@ int d2k_link_set_preflight_trial(int fd,const uint8_t *ip,uint8_t family,uint16_
     uint8_t shape,const char *plan,const uint8_t token[D2K_TRIAL_ID_LEN],char *err,size_t errcap);
 int d2k_link_set_preflight_lease(int,const d2k_pf_scope *,uint32_t,const char *,
     const uint8_t [16],char *,size_t);
+int d2k_link_tcp16(int,const d2k_tcp16_scope *,uint32_t ms,const uint8_t id[16],
+                   const uint8_t *tlv,size_t len,char *,size_t);
 int d2k_link_set_rx_trial(int,const d2k_pf_scope *,uint32_t,uint32_t,const char *,
     const uint8_t [16],char *,size_t);
 int d2k_link_keep_rx_trial(int,const d2k_pf_scope *,const uint8_t [16],char *,size_t);
