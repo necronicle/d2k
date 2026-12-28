@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -146,6 +146,7 @@
 #ifndef D2K_QUICPROBE_H
 #define D2K_QUICPROBE_H
 
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -292,6 +293,9 @@ extern d2k_quic_probe_err_fn d2k_quic_probe_err_hook;
  * A scheduler pause is not network time. <0 cancels without sending. */
 typedef int (*d2k_quic_yield_fn)(uint32_t *paused_ms);
 extern d2k_quic_yield_fn d2k_quic_yield_hook;
+/* Current worker only. The owner stores the flag atomically and keeps it
+ * alive through join. An open HTTP/3 exchange may stop, but never park. */
+void d2k_quic_set_cancel(const volatile sig_atomic_t *flag);
 /* Base/residual control rebuilds every repeat from the captured profile with
  * a neutral random SNI and fresh CID. Other tree questions remain unchanged. */
 extern d2k_quic_ask_fn d2k_quic_ask_control_hook;

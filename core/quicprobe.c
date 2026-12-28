@@ -1910,6 +1910,16 @@ static d2k_quic_arm_data quic_arm_data(const d2k_quic_arm_question *q, const cha
 }
 d2k_quic_arm_data_wire_fn d2k_quic_arm_data_hook=quic_arm_data;
 
+static __thread const volatile sig_atomic_t *qp_cancel_flag;
+
+void d2k_quic_set_cancel(const volatile sig_atomic_t *flag) {
+    qp_cancel_flag = flag;
+}
+
+static int qp_cancelled(void) {
+    return qp_cancel_flag && __atomic_load_n(qp_cancel_flag, __ATOMIC_RELAXED);
+}
+
 /* Этап данных на уже установленном соединении c: управляющий поток HTTP/3,
  * запрос к sni по path и чтение ответа до вердикта. Соединение не
  * закрывает. Выделено из quic_arm_data ради стенда на петле (задача 50,
@@ -1921,6 +1931,7 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
     err[0] = '\0';
     uint8_t buf[4096];
     uint64_t sid = 0;
+    if (qp_cancelled()) goto cancelled;
     size_t cn = d2k_h3_control(buf, sizeof buf);
     if (cn == 0 || d2k_qc_stream_send(c, 2, buf, cn, 0, err, sizeof err) != 0) {
         d.verdict = D2K_QAD_NOT_RUN;
@@ -1930,6 +1941,7 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
     /* Та же пауза до вопроса, что у проверки плана (verify.c): сервер обязан
        увидеть SETTINGS раньше запроса. */
     (void)d2k_qc_stream_recv(c, &sid, buf, sizeof buf, 400, err, sizeof err);
+    if (qp_cancelled()) goto cancelled;
     size_t rn = d2k_h3_request(sni, path, buf, sizeof buf);
     if (rn == 0 || d2k_qc_stream_send(c, 0, buf, rn, 1, err, sizeof err) != 0) {
         /* ВЕРДИКТ СТАВИТСЯ ЯВНО, а не остаётся нулём от memset вызывающего.
@@ -1994,7 +2006,7 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
     while (repeat || (!(complete && status) &&
                       (need_complete || bytes < D2K_QUIC_ARM_DATA_BYTES || !status))) {
         int64_t now = qp_now_ms();
-        if (now - req_at >= limit) break;
+        if (qp_cancelled() || now - req_at >= limit) break;
         /* РАЗНЫЕ байты ответа за весь этап: внутри одного запроса их даёт
            app_progress, а при переходе на следующий поток счёт продолжается с
            done_bytes — иначе величина не монотонна и «ответ вырос» нечем
@@ -2010,11 +2022,13 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
             uint64_t tx = 0, rx = 0;
             d2k_qc_dgrams(c, &tx, &rx);
             pk = (tx - tx0) + (rx - rx0);
-            /* One large page can cross the threshold before its FIN. Keep
-               measuring progress at that threshold, but for a transfer
-               check require the next stream on this connection to finish. */
-            if (d2k_qbudget_ok(&bg, pk, prog, status, now, st.last_prog_ms, st.rto_ms) &&
-                (!need_complete || (complete && requests > 1))) {
+            /* A FIN-only frame can arrive after an RTO. For full responses
+               use the request deadline and the same growth proof as
+               budget_quic. Mark the threshold even before the first FIN. */
+            int grew = need_complete
+                ? d2k_qbudget_grew(&bg, pk, prog, status)
+                : d2k_qbudget_ok(&bg, pk, prog, status, now, st.last_prog_ms, st.rto_ms);
+            if (grew && (!need_complete || (complete && requests > 1))) {
                 budget = 1;
                 break;
             }
@@ -2067,6 +2081,7 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
         d2k_qc_dgrams(c, &tx, &rx);
         d.packets = pk = (tx - tx0) + (rx - rx0);
     }
+    if (qp_cancelled()) goto cancelled;
     /* Раунд 4 (M-n1): ошибка соединения — не молчание. CONNECTION_CLOSE
        сервера доказывает, что он жив; разбор и сокет — наша сторона. Обрыв —
        только тишина, доказанная PING (d2k_qstall). При воспроизведении по
@@ -2146,6 +2161,12 @@ void d2k_quic_data_stage(d2k_qc *c, const char *sni, const char *path, int need_
                      "; сервер молчит: два PING без ответа (RTO %lld мс)", (long long)st.rto_ms);
         }
     }
+    *out = d;
+    return;
+
+cancelled:
+    d.verdict = D2K_QAD_NOT_RUN;
+    snprintf(d.reason, sizeof d.reason, "замер HTTP/3 отменён");
     *out = d;
 }
 

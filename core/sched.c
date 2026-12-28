@@ -5818,9 +5818,11 @@ static void *worker_run(void *vp) {
         /* Бюджет коробки (задача 55, task_budget): свой запрос повторяется
            на новых потоках до 2 × бюджет датаграмм или тишины сервера. */
         t->arm.budget_pk = a_budget;
+        d2k_quic_set_cancel(&t->stop);
         r = seed && d2k_sched_quic_seeded_hook
             ? d2k_sched_quic_seeded_hook(t->ip, t->port, t->name, trig, ctl, s->measure_mark, &t->arm, seed)
             : d2k_sched_quic_hook(t->ip, t->port, t->name, trig, ctl, s->measure_mark, &t->arm);
+        d2k_quic_set_cancel(NULL);
         t->arm_ready = t->arm.original;
     } else {
         /* repeats<=0 — то же умолчание (три), что у d2k_meas: второе число
@@ -6196,6 +6198,12 @@ static int start_worker(d2k_sched *s, task *t, task_job job) {
     return 0;
 }
 
+/* HTTP/3 also checks this flag inside a live exchange, outside s->mu.
+ * The flag carries no other data. The owner resets it only after join. */
+static void request_worker_stop(task *t) {
+    __atomic_store_n(&t->stop, 1, __ATOMIC_RELAXED);
+}
+
 /* Отмена будит рабочий поток перед ожиданием. Если поток уже опубликовал
  * результат, его можно присоединить, сохранив исходный статус отмены. */
 static void finish_worker(task *t, int cancel) {
@@ -6203,7 +6211,7 @@ static void finish_worker(task *t, int cancel) {
         d2k_sched *s=t->worker_owner;
         if (cancel) {
             if(s)pthread_mutex_lock(&s->mu);
-            t->stop = 1;
+            request_worker_stop(t);
             t->quic_yield_waiting=0;
             if(s){pthread_cond_broadcast(&s->question_cv);pthread_mutex_unlock(&s->mu);}
         }
@@ -15704,7 +15712,7 @@ static void on_shape(d2k_sched *s, const d2k_ev *ev) {
                 pthread_mutex_lock(&s->mu);
                 if (!t->res_ready && !t->stop) {
                     t->snap_stop=1;
-                    t->stop=1;
+                    request_worker_stop(t);
                     pthread_cond_broadcast(&s->question_cv);
                 }
                 pthread_mutex_unlock(&s->mu);
@@ -16931,7 +16939,7 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
                 say(s, "по %s новый план проверю после текущего замера QUIC, чтобы не повторять вопросы", ot->name);
                 continue;
             }
-            ot->stop = 1;
+            request_worker_stop(ot);
             say(s, "по %s замер прерывается: в каталоге появился подтверждённый план — "
                    "перехожу к его проверке", ot->name);
         }
@@ -19456,7 +19464,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
     /* Retire already running old workers before consuming their results.
        Their cleanup owns only temporary trials, never the imported binding. */
     for(size_t i=0;i<s->task_count;i++)if(s->tasks[i]->state!=T_FREE && newchain_task(s,s->tasks[i])) {
-        s->tasks[i]->stop=1;task_done(s,s->tasks[i]);
+        request_worker_stop(s->tasks[i]);task_done(s,s->tasks[i]);
     }
     if(s->synthesis_only)return 0;
     if(s->tcp16 && s->tcp16->routes_at && now_ms>=s->tcp16->routes_at)tcp16_refresh(s,now_ms);
