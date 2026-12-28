@@ -101,6 +101,57 @@ install_openwrt_hook() (
     sh /etc/rc.common "$OPENWRT_INIT" enable || exit 1
     echo 'd2k: автозапуск OpenWrt включён (ожидание /opt, затем D2K)'
 )
+
+# LuCI is optional. Its two links stay on the host, their contents are
+# covered by the updater's existing backup of /opt/d2k/files.
+LUCI_CONTROLLER=/usr/share/ucode/luci/controller/d2k.uc
+LUCI_MENU=/usr/share/luci/menu.d/luci-app-d2k.json
+LUCI_READY=0
+luci_paths_available() {
+    for item in "$LUCI_CONTROLLER" "$LUCI_MENU"; do
+        if [ -L "$item" ] && [ "$(readlink "$item")" = "$DIR/files/${item##*/}" ]; then
+            continue
+        fi
+        if [ -e "$item" ] || [ -L "$item" ]; then
+            say "чужой файл $item сохранён, пропускаю интеграцию с LuCI"
+            return 1
+        fi
+    done
+    return 0
+}
+prepare_openwrt_luci() {
+    [ -f "$OPENWRT_RELEASE" ] && [ -f /usr/share/ucode/luci/dispatcher.uc ] &&
+        [ -d "${LUCI_CONTROLLER%/*}" ] && [ -d "${LUCI_MENU%/*}" ] || return 0
+    luci_paths_available || return 0
+    if (fetch "files/luci/d2k.uc" "$TMP/d2k.uc" &&
+        fetch "files/luci/luci-app-d2k.json" "$TMP/luci-app-d2k.json"); then
+        LUCI_READY=1
+    else
+        say "файлы LuCI недоступны, используйте прямой адрес панели"
+    fi
+}
+install_openwrt_luci() (
+    [ "$LUCI_READY" = 1 ] && luci_paths_available || exit 0
+    trap '[ -z "$FILE_STAGE" ] || rm -f "$FILE_STAGE"' EXIT
+    for item in "$LUCI_CONTROLLER" "$LUCI_MENU"; do
+        install_data_atomic "$TMP/${item##*/}" "$DIR/files/${item##*/}"
+    done
+    # Publish the route last. Never force a link over a different package.
+    created=
+    for item in "$LUCI_CONTROLLER" "$LUCI_MENU"; do
+        target=$DIR/files/${item##*/}
+        if [ -L "$item" ] && [ "$(readlink "$item")" = "$target" ]; then continue; fi
+        if ! ln -s "$target" "$item"; then
+            if [ -n "$created" ] && [ "$(readlink "$created")" = "$DIR/files/${created##*/}" ]; then
+                rm -f "$created"
+            fi
+            exit 1
+        fi
+        created=$item
+    done
+    say "LuCI → Службы → D2K"
+)
+
 TMP=
 FILE_STAGE=
 
@@ -712,6 +763,7 @@ rc=0
 say "проверено: $("$TMP/d2kpanel" --version | head -1)"
 
 prepare_openwrt_hook
+prepare_openwrt_luci
 if [ "${D2K_LOCAL:-}" = "$TMP/release" ]; then
     rm -rf "$TMP/release"
 fi
@@ -944,6 +996,7 @@ if command -v ndmc >/dev/null; then
 fi
 printf '%s\n' "${D2K_RELEASE_ID:-}" > "$TMP/release-id"
 install_data_atomic "$TMP/release-id" "$DIR/release-id"
+install_openwrt_luci || say "не удалось добавить D2K в LuCI, используйте прямой адрес панели"
 rm -rf "$TMP"
 TMP=
 # Убираем только legacy Go-панельный бинарник прежней установки; новый C

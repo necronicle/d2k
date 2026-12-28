@@ -19,7 +19,7 @@ PROJECT = b"D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k"
 SCOPE = b"MIT through f0c91ff3. New D2K material only: " + PL10 + b"."
 SCOPE11 = b"MIT through f0c91ff3. D2K changes after a1e60f12: " + PL11 + b"."
 SUFFIXES = set(".c .h .inc .cc .cpp .hpp .rs .go .sh .py .js .cjs .mjs .ts .css .html "
-               ".yml .yaml .service .timer .applescript .svg".split())
+               ".yml .yaml .service .timer .applescript .svg .uc".split())
 EXTERNAL = {"core/google_prefixes.inc", "core/profiles/psl_index.h", "internal/web/assets/gsap.js"}
 DOCS = {"LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/D2K-PL-1.0.en.txt",
         "licenses/D2K-PL-1.0.ru.txt", "licenses/D2K-PL-1.1.en.txt"}

@@ -1,0 +1,12 @@
+{
+    "admin/services/d2k": {
+        "title": "D2K",
+        "order": 91,
+        "depends": { "acl": [ "luci-base" ] },
+        "action": {
+            "type": "function",
+            "module": "luci.controller.d2k",
+            "function": "open_panel"
+        }
+    }
+}

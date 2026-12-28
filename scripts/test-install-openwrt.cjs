@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -138,6 +138,10 @@ echo "/dev/root 100692 18544 $avail 19% /"`));
   }
   fixture('files/d2k-openwrt-init', fs.readFileSync(path.join(root, 'files/d2k-openwrt-init'), 'utf8')
     .replaceAll('/etc/rc.common', path.join(tmp, 'etc/rc.common')));
+  for (const name of ['d2k.uc', 'luci-app-d2k.json']) {
+    const file = `files/luci/${name}`;
+    fixture(file, fs.readFileSync(path.join(root, file)));
+  }
   for (const name of ['meta-ranges.txt', 'tg-roots.pem', 'fake/stun.bin', 'fake/quic_initial_dbankcloud_ru.bin']) fixture(`files/${name}`, 'fixture\n');
   for (const name of ['index.html', 'favicon.svg', 'panel.css', 'panel.js', 'diagnostics.js', 'gsap.js', 'fonts/onest.woff2',
     'fonts/OFL-onest.txt', 'fonts/jbmono.woff2', 'fonts/OFL-jbmono.txt']) fixture(`internal/web/assets/${name}`, 'fixture\n');
@@ -150,9 +154,15 @@ echo "/dev/root 100692 18544 $avail 19% /"`));
   put(path.join(tmp, 'etc/rc.common'), sh('printf "host-%s\\n" "$2" >> "$CALLS"'));
   fs.mkdirSync(path.join(tmp, 'etc/init.d'), { recursive: true });
   const runtime = path.join(tmp, 'runtime');
+  const share = path.join(tmp, 'usr/share');
+  const menu = path.join(share, 'luci/menu.d/luci-app-d2k.json');
+  const controller = path.join(share, 'ucode/luci/controller/d2k.uc');
+  const dispatcher = path.join(share, 'ucode/luci/dispatcher.uc');
+  const absent = file => !fs.lstatSync(file, { throwIfNoEntry: false });
   for (const name of ['install', 'uninstall']) {
     const script = fs.readFileSync(path.join(root, `scripts/${name}.sh`), 'utf8')
       .replaceAll('/opt', path.join(tmp, 'opt'))
+      .replaceAll('/usr/share/', share + '/')
       .replaceAll('/etc/openwrt_release', release)
       .replaceAll('/etc/rc.common', path.join(tmp, 'etc/rc.common'))
       .replaceAll('/etc/init.d/d2k', path.join(tmp, 'etc/init.d/d2k'))
@@ -193,11 +203,22 @@ echo "/dev/root 100692 18544 $avail 19% /"`));
   assert(fs.existsSync(path.join(tmp, 'etc/init.d/d2k')) && read(calls).includes('host-enable'), 'boot bridge must be installed and enabled');
   assert.doesNotMatch(fresh, /Entware/, 'nothing may ask for Entware');
   assert.doesNotMatch(fresh, /ndm/, 'KeeneticOS NDM hook is not an OpenWrt concern');
+  assert(absent(menu) && absent(controller), 'LuCI is optional');
 
   // 2. Upgrade with everything in place: no package changes.
   const have = 'kmod-nft-queue kmod-nfnetlink-queue kmod-nf-conntrack-netlink ca-bundle curl openssl-util';
+  put(dispatcher, '// LuCI fixture\n', 0o644);
+  fs.mkdirSync(path.dirname(controller));
+  fs.mkdirSync(path.dirname(menu), { recursive: true });
   reset();
   ok(run('install', { APK_HAVE: have }));
+  assert(fs.existsSync(menu) && fs.existsSync(controller), 'install the D2K service in LuCI');
+  const entry = JSON.parse(read(menu));
+  assert.deepEqual(Object.keys(entry), ['admin/services/d2k']);
+  assert.equal(entry['admin/services/d2k'].title, 'D2K');
+  assert.equal(entry['admin/services/d2k'].action.module, 'luci.controller.d2k');
+  assert.deepEqual(entry['admin/services/d2k'].depends.acl, ['luci-base']);
+  const targets = [menu, controller].map(file => fs.readlinkSync(file));
   assert.doesNotMatch(read(log('apk')), /^add/m, 'installed packages must not be added again');
   assert.equal(read(log('wget')), '', 'with curl present the installer uses curl');
 
@@ -356,6 +377,19 @@ echo "/dev/root 100692 18544 $avail 19% /"`));
   const nftLog = read(log('nft'));
   for (const t of ['d2k', 'd2k_rst', 'd2k_tg']) assert.match(nftLog, new RegExp(`^delete table inet ${t}$`, 'm'), `uninstall must delete inet ${t}`);
   assert(!fs.existsSync(path.join(tmp, 'etc/init.d/d2k')), 'uninstall must remove the boot bridge');
+  assert(absent(menu) && absent(controller) && targets.every(absent), 'uninstall removes the LuCI links and their targets');
+  put(menu, 'foreign menu\n', 0o644);
+  ok(run('install', { APK_HAVE: have }));
+  assert(absent(controller), 'a menu conflict must not leave a partial integration');
+  ok(run('uninstall', { D2K_KEEP_STATE: '0' }));
+  assert.equal(read(menu), 'foreign menu\n');
+  fs.unlinkSync(menu);
+  fs.symlinkSync('/unrelated/missing.uc', controller);
+  ok(run('install', { APK_HAVE: have }));
+  assert(absent(menu), 'do not register a menu for a foreign controller');
+  ok(run('uninstall', { D2K_KEEP_STATE: '0' }));
+  assert.equal(fs.readlinkSync(controller), '/unrelated/missing.uc');
+  fs.unlinkSync(controller);
   // Without Entware /opt was created by D2K: a full uninstall leaves no empty tree.
   reset();
   ok(run('install', { APK_HAVE: have }));

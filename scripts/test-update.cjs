@@ -95,6 +95,8 @@ printf 'controller ${id}\\n' > "${sbin}/d2kc"
 printf 'shadow ${id}\\n' > "${sbin}/d2kshadow"
 printf 'fetch ${id}\\n' > "${sbin}/d2kfetch"
 printf 'panel ${id}\\n' > "${dir}/panel/index.html"
+printf 'handler ${id}\\n' > "${dir}/files/d2k.uc"
+printf 'menu ${id}\\n' > "${dir}/files/luci-app-d2k.json"
 echo ${pid} > "${dir}/run/d2kd.pid"; echo ${pid === dead ? dead : liveController} > "${dir}/run/d2k.pid"
 if [ "\${KILL_INSTALL:-0}" = 1 ]; then
     kill -KILL "$PPID"
@@ -200,6 +202,9 @@ try {
   fs.writeFileSync(path.join(sbin, 'd2kd'), 'binary r1\n');
   fs.writeFileSync(path.join(sbin, 'd2kc'), 'controller r1\n');
   fs.writeFileSync(path.join(dir, 'panel/index.html'), 'panel r1\n');
+  fs.mkdirSync(path.join(dir, 'files'));
+  const handler = path.join(tmp, 'd2k.uc'), menu = path.join(tmp, 'luci-app-d2k.json');
+  for (const link of [handler, menu]) fs.symlinkSync(path.join(dir, 'files', path.basename(link)), link);
 
   // Проверка: подписанный выпуск виден, поддельный — нет.
   release('r2');
@@ -283,6 +288,8 @@ try {
   s = state();
   assert.equal(s.last_ok, true); assert.equal(s.current, 'r2'); assert.equal(s.busy, '');
   assert.equal(read(path.join(sbin, 'd2kd')), 'binary r2\n');
+  assert.equal(read(handler), 'handler r2\n');
+  assert.equal(read(menu), 'menu r2\n');
   assert.equal(read(path.join(sbin, 'd2kfetch')), 'fetch r2\n', 'прибор возвращается вместе с контроллером');
   assert(!fs.existsSync(path.join(dir, '.update/previous.tar')), 'копия прежней версии осталась');
   assert(!fs.existsSync(path.join(dir, '.update/release')), 'распакованный выпуск остался');
@@ -341,6 +348,8 @@ try {
     assert.equal(read(path.join(runtime,'waited')), String(waited));
     assert.equal(state().current, 'r2');
     assert.equal(state().bad_release, 'bad-' + fault);
+    assert.equal(read(handler), 'handler r2\n', 'rollback must restore the LuCI handler');
+    assert.equal(read(menu), 'menu r2\n', 'rollback must restore the LuCI menu');
     assert.match(state().last_message, reason);
     assert.match(read(updateLog).slice(from), reason);
     const result = state().last_message;

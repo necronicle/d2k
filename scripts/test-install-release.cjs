@@ -141,6 +141,8 @@ exit 0`));
     'd2k-dns-migrate.sh', 'd2k-dns-cache.sh', 'd2k-dns-lease.sh', 'd2k-log-maintenance.sh', 'd2k-update.sh']) fixture(`files/${name}`, sh('exit 0'));
   fixture('files/d2k-openwrt-init', fs.readFileSync(path.join(root, 'files/d2k-openwrt-init'), 'utf8')
     .replaceAll('/etc/rc.common', path.join(tmp, 'etc/rc.common')));
+  for (const file of ['files/luci/d2k.uc', 'files/luci/luci-app-d2k.json'])
+    fixture(file, fs.readFileSync(path.join(root, file)), 0o644);
   for (const name of ['meta-ranges.txt', 'tg-roots.pem', 'fake/stun.bin', 'fake/quic_initial_dbankcloud_ru.bin']) fixture(`files/${name}`, 'fixture\n');
   for (const name of ['index.html', 'favicon.svg', 'panel.css', 'panel.js', 'diagnostics.js', 'gsap.js', 'fonts/onest.woff2',
     'fonts/OFL-onest.txt', 'fonts/jbmono.woff2', 'fonts/OFL-jbmono.txt']) fixture(`internal/web/assets/${name}`, 'fixture\n');
@@ -155,8 +157,14 @@ exit 0`));
 
   // Установщик под этот корень: тот же код, другие пути.
   const runtime = path.join(tmp, 'runtime');
+  const share = path.join(tmp, 'usr/share');
+  const route = path.join(share, 'luci/menu.d/luci-app-d2k.json');
+  const handler = path.join(share, 'ucode/luci/controller/d2k.uc');
+  put(path.join(share, 'ucode/luci/dispatcher.uc'), '// fixture\n', 0o644);
+  for (const file of [route, handler]) fs.mkdirSync(path.dirname(file), { recursive: true });
   const installer = fs.readFileSync(path.join(root, 'scripts/install.sh'), 'utf8')
     .replaceAll('/opt', path.join(tmp, 'opt'))
+    .replaceAll('/usr/share/', share + '/')
     .replaceAll('/etc/openwrt_release', release)
     .replaceAll('/etc/rc.common', path.join(tmp, 'etc/rc.common'))
     .replaceAll('/etc/init.d/d2k', path.join(tmp, 'etc/init.d/d2k'))
@@ -211,6 +219,8 @@ exit 0`));
   // 1. Чистая 25.12 без curl и openssl: пакеты, затем подписанный выпуск.
   reset();
   const fresh = ok(run());
+  for (const file of [route, handler])
+    assert.equal(read(file), read(path.join(root, 'files/luci', path.basename(file))), 'signed LuCI component');
   assert.equal(read(calls).split('\n').filter(line => line === 'status-complete').length, 2,
     'both the startup check and the displayed status must consume the full output');
   assert.doesNotMatch(fresh, /Broken pipe/i);
@@ -282,7 +292,11 @@ exit 0`));
   reset();
   const copy = path.join(bin, 'cp');
   put(copy, sh('case "$1" in "$UPDATE_STAGE"/builds/*) exit 1 ;; esac\nexec /bin/cp "$@"'));
+  fs.writeFileSync(handler, '// old panel handler\n');
+  fs.unlinkSync(route);
   ok(applyUpdate(true));
+  assert.equal(read(handler), read(path.join(root, 'files/luci/d2k.uc')), 'upgrade replaces LuCI handler');
+  assert.equal(read(route), read(path.join(root, 'files/luci/luci-app-d2k.json')), 'upgrade restores menu link');
   fs.unlinkSync(copy);
   assert(!read(calls).includes('update-work-at-start'), 'dispose of the updater release before service start');
   assert(!fs.existsSync(stage));

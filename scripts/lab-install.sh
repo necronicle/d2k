@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # lab-install.sh — УСТАНОВКА ЦЕЛИКОМ, НА ЧИСТОЙ СИСТЕМЕ, В КОНТЕЙНЕРЕ.
@@ -151,6 +151,8 @@ cp internal/web/assets/fonts/onest.woff2 internal/web/assets/fonts/OFL-onest.txt
 cp files/S99d2k files/config files/d2k-fw-heal.sh files/001-d2k.sh "$REL/files/"
 cp files/d2k-ppe-deoffload.sh files/d2k-log-maintenance.sh files/d2k-update.sh "$REL/files/"
 cp files/d2k-openwrt-init "$REL/files/"
+mkdir -p "$REL/files/luci"
+cp files/luci/d2k.uc files/luci/luci-app-d2k.json "$REL/files/luci/"
 cp files/d2k-tg-firewall.sh files/d2k-tg-watchdog.sh files/d2k-dns-cache.sh \
     files/d2k-dns-migrate.sh files/d2k-dns-lease.sh files/meta-ranges.txt files/tg-roots.pem "$REL/files/"
 cp files/fake/stun.bin files/fake/quic_initial_dbankcloud_ru.bin "$REL/files/fake/"
