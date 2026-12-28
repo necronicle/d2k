@@ -2034,6 +2034,73 @@ static void queued_udp_endpoints(void) {
     d2k_sched_free(s);d2k_catalog_free(&cat);
 }
 
+static d2k_ct_tuple game_tuple;
+static d2k_ct_info game_counters;
+static int game_ct(const d2k_ct_tuple *tuple,d2k_ct_info *info) {
+    CHECK(!memcmp(tuple,&game_tuple,sizeof game_tuple));
+    *info=game_counters;
+    return 0;
+}
+
+/* #108. Replaying a captured 131-byte datagram on a new socket cannot
+   answer anything more once the original flow has received payload. */
+static void answered_udp_flow(void) {
+    enum { REPLY, QUEUED_REPLY, EXCHANGE, QUEUED_EXCHANGE, CACHED_REPLY, SILENT, UNKNOWN,
+           EMPTY, EMPTY_EXCHANGE, OTHER_PORT, OTHER_CLIENT, CASES };
+    for(int mode=REPLY;mode<CASES;mode++) {
+        int delayed=mode==QUEUED_REPLY || mode==QUEUED_EXCHANGE;
+        int v6=mode==QUEUED_REPLY || mode==EMPTY;
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        d2k_sched_set_say(s,collect,NULL);
+        d2k_sched_event_time(s,1000);
+        d2k_ev e={.kind=D2K_EV_SHAPE,.transport=17,.family=v6?6:4,
+                  .low_port=v6?3001:52827,.high_port=v6?52827:3001,
+                  .shape_len=131,.shape={1}};
+        game_tuple=(d2k_ct_tuple){.family=e.family,.proto=17,.sport_be={206,91},.dport_be={11,185}};
+        inet_pton(v6?AF_INET6:AF_INET,v6?"2001:db8:1::2":"100.64.0.2",game_tuple.src);
+        inet_pton(v6?AF_INET6:AF_INET,v6?"2001:db8::8":"192.0.2.8",game_tuple.dst);
+        memcpy(e.low_ip,v6?game_tuple.dst:game_tuple.src,16);
+        memcpy(e.high_ip,v6?game_tuple.src:game_tuple.dst,16);
+        game_counters=(d2k_ct_info){.counters_known=mode!=UNKNOWN && mode!=CACHED_REPLY,.orig_bytes=1064,
+            .reply_pkts=mode==SILENT?0:1,.reply_bytes=mode==REPLY || mode==UNKNOWN?659:0};
+        if(mode==EMPTY)game_counters.reply_bytes=48;
+        if(mode!=EXCHANGE && mode!=QUEUED_EXCHANGE)d2k_sched_set_ct_query(s,game_ct);
+        if(delayed){s->measure_start_seen=1;s->last_measure_start_ms=1000;}
+        rows[0]=0;
+        captured_worker=NULL;capture_spawn=1;
+        if(mode==CACHED_REPLY) {
+            flowwatch_add(s,&e,"",1);
+            flow_watch *w=flowwatch_find_ev(s,&e,NULL);
+            CHECK(w!=NULL);
+            if(w)w->had_reply=1;
+        }
+        d2k_sched_event(s,&e);
+        if(delayed) {
+            udp_ask_drain(s);
+            CHECK(queued_measurements(s)==1 && !captured_worker);
+            game_counters.reply_pkts=6;game_counters.reply_bytes=8059;
+        }
+        if(mode==EXCHANGE || mode==QUEUED_EXCHANGE || mode>=EMPTY_EXCHANGE) {
+            e.kind=D2K_EV_EXCHANGE;e.num=mode==EMPTY_EXCHANGE?0:48;e.planned=D2K_LINK_PLANNED_NO;
+            if(mode==OTHER_PORT)e.low_port++;
+            if(mode==OTHER_CLIENT)e.low_ip[3]++;
+            d2k_sched_event(s,&e);
+        }
+        d2k_sched_tick(s,5000);
+        capture_spawn=0;
+        CHECK(!queued_measurements(s) && !cat.n_boxes && !s->confirms);
+        if(mode<=CACHED_REPLY) {
+            CHECK(!captured_worker && s->last_measure_start_ms==(delayed?1000:0));
+            CHECK(strstr(rows,"сервер уже ответил клиенту") && !strstr(rows,"мерю байтами клиента"));
+            CHECK(!strstr(rows,"probe-direct") && !strstr(rows,"probe-confirmed"));
+        } else CHECK(captured_worker!=NULL);
+        for(size_t i=0;i<s->task_count;i++)s->tasks[i]->th_live=0;
+        captured_worker=NULL;
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
 static void game_flow_report(void) {
     d2k_catalog cat={0};
     d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
@@ -4072,6 +4139,7 @@ int main(void) {
     CHECK(!name_hard_excluded("okko.tv.example"));
     CHECK(!name_hard_excluded("okko.tvx"));
     queued_udp_endpoints();
+    answered_udp_flow();
     game_flow_report();
     unknown_udp_endpoint();
     plan_news_scope();

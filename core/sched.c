@@ -1189,6 +1189,7 @@ typedef struct {
     char       trigger_executed_plan[40];
     d2k_binding_context trigger_binding;
     d2k_flowkey trigger_flow;
+    d2k_ct_tuple udp_client; /* original direction of the pending datagram, even after queueing */
     /* Форма приветствия, КОТОРЫМ шёл замер, и было ли уже повторение из-за
        её расхождения со снимком. Нужны затем, что снимок настоящего клиента
        приходит уже ПОСЛЕ старта поиска: первый поиск идёт профилем холодного
@@ -3127,6 +3128,14 @@ static void flowwatch_add(d2k_sched *s, const d2k_ev *ev, const char *name, int 
     flowwatch_identity(w, ev);
 }
 
+static flow_watch *flowwatch_find_tuple(d2k_sched *s,const d2k_ct_tuple *tuple) {
+    for (size_t i = 0; i < SCHED_FLOWWATCH_SLOTS; i++) {
+        flow_watch *c = &s->flowwatch[i];
+        if (c->used && !memcmp(&c->tuple, tuple, sizeof *tuple)) return c;
+    }
+    return NULL;
+}
+
 /* НАБЛЮДАТЕЛЬ ТОГО ЖЕ ПОТОКА ПО СОБЫТИЮ. Событие датапата
    байтов не несёт (формат события ради одного числа не меняем), а счётчики
    conntrack по этому кортежу уже лежат в flowwatch: оттуда и берётся
@@ -3137,11 +3146,7 @@ static flow_watch *flowwatch_find_ev(d2k_sched *s, const d2k_ev *ev,
     d2k_ct_tuple t;
     flow_tuple_from_ev(ev, &t);
     if (out_tuple) *out_tuple = t;
-    for (size_t i = 0; i < SCHED_FLOWWATCH_SLOTS; i++) {
-        flow_watch *c = &s->flowwatch[i];
-        if (c->used && !memcmp(&c->tuple, &t, sizeof t)) return c;
-    }
-    return NULL;
+    return flowwatch_find_tuple(s,&t);
 }
 
 /* КАНДИДАТ ПОЗДНЕЙ ТИШИНЫ (этап 49): TCP, сервер уже отвечал,
@@ -12961,7 +12966,11 @@ static int launch_task(d2k_sched *s, task *t) {
         return t->state == T_STUN_MEASURE;
     }
     if (addr_udp(t)) {
-        if (foreign_udp_question(t)) return start_search(s,t);
+        if (foreign_udp_question(t)) {
+            say(s,"по %s:%u (UDP) мерю байтами клиента (%zu байт)",
+                t->ip,(unsigned)t->port,t->trig_len);
+            return start_search(s,t);
+        }
         quic_addr_start(s, t);
         return t->state != T_FREE && t->state != T_RESTING;
     }
@@ -13104,7 +13113,28 @@ static int defer_suspicion(d2k_sched *s, task *t) {
     return 1;
 }
 
+/* #108. A replay of an unidentified datagram can only ask whether the
+ * server replies. Never infer application success from that answer. */
+static int udp_client_answered(d2k_sched *s,const task *t) {
+    if(t->udp_client.proto!=17 || !s->ct_query || !foreign_udp_question(t))return 0;
+    d2k_ct_info ci={0};
+    if(!s->ct_query(&t->udp_client,&ci) && ci.counters_known)
+        return counter_reply(17,t->family,ci.reply_bytes,ci.reply_pkts);
+    const flow_watch *w=flowwatch_find_tuple(s,&t->udp_client);
+    return w && w->had_reply;
+}
+
+static void udp_replay_cancel(d2k_sched *s,task *t) {
+    search_report(s,t,s->now_ms,"inconclusive","none",
+                  "UDP: сервер уже ответил клиенту, повтор не нужен, подключение приложения не проверено");
+    task_done(s,t);
+}
+
 static int dispatch_measurement(d2k_sched *s, task *t, int64_t now_ms) {
+    if(udp_client_answered(s,t)) {
+        udp_replay_cancel(s,t);
+        return 0;
+    }
     int rc = launch_task(s, t);
     /* A local snapshot request has not started any network worker. */
     if (t->transport == 17 && t->state == T_SHAPE_WAIT && t->shape_request_pending)
@@ -14921,11 +14951,10 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     proof_drop(s, t->name, t->transport, t->family);
     server_of(ev, t->ip, sizeof t->ip, &t->port);
     if (udp_slot>=0) {
+        flow_tuple_from_ev(ev,&t->udp_client);
         t->trig_len=s->udp_ask[udp_slot].len;
         memcpy(t->trig,s->udp_ask[udp_slot].bytes,t->trig_len);
         t->trig_snapped=1;
-        say(s,"по %s:%u (UDP) мерю байтами клиента (%zu байт)",
-            t->ip,(unsigned)t->port,t->trig_len);
     }
     unsigned client_port = t->port == ev->low_port ? ev->high_port : ev->low_port;
     say(s, "по %s источник нового замера: сервер %s, порт %u, %s, порт клиента %u, подозрение %u, исполнение плана %u, форма %u, IPv%u",
@@ -14962,7 +14991,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
     if (s->pending_flow_cut_kb > 0) {
         t->flow_cut_kb = s->pending_flow_cut_kb;
         s->pending_flow_cut_kb = 0;
-    } else {
+    } else if(udp_slot<0) {
         int kb=flowwatch_cut_kb(s,ev,t,&t->rx_close_kb);
         if(kb>0)t->flow_cut_kb=kb;
     }
@@ -17581,6 +17610,24 @@ static void note_direct_control(d2k_sched *s,const d2k_ev *ev,const char *name) 
 
 static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
     flowwatch_direct_exchange(s, ev);
+    if(ev->transport==17 && ev->code==D2K_UDP_PROOF_NONE && ev->num &&
+       ev->planned==D2K_LINK_PLANNED_NO && !ev->execution_id) {
+        /* A direct reply may beat the next tick, including on routers
+           without conntrack accounting. Never interrupt a running worker. */
+        for(size_t k=0;k<4;k++) {
+            if(!s->udp_ask[k].len || !ev_matches_flow(ev,&s->udp_ask[k].flow))continue;
+            char ip[INET6_ADDRSTRLEN];uint16_t port;
+            server_of(ev,ip,sizeof ip,&port);
+            say(s,"по %s:%u (UDP) сервер уже ответил клиенту, датаграмму не повторяю",
+                ip,(unsigned)port);
+            s->udp_ask[k].len=0;
+        }
+        for(size_t i=0;i<s->task_count;i++) {
+            task *t=s->tasks[i];
+            if((t->state==T_QUEUED || t->deferred) && t->udp_client.proto==17 &&
+               ev_matches_flow(ev,&t->trigger_flow))udp_replay_cancel(s,t);
+        }
+    }
     int raw_path_proven = ev->code == D2K_RAW_PROOF_ECHO ||
                           ev->code == D2K_RAW_PROOF_PROGRESS;
     int raw_synth_proven = raw_path_proven || ev->code == D2K_RAW_PROOF_REPLY;
