@@ -110,6 +110,24 @@ async function main(){
   };
   assert.equal(await evaluate('document.querySelectorAll(".crate").length'),0,'the overview defers catalog construction');
   assert.equal(await evaluate('document.querySelector(".tun")'),null,'defer the tunnel scene until it is visible');
+  await show('updates');
+  assert.equal(await evaluate(`(() => {
+    const body = document.querySelector('#updates-body'), mode = body.dataset.mode;
+    // У стенда нет службы обновлений, поэтому показываем рисунок на время замера.
+    body.dataset.mode = 'ready';
+    try {
+      const pulse = body.querySelector('.release-pulse');
+      const a = pulse.getPointAtLength(0), b = pulse.getPointAtLength(pulse.getTotalLength());
+      const radius = parseFloat(getComputedStyle(pulse).strokeWidth)/2;
+      const clip = pulse.parentElement.getAttribute('clip-path');
+      const mask = clip && document.querySelector(clip.slice(4,-1) + ' path');
+      const inside = (x,y) => mask.isPointInFill(new DOMPoint(x,y));
+      // Верхнее ребро от (32,107) до (143,90), справа скос корпуса.
+      return a.x-radius >= 32 && b.x+radius <= 143 && !!mask &&
+        inside(a.x,a.y) && inside(b.x,b.y) &&
+        !inside(31,107) && !inside(144,90) && !inside(142,88);
+    } finally { body.dataset.mode = mode; }
+  })()`),true,'the update light and its glow stay inside both corners of the reader');
   await show('policies');
   assert.equal(await evaluate('document.querySelector("#orbit").dataset.motion'),'still','leave the overview without a background animation');
   await until('document.querySelector("#policy-select").options.length===3','C API must populate policies');
