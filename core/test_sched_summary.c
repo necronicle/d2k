@@ -2049,9 +2049,11 @@ static int game_ct(const d2k_ct_tuple *tuple,d2k_ct_info *info) {
    answer anything more once the original flow has received payload. */
 static void answered_udp_flow(void) {
     enum { REPLY, QUEUED_REPLY, EXCHANGE, QUEUED_EXCHANGE, CACHED_REPLY, SILENT, UNKNOWN,
-           EMPTY, EMPTY_EXCHANGE, OTHER_PORT, OTHER_CLIENT, CASES };
+           EMPTY, EMPTY_EXCHANGE, OTHER_PORT, OTHER_CLIENT,
+           QUEUED_EMPTY, QUEUED_OTHER_PORT, QUEUED_OTHER_CLIENT, CASES };
     for(int mode=REPLY;mode<CASES;mode++) {
-        int delayed=mode==QUEUED_REPLY || mode==QUEUED_EXCHANGE;
+        int delayed=mode==QUEUED_REPLY || mode==QUEUED_EXCHANGE || mode>=QUEUED_EMPTY;
+        int event_only=mode==EXCHANGE || mode==QUEUED_EXCHANGE || mode>=EMPTY_EXCHANGE;
         int v6=mode==QUEUED_REPLY || mode==EMPTY;
         d2k_catalog cat={0};
         d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
@@ -2068,7 +2070,7 @@ static void answered_udp_flow(void) {
         game_counters=(d2k_ct_info){.counters_known=mode!=UNKNOWN && mode!=CACHED_REPLY,.orig_bytes=1064,
             .reply_pkts=mode==SILENT?0:1,.reply_bytes=mode==REPLY || mode==UNKNOWN?659:0};
         if(mode==EMPTY)game_counters.reply_bytes=48;
-        if(mode!=EXCHANGE && mode!=QUEUED_EXCHANGE)d2k_sched_set_ct_query(s,game_ct);
+        if(!event_only)d2k_sched_set_ct_query(s,game_ct);
         if(delayed){s->measure_start_seen=1;s->last_measure_start_ms=1000;}
         rows[0]=0;
         captured_worker=NULL;capture_spawn=1;
@@ -2084,10 +2086,12 @@ static void answered_udp_flow(void) {
             CHECK(queued_measurements(s)==1 && !captured_worker);
             game_counters.reply_pkts=6;game_counters.reply_bytes=8059;
         }
-        if(mode==EXCHANGE || mode==QUEUED_EXCHANGE || mode>=EMPTY_EXCHANGE) {
-            e.kind=D2K_EV_EXCHANGE;e.num=mode==EMPTY_EXCHANGE?0:48;e.planned=D2K_LINK_PLANNED_NO;
-            if(mode==OTHER_PORT)e.low_port++;
-            if(mode==OTHER_CLIENT)e.low_ip[3]++;
+        if(event_only) {
+            CHECK(!s->ct_query);
+            e.kind=D2K_EV_EXCHANGE;e.num=(mode==EMPTY_EXCHANGE || mode==QUEUED_EMPTY)?0:48;
+            e.planned=D2K_LINK_PLANNED_NO;
+            if(mode==OTHER_PORT || mode==QUEUED_OTHER_PORT)e.low_port++;
+            if(mode==OTHER_CLIENT || mode==QUEUED_OTHER_CLIENT)e.low_ip[3]++;
             d2k_sched_event(s,&e);
         }
         d2k_sched_tick(s,5000);
