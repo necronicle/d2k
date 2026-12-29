@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -17,6 +17,7 @@
 #include "d2k_provider_ips.h"
 #include "d2k_hello.h"
 #include <time.h>
+#include <unistd.h>
 static const uint8_t hello[] = {
     22, 3, 1, 0,  69,  1,   0,   0,   65,   3,   3,   0,   0,   0,   0,   0,   0,  0,  0,
     0,  0, 0, 0,  0,   0,   0,   0,   0,    0,   0,   0,   0,   0,   0,   0,   0,  0,  0,
@@ -52,7 +53,122 @@ static d2k_session *setup_hello_timing(int enabled,size_t hello_len,int timed,in
 }
 static d2k_session *setup_hello(int enabled,size_t len){return setup_hello_timing(enabled,len,0,0);}
 static d2k_session *setup(int enabled){return setup_hello(enabled,3);}
+static size_t cache_packet(uint8_t *p,int family,int server,unsigned flags,unsigned port) {
+    size_t n=packet(p,server,flags,server?900:100,server?101:0,0);
+    w16(p+(server?22:20),port);
+    if(family==4) {
+        CHECK(inet_pton(AF_INET,"173.194.18.137",p+(server?12:16))==1);
+        return n;
+    }
+    memmove(p+40,p+20,20);
+    memset(p,0,40);
+    p[0]=0x60;w16(p+4,20);p[6]=6;p[7]=64;
+    CHECK(inet_pton(AF_INET6,"2001:db8::1",p+(server?24:8))==1);
+    CHECK(inet_pton(AF_INET6,"2a00:1450:4001:3e::9",p+(server?8:24))==1);
+    return 60;
+}
+static void test_provider_cancel_and_retry(int family,const char *path) {
+    d2k_session *s=d2k_session_new(16,64);CHECK(s);
+    CHECK(!d2k_session_set_preflight(s,1));
+    d2k_session_preflight_ipv6(s,1);
+    CHECK(!d2k_session_provider_ips_load(s,path,100));
+    d2k_session_set_hook(s,D2K_HOOK_POSTROUTING);
+    d2k_session_set_packet_path(s,7);
+    uint8_t p[256],other[256],buf[32768];d2k_result r;d2k_pf_out o;
+    size_t n=cache_packet(p,family,0,2,41000);
+    CHECK(d2k_session_preflight_packet_path(s,p,n,10,&o,7));
+    n=cache_packet(other,family,0,2,41001);
+    CHECK(!d2k_session_preflight_packet_path(s,other,n,11,&o,7));
+    d2k_session_packet(s,other,n,11,buf,sizeof buf,&r);
+    CHECK(r.verdict==D2K_VERDICT_ACCEPT && !r.n_out);
+    /* Only a parallel socket from the same client is coalesced. */
+    other[family==4?15:23]++;
+    CHECK(d2k_session_preflight_packet_path(s,other,n,12,&o,7));
+    d2k_session_preflight_abort(s,other,n,13,&o);
+    n=cache_packet(p,family,1,0x12,41000);
+    CHECK(d2k_session_preflight_packet_path(s,p,n,14,&o,7));
+    CHECK(o.count==2);
+    d2k_session_preflight_abort(s,p,n,15,&o);
+    CHECK(!d2k_session_preflight_next_ns(s));
+    n=cache_packet(other,family,0,2,41001);
+    CHECK(!d2k_session_preflight_packet_path(s,other,n,16,&o,7));
+    /* A local abort cannot suppress the next connection, including
+     * a genuinely new generation on that very same port. */
+    w32(other+(family==4?24:44),901);
+    CHECK(d2k_session_preflight_packet_path(s,other,n,17,&o,7));
+    d2k_session_preflight_tick(s,3500000017ULL,&o);
+    CHECK(o.count==1 && o.original[0]);
+    n=cache_packet(p,family,0,2,41002);
+    CHECK(d2k_session_preflight_packet_path(s,p,n,3500000018ULL,&o,7));
+    d2k_session_free(s);
+}
+static void test_provider_timeout_retry(void) {
+    char path[100];
+    snprintf(path,sizeof path,"/tmp/d2k-play-provider-%ld",(long)getpid());
+    d2k_provider_ips ips={0};
+    d2k_dns_answer a={.count=1,.ttl=60};
+    strcpy(a.question,"rr4---sn-node.gvt1.com");
+    for(int f=4;f<=6;f+=2) {
+        a.type=f==4?1:28;
+        CHECK(inet_pton(f==4?AF_INET:AF_INET6,f==4?"173.194.18.137":"2a00:1450:4001:3e::9",
+                        a.addresses[0])==1);
+        CHECK(d2k_provider_ips_observe(&ips,&a,100)==1);
+        a.addresses[0][f==4?3:15]++;
+        CHECK(d2k_provider_ips_observe(&ips,&a,100)==1);
+    }
+    CHECK(!d2k_provider_ips_save(&ips,path,100));
+    for(int f=4;f<=6;f+=2) {
+        test_provider_cancel_and_retry(f,path);
+        d2k_session *s=d2k_session_new(16,64);CHECK(s);
+        CHECK(!d2k_session_set_preflight(s,1));
+        d2k_session_preflight_ipv6(s,1);
+        CHECK(!d2k_session_provider_ips_load(s,path,100));
+        d2k_session_set_hook(s,D2K_HOOK_POSTROUTING);
+        uint8_t p[256];d2k_pf_out o;
+        size_t n=cache_packet(p,f,0,2,42066);
+        CHECK(d2k_session_preflight_packet_path(s,p,n,10,&o,7));
+        d2k_session_set_hook(s,D2K_HOOK_PREROUTING);
+        n=cache_packet(p,f,1,0x12,42066);
+        CHECK(d2k_session_preflight_packet_path(s,p,n,20,&o,7));
+        CHECK(o.count==2 && o.len[1]>n);
+        /* Play opens the other socket 250 ms later. Both used to wait for
+         * the same stalled probe, leaving no client hello to measure. */
+        d2k_session_set_hook(s,D2K_HOOK_POSTROUTING);
+        d2k_session_set_packet_path(s,7);
+        n=cache_packet(p,f,0,2,42067);
+        CHECK(!d2k_session_preflight_packet_path(s,p,n,250000010,&o,7) && !o.count);
+        uint8_t buf[32768];d2k_result r;
+        d2k_session_packet(s,p,n,250000010,buf,sizeof buf,&r);
+        CHECK(r.verdict==D2K_VERDICT_ACCEPT && r.n_out==0);
+        /* The peer accepted TCP, but the probe never got a response.
+         * Preserve the original release, then let a new socket try normal TLS. */
+        uint64_t due=d2k_session_preflight_next_ns(s);
+        CHECK(due==3500000010ULL);
+        d2k_session_preflight_tick(s,due,&o);
+        CHECK(o.count==2 && o.original[1] && o.clear[1]==1);
+        d2k_session_set_hook(s,D2K_HOOK_POSTROUTING);
+        n=cache_packet(p,f,0,2,42068);
+        CHECK(!d2k_session_preflight_packet_path(s,p,n,due+1,&o,7) && !o.count);
+        /* d2kd passes an unclaimed packet on to the regular session. Its
+         * embedded preflight check must not start over on path zero. */
+        d2k_session_packet(s,p,n,due+1,buf,sizeof buf,&r);
+        CHECK(r.verdict==D2K_VERDICT_ACCEPT && r.n_out==0);
+        CHECK(!d2k_session_preflight_next_ns(s));
+        n=cache_packet(p,f,0,2,42069);
+        CHECK(d2k_session_preflight_packet_path(s,p,n,due+2,&o,8));
+        n=cache_packet(p,f,0,2,42070);p[f==4?19:39]++;
+        CHECK(d2k_session_preflight_packet_path(s,p,n,due+3,&o,7));
+        n=cache_packet(p,f==4?6:4,0,2,42071);
+        CHECK(d2k_session_preflight_packet_path(s,p,n,due+4,&o,7));
+        n=cache_packet(p,f,0,2,42072);
+        CHECK(!d2k_session_preflight_packet_path(s,p,n,due+599999999999ULL,&o,7));
+        CHECK(d2k_session_preflight_packet_path(s,p,n,due+600000000000ULL,&o,7));
+        d2k_session_free(s);
+    }
+    d2k_provider_ips_free(&ips);remove(path);
+}
 static void test_provider_ip_preflight(void){
+    test_provider_timeout_retry();
     d2k_provider_ips ips={0};d2k_dns_answer a={.type=1,.count=1,.ttl=30};
     strcpy(a.question,"rr2---sn-node.googlevideo.com");
     a.addresses[0][0]=192;a.addresses[0][1]=0;a.addresses[0][2]=2;a.addresses[0][3]=1;

@@ -71,11 +71,20 @@ typedef struct {
     size_t syn_len;
     d2k_key key;
     uint64_t started_ns;
-    uint8_t pieces, client_side;
+    uint8_t pieces, client_side, provider;
     d2k_pf_stage stage;
     uint8_t plan_id[D2K_PLAN_ID_LEN], trial_id[D2K_TRIAL_ID_LEN];
     d2k_binding_context binding;
 } preflight_context;
+
+/* Only a failed automatic preparation is paused. No plan or DNS state
+ * changes, and a probe on another egress or address is independent. */
+struct provider_pause {
+    struct provider_pause *next;
+    uint64_t since_ns;
+    uint32_t path;
+    d2k_addr dst;
+};
 
 /* Bounded handoff from the silence detector to the first observation.
  * A collision loses an optimization, never the normal observation. */
@@ -99,6 +108,7 @@ struct d2k_session {
     void *lowport_gate_ctx;
     int preflight_enabled, preflight_ipv6;
     d2k_provider_ips provider_ips;
+    struct provider_pause *provider_pauses;
     uint8_t provider_probe_hello[D2K_CAPTURE_BYTES];
     size_t provider_probe_len;
     size_t preflight_send_cap;
@@ -436,6 +446,11 @@ void d2k_session_free(d2k_session *s) {
         return;
     }
     d2k_provider_ips_free(&s->provider_ips);
+    while (s->provider_pauses) {
+        struct provider_pause *p=s->provider_pauses;
+        s->provider_pauses=p->next;
+        free(p);
+    }
     d2k_pf_table_free(&s->preflight);
     d2k_pf_lease_free(&s->preflight_leases);
     free(s->preflight_contexts);
@@ -512,14 +527,64 @@ static preflight_context *preflight_context_for(d2k_session *s,const d2k_key *ke
     preflight_context *c=&s->preflight_contexts[slot];
     return c->used && d2k_key_equal(&c->key,key) ? c : NULL;
 }
+/* Allow ordinary TLS and the controller's verifier through for one search
+ * window (SCHED_QUIET_MS). Retries do not extend the pause. Only look here
+ * on a new provider SYN or its timeout, never on established traffic. */
+static int provider_paused(d2k_session *s,const d2k_addr *dst,uint32_t path,uint64_t now) {
+    struct provider_pause **link=&s->provider_pauses;
+    while (*link) {
+        struct provider_pause *p=*link;
+        if (now-p->since_ns>=UINT64_C(600000000000)) {
+            *link=p->next;
+            free(p);
+            continue;
+        }
+        if (path==p->path && dst->family==p->dst.family &&
+            !memcmp(dst->bytes,p->dst.bytes,dst->family==4 ? 4 : 16)) return 1;
+        link=&p->next;
+    }
+    return 0;
+}
+static void provider_timeout(d2k_session *s,const preflight_context *c,uint64_t now) {
+    d2k_hold_info v;
+    if (!d2k_hold_parse(c->syn,c->syn_len,&v) || provider_paused(s,&v.dst,c->path,now)) return;
+    struct provider_pause *p=malloc(sizeof *p);
+    if (!p) return;
+    *p=(struct provider_pause){.next=s->provider_pauses,.dst=v.dst,.path=c->path,.since_ns=now};
+    s->provider_pauses=p;
+}
+static int provider_in_progress(d2k_session *s,const d2k_hold_info *v,
+                                const uint8_t *syn,uint32_t path) {
+    /* A SYN already released to normal processing keeps that decision
+     * on retransmission, even after the other socket finishes. */
+    const d2k_flow *flow=d2k_track_find(s->flows,&v->key);
+    if (flow && flow->saw_syn && flow->syn_seq==v->seq) return 1;
+    if (!s->preflight.timers) return 0;
+    /* The source/destination pair is contiguous in both IP headers.
+     * Both SYNs have been parsed and target TCP/443. */
+    size_t offset=v->dst.family==6 ? 8 : 12;
+    size_t size=v->dst.family==6 ? 32 : 8;
+    for (unsigned i=0;i<s->preflight_context_extent;i++) {
+        const preflight_context *c=&s->preflight_contexts[i];
+        if (c->used && c->provider && c->path==path && c->stage<=PF_PROBE_DATA &&
+            (c->syn[0]>>4)==v->dst.family && !memcmp(c->syn+offset,syn+offset,size))
+            return 1;
+    }
+    return 0;
+}
 static void preflight_progress(d2k_session *s, const d2k_key *key, uint64_t now) {
     preflight_context *c=preflight_context_for(s,key);
     if(!c)return;
     d2k_pkt p={0}; p.wire=c->syn; p.wire_len=c->syn_len;
     d2k_pf_stage stage;
     if(!d2k_pf_get_stage(&s->preflight,&p,&stage)){ c->used=0; return; }
-    if(stage==PF_GAVE_UP && c->stage!=stage)
+    if(stage==PF_GAVE_UP && c->stage!=stage) {
+        /* A missing first SYN-ACK says nothing about the preparation.
+         * PF_HANDOVER already belongs to the real client. */
+        if(c->provider && (c->stage==PF_PROBE_DATA || c->stage==PF_RESYN))
+            provider_timeout(s,c,now);
         preflight_event(s,c,now,D2K_JRN_PREFLIGHT_GAVE_UP);
+    }
     c->stage=stage;
     if(stage==PF_DONE || stage==PF_GAVE_UP)c->used=0;
 }
@@ -595,6 +660,7 @@ void d2k_session_preflight_flush(d2k_session *s,uint64_t now,d2k_pf_out *out) {
         if (!c->used) continue;
         d2k_pkt p={0};p.wire=c->syn;p.wire_len=c->syn_len;
         s->preflight_calls++;
+        c->provider=0; /* local shutdown, not a peer timeout */
         d2k_pf_abort(&s->preflight,&p,out);
         preflight_progress(s,&c->key,now);
         return; /* caller drains until next_ns=0 */
@@ -612,6 +678,7 @@ void d2k_session_preflight_abort(d2k_session *s, const uint8_t *p, size_t n,
     if(!c)return;
     d2k_pkt original={0};original.wire=c->syn;original.wire_len=c->syn_len;
     s->preflight_calls++;
+    c->provider=0; /* local send or ownership failure */
     d2k_pf_abort(&s->preflight,&original,out);
     preflight_progress(s,&v.key,now);
 }
@@ -678,7 +745,8 @@ int d2k_session_preflight_packet_path(d2k_session *s, const uint8_t *bytes, size
         if (lease) use = lease->plan;
     }
     int provider_ip=!use && dport==htons(443) &&
-        d2k_provider_ips_has(&s->provider_ips,v.dst.bytes,v.dst.family,(uint64_t)time(NULL));
+        d2k_provider_ips_has(&s->provider_ips,v.dst.bytes,v.dst.family,(uint64_t)time(NULL)) &&
+        !provider_paused(s,&v.dst,path,now) && !provider_in_progress(s,&v,bytes,path);
     if (!provider_ip && (!use || !use->binding_temporary || !use->pf_hello || !use->pf_hello_len)) return 0;
     d2k_pf_params params = provider_ip ? (d2k_pf_params){
         .window=1,.wscale=1,.pieces=1,.reference_hello=1,
@@ -700,6 +768,7 @@ int d2k_session_preflight_packet_path(d2k_session *s, const uint8_t *bytes, size
     if(slot>=s->preflight_context_extent)s->preflight_context_extent=slot+1;
     memset(context, 0, sizeof *context);
     context->used = 1; context->key = v.key; context->path = path;
+    context->provider = (uint8_t)provider_ip;
     memcpy(context->syn, bytes, v.total); context->syn_len = v.total;
     context->started_ns = now; context->pieces = params.pieces;
     context->client_side = v.src_low ? D2K_CLIENT_SIDE_LOW : D2K_CLIENT_SIDE_HIGH;
@@ -2904,7 +2973,9 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
     if (!observe_only && !controller_probe && buf &&
         bufcap >= D2K_PF_OUT_MAX * D2K_PF_PACKET_MAX) {
         d2k_pf_out pf;
-        if (d2k_session_preflight_packet(s, pkt, len, now_ns, &pf)) {
+        /* Keep the same egress as the daemon's initial admission check.
+         * Rechecking on path zero would silently bypass its timeout. */
+        if (d2k_session_preflight_packet_path(s, pkt, len, now_ns, &pf, s->packet_path)) {
             out->verdict = D2K_VERDICT_DROP;
             size_t off = 0;
             for (size_t i = 0; i < pf.count; i++) {
