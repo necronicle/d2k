@@ -13223,7 +13223,8 @@ static int defer_suspicion(d2k_sched *s, task *t) {
     t->queued_ms = s->clock_seen ? s->now_ms : 0;
     task *cur = deferred_pick(s);
     if (cur && !strcmp(cur->name, t->name) && cur->transport == t->transport &&
-        cur->family == t->family) {
+        cur->family == t->family &&
+        !memcmp(&cur->udp_client, &t->udp_client, sizeof t->udp_client)) {
         cur->hot_event = s->event_sequence;
         cur->hot_count++;
         say(s, "по %s очередь была заполнена: та же примета уже ждёт места "
@@ -13269,6 +13270,17 @@ static int defer_suspicion(d2k_sched *s, task *t) {
     say(s, "по %s очередь занята: примета отложена до первого свободного места в замеры",
         t->name);
     return 1;
+}
+
+/* #109. The server endpoint still owns the cooldown, but only the original
+   flow can supply the datagram or cancel its pending replay. */
+static task *udp_replay_for_flow(d2k_sched *s, const d2k_ev *ev) {
+    for (size_t i = 0; i < s->task_count; i++) {
+        task *t = s->tasks[i];
+        if (t->state != T_FREE && t->udp_client.proto == 17 && ev_matches_flow(ev, &t->trigger_flow))
+            return t;
+    }
+    return NULL;
 }
 
 /* #108. A replay of an unidentified datagram can only ask whether the
@@ -14786,7 +14798,7 @@ static int on_suspect_as(d2k_sched *s, const d2k_ev *ev, const char *found, int 
         say(s, "по %s имя в жёстком исключении — замер не завожу", name);
         return 0;
     }
-    task *t = task_of(s, name, ev->transport, ev->family);
+    task *t = udp_slot >= 0 ? udp_replay_for_flow(s, ev) : task_of(s, name, ev->transport, ev->family);
     /* #75/#86. A fresh data retransmission admitted by cooldown_blocks
        supersedes a weak close with an inconclusive probe. Keep active
        and deferred work, actual challenge backoff and measured cuts. */
@@ -17801,11 +17813,8 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
                 ip,(unsigned)port);
             s->udp_ask[k].len=0;
         }
-        for(size_t i=0;i<s->task_count;i++) {
-            task *t=s->tasks[i];
-            if((t->state==T_QUEUED || t->deferred) && t->udp_client.proto==17 &&
-               ev_matches_flow(ev,&t->trigger_flow))udp_replay_cancel(s,t);
-        }
+        task *t = udp_replay_for_flow(s, ev);
+        if (t && (t->state == T_QUEUED || t->deferred)) udp_replay_cancel(s, t);
     }
     int raw_path_proven = ev->code == D2K_RAW_PROOF_ECHO ||
                           ev->code == D2K_RAW_PROOF_PROGRESS;

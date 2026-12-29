@@ -2108,6 +2108,105 @@ static void answered_udp_flow(void) {
     }
 }
 
+static d2k_ct_tuple silent_game_tuple;
+static int game_pair_ct(const d2k_ct_tuple *tuple,d2k_ct_info *info) {
+    if(memcmp(tuple,&silent_game_tuple,sizeof silent_game_tuple))return game_ct(tuple,info);
+    *info=(d2k_ct_info){.counters_known=1,.orig_bytes=1064};
+    return 0;
+}
+
+/* #109. A reply to one client must leave the other client's datagram
+   queued, even when both use the same UDP server during the start gap. */
+static void same_server_udp_flows(void) {
+    for(int v6=0;v6<2;v6++)
+    for(int change_ip=0;change_ip<2;change_ip++)
+    for(int use_ct=0;use_ct<2;use_ct++)
+    for(int answered=0;answered<2;answered++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        d2k_sched_set_say(s,collect,NULL);
+        d2k_sched_event_time(s,1000);
+        s->measure_start_seen=1;s->last_measure_start_ms=1000;
+        d2k_ev flow[2]={{.kind=D2K_EV_SHAPE,.transport=17,.family=v6?6:4,
+            .low_port=v6?3001:52827,.high_port=v6?52827:3001,.shape_len=131,.shape={1}}};
+        inet_pton(v6?AF_INET6:AF_INET,v6?"2001:db8::8":"100.64.0.2",flow[0].low_ip);
+        inet_pton(v6?AF_INET6:AF_INET,v6?"2001:db8:1::2":"192.0.2.8",flow[0].high_ip);
+        flow[1]=flow[0];
+        flow[1].shape[130]=2;
+        if(change_ip) {
+            uint8_t *client=v6?flow[1].high_ip:flow[1].low_ip;
+            client[v6?15:3]++;
+        } else if(v6)flow[1].high_port++;
+        else flow[1].low_port++;
+        const d2k_ev *silent=&flow[1-answered];
+        flow_tuple_from_ev(silent,&silent_game_tuple);
+        flow_tuple_from_ev(&flow[answered],&game_tuple);
+        game_counters=(d2k_ct_info){.counters_known=1,.orig_bytes=1064};
+        if(use_ct)d2k_sched_set_ct_query(s,game_pair_ct);
+        rows[0]=0;captured_worker=NULL;capture_spawn=1;
+        for(int i=0;i<2;i++) {
+            int now=1050+50*i;
+            d2k_sched_event_time(s,now);
+            d2k_sched_event(s,&flow[i]);
+            d2k_sched_tick(s,now);
+        }
+        if(answered==1) {
+            /* A repeated SHAPE must find the second task, not create a third. */
+            d2k_sched_event_time(s,1125);
+            d2k_sched_event(s,&flow[1]);
+            d2k_sched_tick(s,1125);
+        }
+        CHECK(!captured_worker && queued_measurements(s)==2);
+        d2k_sched_event_time(s,1150);
+        if(use_ct) {
+            game_counters.reply_pkts=1;game_counters.reply_bytes=659;
+        } else {
+            d2k_ev *reply=&flow[answered];
+            reply->kind=D2K_EV_EXCHANGE;reply->num=48;reply->planned=D2K_LINK_PLANNED_NO;
+            d2k_sched_event(s,reply);
+        }
+        const int ticks[]={1300,1600,5000};
+        int launches=0;
+        for(size_t i=0;i<sizeof ticks/sizeof ticks[0];i++) {
+            captured_worker=NULL;
+            d2k_sched_tick(s,ticks[i]);
+            if(!captured_worker)continue;
+            launches++;
+            CHECK(ev_matches_flow(silent,&captured_worker->t->trigger_flow));
+            CHECK(captured_worker->trig_len==silent->shape_len &&
+                  !memcmp(captured_worker->trig,silent->shape,silent->shape_len));
+        }
+        capture_spawn=0;
+        CHECK(launches==1 && !queued_measurements(s) && measurements_in_flight(s)==1);
+        for(size_t i=0;i<s->task_count;i++)s->tasks[i]->th_live=0;
+        captured_worker=NULL;
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
+/* A full queue has just one deferred slot. Different flows compete for it
+   under the usual freshness rule instead of adding weight to each other. */
+static void deferred_udp_flows(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    d2k_sched_event_time(s,1000);
+    s->measure_start_seen=1;s->last_measure_start_ms=1000;
+    for(size_t i=0;i<SCHED_MAX_QUEUED_MEASUREMENTS;i++)test_task_at(s,i)->state=T_QUEUED;
+    d2k_ev e={.kind=D2K_EV_SHAPE,.transport=17,.family=4,
+              .low_port=52827,.high_port=3001,.shape_len=131,.shape={1}};
+    inet_pton(AF_INET,"100.64.0.2",e.low_ip);
+    inet_pton(AF_INET,"192.0.2.8",e.high_ip);
+    for(int i=0;i<2;i++) {
+        e.low_port=52827+i;
+        d2k_sched_event(s,&e);
+        CHECK(udp_ask_drain(s)==1);
+        task *t=deferred_pick(s);
+        CHECK(t && t->hot_count==1 && ev_matches_flow(&e,&t->trigger_flow));
+    }
+    CHECK(queued_measurements(s)==SCHED_MAX_QUEUED_MEASUREMENTS);
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
 static void game_flow_report(void) {
     d2k_catalog cat={0};
     d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
@@ -4578,6 +4677,8 @@ int main(void) {
     CHECK(!name_hard_excluded("okko.tvx"));
     queued_udp_endpoints();
     answered_udp_flow();
+    same_server_udp_flows();
+    deferred_udp_flows();
     game_flow_report();
     unknown_udp_endpoint();
     plan_news_scope();
