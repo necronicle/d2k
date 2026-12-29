@@ -562,20 +562,24 @@ static int budget_checks(void) {
         }
     }
     /* First response complete beyond the threshold. The second stream
-       must prove its own status and reach FIN during a transfer check. */
-    for (int mode=0; mode<3; mode++) {
+       must reach FIN during a transfer check. Its HTTP status does not
+       decide the outcome for 4xx: 404 (GET / on a googlevideo edge answers
+       so) is a server answer like 200; 5xx is a server error and does not
+       confirm the transfer. */
+    for (int mode=0; mode<4; mode++) {
         q_srv q = {.dg=3,.pk=80,.fin=1,.bytes=74200,.answered=1};
         q.flen = h3_headers_frame(q.frame, 3);
         if (mode==0) q.oneway_after=2;
         if (mode==1) q.frame[q.flen-1]=0xdb; /* :status 404 */
+        if (mode==2) q.frame[q.flen-1]=0xdc; /* :status 503 */
         quic_budget_io io={q_request,q_recv,q_progress,q_packets,&q};
         d2k_ver_result r={.level=D2K_VER_APPLICATION,.status=200,.body_complete=1};
         d2k_verify_quic_full_response_set(50);
         budget_quic(&io,50,25,&r);
         d2k_verify_quic_full_response_set(0);
         int want=mode==0 ? D2K_BUDGET_CUT :
-                 mode==1 ? D2K_BUDGET_NOT_APPLICABLE : D2K_BUDGET_PASSED;
-        if (r.budget!=want || r.budget_requests!=2 || (mode==2 && !q.fin)) {
+                 mode==2 ? D2K_BUDGET_NOT_APPLICABLE : D2K_BUDGET_PASSED;
+        if (r.budget!=want || r.budget_requests!=2 || (want==D2K_BUDGET_PASSED && !q.fin)) {
             fprintf(stderr,"second HTTP/3 stream mode=%d budget=%d req=%u fin=%d\n",
                     mode,r.budget,r.budget_requests,q.fin);
             fails++;

@@ -2486,7 +2486,13 @@ static void budget_quic(const quic_budget_io *io, int64_t deadline_ms, unsigned 
                            r->budget_packets, need);
                 return;
             }
-            if (full && (status < 200 || status >= 400)) {
+            /* 4xx — такой же ответ сервера, как 200: датаграммы идут, передача
+               идёт. GET / у плеча googlevideo штатно отвечает 404, и прежняя
+               проверка «status >= 400» объявляла рабочий план непроверенным
+               (sched.c понижал уровень до рукопожатия и выбрасывал кандидата).
+               Отказом считаем 451 (юридический отказ владельца имени) и 5xx:
+               ошибка сервера передачу не подтверждает. */
+            if (full && (status < 200 || status == 451 || status >= 500)) {
                 budget_say(r, D2K_BUDGET_NOT_APPLICABLE, "на %u-й запрос HTTP/3 получен статус %d, "
                            "передача не подтверждена", r->budget_requests, status);
                 return;
