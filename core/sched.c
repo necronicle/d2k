@@ -13207,6 +13207,23 @@ static task *deferred_pick(d2k_sched *s) {
     return NULL;
 }
 
+/* #111. Keep each unanswered flow cancellable, but let only one replay
+   measure the endpoint (the udp/[address]:port key used by cooldowns). */
+static int udp_replay_peer(const d2k_sched *s, const task *t, int include_queued) {
+    if (t->udp_client.proto != 17) return 0;
+    for (size_t i = 0; i < s->task_count; i++) {
+        const task *other = s->tasks[i];
+        if (other != t && other->udp_client.proto == 17 &&
+            (meas_state(other->state) || (include_queued && other->state == T_QUEUED)) &&
+            other->family == t->family && !strcmp(other->name, t->name)) return 1;
+    }
+    return 0;
+}
+
+static int udp_replay_busy(const d2k_sched *s, const task *t) {
+    return udp_replay_peer(s, t, 0);
+}
+
 /* ОЧЕРЕДЬ ЗАПОЛНЕНА — ПРИМЕТА НЕ ТЕРЯЕТСЯ (№58). Шестнадцать слотов держат
    первые подозрения страницы (реклама грузится раньше самого сайта), а
    подозрения самого сайта сбрасывались молча: в одном журнале 117 сбросов,
@@ -13233,6 +13250,21 @@ static int defer_suspicion(d2k_sched *s, task *t) {
                       "та же примета уже ждёт свободного места в очереди замеров");
         task_reset(s, t);
         return 1;
+    }
+    /* Preserve an independent target before comparing repeat counts or
+       freshness. Even before the first launch, queued siblings already
+       represent their UDP endpoint. The deferred slot itself never counts. */
+    if (cur) {
+        int incoming_extra = udp_replay_peer(s, t, 1);
+        int current_extra = udp_replay_peer(s, cur, 1);
+        if (incoming_extra != current_extra) {
+            task *extra = incoming_extra ? t : cur;
+            search_report(s, extra, s->now_ms, "queue-deferred", "none",
+                          "замер UDP этого адреса и порта уже запущен или ждёт в очереди");
+            task_reset(s, extra);
+            if (incoming_extra) return 1;
+            cur = NULL;
+        }
     }
     if (cur && t->hot_count > cur->hot_count) {
         /* МЕСТО ДЕРЖИТ ТОТ, О КОМ ПОВОДОВ БОЛЬШЕ, а при равенстве — более
@@ -13281,18 +13313,6 @@ static task *udp_replay_for_flow(d2k_sched *s, const d2k_ev *ev) {
             return t;
     }
     return NULL;
-}
-
-/* #111. Keep each unanswered flow cancellable, but let only one replay
-   measure the endpoint (the udp/[address]:port key used by cooldowns). */
-static int udp_replay_busy(const d2k_sched *s, const task *t) {
-    if (t->udp_client.proto != 17) return 0;
-    for (size_t i = 0; i < s->task_count; i++) {
-        const task *other = s->tasks[i];
-        if (other != t && other->udp_client.proto == 17 && meas_state(other->state) &&
-            other->family == t->family && !strcmp(other->name, t->name)) return 1;
-    }
-    return 0;
 }
 
 /* #108. A replay of an unidentified datagram can only ask whether the
@@ -19141,7 +19161,9 @@ static int queued_release(d2k_sched *s, int64_t now_ms) {
        ждущих по задаче 29) или если ждать больше нечего. Класс проверки
        молчания после приветствия (queued_response_priority) главнее обоих. */
     task *def = deferred_pick(s);
-    if (def && !udp_replay_busy(s, def) && (!t || (def->hot_count >= 2 &&
+    /* A repeated sibling must not evict an independent queued target
+       while its endpoint is still waiting for its first launch. */
+    if (def && !udp_replay_peer(s, def, t != NULL) && (!t || (def->hot_count >= 2 &&
                        def->queued_response_priority >= t->queued_response_priority))) {
         if (t) {
             say(s, "по %s место в очереди замеров уступило отложенной примете %s",
