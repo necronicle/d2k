@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -3428,6 +3428,11 @@ static void test_measured_udp_packet_scope(int family, int progress) {
     d2k_session_packet(s,packet,n,2,scratch,sizeof scratch,&out);
     CHECK(!d2k_session_raw_identity(s,&report.request.tuple,report.request.epoch,&report.request.generation,&prior)&&prior,
           "same-flow UDP reply not available to measurement");
+    /* The direct exchange precedes the trial. No trial reply may add a
+       second exchange until the existing RAW proof conditions hold. */
+    size_t direct=count_journal_kind(s,D2K_JRN_EXCHANGE);
+    CHECK(direct==1 && journal_code_seen(s,D2K_JRN_EXCHANGE,D2K_UDP_PROOF_NONE),
+          "missing pre-trial UDP reply");
     /* Measured trials must survive the ordinary initial parse window. */
     d2k_session_set_hook(s,D2K_HOOK_POSTROUTING);
     n=measured_udp_packet(packet,family,0,443,data,sizeof data);
@@ -3475,29 +3480,29 @@ static void test_measured_udp_packet_scope(int family, int progress) {
     d2k_session_packet(s,packet,n,11,scratch,sizeof scratch,&out);
     n=measured_udp_packet(packet,family,1,443,(const uint8_t *)"arbitrary",9);
     d2k_session_packet(s,packet,n,12,scratch,sizeof scratch,&out);
-    CHECK(jcount(s,D2K_JRN_EXCHANGE,0,NULL,NULL)==0,
+    CHECK(count_journal_kind(s,D2K_JRN_EXCHANGE)==direct,
           "RAW UDP arbitrary/empty/one-byte reply attributed as trial proof");
     if (progress) {
         n=measured_udp_packet(packet,family,1,443,(const uint8_t *)"server-timer",12);
         d2k_session_packet(s,packet,n,13,scratch,sizeof scratch,&out);
-        CHECK(count_journal_kind(s,D2K_JRN_EXCHANGE)==0,"RAW server burst promoted without client progress");
+        CHECK(count_journal_kind(s,D2K_JRN_EXCHANGE)==direct,"RAW server burst promoted without client progress");
         d2k_session_set_hook(s,D2K_HOOK_POSTROUTING);
         n=measured_udp_packet(packet,family,0,443,data,sizeof data);
         d2k_session_packet(s,packet,n,14,scratch,sizeof scratch,&out);
         d2k_session_set_hook(s,D2K_HOOK_FORWARD);
         n=measured_udp_packet(packet,family,1,443,(const uint8_t *)"server-timer",12);
         d2k_session_packet(s,packet,n,15,scratch,sizeof scratch,&out);
-        CHECK(count_journal_kind(s,D2K_JRN_EXCHANGE)==0,"RAW retransmitted request promoted server burst");
+        CHECK(count_journal_kind(s,D2K_JRN_EXCHANGE)==direct,"RAW retransmitted request promoted server burst");
         d2k_session_set_hook(s,D2K_HOOK_POSTROUTING);
         n=measured_udp_packet(packet,family,0,443,(const uint8_t *)"next-request",12);
         d2k_session_packet(s,packet,n,16,scratch,sizeof scratch,&out);
         d2k_session_set_hook(s,D2K_HOOK_FORWARD);
         n=measured_udp_packet(packet,family,1,443,(const uint8_t *)"arbitrary",9);
         d2k_session_packet(s,packet,n,17,scratch,sizeof scratch,&out);
-        CHECK(count_journal_kind(s,D2K_JRN_EXCHANGE)==0,"RAW repeated server bytes promoted progress");
+        CHECK(count_journal_kind(s,D2K_JRN_EXCHANGE)==direct,"RAW repeated server bytes promoted progress");
         n=measured_udp_packet(packet,family,1,443,(const uint8_t *)"server-timer",12);
         d2k_session_packet(s,packet,n,17,scratch,sizeof scratch,&out);
-        CHECK(count_journal_kind(s,D2K_JRN_EXCHANGE)==0,"RAW known periodic server data promoted progress");
+        CHECK(count_journal_kind(s,D2K_JRN_EXCHANGE)==direct,"RAW known periodic server data promoted progress");
         n=measured_udp_packet(packet,family,1,443,(const uint8_t *)"next-response",13);
         d2k_session_packet(s,packet,n,18,scratch,sizeof scratch,&out);
     } else {
@@ -3862,6 +3867,39 @@ static void test_foreign_udp_raw_snapshot(void) {
     d2k_session_free(s);
 }
 
+/* #108: only payload on the reverse tuple can retire the pending snapshot. */
+static void test_foreign_udp_reply(void) {
+    d2k_session *s=d2k_session_new(64,32);
+    CHECK(s!=NULL,"UDP reply fixture");
+    if(!s)return;
+    uint8_t pkt[512],buf[4096],request[131]={1},reply[48]={2};
+    d2k_result r;
+    d2k_session_set_hook(s,D2K_HOOK_POSTROUTING);
+    size_t n=build_udp_pkt(pkt,52827,3001,request,sizeof request);
+    d2k_session_packet(s,pkt,n,1000,buf,sizeof buf,&r);
+    CHECK(count_journal_kind(s,D2K_JRN_SHAPE)==1,"missing UDP snapshot");
+    d2k_session_set_hook(s,D2K_HOOK_PREROUTING);
+    for(int i=0;i<5;i++) {
+        n=build_udp_pkt(pkt,i==0?52828:52827,3001,reply,i==2?0:sizeof reply);
+        if(i==1)pkt[15]++;
+        swap_udp_ends(pkt);
+        d2k_session_packet(s,pkt,n,1100+i,buf,sizeof buf,&r);
+        CHECK(count_journal_kind(s,D2K_JRN_EXCHANGE)==(size_t)(i>=3),
+              "expected one UDP exchange only after matching nonempty reply");
+    }
+    const d2k_journal *j=d2k_session_journal(s);
+    const d2k_jrn_entry *shape=NULL;
+    for(size_t i=0;i<d2k_journal_count(j);i++) {
+        const d2k_jrn_entry *e=d2k_journal_at(j,i);
+        if(e->kind==D2K_JRN_SHAPE)shape=e;
+        if(e->kind!=D2K_JRN_EXCHANGE)continue;
+        CHECK(shape && d2k_key_equal(&shape->key,&e->key) && e->num==sizeof reply &&
+              e->code==D2K_UDP_PROOF_NONE && e->d_planned==D2K_PLANNED_NO &&
+              !e->execution_id,"UDP reply must carry the original tuple and no proof");
+    }
+    d2k_session_free(s);
+}
+
 int main(void) {
     D2K_TEST_NAT_NO_TABLE();
     test_udp_continue();
@@ -3876,6 +3914,7 @@ int main(void) {
     test_quic_long_stream();
     test_udp_raw_silence();
     test_foreign_udp_raw_snapshot();
+    test_foreign_udp_reply();
     test_flow_fact_udp();
     test_adopted_flows();
     test_udp_raw_experiment();
