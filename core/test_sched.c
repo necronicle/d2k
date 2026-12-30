@@ -19767,6 +19767,8 @@ own_first_test:
             quic_answer = D2K_V_INCONCLUSIVE; base_blocked_answer = 0;
             ver_answer = D2K_VER_APPLICATION;
             ver_budget_n = 1; ver_budget_seq[0] = D2K_BUDGET_PASSED; ver_budget_status = 404;
+            uint16_t saved_port = g_server_port;
+            g_server_port = 443; /* check_transfer: порт цели 443 + QUIC_STALL + planned=YES */
             d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
             saidbuf[0] = '\0';
             d2k_sched_set_say(s, collect_say, NULL);
@@ -19776,7 +19778,10 @@ own_first_test:
             ver_answer_port = port;
             forget_sent();
             d2k_ev h = ev_hello(17, port, name); d2k_sched_event(s, &h);
-            d2k_ev su = ev_suspect(17, port); d2k_sched_event(s, &su);
+            d2k_ev su = ev_suspect(17, port);
+            su.code = D2K_SUSPECT_QUIC_STALL;
+            su.planned = D2K_LINK_PLANNED_YES;
+            d2k_sched_event(s, &su);
             settle(s);
             d2k_ev ap = ev_applied(17, port); d2k_sched_event(s, &ap);
             spin(s, 40);
@@ -19789,6 +19794,7 @@ own_first_test:
             d2k_sched_free(s); d2k_catalog_free(&c);
             d2k_sched_quic_base_hook = NULL;
             d2k_sched_quic_seeded_hook = NULL;
+            g_server_port = saved_port;
             ver_budget_n = 0; ver_budget_status = 200;
             quic_stall_fixture = quic_complete_fixture = 0;
             quic_answer = D2K_V_OPAQUE;
