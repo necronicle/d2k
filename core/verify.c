@@ -2470,7 +2470,7 @@ static void budget_quic(const quic_budget_io *io, int64_t deadline_ms, unsigned 
         if (pk < 0) return;
         /* Apply the same transfer rule to the first and later streams
            before sending another request on this connection. */
-        if (full && (status < 200 || status >= 400)) {
+        if (full && !d2k_quic_transfer_status(status)) {
             budget_say(r, D2K_BUDGET_NOT_APPLICABLE, "на %u-й запрос HTTP/3 получен статус %d, "
                        "передача не подтверждена", r->budget_requests, status);
             return;

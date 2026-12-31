@@ -616,23 +616,38 @@ static int budget_checks(void) {
         assert(r.budget==D2K_BUDGET_NOT_APPLICABLE && r.budget_requests==1 &&
                q.answered==1 && r.budget_packets==80);
     }
-    /* First response complete beyond the threshold. The second stream
-       must prove its own status and reach FIN during a transfer check. */
-    for (int mode=0; mode<3; mode++) {
+    /* A completed 404 at the root demonstrates delivery. Every HTTP/3
+       stream must meet the same condition, even past the packet threshold. */
+    static const struct {
+        int first, second, stall, want;
+    } pairs[] = {
+        {200,200,1,D2K_BUDGET_CUT}, {200,200,0,D2K_BUDGET_PASSED},
+        {200,302,0,D2K_BUDGET_PASSED}, {200,404,0,D2K_BUDGET_PASSED},
+        {404,200,0,D2K_BUDGET_PASSED}, {404,404,0,D2K_BUDGET_PASSED},
+        {404,404,1,D2K_BUDGET_CUT}, {200,404,1,D2K_BUDGET_CUT},
+        {200,401,0,D2K_BUDGET_NOT_APPLICABLE}, {200,403,0,D2K_BUDGET_NOT_APPLICABLE},
+        {200,429,0,D2K_BUDGET_NOT_APPLICABLE}, {404,429,0,D2K_BUDGET_NOT_APPLICABLE},
+        {200,451,0,D2K_BUDGET_NOT_APPLICABLE}, {200,503,0,D2K_BUDGET_NOT_APPLICABLE}
+    };
+    for (size_t j=0;j<sizeof pairs/sizeof pairs[0];j++) {
         q_srv q = {.dg=3,.pk=80,.fin=1,.bytes=74200,.answered=1};
-        q.flen = h3_headers_frame(q.frame, 3);
-        if (mode==0) q.oneway_after=2;
-        if (mode==1) q.frame[q.flen-1]=0xdb; /* :status 404 */
+        int status=pairs[j].second;
+        /* QPACK literal with the static :status name, three decimal digits. */
+        const uint8_t frame[]={1,8,0,0,0x5f,10,3,
+            (uint8_t)('0'+status/100),(uint8_t)('0'+status/10%10),(uint8_t)('0'+status%10)};
+        memcpy(q.frame,frame,sizeof frame); q.flen=sizeof frame;
+        int parsed=0;
+        assert(!d2k_h3_status(frame,sizeof frame,&parsed) && parsed==status);
+        if (pairs[j].stall) q.oneway_after=2;
         quic_budget_io io={q_request,q_recv,q_progress,q_packets,&q,q_stalled};
-        d2k_ver_result r={.level=D2K_VER_APPLICATION,.status=200,.body_complete=1};
+        d2k_ver_result r={.level=D2K_VER_APPLICATION,.status=pairs[j].first,.body_complete=1};
         d2k_verify_quic_full_response_set(50);
         budget_quic(&io,50,25,&r);
         d2k_verify_quic_full_response_set(0);
-        int want=mode==0 ? D2K_BUDGET_CUT :
-                 mode==1 ? D2K_BUDGET_NOT_APPLICABLE : D2K_BUDGET_PASSED;
-        if (r.budget!=want || r.budget_requests!=2 || (mode==2 && !q.fin)) {
-            fprintf(stderr,"second HTTP/3 stream mode=%d budget=%d req=%u fin=%d\n",
-                    mode,r.budget,r.budget_requests,q.fin);
+        if ((int)r.budget!=pairs[j].want || r.budget_requests!=2 ||
+            r.status!=pairs[j].first || (r.budget==D2K_BUDGET_PASSED && !q.fin)) {
+            fprintf(stderr,"HTTP/3 %d/%d stall=%d budget=%d want=%d req=%u fin=%d\n",
+                    pairs[j].first,status,pairs[j].stall,r.budget,pairs[j].want,r.budget_requests,q.fin);
             fails++;
         }
     }
