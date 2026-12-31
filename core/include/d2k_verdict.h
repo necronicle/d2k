@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -316,6 +316,7 @@ typedef struct {
     /* Замер не состоялся (истёк срок подключения, d2k_dial_deadline_err):
      * не неубедительный замер и не отказ цели. */
     int         dial_deadline;
+    int         questions_pending; /* incomplete ordinary TCP measurement, no verdict */
     /* ТОЛЬКО У БАЗОВОГО ВОПРОСА (d2k_sched_tcp_base_hook, задача 32): триггер
      * целиком, одной записью, не прошёл ни разу из повторов и без ошибок
      * транспорта — блокировка на рукопожатии подтверждена первым вопросом

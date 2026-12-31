@@ -68,7 +68,7 @@ static void cname_lease(const char *target,int same_zone) {
         key[k-3]=1;
         size_t other=d2k_dns_question("sibling.instagram.com",1,51,query,sizeof query);
         CHECK(!d2k_dns_cache_reply(c,query,other,reply,sizeof reply,14));
-        CHECK(d2k_dns_cache_lookup(c,key,k,reply,sizeof reply,22,name,&due)==k+16);
+        CHECK(d2k_dns_cache_lookup(c,key,k,reply,sizeof reply,22,name,&due,NULL)==k+16);
         CHECK(!memcmp(reply+12,key+12,k-12) && reply[k+9]==6 && !memcmp(reply+k+12,rr+12,4));
         CHECK(due.port==443 && !strcmp(name,host) && !memcmp(due.ip,old,4));
         CHECK(d2k_dns_cache_reply(c,key,k,reply,sizeof reply,27)==k+16 && reply[k+9]==1);
@@ -104,7 +104,58 @@ static void cname_replacement(void) {
     d2k_dns_cache_free(c);
 }
 
+/* The stub resolver kept the CNAME after the address and both verification
+ * windows expired. Only the terminal A and failed SYN were observed again. */
+static void terminal_after_idle(void) {
+    const char *host="www.instagram.com",*alias="z-p42-instagram.c10r.instagram.com";
+    const char *dead="157.240.205.174";
+    const uint8_t ip[4]={57,144,252,34};
+    enum { EXACT, MOVED, NO_ALIAS, NO_TLS, OTHER_IP, DIRECT, RESET, MERGE, REAL_FIRST };
+    for(int mode=EXACT;mode<=REAL_FIRST;mode++) {
+        d2k_dns_pending *p=d2k_dns_pending_new();
+        d2k_dns_refresh j;
+        uint8_t q[512],query[512],out[512];
+        size_t n=d2k_dns_question(alias,1,15,q,sizeof q);
+        CHECK(p && n);
+        d2k_dns_pending_failed(p,host,dead,443);
+        CHECK(d2k_dns_pending_take(p,41,&j,query,sizeof query));
+        strcpy(j.canonical,alias);j.count=1;j.choices[0].until=31;
+        memcpy(j.choices[0].ip,ip,4);
+        CHECK(d2k_dns_refresh_confirm(&j,j.generation,host,ip,30,31));
+        CHECK(d2k_dns_pending_finish(p,&j,1));
+        CHECK(d2k_dns_pending_reply(p,q,n,out,sizeof out,2)==n+16);
+        CHECK(!d2k_dns_pending_reply(p,q,n,out,sizeof out,301));
+        if(mode==RESET)d2k_dns_pending_reset(p);
+        if(mode==REAL_FIRST)d2k_dns_pending_failed(p,host,dead,443);
+        if(mode==DIRECT)d2k_dns_pending_failed(p,alias,dead,443);
+        else d2k_dns_pending_syn_failed(p,alias,mode==OTHER_IP?"157.240.205.175":dead,443);
+        if(mode==MERGE)d2k_dns_pending_failed(p,host,dead,443);
+        CHECK(d2k_dns_pending_take(p,42,&j,query,sizeof query));
+        if(mode==OTHER_IP || mode==DIRECT || mode==RESET){
+            CHECK(!strcmp(j.name,alias));
+            d2k_dns_pending_free(p);continue;
+        }
+        CHECK(!strcmp(j.name,host));
+        CHECK(!d2k_dns_pending_reply(p,q,n,out,sizeof out,302));
+        if(mode!=NO_ALIAS && mode!=MERGE && mode!=REAL_FIRST)
+            strcpy(j.canonical,mode==MOVED?"other.c10r.instagram.com":alias);
+        j.count=1;j.choices[0].until=331;
+        memcpy(j.choices[0].ip,ip,4);
+        CHECK(!d2k_dns_refresh_confirm(&j,j.generation,alias,ip,30,331));
+        if(mode!=NO_TLS)CHECK(d2k_dns_refresh_confirm(&j,j.generation,host,ip,30,331));
+        int ok=mode==EXACT || mode==MERGE || mode==REAL_FIRST;
+        CHECK(d2k_dns_pending_finish(p,&j,303)==ok);
+        CHECK(d2k_dns_pending_reply(p,q,n,out,sizeof out,304)==(mode==EXACT?n+16:0));
+        n=d2k_dns_question(host,1,15,q,sizeof q);
+        CHECK(d2k_dns_pending_reply(p,q,n,out,sizeof out,304)==(ok?n+16:0));
+        CHECK(!d2k_dns_pending_reply(p,q,n,out,sizeof out,331));
+        CHECK(!d2k_dns_pending_take(p,43,&j,query,sizeof query));
+        d2k_dns_pending_free(p);
+    }
+}
+
 int main(void) {
+    terminal_after_idle();
     cname_lease("Edge.c10r.Instagram.com",1);
     cname_lease("not_a_hostname.instagram.com",0);
     cname_lease("edge.facebook.com",0);

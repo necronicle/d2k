@@ -475,7 +475,8 @@ typedef enum {
     D2K_QAD_NO_HANDSHAKE, /* фильтр прошёл, а рукопожатия нет: не прошло */
     D2K_QAD_CUT           /* рукопожатие есть, поток встал без полного ответа
                              ниже порога (или с дырой перед FIN): не прошло */,
-    D2K_QAD_SERVER_HELLO  /* повтор снимка: начало ServerHello, HTTP/3 не измерен */
+    D2K_QAD_SERVER_HELLO, /* повтор снимка: начало ServerHello, HTTP/3 не измерен */
+    D2K_QAD_MIXED         /* только часть независимых повторов дала ServerHello */
 } d2k_quic_arm_data_verdict;
 
 /* Вердикт по наблюдениям одного соединения — без сети и одно правило для
@@ -542,7 +543,7 @@ static inline d2k_quic_arm_data_verdict d2k_quic_arm_data_judge_limited(
 typedef struct {
     int64_t rto_ms;
     int64_t last_prog_ms; /* когда последний раз выросли РАЗНЫЕ байты ответа */
-    int64_t probe_ms;     /* когда ушёл PING, на который ждём ответ; 0 — нет */
+    int64_t probe_ms;     /* последняя попытка PING с начала паузы, 0 — не было */
     uint64_t prog_seen;
     uint64_t wire_seen;
     uint64_t wire_at_probe; /* входящие байты на момент первого PING без ответа */
@@ -600,14 +601,17 @@ static inline int d2k_qstall_step(d2k_qstall *st, int64_t now_ms, uint64_t prog_
     }
     /* Подтверждение нашего пакета — и только оно — закрывает вопрос. */
     if (st->probe_pn_set && have_ack && acked_pn >= st->probe_pn) {
-        st->probe_ms = 0;
+        /* Сохраняем время отправки. Быстрый ACK не должен запускать
+           новый PING на каждом опросе до следующего RTO. */
         st->probe_pn_set = 0;
         st->unanswered = 0;
         return D2K_QSTALL_GOING;
     }
     if (now_ms - st->probe_ms < st->rto_ms) return D2K_QSTALL_GOING;
     if (!st->probe_pn_set) {
-        /* PING не ушёл: спрашиваем снова, но неотвеченным это не считаем. */
+        /* Предыдущий PING подтверждён или не ушёл. Начинаем отсчёт
+           входящих байтов заново, если нет неотвеченной попытки. */
+        if (!st->unanswered) st->wire_at_probe = st->wire_seen;
         st->probe_ms = now_ms;
         return D2K_QSTALL_PROBE;
     }
@@ -795,7 +799,7 @@ typedef struct {
        входе). Только он ведёт к снятию QUIC (stall_cut планировщика). */
     int               data_cut_seen;
     int               prefer_known_handshake; /* Input: compare catalog plans before new questions. */
-    int               handshake_stall_seen; /* Output: two direct attempts without a handshake. */
+    int               handshake_stall_seen; /* Two HTTP/3 attempts or a complete 0/3 snapshot series. */
     uint32_t          handshake_deadline_ms; /* Match the direct attempt when checking a catalog plan. */
     int               handshake_replay_only; /* Input: the client offer needs exact ECH replay. */
     unsigned          profile_blob; /* Input: measured original blob index + 1, once per snapshot. */

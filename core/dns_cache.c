@@ -94,6 +94,22 @@ static void schedule_refresh(d2k_dns_cache *c,entry *e,uint64_t now,int demand,i
     if(!c->next || e->refresh<c->next)c->next=e->refresh;
 }
 
+void d2k_dns_cache_client(d2k_dns_cache *c,const char *name,const uint8_t *ip,unsigned w,uint64_t now) {
+    if(!c || !c->tick || !name || !ip || (w!=4 && w!=16))return;
+    uint8_t q[MAX_Q];
+    size_t len=d2k_dns_question(name,w==16?28:1,0,q,sizeof q);
+    if(!len)return;
+    lower(q+12,len-16);
+    entry *e=slot(c,q+12,len-16,w,now,0);
+    /* Only a current HTTPS answer for the original identity counts. An
+     * optional CNAME key has no addresses of its own. */
+    if(!e || e->origin.port!=443)return;
+    for(unsigned i=0;i<e->count;i++)if(!memcmp(e->ip+i*w,ip,w)){
+        schedule_refresh(c,e,now,1,0);
+        return;
+    }
+}
+
 int d2k_dns_store(d2k_dns_cache *c,const char *name,const uint8_t *ips,
                   size_t count,uint32_t ttl,uint64_t now,const d2k_dns_origin *origin) {
     return d2k_dns_store_answer(c,name,ips,count,ttl,now,origin,NULL);
@@ -165,7 +181,9 @@ int d2k_dns_store_answer(d2k_dns_cache *c,const char *name,const uint8_t *ips,
 
 static int due(entry *,uint64_t,char [254],d2k_dns_origin *);
 size_t d2k_dns_cache_lookup(d2k_dns_cache *c,const uint8_t *q,size_t len,
-                           uint8_t *out,size_t cap,uint64_t now,char name[254],d2k_dns_origin *failed) {
+                           uint8_t *out,size_t cap,uint64_t now,char name[254],d2k_dns_origin *failed,
+                           d2k_dns_origin *expired) {
+    if(expired)expired->width=0;
     static const uint8_t opt[]={0,0,41,2,0,0,0,0,0,0,0};
     if(!c || !q || !out || len<17 || len>MAX_Q+sizeof opt || q[2]!=1 ||
        (q[3]&~0x20) || q[4] || q[5]!=1 || q[6] || q[7] || q[8] || q[9] ||
@@ -188,8 +206,12 @@ size_t d2k_dns_cache_lookup(d2k_dns_cache *c,const uint8_t *q,size_t len,
     }
     memcpy(key,q+12,n);
     lower(key,n);
-    entry *e=slot(c,key,n,w,now,0);
+    entry *e=slot(c,key,n,w,expired?0:now,0);
     if(!e)return 0;
+    if(e->expires<=now){
+        if(expired && e->count && e->origin.port==443)*expired=e->origin;
+        return 0;
+    }
     if(!e->count) {
         if(!e->peer)return 0;
         entry *source=&c->slots[e->peer-1];
@@ -220,10 +242,7 @@ void d2k_dns_cache_clear(d2k_dns_cache *c) {
     if(c) memset(c,0,sizeof *c);
 }
 
-static int due(entry *e,uint64_t now,char name[254],d2k_dns_origin *failed) {
-    /* A timer may still request new evidence after expiry. The lookup
-     * path independently refuses to serve an expired address. */
-    if(!e->refresh || now<e->refresh || now>=e->renew_until)return 0;
+static int entry_name(const entry *e,char name[254]) {
     const uint8_t *key=e->key;
     size_t n=e->length;
     size_t k=0;
@@ -234,6 +253,28 @@ static int due(entry *e,uint64_t now,char name[254],d2k_dns_origin *failed) {
         memcpy(name+k,key+i,l);k+=l;i+=l;
     }
     name[k]=0;
+    return k!=0;
+}
+
+int d2k_dns_cache_owner_hint(d2k_dns_cache *c,const char *terminal,
+                             const uint8_t failed[4],char original[254]) {
+    if(!c || !terminal || !failed || !original)return 0;
+    uint8_t q[MAX_Q];
+    size_t len=d2k_dns_question(terminal,1,0,q,sizeof q);
+    if(!len)return 0;
+    lower(q+12,len-16);
+    entry *key=slot(c,q+12,len-16,4,0,0);
+    if(!key || key->count || !key->peer)return 0;
+    entry *e=&c->slots[key->peer-1];
+    if(!e->count || e->peer!=key-c->slots+1 || e->origin.width!=4 ||
+       e->origin.port!=443 || memcmp(e->origin.ip,failed,4))return 0;
+    return entry_name(e,original);
+}
+
+static int due(entry *e,uint64_t now,char name[254],d2k_dns_origin *failed) {
+    /* A timer may still request new evidence after expiry. The lookup
+     * path independently refuses to serve an expired address. */
+    if(!e->refresh || now<e->refresh || now>=e->renew_until || !entry_name(e,name))return 0;
     *failed=e->origin;
     e->refresh=(++e->attempts==1 && e->renew_until-now>RETRY_DELAY)?now+RETRY_DELAY:0;
     return 1;
@@ -253,5 +294,5 @@ uint64_t d2k_dns_cache_timer(d2k_dns_cache *c,uint64_t now,char name[254],d2k_dn
 }
 size_t d2k_dns_cache_reply(d2k_dns_cache *c,const uint8_t *q,size_t len,
                            uint8_t *out,size_t cap,uint64_t now) {
-    return d2k_dns_cache_lookup(c,q,len,out,cap,now,NULL,NULL);
+    return d2k_dns_cache_lookup(c,q,len,out,cap,now,NULL,NULL,NULL);
 }

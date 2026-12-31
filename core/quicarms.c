@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -177,6 +177,11 @@ static int ask_q(d2k_quic_arm_context *c, d2k_quic_arm *r, d2k_quic_arm_question
         step->data_note[len] = 0;
     } else {
         snprintf(step->data_note,sizeof step->data_note,"%s",d.note);
+    }
+    if (d.verdict == D2K_QAD_MIXED) {
+        r->incomplete=1;
+        *measured=0;
+        return 0;
     }
     if (d.verdict == D2K_QAD_SERVER_HELLO) {
         /* Keep a handshake candidate for the normal verifier. It cannot

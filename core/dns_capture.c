@@ -153,6 +153,8 @@ int d2k_dns_capture_answer(const uint8_t *packet,size_t len,d2k_dns_answer *out)
                 if (ttl>INT32_MAX) ttl=0;
                 if (ttl<out->ttl) out->ttl=ttl;
                 if (type==5) {
+                    if(!hops && !alias[0])out->cname_ttl=ttl;
+                    else if(ttl<out->cname_ttl)out->cname_ttl=ttl;
                     char target[256]; size_t end=pos;
                     if (!read_name(dns,dns_len,&end,target) || end!=pos+size ||
                         (alias[0] && strcasecmp(alias,target))) return 0;
@@ -384,6 +386,14 @@ void d2k_dns_capture_drain_full(struct d2k_dns_capture *c,int64_t now,d2k_dns_ca
     d2k_dns_capture_answer_fn a,void *ctx) {(void)c;(void)now;(void)f;(void)a;(void)ctx;}
 void d2k_dns_capture_free(struct d2k_dns_capture *c) {(void)c;}
 #endif
+
+int d2k_dns_capture_wake_fd(const struct d2k_dns_capture *c) {
+#ifdef __linux__
+    return c && c->syn ? c->answer_fd : -1;
+#else
+    (void)c;return -1;
+#endif
+}
 
 void d2k_dns_capture_on_timeout(struct d2k_dns_capture *c,d2k_syn_timeout_fn fn,void *ctx) {
 #ifdef __linux__

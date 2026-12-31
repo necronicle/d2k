@@ -84,6 +84,15 @@ static size_t count_journal_kind(const d2k_session *s, int kind) {
     return c;
 }
 
+static uint8_t named_hello_side(const d2k_session *s) {
+    const d2k_journal *j=d2k_session_journal(s);
+    for(size_t i=0;i<d2k_journal_count(j);i++) {
+        const d2k_jrn_entry *e=d2k_journal_at(j,i);
+        if(e && e->kind==D2K_JRN_HELLO_SNI)return e->d_client_side;
+    }
+    return 0;
+}
+
 /* Встречалась ли запись такого вида С ТАКИМ КОДОМ. Вид без кода у обмена
    ничего не говорит: весь смысл D2K_JRN_EXCHANGE для UDP лежит в коде
    (D2K_UDP_PROOF_*), и «обмен был» без него читается как успех, которым он
@@ -2248,6 +2257,49 @@ static d2k_session *stall_flow(uint16_t cport, int rev) {
     return s;
 }
 
+/* Два клиента за SNAT, каждый получил все три ответа HTTP/3. Для одного
+   очередь видела 44 отправки, conntrack 43, оба увидели 92 ответа. Проверяем
+   также короткий обмен, который целиком помещается в окно очереди. */
+static void test_quic_forward_gap_after_progress(void) {
+    const uint64_t S = 1000000000ull;
+    const uint16_t port = 50431;
+    for (int small = 0; small <= 1; small++) {
+        unsigned tx = small ? 6 : 44, rx = small ? 5 : 92;
+        d2k_session *s = stall_flow(port, (int)rx);
+        CHECK(s != NULL, "QUIC forward gap: session");
+        if (!s) return;
+        uint8_t pkt[1300], buf[4096], tail[40] = {0x40};
+        d2k_result result;
+        size_t n = build_udp_pkt(pkt, port, 443, tail, sizeof tail);
+        for (unsigned i = 1; i < tx; ++i)
+            d2k_session_packet(s, pkt, n, S + S / 4 + i, buf, sizeof buf, &result);
+        ct_write(port, tx - 1, rx, 1);
+        d2k_session_sweep(s, 3 * S);
+        d2k_session_sweep(s, 4 * S);
+        CHECK(d2k_session_suspects(s) == 0,
+              "QUIC forward gap: completed exchange mistaken for Initial silence");
+
+        /* После простоя идут новые отправки. В коротком опыте очередь
+           по-прежнему видит их все, расхождение на единицу остаётся. */
+        if (small) {
+            d2k_session_packet(s, pkt, n, 4 * S + 1, buf, sizeof buf, &result);
+            d2k_session_packet(s, pkt, n, 4 * S + 2, buf, sizeof buf, &result);
+        }
+        ct_write(port, tx + 1, rx, 1);
+        d2k_session_sweep(s, 5 * S);
+        CHECK(!d2k_session_suspects(s), "QUIC forward gap: one burst after idle");
+        if (small)
+            d2k_session_packet(s, pkt, n, 5 * S + 1, buf, sizeof buf, &result);
+        ct_write(port, tx + 2, rx, 1);
+        d2k_session_sweep(s, 6 * S);
+        CHECK(d2k_session_suspects(s) == 1 &&
+              last_suspect_code(s) == D2K_SUSPECT_QUIC_STALL,
+              "QUIC forward gap: subsequent stall missed or misclassified");
+        d2k_session_free(s);
+    }
+    ct_write(0, 0, 0, 0);
+}
+
 static void test_quic_replies_outside_queue(void) {
     const uint64_t S = 1000000000ull;
     const uint16_t port = 50430;
@@ -2559,7 +2611,7 @@ static void test_udp_raw_experiment(void) {
     d2k_addr_probe_flow f = {0};
     f.family = 4; f.transport = 17;
     memcpy(f.src_ip4, "\xc0\xa8\x01\x43", 4); memcpy(f.dst_ip4, "\x01\x02\x03\x04", 4);
-    f.src_port_be = (uint16_t)((cport >> 8) | ((cport & 0xff) << 8)); f.dst_port_be = (uint16_t)(0x01bb >> 8 | (0xbb << 8));
+    f.src_port_be = htons(cport); f.dst_port_be = htons(443);
     uint8_t trial[16] = {0x16, 0x01};
     d2k_plan *p = NULL;
     CHECK(!d2k_plan_load(raw_plan_voice, sizeof raw_plan_voice, &p, err, sizeof err) &&
@@ -3203,6 +3255,7 @@ static void test_quic_no_proof_ask(void) {
         /* Заглушённый на вид: от сервера только длинные заголовки, коротких
            полётов шесть, рукопожатие не кончилось. */
         d2k_session *s = quic_flow_first_byte(50420, 6, 0xc3);
+        CHECK(named_hello_side(s)==D2K_CLIENT_SIDE_HIGH,"IPv4 QUIC HELLO lost client side");
         CHECK(count_journal_kind(s, D2K_JRN_HELLO_SNI) == 1,
               "стенд не записал приветствие с именем");
         CHECK(count_journal_kind(s, D2K_JRN_EXCHANGE) == 1,
@@ -3428,8 +3481,8 @@ static void test_measured_udp_packet_scope(int family, int progress) {
     d2k_session_packet(s,packet,n,2,scratch,sizeof scratch,&out);
     CHECK(!d2k_session_raw_identity(s,&report.request.tuple,report.request.epoch,&report.request.generation,&prior)&&prior,
           "same-flow UDP reply not available to measurement");
-    /* The direct exchange precedes the trial. No trial reply may add a
-       second exchange until the existing RAW proof conditions hold. */
+    /* A direct datagram before the measured trial has no protocol proof.
+       Subsequent replies still require independent evidence. */
     size_t direct=count_journal_kind(s,D2K_JRN_EXCHANGE);
     CHECK(direct==1 && journal_code_seen(s,D2K_JRN_EXCHANGE,D2K_UDP_PROOF_NONE),
           "missing pre-trial UDP reply");
@@ -3867,7 +3920,284 @@ static void test_foreign_udp_raw_snapshot(void) {
     d2k_session_free(s);
 }
 
-/* #108: only payload on the reverse tuple can retire the pending snapshot. */
+/* Timings and UDP payload totals from a short HTTP/3 request that stopped
+ * on stream three, and a single large response that stopped mid-body.
+ * Only the eight packets per direction plus requested CT totals are given
+ * to the session. Neither the hostname nor the exact byte count is a key. */
+enum tail_mode { TAIL_SHORT, TAIL_LARGE, TAIL_PACED, TAIL_RESUME, TAIL_IDLE,
+                 TAIL_BYTES, TAIL_NOTX, TAIL_GAP, TAIL_RESET, TAIL_NOACCT,
+                 TAIL_UPLOAD, TAIL_NOBYTES, TAIL_QUIET, TAIL_SLOW,
+                 TAIL_TRIPLES, TAIL_EARLY, TAIL_LEAD, TAIL_LEAD_SIZE,
+                 TAIL_CHANGED_COUNT, TAIL_SINGLES, TAIL_TRIPLES_PACED,
+                 TAIL_TRIPLES_RESUME, TAIL_LATE_HEADER, TAIL_CROSS_RESET,
+                 TAIL_TIMER_SLIP, TAIL_BATCH, TAIL_BATCH_TX, TAIL_BATCH_TRIPLE,
+                 TAIL_BATCH_SPLIT, TAIL_BATCH_MIXED, TAIL_BATCH_DENSE, TAIL_BATCH_LATE,
+                 TAIL_BATCH_DENSE_SIZE, TAIL_BATCH_DENSE_RESUME, TAIL_BATCH_DENSE_MISSING,
+                 TAIL_BATCH_SPLIT_SIZE, TAIL_BATCH_SPLIT_SHIFT, TAIL_BATCH_SPLIT_GAP,
+                 TAIL_BATCH_MIXED_SIZE, TAIL_BATCH_MIXED_PACED, TAIL_BATCH_MIXED_RESUME,
+                 TAIL_BATCH_LATE_PACED, TAIL_BATCH_STEADY,
+                 TAIL_BATCH_TX_STEADY, TAIL_BATCH_NO_SHORT,
+                 TAIL_BATCH_RESUME, TAIL_BATCH_GAP, TAIL_BATCH_RESET,
+                 TAIL_BATCH_SIZE, TAIL_BATCH_ACK, TAIL_BATCH_PAIR,
+                 TAIL_BATCH_NO_BYTES, TAIL_BATCH_WIRE, TAIL_BATCH_IDLE };
+struct tail_case {
+    enum tail_mode mode;
+    unsigned family, ms, queries;
+};
+
+/* IPv6 from a LAN client. These are actual cumulative conntrack totals,
+ * not the lengths reported by the HTTP/3 library. The forwarder publishes
+ * several packets in a single update. Only the direct cases may trigger. */
+static int batch_query(const struct tail_case *c, d2k_ct_info *ci) {
+    static const unsigned rx[][5]={
+        {0,8,13,5728,8199}, {543,31,108,7904,118212}, {887,92,213,10972,244584},
+        {1912,96,217,11166,249432}, {2933,98,217,11262,249432},
+        {3958,101,219,11407,251856}, {6005,102,221,11456,254280},
+        {7032,104,221,11552,254280}
+    };
+    static const unsigned tx[][5]={
+        {0,8,14,5728,8296}, {842,31,120,7914,132691}, {1476,92,240,11001,277945},
+        {2500,97,242,11244,280369}, {3525,98,244,11295,282793},
+        {4550,100,244,11391,282793}, {6597,101,246,11442,285217},
+        {7623,103,246,11538,285217}
+    };
+    static const unsigned triple[][5]={
+        {0,8,14,5728,8296}, {212,31,103,7881,118629}, {396,71,205,9964,242065},
+        {1422,80,211,10405,249337}, {2446,82,211,10501,249337},
+        {3467,85,213,10648,251761}, {5516,86,215,10699,254185},
+        {6540,88,215,10795,254185}
+    };
+    static const unsigned late[][5]={
+        {0,8,13,5728,8199}, {198,29,176,7731,210178}, {202,33,178,8109,212674},
+        {1203,108,476,12102,572907},
+        {2226,111,478,12250,575331}, {3250,112,480,12302,577755},
+        {4273,114,480,12398,577755}, {5297,115,482,12450,580179},
+        {7346,117,482,12546,580179}, {10419,118,484,12598,582603}
+    };
+    static const unsigned split[][5]={
+        {0,8,13,5728,8199}, {358,32,105,7989,118760}, {477,78,207,10359,242190},
+        {1501,86,213,10749,249462}, {2524,89,213,10896,249462},
+        {3551,92,215,11043,251886}, {5598,93,217,11094,254310},
+        {6623,95,217,11190,254310}
+    };
+    static const unsigned mixed[][5]={
+        {0,8,13,5728,8199}, {538,79,211,10511,248218}, {1562,88,216,10954,254278},
+        {2589,91,218,11101,256702}, {3612,94,220,11248,259126},
+        {5659,95,222,11299,261550}, {6683,97,222,11395,261550},
+        {10781,98,224,11446,263974}
+    };
+    static const unsigned dense[][5]={
+        {42,1,1,1248,1248}, {400,31,235,7753,283423}, {574,92,540,11014,652912},
+        {1597,100,544,11406,657760}, {2622,103,546,11554,660184},
+        {3644,106,548,11702,662608}, {5694,107,550,11754,665032},
+        {6717,109,550,11850,665032}
+    };
+    enum tail_mode m=c->mode;
+    unsigned ms=c->ms;
+    const unsigned (*seq)[5]=m==TAIL_BATCH_TX?tx:rx;
+    unsigned i=0, count=sizeof rx/sizeof rx[0];
+    if(m==TAIL_BATCH_TRIPLE)seq=triple;
+    if(m==TAIL_BATCH_SPLIT || (m>=TAIL_BATCH_SPLIT_SIZE && m<=TAIL_BATCH_SPLIT_GAP))seq=split;
+    if(m==TAIL_BATCH_MIXED || (m>=TAIL_BATCH_MIXED_SIZE && m<=TAIL_BATCH_MIXED_RESUME))seq=mixed;
+    if(m==TAIL_BATCH_DENSE || (m>=TAIL_BATCH_DENSE_SIZE && m<=TAIL_BATCH_DENSE_MISSING))seq=dense;
+    if(m==TAIL_BATCH_LATE || m==TAIL_BATCH_LATE_PACED) {
+        seq=late; count=sizeof late/sizeof late[0];
+    }
+    while(i+1<count && ms>=seq[i+1][0])i++;
+    ci->counters_known=1;
+    ci->orig_pkts=seq[i][1]; ci->reply_pkts=seq[i][2];
+    ci->orig_bytes=seq[i][3]; ci->reply_bytes=seq[i][4];
+    if(m==TAIL_BATCH_DENSE_SIZE && i>=4)ci->orig_bytes++;
+    if(m==TAIL_BATCH_DENSE_RESUME && ms>=6100) {
+        ci->orig_pkts+=11; ci->reply_pkts+=35;
+        ci->orig_bytes+=608; ci->reply_bytes+=42100;
+    }
+    if(m==TAIL_BATCH_DENSE_MISSING && i>=7) {
+        ci->orig_pkts=107; ci->orig_bytes=11754;
+    }
+    if(m==TAIL_BATCH_SPLIT_SIZE && i>=4)ci->orig_bytes++;
+    if(m==TAIL_BATCH_SPLIT_SHIFT && i==3)ci->orig_bytes++;
+    if(m==TAIL_BATCH_SPLIT_GAP && i==4)return -1;
+    if(m==TAIL_BATCH_MIXED_SIZE && i>=4)ci->orig_bytes++;
+    if(m==TAIL_BATCH_MIXED_PACED && ms>=2589) {
+        unsigned n=1+(ms>=4637)+(ms>=6685)+(ms>=8733);
+        unsigned k=1+(ms>=4637)+(ms>=7709);
+        ci->orig_pkts=88+n+2*k; ci->reply_pkts=216+2*n;
+        ci->orig_bytes=10954+51*n+96*k; ci->reply_bytes=254278+2424*n;
+    }
+    if(m==TAIL_BATCH_MIXED_RESUME && ms>=11012) {
+        ci->orig_pkts+=14; ci->reply_pkts+=38;
+        ci->orig_bytes+=710; ci->reply_bytes+=44400;
+    }
+    if(m==TAIL_BATCH_LATE_PACED && ms>=2226) {
+        unsigned n=1+(ms>=4274)+(ms>=6322)+(ms>=8370);
+        unsigned k=1+(ms>=5298)+(ms>=7346);
+        ci->orig_pkts=108+n+2*k; ci->reply_pkts=476+2*n;
+        ci->orig_bytes=12102+52*n+96*k; ci->reply_bytes=572907+2424*n;
+    }
+    if(m==TAIL_BATCH_GAP && ms>=3000 && ms<4000)return -1;
+    if(m==TAIL_BATCH_RESET && ms>=3000 && ms<4000)ci->orig_pkts=10;
+    if(m==TAIL_BATCH_NO_BYTES && ms>=3000 && ms<4000)ci->orig_bytes=0;
+    if(m==TAIL_BATCH_SIZE && i>=5)ci->reply_bytes++;
+    if(m==TAIL_BATCH_ACK && i>=6)ci->orig_bytes++;
+    if(m==TAIL_BATCH_PAIR && i>=7)ci->orig_bytes++;
+    if(m==TAIL_BATCH_WIRE)ci->orig_bytes+=44*ci->orig_pkts;
+    if(m==TAIL_BATCH_RESUME && ms>=6300) {
+        ci->orig_pkts+=11; ci->reply_pkts+=35;
+        ci->orig_bytes+=608; ci->reply_bytes+=42100;
+    }
+    if((m==TAIL_BATCH_STEADY || m==TAIL_BATCH_TX_STEADY) && i>=3) {
+        /* Three identical pairs, each followed by the same client traffic. */
+        unsigned n=(ms>=1912)+(ms>=3958)+(ms>=6005);
+        unsigned k=(ms>=2933)+(ms>=4981)+(ms>=7032);
+        if(m==TAIL_BATCH_TX_STEADY)k=2+(ms>=2933)+(ms>=4981);
+        ci->orig_pkts=92+n+2*k; ci->reply_pkts=213+2*n;
+        ci->orig_bytes=10972+49*n+96*k; ci->reply_bytes=244584+2424*n;
+    }
+    if(m==TAIL_BATCH_IDLE && i>=6) {
+        ci->orig_pkts=102; ci->orig_bytes=11456;
+    }
+    return 0;
+}
+
+static int tail_query(void *ctx, const d2k_ct_tuple *t, d2k_ct_info *ci) {
+    struct tail_case *c=ctx;
+    enum tail_mode mode=c->mode;
+    unsigned ms=c->ms;
+    c->queries++;
+    CHECK(t->proto==17 && t->family==c->family &&
+          256u*t->sport_be[0]+t->sport_be[1]==49001 &&
+          256u*t->dport_be[0]+t->dport_be[1]==443, "QUIC tail: wrong tuple");
+    if(mode>=TAIL_BATCH)return batch_query(c,ci);
+    if(mode==TAIL_GAP && ms>=1200 && ms<1800)return -1;
+    unsigned n=(ms>=724)+(ms>=1315)+(ms>=2493);
+    if(mode==TAIL_PACED)n=(ms>=724)+(ms>=1315)+(ms>=1906);
+    if(mode==TAIL_IDLE)n=0;
+    if(mode==TAIL_SLOW)n=(ms>=724)+(ms>=831)+(ms>=1700)+(ms>=2300);
+    unsigned o=31, r=24, ob=2749, rb=13365;
+    if(mode==TAIL_TIMER_SLIP) {
+        n=(ms>=736)+(ms>=1303)+(ms>=2435);
+        o=92+2*n; r=88+2*n;
+        ob=5273+88*n; rb=96324+2400*n;
+    } else if(mode==TAIL_TRIPLES || mode==TAIL_TRIPLES_PACED ||
+              mode==TAIL_TRIPLES_RESUME) {
+        n=(ms>=839)+(ms>=1424)+(ms>=(mode==TAIL_TRIPLES_PACED?2009:2592));
+        o=220+3*n; r=216+3*n;
+        ob=10999+135*n; rb=247302+2451*n;
+        if(mode==TAIL_TRIPLES_RESUME && ms>=2760){o+=9;ob+=411;r+=15;rb+=13981;}
+    } else if(mode==TAIL_EARLY) {
+        n=(ms>=569)+(ms>=852)+(ms>=1417)+(ms>=2547);
+        o=90+2*n; r=86+2*n;
+        ob=5185+88*n; rb=93928+2400*n;
+    } else if(mode==TAIL_LEAD || mode==TAIL_LEAD_SIZE || mode==TAIL_SINGLES ||
+              mode==TAIL_LATE_HEADER) {
+        unsigned lead=ms>=707;
+        n=lead+(mode==TAIL_SINGLES?1:2)*((ms>=1278)+(ms>=2419));
+        o=88+n; r=84+n;
+        ob=5097+44*n; rb=88944+1200*n;
+        if(mode==TAIL_LEAD_SIZE && lead)rb--;
+    } else if(mode==TAIL_LARGE) {
+        o=92+2*n; r=88+2*n;
+        ob=5273+88*n; rb=96324+2400*n;
+    } else if(mode!=TAIL_QUIET) {
+        r+=2*n;rb+=323*n;
+        if(mode!=TAIL_NOTX && mode!=TAIL_IDLE) {
+            unsigned req=(ms>=1158)+(ms>=2358), ping=(ms>=1207)+(ms>=2208);
+            o+=2*n+req+ping; ob+=86*n+80*req+41*ping;
+        }
+        if(mode==TAIL_RESUME && ms>=2575){o+=10;ob+=430;r+=19;rb+=17683;}
+        if(mode==TAIL_BYTES && ms>=1315)rb++;
+        if(mode==TAIL_CHANGED_COUNT && ms>=1315) {
+            r++; rb-=c->family==6?48:28;
+        }
+        if(mode==TAIL_RESET && ms>=1200){o-=10;r-=10;ob-=900;rb-=3800;}
+        /* An ordinary sweep saw larger totals than the next timer read.
+           The last two timer reads alone would look monotonic. */
+        if(mode==TAIL_CROSS_RESET && ms==1300){o+=8;r+=8;ob+=368;rb+=9200;}
+        if(mode==TAIL_UPLOAD)ob+=2300*n;
+    }
+    if(ms<530) {o=27;r=21;ob=2540;rb=12756;}
+    unsigned header=t->family==6?48:28;
+    ci->orig_pkts=o;ci->reply_pkts=r;
+    ci->counters_known=mode!=TAIL_NOACCT;
+    if(mode!=TAIL_NOBYTES) {
+        ci->orig_bytes=ob+header*o;ci->reply_bytes=rb+header*r;
+    }
+    return 0;
+}
+
+static void test_quic_cold_tail(void) {
+    const uint64_t ms=1000000, base=1000*ms;
+    const unsigned phases[]={100,460,850,300,200};
+    for(unsigned af=4;af<=6;af+=2)
+    for(unsigned phase=0;phase<sizeof phases/sizeof phases[0];phase++)
+    for(int mode=TAIL_SHORT;mode<=TAIL_BATCH_IDLE;mode++) {
+        if(mode>=TAIL_BATCH && af!=6)continue;
+        if(mode==TAIL_CROSS_RESET && phases[phase]!=300)continue;
+        d2k_session *s=d2k_session_new(32,64);
+        CHECK(s!=NULL,"QUIC tail session");
+        if(!s)return;
+        struct tail_case c={(enum tail_mode)mode,af,0,0};
+        d2k_session_set_ct_query(s,tail_query,&c);
+        uint8_t packet[1500],scratch[4096],data[40]={0x40};
+        for(unsigned dir=0;dir<2;dir++)for(unsigned i=0;i<8;i++) {
+            int first=!dir&&!i;
+            int late=mode==TAIL_LATE_HEADER && dir;
+            data[0]=(late && i<4) || mode==TAIL_BATCH_NO_SHORT ? 0xe0 : 0x40;
+            size_t n=measured_udp_packet(packet,af,dir,443,first?v1_initial:data,
+                                         first?sizeof v1_initial:sizeof data);
+            d2k_result out;
+            unsigned rtt=mode==TAIL_EARLY?44:mode==TAIL_TIMER_SLIP?42:88;
+            if(late)rtt=i<4?44:249;
+            d2k_session_packet(s,packet,n,base+(dir?rtt:0)*ms+i,scratch,sizeof scratch,&out);
+            CHECK(!out.n_out && !out.applied && out.verdict!=D2K_VERDICT_DROP,
+                  "QUIC tail: direct traffic changed");
+        }
+        unsigned end=mode>=TAIL_BATCH?13300:6200;
+        for(unsigned i=mode==TAIL_LATE_HEADER?250:90;i<=end;i++) {
+            c.ms=i;
+            uint64_t now=base+i*ms;
+            uint64_t due=d2k_session_quic_next_ns(s);
+            uint64_t late=mode==TAIL_TIMER_SLIP?20*ms:0;
+            if(due && due<=now && (now>=due+late || i%1000==phases[phase]))
+                d2k_session_quic_tick(s,now);
+            if(i%1000==phases[phase])d2k_session_sweep(s,now);
+            if(i<2493)CHECK(!d2k_session_suspects(s),"QUIC tail: early suspicion");
+            unsigned first_possible=mode==TAIL_BATCH_TRIPLE?6540:mode==TAIL_BATCH_LATE?10419:
+                mode==TAIL_BATCH_SPLIT?6623:mode==TAIL_BATCH_MIXED?10781:
+                mode==TAIL_BATCH_DENSE?6717:7032;
+            if(mode>=TAIL_BATCH && i+1==first_possible)
+                CHECK(!d2k_session_suspects(s),"QUIC batches: premature suspicion");
+        }
+        if(mode==TAIL_SHORT || mode==TAIL_LARGE || mode==TAIL_EARLY ||
+           mode==TAIL_TRIPLES || mode==TAIL_LEAD || mode==TAIL_LATE_HEADER ||
+           mode==TAIL_TIMER_SLIP || (mode>=TAIL_BATCH && mode<=TAIL_BATCH_LATE)) {
+            CHECK(d2k_session_suspects(s)==1 && last_suspect_code(s)==D2K_SUSPECT_QUIC_STALL,
+                  mode==TAIL_BATCH?"missed forwarded QUIC 104/221":
+                  mode==TAIL_BATCH_TX?"missed forwarded QUIC 103/246":
+                  mode==TAIL_BATCH_TRIPLE?"missed forwarded QUIC 88/215":
+                  mode==TAIL_BATCH_SPLIT?"missed forwarded QUIC 95/217":
+                  mode==TAIL_BATCH_MIXED?"missed forwarded QUIC 98/224":
+                  mode==TAIL_BATCH_DENSE?"missed forwarded QUIC 109/550":
+                  mode==TAIL_BATCH_LATE?"missed forwarded QUIC 118/484":
+                  mode==TAIL_SHORT?"missed QUIC tail 41/30":
+                  mode==TAIL_TRIPLES?"missed QUIC tail 229/225":
+                  mode==TAIL_TIMER_SLIP?"missed QUIC with late timer":
+                  mode==TAIL_LATE_HEADER?"missed QUIC with fifth short header":
+                  mode==TAIL_LEAD?"missed QUIC tail 93/89":
+                  mode==TAIL_EARLY?"missed QUIC early tail 98/94":"missed QUIC tail 98/94");
+        } else {
+            if(d2k_session_suspects(s))fprintf(stderr,"unexpected QUIC tail %d v%u\n",mode,af);
+            CHECK(!d2k_session_suspects(s),"QUIC tail: invalid evidence");
+        }
+        CHECK(!d2k_session_quic_next_ns(s),"QUIC tail: timer after finish");
+        /* At most seven ordinary sweeps and three startup samples. */
+        if(mode==TAIL_IDLE || mode==TAIL_QUIET)
+            CHECK(c.queries<=10,"QUIC tail: extra reads after an idle startup");
+        d2k_session_free(s);
+    }
+}
+
 static void test_foreign_udp_reply(void) {
     d2k_session *s=d2k_session_new(64,32);
     CHECK(s!=NULL,"UDP reply fixture");
@@ -3901,6 +4231,7 @@ static void test_foreign_udp_reply(void) {
 }
 
 int main(void) {
+    test_quic_cold_tail();
     D2K_TEST_NAT_NO_TABLE();
     test_udp_continue();
     test_udp_continue_stun();
@@ -3911,6 +4242,7 @@ int main(void) {
     test_quic_deny();
     test_quic_post_handshake_stall();
     test_quic_replies_outside_queue();
+    test_quic_forward_gap_after_progress();
     test_quic_long_stream();
     test_udp_raw_silence();
     test_foreign_udp_raw_snapshot();
@@ -3977,6 +4309,7 @@ int main(void) {
               "IPv6 QUIC plan did not emit native IPv6");
         CHECK(r6.key.family == 6 && count_journal_kind(s6, D2K_JRN_HELLO_SNI) == 1,
               "IPv6 QUIC hello/key lost");
+        CHECK(named_hello_side(s6)==D2K_CLIENT_SIDE_LOW,"IPv6 QUIC HELLO lost client side");
         CHECK(d2k_session_want_shape_family(s6, (const uint8_t *)"example.com", 11, 17, 6) == 1,
               "IPv6 QUIC original snapshot missing");
         CHECK(d2k_session_want_shape(s6, (const uint8_t *)"example.com", 11, 17) == 0,

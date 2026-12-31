@@ -85,10 +85,13 @@ static void exercise_answer(int v6,int tcp) {
     assert(!d2k_dns_capture_answer(packet,total,&answer));
     packet[dns+2]&=~2;
     size_t last=total-(v6?28:16);
+    put32(packet+last+6,2);
+    assert(d2k_dns_capture_answer(packet,total,&answer) && answer.ttl==2 && answer.cname_ttl==30);
+    put32(packet+last+6,30);
     packet[last+1]=18; /* unrelated RR owned by example */
     assert(d2k_dns_capture_answer(packet,total,&answer) && answer.count==1);
     put32(packet+dns+31+6,3);
-    assert(d2k_dns_capture_answer(packet,total,&answer) && answer.ttl==3);
+    assert(d2k_dns_capture_answer(packet,total,&answer) && answer.ttl==3 && answer.cname_ttl==3);
     packet[(v6?40:20)+(tcp?24:10)]=0; /* QR=0 is not an answer. */
     assert(!d2k_dns_capture_answer(packet,total,&answer));
 }
@@ -97,6 +100,57 @@ static void exercise_answer(int v6,int tcp) {
 static const char *dns_syn_packet(struct dns_syn_table *t,const uint8_t *p,
                                   size_t n,int reply,int64_t now) {
     return dns_syn_packet_from(t,p,n,reply,now,NULL);
+}
+/* First the original name and its CNAME, then the OS refreshes the A
+ * record by its terminal owner. Both refer to the very same LAN answer. */
+static void exercise_terminal_query(void) {
+    enum { ROOT_FIRST, OWNER_FIRST, TWO_NAMES, OWNER_MOVED, EXPIRED, OTHER_CLIENT,
+           WITHDRAWN, OWNER_EXPIRED, LONG_PAIR, SHORT_ADDRESS, SHORT_CNAME, CHAT_OWNER };
+    for(int mode=ROOT_FIRST;mode<=CHAT_OWNER;mode++) {
+        struct dns_syn_table t={0};
+        d2k_dns_answer a={.family=4,.type=1,.ttl=49,.count=1,.client={192,168,1,9},
+            .addresses={{192,0,2,56}},.question="www.example.org",.name="edge.example.org"};
+        if(mode==LONG_PAIR) {
+            for(int i=0;i<4;i++) {
+                memset(a.question+61*i,'p',60);
+                a.question[61*i+60]='.';
+            }
+            strcpy(a.question+244,"org");
+        }
+        if(mode==CHAT_OWNER)strcpy(a.name,"chat.cdn.whatsapp.net");
+        d2k_dns_answer owner=a;
+        strcpy(owner.question,mode==CHAT_OWNER?a.name:"EDGE.example.org");
+        owner.ttl=29;
+        uint8_t p[40]={0x45,0,0,40,0,0,0,0,64,6};
+        memcpy(p+12,a.client,4);memcpy(p+16,a.addresses[0],4);
+        put16(p+20,50123);put16(p+22,443);put32(p+24,91);p[32]=0x50;p[33]=2;
+        if(mode==OTHER_CLIENT)a.client[3]++;
+        if(mode==EXPIRED)a.ttl=1;
+        if(mode==SHORT_ADDRESS || mode==SHORT_CNAME){
+            a.ttl=2;a.cname_ttl=mode==SHORT_ADDRESS?3542:2;
+        }
+        if(mode==OWNER_FIRST)dns_syn_answer(&t,&owner,990);
+        dns_syn_answer(&t,&a,1000);
+        if(mode==OWNER_MOVED)owner.addresses[0][3]++;
+        if(mode==WITHDRAWN)owner.ttl=0;
+        if(mode==OWNER_EXPIRED)owner.ttl=1;
+        if(mode!=OWNER_FIRST)dns_syn_answer(&t,&owner,1010);
+        if(mode==TWO_NAMES) {
+            strcpy(a.question,"api.example.org");
+            dns_syn_answer(&t,&a,1020);
+        }
+        assert(!dns_syn_packet(&t,p,40,0,1100));
+        assert(!dns_syn_packet(&t,p,40,0,2100));
+        const char *name=dns_syn_packet(&t,p,40,0,3100);
+        if(mode==ROOT_FIRST || mode==OWNER_FIRST || mode==SHORT_ADDRESS) {
+            assert(name && !strcmp(name,"www.example.org"));
+            const char *names[4];
+            assert(dns_syn_names(&t,p,3100,names)==1 && !strcmp(names[0],name));
+            if(mode==ROOT_FIRST || mode==SHORT_ADDRESS)assert(!dns_syn_names(&t,p,30010,names));
+            assert(!dns_syn_names(&t,p,51000,names));
+        } else if(mode==OTHER_CLIENT)assert(name && !strcmp(name,owner.question));
+        else assert(!name);
+    }
 }
 static void exercise_timeout(void) {
     struct dns_syn_table t={0};
@@ -338,11 +392,13 @@ static void exercise_retry_guard(void) {
 }
 
 int main(void) {
+    assert(d2k_dns_capture_wake_fd(NULL)==-1);
     exercise_a_over_ipv6();
     exercise_retry_guard();
     exercise_open_retry();
     test_chat();
     exercise_whatsapp_shared();
+    exercise_terminal_query();
     exercise_timeout();
     for(int v6=0;v6<2;v6++)for(int tcp=0;tcp<2;tcp++) {exercise(v6,tcp);exercise_answer(v6,tcp);}
     return 0;

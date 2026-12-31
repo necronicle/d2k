@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -10,6 +10,14 @@
 #include "sched.c"
 #include "test_task_slots.h"
 static int failures;
+static unsigned queried;
+static int observe_port(const d2k_ct_tuple *flow,d2k_voice_progress *p) {
+    if (flow->proto!=17 || flow->family!=4 || flow->src[0]!=1 || flow->dst[0]!=2 ||
+        flow->dport_be[0]!=3478/256 || flow->dport_be[1]!=3478%256) failures++;
+    queried=flow->sport_be[0]*256+flow->sport_be[1];
+    p->known=1;
+    return 0;
+}
 #define CHECK(c,m) do{if(!(c)){fprintf(stderr,"FAIL case=%d code=%u: %s\n",which,code,m);failures++;}}while(0)
 static void run(int which,unsigned code){
     int silence=code==D2K_SUSPECT_SILENT+256;
@@ -31,6 +39,54 @@ static void run(int which,unsigned code){
     if(which==15){applied.execution_id=0;memset(&applied.execution_binding,0,sizeof applied.execution_binding);}
     on_applied(s,&applied);
     CHECK(t->state==T_VOICE_WATCH,"APPLIED selects expected flow");
+    if(which>=16){
+        d2k_sched_set_voice_reply_query(s,observe_port);
+        queried=0;
+        CHECK(!voice_flow_progress(s,t) && queried==50000 && t->voice_progress.known,
+              "sample the applied client tuple");
+        int64_t start=t->voice_watch_ms;
+        d2k_sched_event_time(s,start+1000);
+        d2k_ev next=applied;
+        next.low_port++;
+        next.execution_id++;
+        switch(which) {
+        case 16:next.execution_binding.epoch[0]++;break;
+        case 17:next.execution_binding.generation--;break;
+        case 18:next.execution_binding.kind=D2K_BIND_ADDR;break;
+        case 19:next.trial_id[0]++;break;
+        case 20:next.low_ip[0]++;break;
+        case 21:next.execution_id-=2;break;
+        case 22:next.execution_binding.family=6;break;
+        case 23:next.execution_binding.temporary=0;break;
+        case 24:d2k_sched_event_time(s,start+SCHED_VOICE_WATCH_MS+1);break;
+        case 25:next.plan_id[0]++;break;
+        }
+        on_applied(s,&next);
+        CHECK(t->voice_execution_id==applied.execution_id && t->voice_progress.known,
+              "foreign or late completion stole the current voice trial");
+        if(which==24) {
+            on_exchange(s,&good);
+            CHECK(!t->voice_proven,"late exchange must not prove an expired trial");
+        } else {
+            next=applied;
+            next.low_port++;
+            next.execution_id+=2;
+            on_applied(s,&next);
+            CHECK(t->voice_execution_id==next.execution_id && t->voice_watch_ms==start &&
+                  !t->voice_progress.known && t->voice_progress.sampled_ms==start+1000,
+                  "valid port change must reset only the sample");
+            queried=0;
+            CHECK(!voice_flow_progress(s,t) && queried==50001,"query moved to new port");
+            on_exchange(s,&good);
+            CHECK(!t->voice_proven,"old port must not confirm the new flow");
+            good.low_port=next.low_port;
+            good.execution_id=next.execution_id;
+            on_exchange(s,&good);
+            CHECK(t->voice_proven,"new request must keep its own protocol proof");
+        }
+        d2k_sched_free(s);
+        return;
+    }
     if(!which && !silence && code==D2K_UDP_PROOF_VOICE_DISCOVERY) {
         applied.execution_id++;
         on_applied(s,&applied);
@@ -104,6 +160,7 @@ int main(void){
     for(int i=0;i<16;i++){run(i,D2K_UDP_PROOF_STUN);run(i,D2K_UDP_PROOF_VOICE_DISCOVERY);}
     for(int i=0;i<12;i++)run(i,D2K_SUSPECT_SILENT+256);
     run(15,D2K_SUSPECT_SILENT+256);
+    for(int i=16;i<26;i++)run(i,D2K_UDP_PROOF_VOICE_DISCOVERY);
     if(failures)return 1;
-    puts("UDP request proof context: 45 cases passed");return 0;
+    puts("UDP request proof context: 55 cases passed");return 0;
 }

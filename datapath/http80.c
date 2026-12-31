@@ -35,7 +35,7 @@ enum {
 };
 
 typedef struct {
-    uint8_t state, family;
+    uint8_t state, family, client_fin;
     uint8_t client[16], server[16];
     uint16_t cport, sport;
     uint64_t t_syn, t_req, touched, rtt;
@@ -268,7 +268,8 @@ static void request_result(const flow *f,d2k_http80_res *r) {
     r->execution_id=f->execution_id;r->binding=f->binding;r->request_ms=f->t_req/1000000u;
     r->request_no=f->request_no;r->status=f->reply.status;r->body_bytes=f->reply.body_bytes;
     memcpy(r->plan_id,f->plan_id,16);memcpy(r->trial_id,f->trial_id,16);
-    if(f->request_get && !strchr(f->target,'?') && !strchr(f->target,'#') && !strchr(f->target,'\\'))
+    if(f->request_get && f->next_known && !f->request.credentials && !f->request.length &&
+       !strchr(f->target,'?') && !strchr(f->target,'#') && !strchr(f->target,'\\'))
         memcpy(r->request_path,f->target,sizeof r->request_path);
     memcpy(r->host,f->host,sizeof r->host);
 }
@@ -279,7 +280,7 @@ void d2k_http80_delivered(d2k_http80 *h,const uint8_t *p,size_t n,int accepted,d
     const uint8_t *tcp=p+v.l4;size_t thl=(size_t)(tcp[12]>>4)*4;
     if(d2k_packet_u16(tcp)!=80 || (v.total==v.l4+thl && !(tcp[13]&0x05)))return;
     flow *f=find(h,v.family,v.dst.bytes,d2k_packet_u16(tcp+2),v.src.bytes,80,0);
-    if(!f || (f->state!=ST_REQUEST && r->response!=1 &&
+    if(!f || (f->state!=ST_REQUEST && r->response!=1 && r->response!=D2K_HTTP80_CUT &&
               r->response!=D2K_HTTP80_RESET_BEFORE_RESPONSE))return;
     f->reply.invalid=1;f->reply.complete=0;f->state=ST_DONE;
     request_result(f,r);r->response=2;
@@ -302,6 +303,13 @@ static int cut_pending(const flow *f) {
            seq_after(f->body_end, delivered(f));
 }
 
+static int cut_stalled(const flow *f, uint64_t now) {
+    if (!cut_pending(f) || now <= f->progress) return 0;
+    uint64_t quiet = 3 * f->rtt;
+    if (quiet < D2K_HTTP80_CUT_MIN_NS) quiet = D2K_HTTP80_CUT_MIN_NS;
+    return now - f->progress > quiet;
+}
+
 static void cut_result(flow *f, d2k_http80_res *r) {
     request_result(f, r);
     r->response = D2K_HTTP80_CUT;
@@ -318,10 +326,7 @@ size_t d2k_http80_sweep(d2k_http80 *h, uint64_t now,
     if (!h) { return 0; }
     for (size_t i = 0; i < D2K_HTTP80_FLOWS; i++) {
         flow *f = &h->flows[i];
-        if (!cut_pending(f) || now <= f->progress) { continue; }
-        uint64_t quiet = 3 * f->rtt;
-        if (quiet < D2K_HTTP80_CUT_MIN_NS) { quiet = D2K_HTTP80_CUT_MIN_NS; }
-        if (now - f->progress <= quiet) { continue; }
+        if (!cut_stalled(f, now)) { continue; }
         d2k_http80_res r;
         memset(&r, 0, sizeof r);
         r.action = D2K_HTTP80_PASS;
@@ -410,9 +415,12 @@ void d2k_http80_packet(d2k_http80 *h, const uint8_t *pkt, size_t len, uint64_t n
             f->acked = ack;               /* клиент подтвердил ещё байты ответа */
             f->progress = now;
         }
-        if (f->state == ST_REQUEST && (flags & 0x05) && cut_pending(f)) {
-            cut_result(f, r);             /* клиент закрыл, не дождавшись конца тела */
-            return;
+        if (f->state == ST_REQUEST && (flags & 0x05)) {
+            if (cut_stalled(f, now)) {
+                cut_result(f, r);         /* пауза уже доказана независимо от закрытия */
+                return;
+            }
+            if (flags & 0x04) { f->state = ST_DONE; return; }
         }
         if (plen > 0 && f->state != ST_OPEN && f->state != ST_SYN) { h->st.later++; }
         if(f->state==ST_REQUEST && plen && f->next_known && !f->reply_started &&
@@ -447,7 +455,7 @@ void d2k_http80_packet(d2k_http80 *h, const uint8_t *pkt, size_t len, uint64_t n
                 memset(f->trial_id, 0, sizeof f->trial_id);
                 f->state = ST_REQUEST;
                 f->acked = f->reply_next;
-                f->body_end_known = 0; f->cut_told = 0;
+                f->body_end_known = 0; f->cut_told = 0; f->client_fin = 0;
                 f->retry_told = 0;
                 f->progress = now;
                 f->t_req = now;
@@ -459,6 +467,10 @@ void d2k_http80_packet(d2k_http80 *h, const uint8_t *pkt, size_t len, uint64_t n
                 h->st.unparsed++;
             }
         }
+        /* A FIN consumes one sequence number but leaves the read side open.
+           In-flight segments may still carry the original ACK. */
+        if (f->state == ST_REQUEST && (flags & 0x01) && f->next_known &&
+            seq + (uint32_t)plen == f->client_next) f->client_fin = 1;
         return;
     }
 
@@ -498,7 +510,17 @@ void d2k_http80_packet(d2k_http80 *h, const uint8_t *pkt, size_t len, uint64_t n
             } else return;
         } else f->reply.invalid=1;
     }
-    if(!f->next_known || ack!=f->client_next || (flags&0x04))f->reply.invalid=1;
+    int request_acked = f->next_known &&
+        (ack == f->client_next || (f->client_fin && ack == f->client_next + 1u));
+    /* A reset after a contiguous, acknowledged prefix of a 200 response is
+       a transfer failure. Gaps and resets without that evidence stay unknown. */
+    if ((flags & 0x14) == 0x14 && !plen && request_acked &&
+        seq == f->reply_next && seq == f->acked && f->reply.status == 200 &&
+        cut_pending(f) && seq_after(f->acked, f->body_start)) {
+        cut_result(f, r);
+        return;
+    }
+    if(!request_acked || (flags&0x04))f->reply.invalid=1;
     if(!f->reply_started && plen) {
         f->reply_started=1;f->reply_time=now;f->reply_kstamp=ks;
     }
@@ -527,7 +549,7 @@ void d2k_http80_packet(d2k_http80 *h, const uint8_t *pkt, size_t len, uint64_t n
     if(!portal) {
         if(f->reply.complete || f->reply.invalid) {
             request_result(f,r);r->response=f->reply.invalid?2:1;
-            f->state=!f->reply.invalid && f->next_known && !(flags&0x05)?ST_IDLE:ST_DONE;
+            f->state=!f->reply.invalid && f->next_known && !f->client_fin && !(flags&0x05)?ST_IDLE:ST_DONE;
         }
         return;
     }

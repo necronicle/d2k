@@ -71,11 +71,20 @@ typedef struct {
     size_t syn_len;
     d2k_key key;
     uint64_t started_ns;
-    uint8_t pieces, client_side;
+    uint8_t pieces, client_side, provider;
     d2k_pf_stage stage;
     uint8_t plan_id[D2K_PLAN_ID_LEN], trial_id[D2K_TRIAL_ID_LEN];
     d2k_binding_context binding;
 } preflight_context;
+
+/* Only a failed automatic preparation is paused. No plan or DNS state
+ * changes, and a probe on another egress or address is independent. */
+struct provider_pause {
+    struct provider_pause *next;
+    uint64_t since_ns;
+    uint32_t path;
+    d2k_addr dst;
+};
 
 /* Bounded handoff from the silence detector to the first observation.
  * A collision loses an optimization, never the normal observation. */
@@ -99,6 +108,7 @@ struct d2k_session {
     void *lowport_gate_ctx;
     int preflight_enabled, preflight_ipv6;
     d2k_provider_ips provider_ips;
+    struct provider_pause *provider_pauses;
     uint8_t provider_probe_hello[D2K_CAPTURE_BYTES];
     size_t provider_probe_len;
     size_t preflight_send_cap;
@@ -252,6 +262,7 @@ struct d2k_session {
     int      udp_reverse_hook;
     /* Счётчики потока у ядра по кортежу (d2k_ctq.h); NULL — не спрашивать. */
     d2k_ct_query_fn ct_query;
+    uint64_t quic_next_ns;
     size_t   adopted;         /* потоков принято из conntrack на старте (этап 13) */
     void *ct_query_ctx;
     /* Бюджеты потока коробок (задача 56, D2K_CMD_SET_STALL_BUDGETS); по
@@ -436,6 +447,11 @@ void d2k_session_free(d2k_session *s) {
         return;
     }
     d2k_provider_ips_free(&s->provider_ips);
+    while (s->provider_pauses) {
+        struct provider_pause *p=s->provider_pauses;
+        s->provider_pauses=p->next;
+        free(p);
+    }
     d2k_pf_table_free(&s->preflight);
     d2k_pf_lease_free(&s->preflight_leases);
     free(s->preflight_contexts);
@@ -512,14 +528,64 @@ static preflight_context *preflight_context_for(d2k_session *s,const d2k_key *ke
     preflight_context *c=&s->preflight_contexts[slot];
     return c->used && d2k_key_equal(&c->key,key) ? c : NULL;
 }
+/* Allow ordinary TLS and the controller's verifier through for one search
+ * window (SCHED_QUIET_MS). Retries do not extend the pause. Only look here
+ * on a new provider SYN or its timeout, never on established traffic. */
+static int provider_paused(d2k_session *s,const d2k_addr *dst,uint32_t path,uint64_t now) {
+    struct provider_pause **link=&s->provider_pauses;
+    while (*link) {
+        struct provider_pause *p=*link;
+        if (now-p->since_ns>=UINT64_C(600000000000)) {
+            *link=p->next;
+            free(p);
+            continue;
+        }
+        if (path==p->path && dst->family==p->dst.family &&
+            !memcmp(dst->bytes,p->dst.bytes,dst->family==4 ? 4 : 16)) return 1;
+        link=&p->next;
+    }
+    return 0;
+}
+static void provider_timeout(d2k_session *s,const preflight_context *c,uint64_t now) {
+    d2k_hold_info v;
+    if (!d2k_hold_parse(c->syn,c->syn_len,&v) || provider_paused(s,&v.dst,c->path,now)) return;
+    struct provider_pause *p=malloc(sizeof *p);
+    if (!p) return;
+    *p=(struct provider_pause){.next=s->provider_pauses,.dst=v.dst,.path=c->path,.since_ns=now};
+    s->provider_pauses=p;
+}
+static int provider_in_progress(d2k_session *s,const d2k_hold_info *v,
+                                const uint8_t *syn,uint32_t path) {
+    /* A SYN already released to normal processing keeps that decision
+     * on retransmission, even after the other socket finishes. */
+    const d2k_flow *flow=d2k_track_find(s->flows,&v->key);
+    if (flow && flow->saw_syn && flow->syn_seq==v->seq) return 1;
+    if (!s->preflight.timers) return 0;
+    /* The source/destination pair is contiguous in both IP headers.
+     * Both SYNs have been parsed and target TCP/443. */
+    size_t offset=v->dst.family==6 ? 8 : 12;
+    size_t size=v->dst.family==6 ? 32 : 8;
+    for (unsigned i=0;i<s->preflight_context_extent;i++) {
+        const preflight_context *c=&s->preflight_contexts[i];
+        if (c->used && c->provider && c->path==path && c->stage<=PF_PROBE_DATA &&
+            (c->syn[0]>>4)==v->dst.family && !memcmp(c->syn+offset,syn+offset,size))
+            return 1;
+    }
+    return 0;
+}
 static void preflight_progress(d2k_session *s, const d2k_key *key, uint64_t now) {
     preflight_context *c=preflight_context_for(s,key);
     if(!c)return;
     d2k_pkt p={0}; p.wire=c->syn; p.wire_len=c->syn_len;
     d2k_pf_stage stage;
     if(!d2k_pf_get_stage(&s->preflight,&p,&stage)){ c->used=0; return; }
-    if(stage==PF_GAVE_UP && c->stage!=stage)
+    if(stage==PF_GAVE_UP && c->stage!=stage) {
+        /* A missing first SYN-ACK says nothing about the preparation.
+         * PF_HANDOVER already belongs to the real client. */
+        if(c->provider && (c->stage==PF_PROBE_DATA || c->stage==PF_RESYN))
+            provider_timeout(s,c,now);
         preflight_event(s,c,now,D2K_JRN_PREFLIGHT_GAVE_UP);
+    }
     c->stage=stage;
     if(stage==PF_DONE || stage==PF_GAVE_UP)c->used=0;
 }
@@ -595,6 +661,7 @@ void d2k_session_preflight_flush(d2k_session *s,uint64_t now,d2k_pf_out *out) {
         if (!c->used) continue;
         d2k_pkt p={0};p.wire=c->syn;p.wire_len=c->syn_len;
         s->preflight_calls++;
+        c->provider=0; /* local shutdown, not a peer timeout */
         d2k_pf_abort(&s->preflight,&p,out);
         preflight_progress(s,&c->key,now);
         return; /* caller drains until next_ns=0 */
@@ -612,6 +679,7 @@ void d2k_session_preflight_abort(d2k_session *s, const uint8_t *p, size_t n,
     if(!c)return;
     d2k_pkt original={0};original.wire=c->syn;original.wire_len=c->syn_len;
     s->preflight_calls++;
+    c->provider=0; /* local send or ownership failure */
     d2k_pf_abort(&s->preflight,&original,out);
     preflight_progress(s,&v.key,now);
 }
@@ -678,7 +746,8 @@ int d2k_session_preflight_packet_path(d2k_session *s, const uint8_t *bytes, size
         if (lease) use = lease->plan;
     }
     int provider_ip=!use && dport==htons(443) &&
-        d2k_provider_ips_has(&s->provider_ips,v.dst.bytes,v.dst.family,(uint64_t)time(NULL));
+        d2k_provider_ips_has(&s->provider_ips,v.dst.bytes,v.dst.family,(uint64_t)time(NULL)) &&
+        !provider_paused(s,&v.dst,path,now) && !provider_in_progress(s,&v,bytes,path);
     if (!provider_ip && (!use || !use->binding_temporary || !use->pf_hello || !use->pf_hello_len)) return 0;
     d2k_pf_params params = provider_ip ? (d2k_pf_params){
         .window=1,.wscale=1,.pieces=1,.reference_hello=1,
@@ -700,6 +769,7 @@ int d2k_session_preflight_packet_path(d2k_session *s, const uint8_t *bytes, size
     if(slot>=s->preflight_context_extent)s->preflight_context_extent=slot+1;
     memset(context, 0, sizeof *context);
     context->used = 1; context->key = v.key; context->path = path;
+    context->provider = (uint8_t)provider_ip;
     memcpy(context->syn, bytes, v.total); context->syn_len = v.total;
     context->started_ns = now; context->pieces = params.pieces;
     context->client_side = v.src_low ? D2K_CLIENT_SIDE_LOW : D2K_CLIENT_SIDE_HIGH;
@@ -964,7 +1034,7 @@ static void raw_proof_begin(d2k_flow *fl, const uint8_t *data, size_t len,
     fl->raw_echo_seq = ack;
     fl->raw_echo_len = fl->raw_echo_last_len = 0;
     fl->raw_echo_disabled = 0;
-    d2k_sha256_init(&fl->raw_echo_hash);
+    if (fl->key.proto == 6) d2k_sha256_init(&fl->progress.tcp_echo);
     d2k_sha256(data, len, fl->raw_execution_digest);
     fl->exchange_told = 0;
 }
@@ -984,12 +1054,12 @@ static int raw_echo_packet(d2k_flow *fl, const uint8_t *data, size_t len,
         fl->raw_echo_disabled = 1;
         return 0;
     }
-    d2k_sha256_update(&fl->raw_echo_hash, data, len);
+    d2k_sha256_update(&fl->progress.tcp_echo, data, len);
     fl->raw_echo_len += (uint16_t)len;
     fl->raw_echo_last_seq = seq;fl->raw_echo_last_len = (uint16_t)len;
     memcpy(fl->raw_echo_last_digest, digest, 32);
     if (fl->raw_echo_len == fl->raw_execution_len) {
-        uint8_t full[32];d2k_sha256_ctx hash = fl->raw_echo_hash;
+        uint8_t full[32];d2k_sha256_ctx hash = fl->progress.tcp_echo;
         d2k_sha256_final(&hash, full);
         if (memcmp(full, fl->raw_execution_digest, 32)) {
             fl->raw_echo_disabled = 1;
@@ -1864,6 +1934,19 @@ static void udp_execute(d2k_session *s, d2k_flow *fl, const d2k_key *keyp, const
     d2k_actions_free(&acts);
 }
 
+static int quic_watch(const d2k_flow *f);
+
+static uint64_t quic_watch_pto(const d2k_flow *f) {
+    uint64_t pto = 3 * f->quic_rtt_ns;
+    return pto < NS_PER_S ? NS_PER_S : pto;
+}
+
+static int quic_cold(const d2k_flow *f) {
+    return quic_watch(f) && f->saw_hello && f->had_sni &&
+           f->client_shape == D2K_PLAN_SHAPE_QUIC && !f->routed &&
+           !f->plan_done && !f->damaged && !f->udp_hold_active;
+}
+
 static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
                        const d2k_packet_view *ip, uint64_t now_ns,
                        uint8_t *buf, size_t bufcap, d2k_result *out,
@@ -2005,10 +2088,22 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
                 fl->quic_rtt_ns = now_ns - fl->hello_ns;
             }
             /* Признак прогресса QUIC, не доказательство успеха приложения. */
-            if ((fl->saw_initial || fl->client_shape == D2K_PLAN_SHAPE_QUIC) &&
+            if (!fl->quic_short_reply &&
+                (fl->saw_initial || fl->client_shape == D2K_PLAN_SHAPE_QUIC) &&
                 fl->rev_after_hello && payload_len >= 21 &&
-                (pkt[payload_off] & 0xc0) == 0x40)
+                (pkt[payload_off] & 0xc0) == 0x40) {
                 fl->quic_short_reply = 1;
+                if (s->ct_query && quic_cold(fl)) {
+                    /* The short header qualifies the flow. Anchor the
+                       clock to its first reply even when the handshake
+                       spanned several datagrams or the client paused. */
+                    uint64_t due = fl->hello_ns + fl->quic_rtt_ns + quic_watch_pto(fl) / 2;
+                    if (due < now_ns) due = now_ns;
+                    fl->observation.quic.next_ns = due;
+                    d2k_track_schedule(s->uflows, fl);
+                    if (!s->quic_next_ns || due < s->quic_next_ns) s->quic_next_ns = due;
+                }
+            }
             fl->rev_after_hello++;
             fl->last_rev_after_hello_ns = now_ns;
             if (!fl->controller_probe && fl->voice_ssrc_valid &&
@@ -2508,7 +2603,10 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
         s->hellos++;
         s->with_sni++;
         if (!fl->controller_probe) {
-            d2k_journal_add(s->jrn, now_ns, &key, D2K_JRN_HELLO_SNI, 0, 0, NULL,
+            d2k_jrn_detail hello_detail={0};
+            if(fl->dir_known)
+                hello_detail.client_side=fl->init_low?D2K_CLIENT_SIDE_LOW:D2K_CLIENT_SIDE_HIGH;
+            d2k_journal_add(s->jrn, now_ns, &key, D2K_JRN_HELLO_SNI, 0, 0, &hello_detail,
                             (const uint8_t *)name, name_len, NULL);
         }
     }
@@ -2919,7 +3017,9 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
     if (!observe_only && !controller_probe && buf &&
         bufcap >= D2K_PF_OUT_MAX * D2K_PF_PACKET_MAX) {
         d2k_pf_out pf;
-        if (d2k_session_preflight_packet(s, pkt, len, now_ns, &pf)) {
+        /* Keep the same egress as the daemon's initial admission check.
+         * Rechecking on path zero would silently bypass its timeout. */
+        if (d2k_session_preflight_packet_path(s, pkt, len, now_ns, &pf, s->packet_path)) {
             out->verdict = D2K_VERDICT_DROP;
             size_t off = 0;
             for (size_t i = 0; i < pf.count; i++) {
@@ -3548,11 +3648,11 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             http_hello = d2k_http_request(pkt + payload_off, payload_len, &hr);
             fl->http_flow = (uint8_t)http_hello;
         } else if (fl->http_headers) {
-            d2k_http_request_stream_feed(&fl->http_request,in_seq,pkt+payload_off,payload_len);
-            if(fl->http_request.invalid || fl->http_request.past_end) {
+            d2k_http_request_stream_feed(&fl->observation.http,in_seq,pkt+payload_off,payload_len);
+            if(fl->observation.http.invalid || fl->observation.http.past_end) {
                 fl->http_headers=0;s->http_unaligned++;
-            } else if(fl->http_request.header_done) {
-                fl->http_headers=0;fl->http_conn=1;fl->http_next=fl->http_request.end;
+            } else if(fl->observation.http.header_done) {
+                fl->http_headers=0;fl->http_conn=1;fl->http_next=fl->observation.http.end;
             }
         } else if (fl->http_conn) {
             const int32_t d = (int32_t)(in_seq - fl->http_next);
@@ -3594,9 +3694,9 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             http_len = hr.host_len;
             if (later) { s->http_later++; }
             fl->http_conn = 0;
-            d2k_http_request_stream_init(&fl->http_request,in_seq);
-            d2k_http_request_stream_feed(&fl->http_request,in_seq,pkt+payload_off,payload_len);
-            fl->http_headers=!fl->http_request.invalid && !fl->http_request.header_done;
+            d2k_http_request_stream_init(&fl->observation.http,in_seq);
+            d2k_http_request_stream_feed(&fl->observation.http,in_seq,pkt+payload_off,payload_len);
+            fl->http_headers=!fl->observation.http.invalid && !fl->observation.http.header_done;
             if (!hr.end_known) {
                 s->http_open_end++;
             } else if (hr.end < payload_len) {
@@ -4001,8 +4101,7 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
                                      controller_probe ? sport_be : 0, dport_be);
         if(!use && fl && !controller_probe && tls.have_sni && tls.sni_len && tls.sni_len<=253 &&
            (seen_shape==D2K_PLAN_SHAPE_ECH_TCP ||
-            (seen_shape==D2K_PLAN_SHAPE_MODERN && !tls.exts_truncated) ||
-            (seen_shape==D2K_PLAN_SHAPE_LEGACY && tls.have_record_end && !tls.exts_truncated)) &&
+            (seen_shape==D2K_PLAN_SHAPE_MODERN && !tls.exts_truncated)) &&
            !memchr(pkt+payload_off+tls.sni_off,0,tls.sni_len)) {
             d2k_pf_scope scope={.family=ip.family,.shape=seen_shape,.server_port=dport_be};
             memcpy(scope.client,ip.src.bytes,ip.family==6?16:4);
@@ -5303,9 +5402,12 @@ static void sweep_one(void *ctx, d2k_flow *f) {
 }
 
 static int quic_ct_progress(const d2k_flow *f) {
+    /* На одном потоке за SNAT очередь видела 44 отправки, conntrack 43,
+       при 92 ответах в обоих. Отставание прямого счётчика не отменяет
+       уже видимые ответы. Повторы ct_flow считает по приросту внутри
+       conntrack и начинает заново при уменьшении счётчика. */
     return f->ct_known && (f->ct_reply > f->rev_pkts ||
-           (f->ct_reply == f->rev_pkts && f->quic_short_reply &&
-            f->quic_prev_orig >= f->fwd_pkts));
+           (f->ct_reply == f->rev_pkts && f->quic_short_reply));
 }
 
 /* Молчание по UDP. Критерий СВОЙ, а не унаследованный от TCP, и разница не
@@ -5424,7 +5526,7 @@ static void sweep_udp_one(void *ctx, d2k_flow *f) {
  *   - кандидат: поток с Initial (с именем или без), ответ в очереди был,
  *     подозрения ещё нет, не зонд контроллера;
  *   - сервер ответил за окном очереди либо после первого ответа виден
- *     короткий заголовок QUIC и счётчики покрывают видимые пакеты;
+ *     короткий заголовок QUIC и обратный счётчик покрывает видимые ответы;
  *     один ответ на Initial остаётся у sweep_udp_one;
  *   - не менее трёх клиентских пакетов без ответа за несколько обходов.
  *     С первой замеченной отправки до новой активности прошёл хотя бы
@@ -5581,6 +5683,308 @@ uint64_t d2k_session_late_delivered(const d2k_session *s) {
     return s ? s->late_delivered : 0;
 }
 
+/* A closed stream and a new HTTP/3 response can look the same at one
+ * second resolution. Observe only the start of an unplanned named flow.
+ * A short header arms a baseline half a PTO from the first reply.
+ * After the initial burst look for three small flights with matching
+ * counts and byte deltas, small client traffic and expanding gaps.
+ * No inference about encrypted frames.
+ *
+ * The exact times of the three flights are in A, B and C. RFC 9002 6.2.1
+ * suggests C-B = 2*(B-A). Accept only if this is possible AND a constant
+ * pace is impossible, including sampling uncertainty. One more sample
+ * guards against traffic resuming. Only a separate HTTP/3 measurement can
+ * confirm the suspicion. No new packet is queued or sent here. */
+static int quic_backoff(d2k_quic_tail *q, uint32_t hi, uint64_t pto) {
+    /* Round upper bounds outwards, including the incomplete millisecond. */
+    uint64_t lo = q->prev_ms, a_hi = q->a_hi + 1ull, b_hi = q->b_hi + 1ull;
+    if (lo + 2ull * q->a_lo > 3 * b_hi ||
+        hi + 1ull + 2 * a_hi < 3ull * q->b_lo) return 0;
+    if (lo + q->a_lo > 2 * b_hi && lo * NS_PER_MS >= b_hi * NS_PER_MS + pto / 2) {
+        q->flights++;
+        return 1;
+    }
+    /* A fast first repeat can still fit a constant pace. Wait for one
+       more flight, shifting the bounds rather than guessing the gap. */
+    if (q->extended) return 0;
+    q->extended = 1;
+    q->a_lo = q->b_lo; q->a_hi = q->b_hi;
+    q->b_lo = q->prev_ms; q->b_hi = hi;
+    return 1;
+}
+
+static int quic_tail_counters(const d2k_flow *f, const d2k_ct_info *ci) {
+    const d2k_quic_tail *q = &f->observation.quic;
+    /* The ordinary sweep may have seen a newer counter than this timer. */
+    if (f->ct_known && (ci->orig_pkts < f->quic_prev_orig || ci->reply_pkts < f->ct_reply))
+        return 0;
+    return ci->counters_known && ci->orig_bytes && ci->reply_bytes &&
+           ci->orig_bytes <= UINT32_MAX && ci->reply_bytes <= UINT32_MAX &&
+           ci->orig_pkts <= UINT32_MAX && ci->reply_pkts <= UINT32_MAX &&
+           ci->orig_pkts >= q->tx && ci->reply_pkts >= q->rx &&
+           ci->orig_bytes >= q->tx_bytes && ci->reply_bytes >= q->rx_bytes &&
+           (ci->orig_pkts == q->tx) == (ci->orig_bytes == q->tx_bytes) &&
+           (ci->reply_pkts == q->rx) == (ci->reply_bytes == q->rx_bytes);
+}
+
+static void quic_ct_baseline(d2k_flow *f, uint64_t now, const d2k_ct_info *ci) {
+    f->quic_last_growth_ns = 0;
+    f->ct_known = 1;
+    f->ct_reply = ci->reply_pkts;
+    f->ct_reply_ns = now;
+    f->quic_prev_orig = f->ct_orig_mark = ci->orig_pkts;
+    f->last_ns = now;
+}
+
+static uint64_t quic_tail_step(struct ct_ctx *c, d2k_flow *f, const d2k_ct_info *ci) {
+    d2k_quic_tail *q = &f->observation.quic;
+    uint64_t pto = quic_watch_pto(f);
+    uint64_t elapsed = c->now_ns - f->hello_ns;
+    if (elapsed / NS_PER_MS > UINT32_MAX) return 0;
+    uint32_t ms = (uint32_t)(elapsed / NS_PER_MS);
+    uint32_t tx = (uint32_t)ci->orig_pkts - q->tx, rx = (uint32_t)ci->reply_pkts - q->rx;
+    uint32_t sent = (uint32_t)ci->orig_bytes - q->tx_bytes;
+    uint32_t received = (uint32_t)ci->reply_bytes - q->rx_bytes;
+    uint64_t delay = pto / 8;
+    if (!q->prev_ms) {
+        if (tx <= f->fwd_pkts || rx <= f->rev_pkts) return 0;
+        /* If the ordinary sweep has not yet seen the last reply, use this
+           earlier baseline. Never count interim reads as client retries. */
+        if (!f->ct_known || ci->reply_pkts > f->ct_reply)
+            quic_ct_baseline(f, c->now_ns, ci);
+        q->warm = 1;
+        delay = pto / 4;
+    } else if (!q->flights && rx > 3 && elapsed <= pto + pto / 2) {
+        /* A delayed first burst may straddle a sample. Do not follow
+           continuous downloads beyond the initial observation window. */
+        q->warm = 1;
+        delay = pto / 4;
+    } else if (!q->flights && q->warm && !rx) {
+        q->warm = 0;
+        delay = pto / 4;
+    } else if (rx == 1 && (q->flights || !tx) && !q->split && q->flights < 3 &&
+               f->quic_rtt_ns && f->quic_rtt_ns < delay) {
+        /* The read can split a flight. A first single datagram with a
+           client reply can already be checked against the next pair. */
+        q->split = 1;
+        return c->now_ns + f->quic_rtt_ns;
+    } else {
+        const unsigned header = f->key.family == 6 ? 48u : 28u;
+        if (tx > 4 || (tx && sent <= tx * header)) return 0;
+        if (rx) {
+            if (rx > 3 || received <= rx * header || q->flights == 3) return 0;
+            if (!q->flights) {
+                if (q->rx_bytes / 3 < received) return 0;
+                /* A single leading datagram qualifies only if followed
+                   by two full pairs, each of twice its byte length. */
+                q->flight_pkts = rx == 1 ? 2 : (uint8_t)rx;
+                q->flight_bytes = rx == 1 ? 2 * received : received;
+                q->a_lo = q->prev_ms;
+                q->a_hi = ms;
+                q->flights = 1;
+            } else {
+                if (q->flight_pkts != rx || q->flight_bytes != received || !q->answered)
+                    return 0;
+                if (q->flights == 1) {
+                    q->b_lo = q->prev_ms;
+                    q->b_hi = ms;
+                    q->flights = 2;
+                } else {
+                    if (!quic_backoff(q, ms, pto)) return 0;
+                    if (q->flights == 3) delay = pto / 2;
+                }
+            }
+            q->answered = 0;
+        } else if (!q->flights) {
+            return 0;
+        } else if (q->flights < 3) {
+            uint32_t last = q->flights == 1 ? q->a_hi : q->b_hi;
+            if ((ms - last) * NS_PER_MS > q->flights * pto) return 0;
+        }
+        if (tx) {
+            if (sent - tx * header >= q->flight_bytes - q->flight_pkts * header) return 0;
+            q->answered = 1;
+        }
+        if (!rx && q->flights == 3) {
+            if (q->answered)
+                suspect(c->s, c->now_ns, &f->key, f, D2K_SUSPECT_QUIC_STALL, NULL);
+            return 0;
+        }
+    }
+    q->split = 0;
+    q->tx = (uint32_t)ci->orig_pkts;
+    q->rx = (uint32_t)ci->reply_pkts;
+    q->tx_bytes = (uint32_t)ci->orig_bytes;
+    q->rx_bytes = (uint32_t)ci->reply_bytes;
+    q->prev_ms = ms;
+    /* B enters the constant-pace test twice. Halve its uncertainty
+       only while waiting for B, after a first candidate flight. */
+    if (q->flights == 1) delay = pto / 16;
+    /* Keep the sampling phase when the main loop wakes a little late. */
+    if (q->next_ns + delay <= c->now_ns) return c->now_ns + delay;
+    return q->next_ns + delay;
+}
+
+static uint64_t quic_tail_timer(void *ctx, d2k_flow *f) {
+    struct ct_ctx *c = ctx;
+    d2k_quic_tail *q = &f->observation.quic;
+    if (q->next_ns > c->now_ns) return q->next_ns;
+    uint64_t due = q->next_ns;
+    if (!due || !c->s->ct_query || !quic_cold(f) ||
+        c->now_ns - due >= quic_watch_pto(f) / 8) {
+        q->next_ns = 0;
+        return 0;
+    }
+    d2k_ct_tuple t;
+    flow_tuple(f, &t);
+    d2k_ct_info ci = {0};
+    if (c->s->ct_query(c->s->ct_query_ctx, &t, &ci) || !quic_tail_counters(f, &ci)) {
+        f->progress.quic_batches.done = 1;
+        q->next_ns = 0;
+    } else q->next_ns = quic_tail_step(c, f, &ci);
+    return q->next_ns;
+}
+
+uint64_t d2k_session_quic_next_ns(const d2k_session *s) {
+    return s ? s->quic_next_ns : 0;
+}
+
+void d2k_session_quic_tick(d2k_session *s, uint64_t now_ns) {
+    if (!s || !s->quic_next_ns || s->quic_next_ns > now_ns) return;
+    struct ct_ctx c = { s, now_ns, 0 };
+    s->quic_next_ns = d2k_track_run_scheduled(s->uflows, quic_tail_timer, &c);
+}
+
+/* LAN forwarding can switch to batched counters mid-response. On the
+ * measured path the client increments are smaller than a full IP/UDP
+ * datagram carrying a short header. The fine timer cannot time these
+ * packets. Use only the ordinary one-second reads, with no extra queries.
+ *
+ * Require independent evidence in both directions. At least three reply updates
+ * contain identical pairs, initially possibly several at once. Each pair
+ * has one small client datagram. Client-only updates give the size of
+ * a further pair which may have been batched with those datagrams.
+ * Check this decomposition exactly, including the first merged update.
+ * This is a reason to measure, never a verdict on the encrypted traffic. */
+static int quic_batch_match(const d2k_quic_batches *b) {
+    /* Five distinct changes, with pairs in at least three updates per
+       direction. Count each mixed update only once per direction. */
+    const unsigned n = b->steps;
+    if (n < 3 || !b->client_pair || n + b->solo_count < 5) return 0;
+    unsigned pair_steps = b->solo_count, later_pairs = b->solo_count;
+    for (unsigned i = 0; i < n; i++) {
+        pair_steps += b->client_pairs[i] != 0;
+        if (i) later_pairs += b->client_pairs[i];
+    }
+    if (pair_steps < 3) return 0;
+    /* Bound the change of pace even when the times inside a batch are
+       unknown. A burst of k pairs fits k-1 gaps into the first interval.
+       Require a strictly longer mean gap later in the same direction.
+       For the client, only use this bound if a pair followed the last
+       reply. With no burst we can still compare two disjoint gaps. */
+    const unsigned width = b->hi[0] - b->lo[0];
+    const unsigned span = b->lo[n-1] - b->hi[0];
+    int slower_rx = (b->groups - 1u) * span > (n - 1) * width;
+    int slower_tx = b->client_pairs[0] > 1 && b->last_solo_step == n &&
+                    (b->client_pairs[0] - 1u) * span > later_pairs * width;
+    if (!slower_rx && !slower_tx &&
+        !(n == 4 && b->lo[3] - b->hi[2] > b->hi[1] - b->lo[0])) return 0;
+    /* At least one isolated client response. Never fit two unknown sizes
+       to a collection of undifferentiated totals. */
+    unsigned one = 0;
+    for (unsigned i = 1; i < b->steps; i++)
+        if (!b->client_pairs[i]) one = b->sent_step[i];
+    if (!one || (b->split && b->split_bytes != one + b->client_pair)) return 0;
+    for (unsigned i = 0; i < b->steps; i++) {
+        unsigned groups = i ? 1 : b->groups - b->split;
+        if (b->sent_step[i] != groups * one + b->client_pairs[i] * b->client_pair)
+            return 0;
+    }
+    return 1;
+}
+
+static int quic_batch_step(const d2k_flow *f, d2k_quic_batches *b,
+                           const d2k_ct_info *ci, uint64_t now) {
+    uint64_t elapsed = now - f->hello_ns, pto = quic_watch_pto(f);
+    /* Stop on any ambiguity unless a branch explicitly keeps observing. */
+    b->done = 1;
+    if (!quic_cold(f) || !quic_tail_counters(f, ci) || elapsed / NS_PER_MS > UINT32_MAX)
+        return 0;
+    uint32_t ms = (uint32_t)(elapsed / NS_PER_MS);
+    uint32_t prev = b->prev_ms;
+    if (prev && (ms <= prev || (ms - prev) * NS_PER_MS >= NS_PER_S + NS_PER_S / 2 ||
+        ci->orig_pkts < b->tx || ci->reply_pkts < b->rx ||
+        ci->orig_bytes < b->sent || ci->reply_bytes < b->received)) return 0;
+    unsigned tx = (uint32_t)ci->orig_pkts - b->tx, rx = (uint32_t)ci->reply_pkts - b->rx;
+    unsigned sent = (uint32_t)ci->orig_bytes - b->sent;
+    unsigned received = (uint32_t)ci->reply_bytes - b->received;
+    unsigned before = b->received;
+    if ((!tx != !sent) || (!rx != !received)) return 0;
+    b->tx = (uint32_t)ci->orig_pkts; b->rx = (uint32_t)ci->reply_pkts;
+    b->sent = (uint32_t)ci->orig_bytes; b->received = (uint32_t)ci->reply_bytes;
+    b->prev_ms = ms;
+    if (!b->steps && elapsed > 3 * pto + NS_PER_S) return 0;
+    /* Up to three merged pairs per direction. One client response per
+       server pair can share the same update with the client's pairs. */
+    enum { max_pairs = 3, max_tx = 3 * max_pairs, max_rx = 2 * max_pairs };
+    const unsigned full = (f->key.family == 6 ? 48u : 28u) + 21u;
+    if (!b->steps && (!before || rx > max_rx || (rx % 2) || tx > max_tx ||
+                      (tx && sent >= tx * full))) {
+        /* A sweep can split the last ordinary datagrams from the first
+           accelerated update. Both belong to the initial baseline.
+           An incomplete leading group cannot establish a pair size. */
+        if (elapsed <= 2 * pto + NS_PER_S) b->done = 0;
+        return 0;
+    }
+    /* Include one interval for batching and one for the sweep. */
+    if (b->steps && (ms - b->hi[b->steps-1]) * NS_PER_MS >
+        (pto << (b->steps-1)) + 2 * NS_PER_S) return 0;
+    if (tx > max_tx || sent < tx * 21u || (tx && sent >= tx * full)) return 0;
+    if (rx) {
+        if (b->steps == 4 || rx % 2 || rx > max_rx || (b->steps && rx != 2)) return 0;
+        if (b->split && !b->split_bytes) return 0;
+        unsigned groups = rx / 2;
+        if (received % groups || received / groups > UINT16_MAX ||
+            received <= sent || tx < groups) return 0;
+        /* The update can split the first merged batch just before its
+           last small response. Accept that boundary only if the very
+           next change supplies the missing size plus one client pair.
+           Verify both increments separately, not just their sum. */
+        unsigned split = (tx - groups) % 2;
+        if (split && (b->steps || groups < 2)) return 0;
+        unsigned pairs = (tx + split - groups) / 2;
+        if (pairs > max_pairs) return 0;
+        if (!b->steps) {
+            if (before / 3 < received) return 0;
+            b->reply_pair = (uint16_t)(received / groups);
+            b->groups = (uint8_t)groups;
+            b->split = (uint8_t)split;
+        } else if (received != b->reply_pair) return 0;
+        b->lo[b->steps] = prev;
+        b->hi[b->steps] = ms;
+        b->sent_step[b->steps] = (uint16_t)sent;
+        b->client_pairs[b->steps++] = (uint8_t)pairs;
+    } else {
+        if (tx) {
+            if (b->last_solo_step == b->steps) return 0;
+            if (b->split && !b->split_bytes) {
+                if (tx != 3) return 0;
+                b->split_bytes = (uint16_t)sent;
+            } else {
+                if (tx != 2 || (b->client_pair && sent != b->client_pair)) return 0;
+                b->client_pair = (uint16_t)sent;
+            }
+            b->last_solo_step = b->steps;
+            b->solo_count++;
+        }
+        /* Wait for one read after the last reply. A resumed response
+           invalidates the entire sequence before a signal can escape. */
+        if (quic_batch_match(b)) return 1;
+    }
+    b->done = 0;
+    return 0;
+}
+
 /* Один запрос ядру на наблюдаемый поток (раунд 3: не чтение всей таблицы).
    Нет ответа — не знаем, и подозрения нет. */
 static void ct_flow(void *ctx, d2k_flow *f) {
@@ -5592,24 +5996,29 @@ static void ct_flow(void *ctx, d2k_flow *f) {
     memset(&ci, 0, sizeof ci);
     if (c->s->ct_query(c->s->ct_query_ctx, &t, &ci) != 0) {
         f->quic_last_growth_ns = 0;
+        f->observation.quic.next_ns = 0;
+        f->progress.quic_batches.done = 1;
+        return;
+    }
+    if (f->observation.quic.next_ns && !quic_tail_counters(f, &ci))
+        f->observation.quic.next_ns = 0;
+    d2k_quic_batches *b = &f->progress.quic_batches;
+    if (f->quic_short_reply && !b->done && quic_batch_step(f, b, &ci, c->now_ns)) {
+        c->told++;
+        suspect(c->s, c->now_ns, &f->key, f, D2K_SUSPECT_QUIC_STALL, NULL);
         return;
     }
     uint64_t orig = ci.orig_pkts, reply = ci.reply_pkts;
     uint64_t previous = f->quic_prev_orig;
     f->quic_prev_orig = orig;
     if (!f->ct_known || reply != f->ct_reply || orig < previous) {
-        f->quic_last_growth_ns = 0;
-        f->ct_known = 1;
-        f->ct_reply = reply;
-        f->ct_reply_ns = c->now_ns;
-        f->ct_orig_mark = orig;
         /* Сервер говорит — поток жив. Очередь видит первые датаграммы, и
            без этого запись истекала через idle после ПОСЛЕДНЕГО ПАКЕТА В
            ОЧЕРЕДИ: долгое вещание забывалось на третьей минуте, а его
            обрыв позже не замечал никто (очередь 28.10, задание 05). Улика
            та же, что у пакета в очереди, — ответ оттуда; молчащий сервер
            запись не продлевает, и забвение наступает штатно. */
-        f->last_ns = c->now_ns;
+        quic_ct_baseline(f, c->now_ns, &ci);
         return;
     }
     if (!quic_ct_progress(f)) {
@@ -5617,8 +6026,7 @@ static void ct_flow(void *ctx, d2k_flow *f) {
         return;
     }
     if (orig == previous) return;
-    uint64_t pto = 3 * f->quic_rtt_ns;
-    if (pto < NS_PER_S) { pto = NS_PER_S; }
+    uint64_t pto = quic_watch_pto(f);
     /* Allow one doubled retry interval plus the sampling period. A new
        burst after idle gets its own response window, even if it is large. */
     uint64_t last = f->quic_last_growth_ns;

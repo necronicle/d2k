@@ -252,8 +252,9 @@ void d2k_verify_budget_set(unsigned budget_packets);
 void d2k_verify_tcp_reuse_set(int active);
 enum { D2K_PAIR_NONE, D2K_PAIR_PASS, D2K_PAIR_SILENT, D2K_PAIR_UNKNOWN };
 void d2k_verify_tcp_pair_set(unsigned min_body_bytes);
-/* Thread-scoped, borrowed input. NULL clears it. 1 = supported form,
- * 2 = certificate compression replaced with padding, 0 = unavailable. */
+/* Thread-scoped, borrowed input. NULL clears it. Zero if unavailable,
+ * otherwise the prepared form and any unsupported options removed. */
+enum { D2K_FORM_SUPPORTED=1, D2K_FORM_NO_COMPRESSION=2, D2K_FORM_NO_ALPS=4 };
 int d2k_verify_https_form_set(const uint8_t *,size_t,const char *sni,int grease);
 /* Форма приветствия клиента для зонда QUIC (задача 66): его собственный
    первый полёт пойдёт тем же числом датаграмм той же длины, что у клиента.

@@ -18,8 +18,9 @@ static long fixture_read(void *ctx, uint8_t *buf, size_t cap, int wait,
                          char *err, size_t errcap) {
     fixture *f = ctx;
     (void)wait; (void)err; (void)errcap;
-    size_t total = f->len ? f->len : strlen(f->reply);
-    size_t n = total - f->pos;
+    /* Only the HTTP reader is under test, not repeated strlen on the fixture. */
+    if (!f->len) f->len = strlen(f->reply);
+    size_t n = f->len - f->pos;
     if (n == 0 && f->eof_err) return -1; /* обрыв без текста причины */
     if (n > cap) n = cap;
     if (n > f->fragment) n = f->fragment;
@@ -363,6 +364,14 @@ static void q_progress(void *ctx, uint64_t *bytes, int *complete) {
     q_srv *q = ctx; *bytes = q->bytes; *complete = q->fin;
 }
 static long q_packets(void *ctx) { return ((q_srv *)ctx)->pk; }
+static long q_lost_counter(void *ctx) {
+    q_srv *q = ctx;
+    return q->answered > 1 ? -1 : q->pk;
+}
+static int q_stalled(void *ctx) {
+    q_srv *q=ctx;
+    return q->oneway_after && q->answered>=q->oneway_after;
+}
 
 static int budget_checks(void) {
     int fails = 0;
@@ -561,6 +570,52 @@ static int budget_checks(void) {
                     r.budget_uncountable); fails++;
         }
     }
+    /* The data probe starts after sending the first request. The plan
+     * verifier must not spend part of that budget on the opening flight. */
+    {
+        int server;
+        struct sockaddr_in to;
+        d2k_qc *c=real_h3_conn(&server,&to);
+        c->tx_dgrams=8;
+        c->rx_dgrams=5;
+        quic_budget_ctx q={.c=c,.host="origin.example.test",.path="/part"};
+        char err[128]="";
+        assert(!qb_request(&q,0,err,sizeof err));
+        assert(qb_packets(&q)==0);
+        c->tx_dgrams+=24;
+        c->rx_dgrams+=20;
+        assert(qb_packets(&q)==44);
+        assert(!qb_request(&q,4,err,sizeof err));
+        assert(qb_packets(&q)==45);
+        c->rx_dgrams+=5;
+        assert(qb_packets(&q)==50);
+        c->tx_dgrams=1;
+        assert(qb_packets(&q)<0);
+        d2k_qc_close(c);close(server);
+    }
+    /* Loss of the counter during the next stream is not a measured cut,
+       even if the peer also goes quiet before its headers arrive. */
+    {
+        q_srv q={.dg=3,.pk=43,.fin=1,.bytes=4096,.answered=1,.cut_at=44};
+        quic_budget_io io={q_request,q_recv,q_progress,q_lost_counter,&q,NULL};
+        d2k_ver_result r={.level=D2K_VER_APPLICATION,.status=200,.body_complete=1};
+        budget_quic(&io,50,25,&r);
+        assert(r.budget_requests==2 && r.budget_uncountable &&
+               r.budget==D2K_BUDGET_NOT_APPLICABLE);
+    }
+    /* The first reply can already rule out a transfer. Retrying a 429
+       cannot confirm this plan and consumes another request. */
+    {
+        q_srv q={.dg=3,.pk=80,.fin=1,.bytes=74200,.answered=1};
+        q.flen=h3_headers_frame(q.frame,3);
+        quic_budget_io io={q_request,q_recv,q_progress,q_packets,&q,q_stalled};
+        d2k_ver_result r={.level=D2K_VER_APPLICATION,.status=429,.body_complete=1};
+        d2k_verify_quic_full_response_set(50);
+        budget_quic(&io,50,25,&r);
+        d2k_verify_quic_full_response_set(0);
+        assert(r.budget==D2K_BUDGET_NOT_APPLICABLE && r.budget_requests==1 &&
+               q.answered==1 && r.budget_packets==80);
+    }
     /* First response complete beyond the threshold. The second stream
        must prove its own status and reach FIN during a transfer check. */
     for (int mode=0; mode<3; mode++) {
@@ -568,7 +623,7 @@ static int budget_checks(void) {
         q.flen = h3_headers_frame(q.frame, 3);
         if (mode==0) q.oneway_after=2;
         if (mode==1) q.frame[q.flen-1]=0xdb; /* :status 404 */
-        quic_budget_io io={q_request,q_recv,q_progress,q_packets,&q};
+        quic_budget_io io={q_request,q_recv,q_progress,q_packets,&q,q_stalled};
         d2k_ver_result r={.level=D2K_VER_APPLICATION,.status=200,.body_complete=1};
         d2k_verify_quic_full_response_set(50);
         budget_quic(&io,50,25,&r);
@@ -581,6 +636,18 @@ static int budget_checks(void) {
             fails++;
         }
     }
+    /* No transport evidence of a cut: a server can acknowledge the second
+     * request and then leave it waiting before or after HEADERS. */
+    for (int headers=0;headers<2;headers++) {
+        q_srv q={.dg=3,.pk=80,.fin=1,.bytes=74200,.answered=1,.cut_at=81+headers};
+        q.flen=h3_headers_frame(q.frame,3);
+        quic_budget_io io={q_request,q_recv,q_progress,q_packets,&q,q_stalled};
+        d2k_ver_result r={.level=D2K_VER_APPLICATION,.status=200,.body_complete=1};
+        d2k_verify_quic_full_response_set(50);
+        budget_quic(&io,50,25,&r);
+        d2k_verify_quic_full_response_set(0);
+        assert(r.budget_requests==2 && r.budget==D2K_BUDGET_NOT_APPLICABLE);
+    }
     /* (6) QUIC: новые потоки той же связи. abc2b3eb (минимальная приманка):
        режется на 25 датаграммах; 389a3920 (приманки Initial) — проходит. */
     for (int pass = 0; pass < 2; pass++) {
@@ -588,7 +655,7 @@ static int budget_checks(void) {
         q.flen = h3_headers_frame(q.frame, 3);
         q.dg = 3; q.pk = 5 + 1 + 3; q.fin = 1; q.bytes = 1800; q.answered = 1;
         q.cut_at = pass ? 0 : 25;
-        quic_budget_io io = { q_request, q_recv, q_progress, q_packets, &q };
+        quic_budget_io io = { q_request, q_recv, q_progress, q_packets, &q, NULL };
         d2k_ver_result r = {0};
         r.level = D2K_VER_APPLICATION; r.status = 200;
         budget_quic(&io, 50, D2K_BUDGET_FIELD_PACKETS, &r);
@@ -603,7 +670,7 @@ static int budget_checks(void) {
         q_srv q; memset(&q, 0, sizeof q);
         q.flen = h3_headers_frame(q.frame, 3);
         q.dg = 3; q.pk = 9; q.fin = 1; q.bytes = 1800; q.answered = 1; q.close_after = 2;
-        quic_budget_io io = { q_request, q_recv, q_progress, q_packets, &q };
+        quic_budget_io io = { q_request, q_recv, q_progress, q_packets, &q, NULL };
         d2k_ver_result r = {0};
         r.level = D2K_VER_APPLICATION; r.status = 200;
         budget_quic(&io, 50, D2K_BUDGET_FIELD_PACKETS, &r);
@@ -619,7 +686,7 @@ static int budget_checks(void) {
         q_srv q; memset(&q, 0, sizeof q);
         q.flen = h3_headers_frame(q.frame, 3);
         q.dg = 3; q.pk = 9; q.fin = 1; q.bytes = 1800; q.answered = 1; q.oneway_after = 2;
-        quic_budget_io io = { q_request, q_recv, q_progress, q_packets, &q };
+        quic_budget_io io = { q_request, q_recv, q_progress, q_packets, &q, NULL };
         d2k_ver_result r = {0};
         r.level = D2K_VER_APPLICATION; r.status = 200;
         budget_quic(&io, 50, D2K_BUDGET_FIELD_PACKETS, &r);
@@ -878,6 +945,29 @@ int main(void) {
                 r.level, r.local_limit, r.reason); fails++;
         }
     }
+    /* At the exact limit a terminator split over four reads is still valid.
+       An interim response in the same connection starts a new scan. */
+    {
+        const char hints[] = "HTTP/1.1 103 Early Hints\r\nLink: </start>\r\n\r\n";
+        static char reply[sizeof hints - 1 + D2K_VERIFY_HEADER_LIMIT + 4];
+        const char header[] = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Fill: ";
+        memcpy(reply, hints, sizeof hints - 1);
+        char *final = reply + sizeof hints - 1;
+        memcpy(final, header, sizeof header - 1);
+        memset(final + sizeof header - 1, 'a', D2K_VERIFY_HEADER_LIMIT - 4 - (sizeof header - 1));
+        memcpy(final + D2K_VERIFY_HEADER_LIMIT - 4, "\r\n\r\nbody", 8);
+        fixture f = {reply, 0, 1, 0, sizeof reply};
+        d2k_ver_result r = {0}; char err[200] = "";
+        r.level = D2K_VER_HANDSHAKE;
+        request_complete_page(fixture_read, fixture_write, &f, "origin.example",
+            2, NULL, 1000, 0, &r, err, sizeof err);
+        if (r.level != D2K_VER_APPLICATION || r.status != 200 || !r.body_complete ||
+            r.local_limit || r.body_bytes != 4 || f.pos != sizeof reply) {
+            fprintf(stderr, "fragmented boundary: got %zu/%zu, level %d (%s)\n",
+                    f.pos, sizeof reply, r.level, r.reason);
+            fails++;
+        }
+    }
     /* Задача 44: у каждого неуспеха чтения ответа своя непустая причина. */
     {
         struct { const char *reply; int eof_err; const char *needle; } bad[] = {
@@ -1067,6 +1157,6 @@ int main(void) {
     fails += nonhttp_protocol_checks();
     fails += partial_range_confirm_checks();
     if (fails) return 1;
-    puts("Production HTTP reader: 76 fragments + 4 stylesheet + 4 ECH + long-header (TCP 4+limit, H3 3) + 6 failure-reason + 23 flow-budget (TCP 16, QUIC 7) checks passed without sockets");
+    puts("Production HTTP reader: 76 fragments + 4 stylesheet + 4 ECH + long-header (TCP 4+boundary+limit, H3 3) + 6 failure-reason + flow-budget (TCP, QUIC) checks passed");
     return 0;
 }

@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -176,14 +176,120 @@ static void test_ct_duplicate_volume(void) {
     d2k_ct_info out;
     d2k_ct_tuple t = peer_tuple(4, 6, 40001, 443);
     assert(ct_query_live(&t, &out) == 0 && out.reply_bytes == 1);
-    assert(ct_query_any_reply(t.dst, 4, htons(443), 6));
+    assert(ct_snapshot_lookup(&t,&out) && out.reply_pkts);
+}
+
+/* A newly opened UDP socket can reuse a tuple in the last proc scan.
+   Sample age alone cannot connect that reply to the new socket. */
+static void test_ct_udp_snapshot(void) {
+    d2k_ct_tuple t=peer_tuple(4,17,40100,50004);
+    int64_t start=now_ms()-20;
+    pthread_mutex_lock(&ct_lock);
+    ct_current->started_ms=start;
+    pthread_mutex_unlock(&ct_lock);
+    d2k_ct_info info={0};
+    assert(ct_snapshot_lookup(&t,&info) && info.reply_pkts==7);
+    assert(ct_query_udp_snapshot(&t,start+1,&info)!=0);
+    assert(ct_query_udp_snapshot(&t,start,&info)!=0);
+    assert(!ct_query_udp_snapshot(&t,start-1,&info) && info.reply_pkts==7);
+    d2k_ct_tuple dup=peer_tuple(4,17,40102,50004);
+    assert(ct_query_udp_snapshot(&dup,start-1,&info)!=0);
+    d2k_ct_tuple reversed={.family=4,.proto=17};
+    memcpy(reversed.src,t.dst,4);memcpy(reversed.dst,t.src,4);
+    memcpy(reversed.sport_be,t.dport_be,2);memcpy(reversed.dport_be,t.sport_be,2);
+    assert(ct_query_udp_snapshot(&reversed,start-1,&info)!=0);
 }
 
 static void assert_ct_unknown(void) {
     d2k_ct_tuple t = peer_tuple(4, 6, 40001, 443);
     d2k_ct_info out = {.counters_known = 1};
     assert(ct_query_live(&t, &out) == -1 && !out.counters_known);
-    assert(!ct_query_any_reply(t.dst, 4, htons(443), 6));
+    assert(!ct_snapshot_lookup(&t,&out));
+}
+
+static void voice_row(FILE *fp, unsigned client, unsigned port) {
+    fprintf(fp, "ipv4 2 udp 17 30 src=10.0.0.%u dst=10.0.0.2 "
+            "sport=%u dport=50004 packets=8 bytes=800 src=10.0.0.2 dst=10.0.0.%u "
+            "sport=50004 dport=%u packets=7 bytes=700\n",client,port,client,port);
+}
+
+/* Only the worker reads the file. Advance the published counters in place
+   between samples to cover port reuse, empty datagrams and counter resets. */
+static int advance_voice(const d2k_ct_tuple *t, d2k_voice_progress *p,
+                         unsigned tx, unsigned rx, unsigned size) {
+    pthread_mutex_lock(&ct_lock);
+    unsigned matches=0;
+    for (size_t i=0; i<ct_current->count; i++) {
+        ct_proc_row *row=&ct_current->entries[i].row;
+        if (!ct_tuple_equal(&row->side[0],t)) continue;
+        matches++;
+        row->pkts[0]+=tx; row->pkts[1]+=rx;
+        row->bytes[0]+=tx*size; row->bytes[1]+=rx*size;
+    }
+    ct_current->started_ms++;
+    pthread_mutex_unlock(&ct_lock);
+    assert(matches==1);
+    return ct_voice_progress(t,p);
+}
+
+static void test_voice_snapshots(void) {
+    d2k_ct_tuple t=peer_tuple(4,17,40100,50004);
+    d2k_voice_progress p={0};
+    pthread_mutex_lock(&ct_lock);
+    ct_current->started_ms=now_ms()-200;
+    p.sampled_ms=ct_current->started_ms;
+    pthread_mutex_unlock(&ct_lock);
+    assert(!ct_voice_progress(&t,&p) && !p.known); /* predates trial */
+    assert(!advance_voice(&t,&p,0,0,0) && p.known && !p.moving);
+    assert(!advance_voice(&t,&p,1,1,28) && !p.moving);
+    assert(!advance_voice(&t,&p,1,0,180) && !p.moving);
+    assert(!advance_voice(&t,&p,0,1,180) && !p.moving);
+    assert(!advance_voice(&t,&p,1,1,29));
+    assert(!advance_voice(&t,&p,1,1,29) && !p.moving); /* repeated keepalive */
+    assert(!advance_voice(&t,&p,1,1,40) && !p.moving); /* headers only */
+    assert(!advance_voice(&t,&p,1,1,180) && p.moving);
+    assert(!ct_voice_progress(&t,&p) && p.moving); /* same snapshot */
+    assert(!advance_voice(&t,&p,0,0,0) && !p.moving);
+    /* Local WebRTC call on hold. RTCP and ICE each added two packets
+       per direction in successive 564 ms samples, with no audio frames. */
+    p.sampled_ms-=563;
+    assert(!advance_voice(&t,&p,2,2,78));
+    p.sampled_ms-=563;
+    assert(!advance_voice(&t,&p,2,2,116) && !p.moving);
+    /* The Opus packet duration bound applies to each direction and to
+       the actual elapsed time, not the nominal polling interval. */
+    p.sampled_ms-=499;
+    assert(!advance_voice(&t,&p,4,3,116) && !p.moving);
+    p.sampled_ms-=499;
+    assert(!advance_voice(&t,&p,3,4,116) && !p.moving);
+    p.sampled_ms-=599;
+    assert(!advance_voice(&t,&p,4,4,116) && !p.moving);
+    p.sampled_ms-=499;
+    assert(!advance_voice(&t,&p,4,4,116) && p.moving);
+    p.sampled_ms-=599;
+    assert(advance_voice(&t,&p,5,5,116));
+    assert(!advance_voice(&t,&p,0,0,0) && !p.moving);
+    assert(!advance_voice(&t,&p,6,6,180));
+    assert(advance_voice(&t,&p,6,6,180));
+    pthread_mutex_lock(&ct_lock);
+    ct_current->complete=0;
+    pthread_mutex_unlock(&ct_lock);
+    assert(!ct_voice_progress(&t,&p) && !p.known);
+    pthread_mutex_lock(&ct_lock);
+    ct_current->complete=1;
+    pthread_mutex_unlock(&ct_lock);
+    assert(!advance_voice(&t,&p,6,6,180) && p.known && !p.moving);
+    assert(!advance_voice(&t,&p,6,6,180));
+    p.sampled_ms-=CT_MAX_AGE_MS;
+    assert(!advance_voice(&t,&p,6,6,180) && !p.moving);
+    p.rx_pkts+=1000; p.rx_bytes+=180000;
+    assert(!advance_voice(&t,&p,2,2,180) && !p.moving);
+    d2k_ct_tuple absent=peer_tuple(4,17,40103,50004);
+    d2k_voice_progress other={0};
+    assert(!ct_voice_progress(&absent,&other) && !other.known);
+    other=(d2k_voice_progress){0};
+    d2k_ct_tuple duplicate=peer_tuple(4,17,40102,50004);
+    assert(!ct_voice_progress(&duplicate,&other) && !other.known);
 }
 
 static void test_ct_stale(void) {
@@ -222,10 +328,16 @@ static void test_ct_snapshots(void) {
     write_ct_row(fp, 40001, 0);
     for (unsigned i = 0; i < 64; i++) write_ct_row(fp, 40000 + i, i);
     write_ct_row(fp, 40001, 0);
+    voice_row(fp,1,40100);
+    voice_row(fp,3,40103);
+    voice_row(fp,1,40102);
+    voice_row(fp,1,40102);
     assert(!fclose(fp));
     wait_for_ct_scan();
     test_ct_shared_reads();
     test_ct_duplicate_volume();
+    test_ct_udp_snapshot();
+    test_voice_snapshots();
     test_ct_stale();
     test_ct_worker_stop();
     test_ct_overflow(0);

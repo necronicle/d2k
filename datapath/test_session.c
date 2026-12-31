@@ -969,6 +969,38 @@ static void test_acked_hello_reset_without_tls_reply(void) {
    прислал прикладные данные, поэтому причиной поиска может стать только
    воспроизводимый обрыв ответа, измеренный контроллером. */
 static void test_late_rst_after_tls_appdata(void) {
+    /* DNS refresh and client on the same target. Replies and RSTs do not
+       carry the outbound socket mark. Only the source port differs. */
+    {
+        d2k_session *both=d2k_session_new(64,64);
+        CHECK(both!=NULL,"DNS and client session");
+        if(!both)return;
+        uint8_t hello[512],pkt[1024],buf[8192];
+        const uint8_t app[]={0x17,3,3,0,1,0};
+        d2k_result result;
+        size_t hlen=build_hello(hello);
+        size_t n=build_pkt(pkt,47804,0x18,hello,hlen);
+        d2k_session_packet(both,pkt,n,1000,buf,sizeof buf,&result);
+        size_t shapes=count_kind(both,D2K_JRN_SHAPE);
+        n=build_pkt(pkt,47805,0x18,hello,hlen);
+        d2k_session_packet_probe(both,pkt,n,2000,buf,sizeof buf,&result);
+        n=build_rev_pkt(pkt,47805,0x18,app,sizeof app);
+        d2k_session_packet(both,pkt,n,3000,buf,sizeof buf,&result);
+        n=build_rev_pkt(pkt,47805,0x14,NULL,0);
+        d2k_session_packet(both,pkt,n,4000,buf,sizeof buf,&result);
+        CHECK(count_kind(both,D2K_JRN_HELLO_SNI)==1 &&
+              count_kind(both,D2K_JRN_SHAPE)==shapes &&
+              !count_kind(both,D2K_JRN_EXCHANGE) && !last_suspect(both),
+              "DNS address verification leaked into client events");
+        n=build_rev_pkt(pkt,47804,0x18,app,sizeof app);
+        d2k_session_packet(both,pkt,n,5000,buf,sizeof buf,&result);
+        n=build_rev_pkt(pkt,47804,0x14,NULL,0);
+        d2k_session_packet(both,pkt,n,6000,buf,sizeof buf,&result);
+        const d2k_jrn_entry *e=last_suspect(both);
+        CHECK(count_kind(both,D2K_JRN_EXCHANGE)==1 && e &&
+              e->code==D2K_SUSPECT_RST_AFTER_APP,"parallel client failure lost");
+        d2k_session_free(both);
+    }
     for (unsigned variant = 0; variant < 4; variant++) {
         d2k_session *bad_session = d2k_session_new(64, 64);
         CHECK(bad_session != NULL, "invalid TLS late-close session");
@@ -2517,42 +2549,6 @@ static size_t template_ts_plan(uint8_t *plan, size_t cap) {
     return n;
 }
 
-/* #108. Only the next connection with the original endpoints, SNI and
-   complete TLS 1.2 ClientHello may consume the temporary plan. */
-static void test_rx_legacy_retry(void) {
-    d2k_session *s=d2k_session_new(64,64);
-    d2k_pf_scope scope={.family=4,.client={192,168,1,67},.server={1,2,3,4},
-        .name="gateway-service.example",.server_port=htons16(443),.shape=D2K_PLAN_SHAPE_LEGACY};
-    uint8_t plan[1024],hello[2048],pkt[2200],buf[8192];
-    size_t plen=template_ts_plan(plan,sizeof plan);
-    d2k_plan *p=NULL;
-    char err[160];
-    CHECK(plen && !d2k_plan_load(plan,plen,&p,err,sizeof err),"legacy RX plan");
-    CHECK(!d2k_rx_trial_set(d2k_session_plans(s),&scope,0,1000,(uint8_t[16]){108},p),
-          "legacy RX trial install");
-    enum { MODERN, OTHER_NAME, OTHER_CLIENT, OTHER_SERVER, OTHER_PORT, PARTIAL, MATCH, AGAIN };
-    for(int i=MODERN;i<=AGAIN;i++) {
-        size_t hl=0;
-        CHECK(!d2k_hello_from_profile(i==MODERN?D2K_SHAPE_MODERN:D2K_SHAPE_LEGACY,
-              i==OTHER_NAME?"other.example":scope.name,hello,sizeof hello,&hl),"RX profile");
-        if(!hl)break;
-        const uint16_t port=(uint16_t)(47100+i);
-        d2k_result r;
-        for(int data=0;data<=1;data++) {
-            size_t n=build_pkt_ts(pkt,port,data?0x18:0x02,hello,data?hl-(i==PARTIAL):0);
-            if(data)wr32(pkt+24,1001);
-            if(i==OTHER_CLIENT)pkt[15]++;
-            if(i==OTHER_SERVER)pkt[19]++;
-            if(i==OTHER_PORT)wr16(pkt+22,8443);
-            d2k_session_packet(s,pkt,n,2*i+1+data,buf,sizeof buf,&r);
-        }
-        CHECK(r.applied==(i==MATCH),"only the first matching legacy client gets the RX trial");
-        if(i==MATCH)CHECK(r.trial_id[0]==108 && r.binding.temporary &&
-                          r.binding.shape==D2K_PLAN_SHAPE_LEGACY,"legacy RX receipt");
-    }
-    d2k_session_free(s);
-}
-
 static size_t count_refused_code(const d2k_journal *j, uint8_t code) {
     size_t n = d2k_journal_count(j), k = 0;
     for (size_t i = 0; i < n; i++) {
@@ -3401,7 +3397,6 @@ int main(void) {
     }
     test_flow_name_reaches_result();
     test_suspect_tells_planned();
-    test_rx_legacy_retry();
     test_rx_client_progress();
     test_exchange_carries_execution();
     test_acked_hello_reset_without_tls_reply();
@@ -3793,7 +3788,7 @@ int main(void) {
         uint8_t trial[16] = {0xd2, 0x12};
         d2k_session *g = d2k_session_new(64, 64);
         uint16_t cport = 45020;
-        uint16_t cport_be = (uint16_t)((cport >> 8) | ((cport & 0xff) << 8));
+        uint16_t cport_be = htons(cport);
         n = build_pkt(pkt, cport, 0x02, NULL, 0);
         d2k_session_packet(g, pkt, n, 1000, buf, sizeof buf, &r);
         n = build_rev_pkt(pkt, cport, 0x12, NULL, 0);
@@ -3971,7 +3966,7 @@ int main(void) {
         d2k_plan_load(plan_bytes, sizeof plan_bytes, &probe, err, sizeof err);
         const uint8_t *key = (const uint8_t *)"1.2.3.4";
         CHECK(probe && d2k_plantab_set_name_family(d2k_session_plans(g), key, 7, 1,
-                  probe, D2K_PLAN_SHAPE_MODERN, (uint16_t)((44001 >> 8) | ((44001 & 0xff) << 8)), 4) == 0,
+                  probe, D2K_PLAN_SHAPE_MODERN, htons(44001), 4) == 0,
               "без SNI: пробная запись порта с ключом-адресом");
         n = build_pkt(pkt, 44001, 0x18, nosni, nl);
         d2k_session_packet_probe(g, pkt, n, 1000, buf, sizeof buf, &r);

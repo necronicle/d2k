@@ -223,6 +223,20 @@ static void stall_machine(void) {
         if (a == D2K_QSTALL_ONEWAY) oneway = 1;
     }
     CHECK(!stalled && !oneway && pings >= 2);
+    /* Three RTOs without application data. A prompt ACK must not trigger
+       a new PING on the next poll, or count as response progress. */
+    CHECK(pings == 3);
+    d2k_qstall_init(&st, 50, 0, 1000, 5000);
+    CHECK(d2k_qstall_step(&st, 1000, 1000, 5000, 0, 0) == D2K_QSTALL_PROBE);
+    d2k_qstall_sent(&st, 1);
+    CHECK(d2k_qstall_step(&st, 1010, 1000, 5040, 1, 1) == D2K_QSTALL_GOING);
+    CHECK(d2k_qstall_step(&st, 1020, 1000, 5040, 1, 1) == D2K_QSTALL_GOING);
+    CHECK(!st.last_prog_ms && !st.unanswered);
+    CHECK(d2k_qstall_step(&st, 2000, 1000, 5040, 1, 1) == D2K_QSTALL_PROBE);
+    d2k_qstall_sent(&st, 2);
+    CHECK(d2k_qstall_step(&st, 3000, 1000, 5040, 1, 1) == D2K_QSTALL_PROBE);
+    d2k_qstall_sent(&st, 3);
+    CHECK(d2k_qstall_step(&st, 4000, 1000, 5040, 1, 1) == D2K_QSTALL_STALLED);
     /* Один потерянный пакет: секунда без роста ответа, PING, сервер
        подтверждает — поток идёт. */
     d2k_qstall_init(&st, 50, 0, 1000, 5000);
@@ -530,6 +544,59 @@ static d2k_quic_arm_data multi_data(const d2k_quic_arm_question *q,const char *s
     return data_cut(q,sni,path,port,wait,mark);
 }
 
+/* The base counts an Initial even if it only carries an ACK. The snapshot
+   stage has already tried three fresh connections when it reports 0/3. */
+static int snap_unmeasured;
+static d2k_quic_arm_data snapshot_stall(const d2k_quic_arm_question *q,
+        const char *sni,const char *path,uint16_t port,uint32_t wait,uint32_t mark) {
+    (void)sni;(void)path;(void)port;(void)wait;(void)mark;
+    CHECK(q->snap && q->snap_len && q->form && q->form->n==2);
+    if(q->blob_len || q->benign || q->split || q->frag || q->udplen) {
+        data_calls++;
+        return (d2k_quic_arm_data){.verdict=D2K_QAD_SERVER_HELLO};
+    }
+    direct_data_calls++;
+    return (d2k_quic_arm_data){.verdict=snap_unmeasured ?
+        D2K_QAD_NOT_RUN : D2K_QAD_NO_HANDSHAKE};
+}
+
+static void snapshot_recovery(void) {
+    uint8_t first[1500],second[1500],packed[3200],neutral[1500];
+    size_t n[2]={0},cn=0;
+    const uint8_t *dg[]={first,second};
+    CHECK(!d2k_test_pq_initials("target.example",first,n,second,n+1));
+    size_t len=d2k_qsnap_pack(dg,n,2,packed,sizeof packed);
+    CHECK(len && !d2k_quic_probe_initial("neutral.example",neutral,sizeof neutral,&cn));
+    d2k_quic_arm_data_wire_fn saved=d2k_quic_arm_data_hook;
+    d2k_quic_arm_data_hook=snapshot_stall;
+    d2k_hello target={packed,len,NULL,0,0,0}, control={neutral,cn,NULL,0,0,0};
+    d2k_base_seed seed={.valid=1,.repeats=3,.ctl_pass=3,.ctl_marked=1,
+        .pass=3,.direct_asked=1,.direct_marked=1,.quic_handshake_stall=1};
+    all_pass=1; strategy_mode='Y';
+    for(int mode=0;mode<5;mode++) {
+        fragment_calls=calls=data_calls=direct_data_calls=0;
+        snap_unmeasured=mode==1;
+        d2k_quic_arm arm={.data_cut=mode==4?0:1,.handshake_replay_only=1,
+                          .prefer_known_handshake=mode<2};
+        d2k_vres r=mode==2
+            ? d2k_quic_run_seeded("::1",443,"target.example",target,control,0,&arm,&seed)
+            : d2k_quic_run("::1",443,"target.example",target,control,0,&arm);
+        if(mode==0) {
+            CHECK(r.verdict==D2K_V_INCONCLUSIVE && arm.handshake_stall_seen);
+            CHECK(arm.prefer_known_handshake && data_calls==0 && direct_data_calls==1);
+        } else if(mode==1 || mode==4) {
+            CHECK(!arm.handshake_stall_seen && !data_calls && r.verdict!=D2K_V_OPAQUE);
+        } else {
+            CHECK(direct_data_calls==(mode==3) && data_calls==1);
+            CHECK(r.verdict==D2K_V_OPAQUE && arm.handshake_stall_seen);
+            CHECK(arm.n_trace && arm.trace[arm.n_trace-1].data==D2K_QAD_SERVER_HELLO);
+        }
+        CHECK(!arm.data_cut_seen);
+    }
+    strategy_mode='U'; all_pass=snap_unmeasured=0;
+    d2k_quic_arm_data_hook=saved;
+}
+
 static void multi_data_after_stall(void) {
     uint8_t first[1500],second[1500],packed[3200],neutral[1500];
     size_t n[2]={0},cn=0;
@@ -672,6 +739,7 @@ int main(void) {
     lose_base_mark=0; calls=0;
     stall_machine();
     post_handshake_stall();
+    snapshot_recovery();
     flaky_initial_keeps_data_question();
     initial_ack_without_handshake();
     multi_data_after_stall();

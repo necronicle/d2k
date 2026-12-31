@@ -557,6 +557,9 @@ static int unacked_bytes(int fd)
 #endif
 }
 
+#ifndef D2K_ACK_QUEUE
+#define D2K_ACK_QUEUE unacked_bytes
+#endif
 int d2k_probe_data_ack(const char *host, const char *port, const d2k_opts *opt,
                        char *err, size_t errcap)
 {
@@ -574,11 +577,12 @@ int d2k_probe_data_ack(const char *host, const char *port, const d2k_opts *opt,
     snprintf(err, errcap, "подтверждение данных на этой платформе не наблюдается");
     return -2;
 #else
-    fd = dial_marked(host, port, opt->timeout_ms, opt->mark, err, errcap);
+    fd = dial_marked_mode(host, port, opt->timeout_ms, opt->mark, err, errcap,
+                          opt->require_ack_mark);
     if (fd < 0) {
         return -1;
     }
-    if (unacked_bytes(fd) < 0) {
+    if (D2K_ACK_QUEUE(fd) < 0) {
         snprintf(err, errcap, "очередь отправки не читается: %s", strerror(errno));
         close(fd);
         return -1;
@@ -591,7 +595,7 @@ int d2k_probe_data_ack(const char *host, const char *port, const d2k_opts *opt,
     deadline = d2k_now_ms() + opt->timeout_ms;
     for (;;) {
         int left;
-        int q = unacked_bytes(fd);
+        int q = D2K_ACK_QUEUE(fd);
         if (q == 0) {
             close(fd);
             return 1; /* TCP сервера байт принял */
@@ -638,6 +642,163 @@ typedef struct {
     int  has_err;
     char err[160];
 } d2k_tally;
+
+/* Three whole trials or two remaining neutral samples after a silent first
+ * byte. Each owns its connection, deadline and partial response. */
+typedef struct {
+    size_t sent, have;
+    int64_t deadline;
+    int connected;
+    uint8_t prefix[6];
+} base_trial;
+
+enum { BASE_WAIT=2 };
+static int base_step(base_trial *a,struct pollfd *p,const d2k_trigger *tr,
+                     int64_t now,int timeout,char *err,size_t cap)
+{
+    if(!tr && a->sent) {
+        int q=D2K_ACK_QUEUE(p->fd);
+        if(q<0 || (p->revents&POLLNVAL)) {
+            snprintf(err,cap,"unobservable ACK queue");
+            return -1;
+        }
+        if(!q || (p->revents&(POLLIN|POLLERR|POLLHUP)))return 1;
+        return now>=a->deadline?0:BASE_WAIT;
+    }
+    if(now>=a->deadline) {
+        if(tr && a->sent==tr->len)return 0; /* only silence after a complete write */
+        snprintf(err,cap,"%s",a->connected?"TCP base write timeout":"dial tcp base: i/o timeout");
+        return -1;
+    }
+    if(!p->revents)return BASE_WAIT;
+    if(!a->connected) {
+        int code=0;
+        socklen_t len=sizeof code;
+        if(getsockopt(p->fd,SOL_SOCKET,SO_ERROR,&code,&len) || code) {
+            snprintf(err,cap,"dial tcp base: %s",strerror(code?code:errno));
+            return -1;
+        }
+        a->connected=1;
+        a->deadline=now+timeout;
+    }
+    if(!tr) {
+        if(D2K_ACK_QUEUE(p->fd)<0 || d2k_send_nosig(p->fd,"x",1)!=1) {
+            snprintf(err,cap,"neutral TCP probe: %s",strerror(errno));
+            return -1;
+        }
+        a->sent=1;
+        a->deadline=now+timeout;
+        p->events=POLLIN;
+        return BASE_WAIT;
+    }
+    int writing=a->sent<tr->len;
+    size_t need=d2k_trigger_prefix_size(tr);
+    ssize_t n=writing?d2k_send_nosig(p->fd,tr->payload+a->sent,tr->len-a->sent)
+                     :recv(p->fd,a->prefix+a->have,need-a->have,0);
+    if(n<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK))return BASE_WAIT;
+    if(n<=0) {
+        if(!writing && (!n || errno==ECONNRESET))return 0;
+        snprintf(err,cap,"%s: %s",writing?"write":"recv",n<0?strerror(errno):"short write");
+        return -1;
+    }
+    if(writing) {
+        a->sent+=(size_t)n;
+        if(a->sent==tr->len)p->events=POLLIN;
+        return BASE_WAIT;
+    }
+    a->have+=(size_t)n;
+    return a->have<need?BASE_WAIT:d2k_trigger_accepts(tr,a->prefix,a->have);
+}
+
+static void tcp_batch(const char *host,const char *port,const d2k_trigger *tr,
+                      const d2k_opts *opt,int *probes,d2k_tally *t)
+{
+    const int count=tr?3:2;
+    struct pollfd f[3];
+    base_trial a[3]={0};
+    struct addrinfo hints={0},*ai=NULL;
+    for(int i=0;i<count;i++)f[i]=(struct pollfd){-1,POLLOUT,0};
+    hints.ai_socktype=SOCK_STREAM;
+    hints.ai_family=strchr(host,':')?AF_INET6:AF_INET;
+    hints.ai_flags=AI_NUMERICHOST|AI_NUMERICSERV;
+    if((tr && (!tr->len || tr->len>sizeof tr->payload || d2k_trigger_prefix_size(tr)>sizeof a[0].prefix)) ||
+       getaddrinfo(host,port,&hints,&ai) || !ai) {
+        snprintf(t->err,sizeof t->err,"invalid TCP base input");
+        t->has_err=1;
+        return;
+    }
+    /* Reserve the full set first. Local errors do not produce a 0/3
+       observation or an unmarked connection on the client's path. */
+    for(int i=0;i<count;i++) {
+        int one=1,fd=socket(ai->ai_family,SOCK_STREAM,ai->ai_protocol);
+        f[i].fd=fd;
+        if(fd<0 || fcntl(fd,F_SETFL,O_NONBLOCK)<0 ||
+           (opt->mark && setsockopt(fd,SOL_SOCKET,SO_MARK,&opt->mark,sizeof opt->mark))) {
+            snprintf(t->err,sizeof t->err,"TCP base socket: %s",strerror(errno));
+            t->has_err=1;
+            goto done;
+        }
+        (void)setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&one,sizeof one);
+    }
+    int active=count;
+    for(int i=0;i<count;i++) {
+        if(d2k_detect_stopped(&opt->cancel))goto cancelled;
+        a[i].deadline=d2k_now_ms()+opt->timeout_ms;
+        (*probes)++;
+        if(!connect(f[i].fd,ai->ai_addr,ai->ai_addrlen))a[i].connected=1;
+        else if(errno!=EINPROGRESS) {
+            if(!t->has_err)snprintf(t->err,sizeof t->err,"dial tcp base: %s",strerror(errno));
+            t->has_err=1;t->fail++;
+            close(f[i].fd);f[i].fd=-1;active--;
+            if(!tr)goto done;
+        }
+    }
+    while(active) {
+        if(d2k_detect_stopped(&opt->cancel))goto cancelled;
+        int64_t now=d2k_now_ms();
+        int wait=tr?100:20; /* same interval as the corresponding single trial */
+        for(int i=0;i<count;i++)if(f[i].fd>=0 && a[i].deadline-now<wait)
+            wait=a[i].deadline<=now?0:(int)(a[i].deadline-now);
+        if(poll(f,count,wait)<0) {
+            if(errno==EINTR)continue;
+            snprintf(t->err,sizeof t->err,"TCP base poll: %s",strerror(errno));
+            t->has_err=1;
+            break;
+        }
+        if(d2k_detect_stopped(&opt->cancel))goto cancelled;
+        now=d2k_now_ms();
+        for(int i=0;i<count;i++) {
+            if(f[i].fd<0)continue;
+            char err[160];
+            int rc=base_step(&a[i],&f[i],tr,now,opt->timeout_ms,err,sizeof err);
+            if(rc==BASE_WAIT)continue;
+            if(rc<0) {
+                if(!t->has_err || d2k_dial_deadline_err(err))snprintf(t->err,sizeof t->err,"%s",err);
+                t->has_err=1;
+            }
+            if(rc>0)t->pass++;else t->fail++;
+            close(f[i].fd);f[i].fd=-1;active--;
+            if(!tr && rc!=0)goto done;
+        }
+    }
+    goto done;
+cancelled:
+    snprintf(t->err,sizeof t->err,"context canceled");
+    t->has_err=1;
+done:
+    for(int i=0;i<count;i++)if(f[i].fd>=0)close(f[i].fd);
+    freeaddrinfo(ai);
+}
+
+int d2k_probe_data_ack_pair(const char *host,const char *port,const d2k_opts *opt,int *used)
+{
+    d2k_tally t={0};
+    *used=0;
+    tcp_batch(host,port,NULL,opt,used,&t);
+    if(t.has_err || d2k_detect_stopped(&opt->cancel))return -1;
+    if(t.pass)return 1;
+    return t.fail==2 && *used==2?0:-1;
+}
 
 /* Store only actual input bytes, not the unused 16 KiB buffer capacity. */
 static size_t cache_trigger_pack(unsigned char *dst, const d2k_trigger *tr) {
@@ -700,18 +861,18 @@ static d2k_tally measure(const char *host, const char *port, const d2k_trigger *
         /* База уже спрошена этим же триггером (см. d2k_opts.seed_whole). */
         t.pass = opt->seed_pass;
         t.fail = opt->seed_fail;
+        obs->seeded = 1;
         if (opt->seed_err[0]) {
             t.has_err = 1;
             snprintf(t.err, sizeof(t.err), "%s", opt->seed_err);
             snprintf(obs->err, sizeof(obs->err), "%s", opt->seed_err);
         }
-        obs->pass = t.pass;
-        obs->fail = t.fail;
-        obs_done(opt, obs);
-        return t;
-    }
-
-    for (i = 0; i < opt->repeats; i++) {
+        /* Pass through the regular checkpoint path. A complete base from
+           the first stage is needed again if this measurement yields. */
+    } else if(opt->parallel_base && opt->repeats==3 && !ncuts && !until_pass && !strcmp(name,"whole")) {
+        tcp_batch(host,port,tr,opt,&res->probes,&t);
+        if(t.has_err)snprintf(obs->err,sizeof obs->err,"%s",t.err);
+    } else for (i = 0; i < opt->repeats; i++) {
         int rc;
         if (d2k_detect_stopped(&opt->cancel)) {
             break;
@@ -1445,6 +1606,7 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
 #define D2K_CLASSIFY_EXPIRED() (limit_ms > 0 && d2k_now_ms() >= limit_ms)
 #define D2K_CLASSIFY_STOP(why) do {                                  \
         res->verdict = D2K_DV_INCONCLUSIVE;                          \
+        res->questions_pending = !opt->joint_budget_ms;              \
         snprintf(res->reason, sizeof res->reason, "%s", (why));      \
         goto done;                                                   \
     } while (0)

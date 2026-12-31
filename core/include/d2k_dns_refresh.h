@@ -46,6 +46,13 @@ size_t d2k_dns_meta_start(d2k_dns_refresh *,const char *,const uint8_t failed[4]
                           uint64_t generation,uint16_t id,uint8_t *,size_t);
 int d2k_dns_meta_answer(d2k_dns_refresh *,uint64_t generation,const uint8_t *,size_t,
                          uint64_t now,const d2k_meta_ranges *);
+/* A regional node may have only its failed A. The service's own shared
+ * edge supplies an address candidate, never an HTTPS identity or proof. */
+const char *d2k_dns_region_service(const char *);
+size_t d2k_dns_region_start(const d2k_dns_refresh *,const uint8_t *,size_t,
+                            const d2k_meta_ranges *,uint8_t *,size_t);
+int d2k_dns_region_answer(d2k_dns_refresh *,uint64_t,const uint8_t *,size_t,size_t,
+                          uint64_t,const d2k_meta_ranges *);
 int d2k_dns_refresh_confirm(d2k_dns_refresh *,uint64_t generation,const char *,
                              const uint8_t *ip,uint32_t elapsed_ms,uint64_t verified_until);
 int d2k_dns_refresh_commit(d2k_dns_refresh *,uint64_t generation,d2k_dns_cache *,uint64_t now);
@@ -60,7 +67,12 @@ void d2k_dns_pending_free(d2k_dns_pending *);
 void d2k_dns_pending_reset(d2k_dns_pending *);
 uint64_t d2k_dns_pending_timer(d2k_dns_pending *,uint64_t);
 void d2k_dns_pending_failed(void *ctx,const char *name,const char *ip,uint16_t port);
+void d2k_dns_pending_syn_failed(void *ctx,const char *name,const char *ip,uint16_t port);
+uint64_t d2k_dns_pending_generation(const d2k_dns_pending *,const char *,const uint8_t *,unsigned);
 size_t d2k_dns_pending_take(d2k_dns_pending *,uint16_t id,d2k_dns_refresh *,uint8_t *,size_t);
 int d2k_dns_pending_finish(d2k_dns_pending *,d2k_dns_refresh *,uint64_t now);
 size_t d2k_dns_pending_reply(d2k_dns_pending *,const uint8_t *,size_t,uint8_t *,size_t,uint64_t now);
+size_t d2k_dns_pending_lookup(d2k_dns_pending *,const uint8_t *,size_t,uint8_t *,size_t,uint64_t,
+                              d2k_dns_origin *expired);
+void d2k_dns_pending_client(d2k_dns_pending *,const char *name,const uint8_t *ip,unsigned width,uint64_t now);
 #endif

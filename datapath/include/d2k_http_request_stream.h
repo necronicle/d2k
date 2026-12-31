@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -20,8 +20,8 @@ typedef struct {
     uint64_t length;
     uint8_t first, cr, line, value, field, name_len;
     uint8_t cl_seen, digits, trailing, hosts;
-    uint8_t invalid, header_done, past_end;
-    char name[18];
+    uint8_t invalid:1, header_done:1, past_end:1, credentials:1;
+    char name[20];  /* one more than the longest recognized field name */
 } d2k_http_request_stream;
 
 static inline void d2k_http_request_stream_init(d2k_http_request_stream *s,uint32_t seq) {
@@ -75,6 +75,11 @@ static inline void d2k_http_request_stream_feed(d2k_http_request_stream *s,
                     s->invalid=1;return;
                 } else if(s->name_len==4 && !memcmp(s->name,"host",4)) {
                     if(s->hosts++) {s->invalid=1;return;}
+                } else if((s->name_len==6 && !memcmp(s->name,"cookie",6)) ||
+                          (s->name_len==13 && !memcmp(s->name,"authorization",13)) ||
+                          (s->name_len==19 && !memcmp(s->name,"proxy-authorization",19))) {
+                    /* Record only presence. No header values are retained. */
+                    s->credentials=1;
                 } else if(!s->name_len) {s->invalid=1;return;}
             } else {
                 /* Reject whitespace before colon and obsolete folded lines. */

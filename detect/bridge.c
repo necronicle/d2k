@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -585,6 +585,9 @@ static d2k_vres sched_tcp(const char *ip, uint16_t port,
     out.verdict = map_verdict(res.verdict);
     out.repeats = opt.repeats;
     out.dial_deadline = res.dial_deadline;
+    /* A continuation belongs to this classifier. Never restart a separate
+       synthesis session or turn an incomplete measurement into fallback. */
+    out.questions_pending = res.questions_pending && !synthesis_provider;
     trace_questions(&res, opt.repeats, &out);
     box_props_of(&res, &out.box_props);
     out.gate_candidate=res.preflight.candidate;
@@ -770,7 +773,7 @@ static int base_stop(void *ctx)
  * — 0, подтверждение — 1, локальная ошибка/ненаблюдаемо/отмена — -1.
  * probes — сколько соединений стоил вопрос. */
 int d2k_detect_sched_tcp_ack(const char *ip, uint16_t port, uint32_t mark,
-                             const volatile sig_atomic_t *stop, int *probes)
+                             const volatile sig_atomic_t *stop, int *probes, int pair_allowed)
 {
     d2k_opts opt;
     char ports[16], err[160];
@@ -780,12 +783,21 @@ int d2k_detect_sched_tcp_ack(const char *ip, uint16_t port, uint32_t mark,
     memset(&opt, 0, sizeof opt);
     d2k_opts_defaults(&opt);
     opt.mark = mark;
+    opt.require_ack_mark = 1;
     opt.cancel.fn = stop_asked;
     opt.cancel.ctx = (void *)(uintptr_t)stop;
     snprintf(ports, sizeof ports, "%u", (unsigned)port);
     for (i = 0; i < opt.repeats; i++) {
         int rc;
         if (stop_asked((void *)(uintptr_t)stop)) { return -1; }
+        /* Keep the one-socket fast path. Only after a complete silent
+         * sample may the two remaining observation periods overlap. */
+        if (i==1 && pair_allowed && opt.repeats==3) {
+            int used=0;
+            rc=d2k_probe_data_ack_pair(ip,ports,&opt,&used);
+            if(probes)*probes+=used;
+            return rc==0 && used!=2 ? -1 : rc;
+        }
         err[0] = '\0';
         rc = d2k_probe_data_ack(ip, ports, &opt, err, sizeof err);
         if (rc == -2) { return -1; }
@@ -803,10 +815,8 @@ d2k_vres d2k_detect_sched_tcp_base(const char *ip, uint16_t port,
                                    const volatile sig_atomic_t *stop,
                                    const d2k_sched_tcp_extra *extra)
 {
-    /* Базовый вопрос задаёт один триггер целиком и из каталога не берёт
-       ничего: ни приманки, ни ответа базы (он его и добывает), ни знания о
-       коробке — вопрос у него один, и пропускать нечего. */
-    (void)extra;
+    /* No catalogue input or seed here. Only scheduling information
+       crosses this boundary, for the three independent whole samples. */
     d2k_vres out;
     d2k_opts opt;
     d2k_trigger tr;
@@ -821,6 +831,8 @@ d2k_vres d2k_detect_sched_tcp_base(const char *ip, uint16_t port,
     }
     tr.name[0] = '\0';
     opt.no_raw = 1;
+    d2k_opts_defaults(&opt);
+    opt.parallel_base=extra && extra->parallel_base && opt.repeats==3;
     bc.task_stop = stop;
     bc.base_done = 0;
     opt.cancel.fn = base_stop;
