@@ -475,7 +475,8 @@ typedef enum {
     D2K_QAD_NO_HANDSHAKE, /* фильтр прошёл, а рукопожатия нет: не прошло */
     D2K_QAD_CUT           /* рукопожатие есть, поток встал без полного ответа
                              ниже порога (или с дырой перед FIN): не прошло */,
-    D2K_QAD_SERVER_HELLO  /* повтор снимка: начало ServerHello, HTTP/3 не измерен */
+    D2K_QAD_SERVER_HELLO, /* повтор снимка: начало ServerHello, HTTP/3 не измерен */
+    D2K_QAD_MIXED         /* только часть независимых повторов дала ServerHello */
 } d2k_quic_arm_data_verdict;
 
 /* Вердикт по наблюдениям одного соединения — без сети и одно правило для
@@ -798,7 +799,7 @@ typedef struct {
        входе). Только он ведёт к снятию QUIC (stall_cut планировщика). */
     int               data_cut_seen;
     int               prefer_known_handshake; /* Input: compare catalog plans before new questions. */
-    int               handshake_stall_seen; /* Output: two direct attempts without a handshake. */
+    int               handshake_stall_seen; /* Two HTTP/3 attempts or a complete 0/3 snapshot series. */
     uint32_t          handshake_deadline_ms; /* Match the direct attempt when checking a catalog plan. */
     int               handshake_replay_only; /* Input: the client offer needs exact ECH replay. */
     unsigned          profile_blob; /* Input: measured original blob index + 1, once per snapshot. */

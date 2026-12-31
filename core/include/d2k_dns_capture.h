@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -20,7 +20,7 @@ typedef struct {
     uint16_t type;
     size_t count;
     uint8_t addresses[D2K_DNS_ANSWER_MAX_ADDR][16];
-    uint32_t ttl;
+    uint32_t ttl,cname_ttl;
 } d2k_dns_answer;
 typedef void (*d2k_dns_capture_answer_fn)(void *,const d2k_dns_answer *);
 struct d2k_dns_capture;
@@ -36,6 +36,7 @@ typedef void (*d2k_dns_failure_fn)(void *,const char *,const char *,uint16_t);
 int d2k_dns_capture_syn(struct d2k_dns_capture *,const char *,d2k_dns_failure_fn,void *);
 /* Observe complete DNS questions addressed to a local resolver on a LAN bridge. */
 struct d2k_dns_capture *d2k_dns_capture_open(void);
+int d2k_dns_capture_wake_fd(const struct d2k_dns_capture *);
 void d2k_dns_capture_drain(struct d2k_dns_capture *,int64_t,d2k_dns_capture_fn,void *);
 void d2k_dns_capture_drain_full(struct d2k_dns_capture *,int64_t,d2k_dns_capture_fn,
     d2k_dns_capture_answer_fn,void *);

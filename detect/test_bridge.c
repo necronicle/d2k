@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -31,7 +31,7 @@ d2k_vres d2k_detect_sched_tcp_base(const char *, uint16_t, d2k_hello, d2k_hello,
                                   const d2k_sched_tcp_extra *);
 int d2k_arm_from_poison(const d2k_poison *, d2k_arm *, char *, size_t);
 int d2k_detect_sched_tcp_ack(const char *, uint16_t, uint32_t,
-                             const volatile sig_atomic_t *, int *);
+                             const volatile sig_atomic_t *, int *, int);
 
 static int classifier_calls;
 static d2k_opts seen;
@@ -80,6 +80,7 @@ static void progress_reset(void)
 /* Задача 54: нейтральный байт подменён сценарием по вызовам. */
 static const char *ack_pat = "-";
 static int ack_calls;
+static int ack_pairs;
 static char ack_host[64], ack_port[16];
 static uint32_t ack_mark;
 static int ack_timeout;
@@ -97,10 +98,20 @@ int d2k_probe_data_ack(const char *host, const char *port, const d2k_opts *opt,
     snprintf(ack_host, sizeof ack_host, "%s", host);
     snprintf(ack_port, sizeof ack_port, "%s", port);
     ack_mark = opt->mark;
+    CHECK(opt->require_ack_mark);
     ack_timeout = opt->timeout_ms;
     if (c == 'e') { snprintf(err, errcap, "dial"); return -1; }
     if (c == 'u') { snprintf(err, errcap, "unobservable"); return -2; }
     return c == '+' ? 1 : 0;
+}
+
+int d2k_probe_data_ack_pair(const char *host,const char *port,const d2k_opts *opt,int *used)
+{
+    CHECK(!strcmp(host,ack_host) && !strcmp(port,ack_port) && opt->mark==ack_mark);
+    CHECK(opt->timeout_ms==ack_timeout && ack_calls==1);
+    ack_pairs++;
+    *used=ack_pat[1]=='e'?0:2;
+    return ack_pat[1]=='e'?-1:ack_pat[1]=='+';
 }
 
 void d2k_classify_run(const char *addr, const d2k_trigger *tr,
@@ -159,13 +170,13 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
 
 static size_t build_hello(uint8_t *o, const char *sni);
 
-static d2k_vres measure_base(int pass, int fail, const char *err)
+static d2k_vres measure_base_mode(int pass,int fail,const char *err,const d2k_sched_tcp_extra *timing)
 {
     uint8_t hello[300], ctl[] = {0x16, 0x03, 0x01};
     d2k_hello tr = {hello, build_hello(hello, "base.example"), NULL, 0, 0, 0}, control = {ctl, sizeof ctl, NULL, 0, 0, 0};
     memset(&answer, 0, sizeof answer);
     answer.verdict = D2K_DV_PREFIX; /* дальше дерево не идёт — вердикт не берётся */
-    answer.repeats = 2;
+    answer.repeats = timing?3:2;
     answer.ntrace = 2;
     snprintf(answer.trace[0].probe, sizeof answer.trace[0].probe, "whole");
     answer.trace[0].pass = pass;
@@ -173,7 +184,12 @@ static d2k_vres measure_base(int pass, int fail, const char *err)
     snprintf(answer.trace[0].err, sizeof answer.trace[0].err, "%s", err);
     snprintf(answer.trace[1].probe, sizeof answer.trace[1].probe, "split");
     base_stop_before = base_stop_other = base_stop_after = -1;
-    return d2k_detect_sched_tcp_base("192.0.2.1", 443, tr, control, 0x2d, 2, 12000, 321, NULL, NULL);
+    /* The live scheduler passes zero to request the default three trials. */
+    return d2k_detect_sched_tcp_base("192.0.2.1",443,tr,control,0x2d,timing?0:2,12000,321,NULL,timing);
+}
+
+static d2k_vres measure_base(int pass,int fail,const char *err) {
+    return measure_base_mode(pass,fail,err,NULL);
 }
 
 static d2k_vres measure(void)
@@ -576,8 +592,16 @@ int main(void)
     /* Базовый вопрос донора отдельно (задача 32): тот же измеритель, та же
        метка/повторы/контроль, но без ответного направления и сырого слоя;
        блокировка — ни одного прохода и ни одной ошибки транспорта. */
+    memset(&answer,0,sizeof answer);
+    answer.verdict=D2K_DV_INCONCLUSIVE;answer.questions_pending=1;
+    r=measure();
+    CHECK(r.owns_search && r.questions_pending && r.verdict==D2K_V_INCONCLUSIVE);
+    d2k_sched_tcp_extra timing={.parallel_base=1};
+    r=measure_base_mode(0,3,"",&timing);
+    CHECK(seen.repeats==3 && seen.parallel_base && r.base_blocked && r.probes==3);
     progress_reset();
     r = measure_base(0, 2, "");
+    CHECK(!seen.parallel_base);
     CHECK(r.base_blocked && r.verdict == D2K_V_INCONCLUSIVE && r.probes == 2);
     CHECK(seen_name[0] == '\0' && seen.no_raw == 1);
     CHECK(seen.mark == 0x2d && seen.repeats == 2 && seen.control.len == 3);
@@ -754,25 +778,35 @@ int main(void)
         /* Задача 54: вопрос перепроверки мёртвого адреса. */
         int probes = -1, rc;
         ack_pat = "-"; ack_calls = 0;
-        rc = d2k_detect_sched_tcp_ack("192.0.2.1", 443, 0x2f, NULL, &probes);
+        rc = d2k_detect_sched_tcp_ack("192.0.2.1", 443, 0x2f, NULL, &probes,0);
         CHECK(rc == 0 && ack_calls == 3 && probes == 3);
         CHECK(strcmp(ack_host, "192.0.2.1") == 0 && strcmp(ack_port, "443") == 0);
         CHECK(ack_mark == 0x2f && ack_timeout > 0);
         ack_pat = "-+"; ack_calls = 0;
-        rc = d2k_detect_sched_tcp_ack("2001:db8::1", 443, 0x2f, NULL, &probes);
+        rc = d2k_detect_sched_tcp_ack("2001:db8::1", 443, 0x2f, NULL, &probes,0);
         CHECK(rc == 1 && ack_calls == 2 && probes == 2);
         CHECK(strcmp(ack_host, "2001:db8::1") == 0);
         ack_pat = "e"; ack_calls = 0;
-        rc = d2k_detect_sched_tcp_ack("192.0.2.1", 443, 0x2f, NULL, &probes);
+        rc = d2k_detect_sched_tcp_ack("192.0.2.1", 443, 0x2f, NULL, &probes,1);
         CHECK(rc < 0 && ack_calls == 1 && probes == 1);
         ack_pat = "u"; ack_calls = 0;
-        rc = d2k_detect_sched_tcp_ack("192.0.2.1", 443, 0x2f, NULL, &probes);
+        rc = d2k_detect_sched_tcp_ack("192.0.2.1", 443, 0x2f, NULL, &probes,1);
         CHECK(rc < 0 && probes == 0);
         {
             volatile sig_atomic_t stop = 1;
             ack_pat = "-"; ack_calls = 0;
-            rc = d2k_detect_sched_tcp_ack("192.0.2.1", 443, 0x2f, &stop, &probes);
+            rc = d2k_detect_sched_tcp_ack("192.0.2.1", 443, 0x2f, &stop, &probes,1);
             CHECK(rc < 0 && ack_calls == 0);
+        }
+        CHECK(!ack_pairs);
+        ack_pat="+";ack_calls=0;
+        rc=d2k_detect_sched_tcp_ack("192.0.2.1",443,0x2f,NULL,&probes,1);
+        CHECK(rc==1 && probes==1 && ack_calls==1 && !ack_pairs);
+        for(int i=0;i<3;i++){
+            ack_pat=i==0?"--":i==1?"-+":"-e";ack_calls=ack_pairs=0;
+            rc=d2k_detect_sched_tcp_ack("2001:db8::1",443,0x2f,NULL,&probes,1);
+            CHECK(ack_calls==1 && ack_pairs==1);
+            CHECK(rc==(i==0?0:i==1?1:-1) && probes==(i==2?1:3));
         }
     }
     /* ЭТАП 25: брошенный по требованию прогон НЕ теряет трассу вопросов о

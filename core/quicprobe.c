@@ -1634,24 +1634,39 @@ static int qp_snap_frames_hello(const uint8_t *pl, size_t n) {
     return 0;
 }
 
-/* 1 — Retry (rscid/tok заполнены), 2 — серверный Initial с ServerHello,
+static __thread const volatile sig_atomic_t *qp_cancel_flag;
+
+void d2k_quic_set_cancel(const volatile sig_atomic_t *flag) {
+    qp_cancel_flag = flag;
+}
+
+static int qp_cancelled(void) {
+    return qp_cancel_flag && __atomic_load_n(qp_cancel_flag, __ATOMIC_RELAXED);
+}
+
+typedef struct {
+    uint8_t dcid[D2K_QW_CID_MAX], scid[D2K_QW_CID_MAX];
+    size_t dcid_len, scid_len;
+    uint32_t version;
+    int retried;
+    int64_t deadline;
+} qp_snap_attempt;
+
+/* 1 — Retry (заполнен retry), 2 — серверный Initial с ServerHello,
    0 — не то (чужой/не расшифровался/ACK/Close/…). */
 static int qp_snap_reply(const uint8_t *p, size_t n,
-                         const uint8_t *cur_dcid, size_t cur_dcid_len,
-                         uint32_t version,
-                         uint8_t rscid[D2K_QW_CID_MAX], size_t *rscid_len,
-                         uint8_t *tok, size_t *tok_len) {
+                         const qp_snap_attempt *a, d2k_qw_hdr *retry) {
     d2k_qw_hdr h;
-    if (d2k_qw_hdr_parse(p, n, 0, &h) != 0 || !h.long_hdr || h.version != version)
+    if (d2k_qw_hdr_parse(p, n, 0, &h) != 0 || !h.long_hdr || h.version != a->version ||
+        h.dcid_len != a->scid_len || memcmp(p + h.dcid_off, a->scid, a->scid_len))
         return 0;
     if (h.type == D2K_QW_LT_RETRY) {
-        if (h.scid_len == 0 || h.scid_len > D2K_QW_CID_MAX || h.token_len > 512 ||
-            h.scid_off + h.scid_len > n || h.token_off + h.token_len > n)
+        if (a->retried || !h.scid_len || h.scid_len > D2K_QW_CID_MAX || !h.token_len ||
+            h.scid_off + h.scid_len > n || h.token_off + h.token_len > n ||
+            (h.scid_len == a->dcid_len && !memcmp(p + h.scid_off, a->dcid, a->dcid_len)) ||
+            d2k_qw_retry_verify(a->version, a->dcid, a->dcid_len, p, n))
             return 0;
-        memcpy(rscid, p + h.scid_off, h.scid_len);
-        *rscid_len = h.scid_len;
-        memcpy(tok, p + h.token_off, h.token_len);
-        *tok_len = h.token_len;
+        *retry = h;
         return 1;
     }
     if (h.type != D2K_QW_LT_INITIAL || h.packet_len > n ||
@@ -1659,8 +1674,8 @@ static int qp_snap_reply(const uint8_t *p, size_t n,
         return 0;
     uint8_t sec[32];
     d2k_qw_keys k;
-    if (d2k_qw_initial_secret(version, cur_dcid, cur_dcid_len, D2K_QW_SERVER, sec) != 0 ||
-        d2k_qw_keys_from_secret(version, sec, &k) != 0)
+    if (d2k_qw_initial_secret(a->version, a->dcid, a->dcid_len, D2K_QW_SERVER, sec) != 0 ||
+        d2k_qw_keys_from_secret(a->version, sec, &k) != 0)
         return 0;
     d2k_qw_hdr qh;
     memset(&qh, 0, sizeof qh);
@@ -1694,130 +1709,116 @@ static int qp_snap_send_pack(int fd, const d2k_quic_arm_question *q,
     return rc;
 }
 
-/* Ждёт ответ на наш Initial до deadline; возвращает 1 Retry, 2 ServerHello,
-   0 — срок вышел/не то, -1 — локальная ошибка сокета. */
-static int qp_snap_wait(int fd, int64_t deadline,
-                        const uint8_t *cur_dcid, size_t cur_dcid_len,
-                        uint32_t version,
-                        uint8_t rscid[D2K_QW_CID_MAX], size_t *rscid_len,
-                        uint8_t *tok, size_t *tok_len) {
-    uint8_t buf[2048];
-    for (;;) {
-        int64_t left = deadline - qp_now_ms();
-        if (left <= 0) return 0;
-        struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        int pr = poll(&pfd, 1, (int)(left > 1000 ? 1000 : left));
-        if (pr < 0) { if (errno == EINTR) continue; return -1; }
-        if (pr == 0) continue;
-        if (pfd.revents & POLLERR) return 0;
-        for (;;) {
-            ssize_t rn = recv(fd, buf, sizeof buf, MSG_DONTWAIT);
-            if (rn <= 0) break;
-            int kind = qp_snap_reply(buf, (size_t)rn, cur_dcid, cur_dcid_len,
-                                     version, rscid, rscid_len, tok, tok_len);
-            if (kind) return kind;
-        }
-    }
-}
-
-/* Одна попытка: свежий DCID, приманка перед головой, при Retry — повтор
-   с токеном и снова приманка перед головой. 1 — ServerHello получен. */
-static int qp_snap_once(const char *addr, uint16_t port,
-                        const d2k_quic_arm_question *q, uint32_t wait_ms,
-                        uint32_t mark, int *marked, int *send_err) {
-    d2k_qsnap snap;
-    if (d2k_qsnap_parse(q->snap, q->snap_len, &snap) != 0 || snap.n == 0) {
-        *send_err = 1; return 0;
-    }
-    uint8_t packbuf[2 * D2K_QSNAP_MAX_DGRAMS * 1500 + 64];
-    size_t packlen = 0;
-    if (d2k_qsnap_recid(&snap, packbuf, sizeof packbuf, &packlen) != 0) {
-        *send_err = 1; return 0;
-    }
-    d2k_qsnap cur;
-    if (d2k_qsnap_parse(packbuf, packlen, &cur) != 0 || cur.n == 0) {
-        *send_err = 1; return 0;
-    }
-    d2k_qw_hdr first;
-    if (d2k_qw_hdr_parse(cur.dg[0], cur.len[0], 0, &first) != 0 || !first.long_hdr) {
-        *send_err = 1; return 0;
-    }
-    uint8_t cur_dcid[D2K_QW_CID_MAX];
-    size_t cur_dcid_len = first.dcid_len;
-    if (cur_dcid_len == 0 || cur_dcid_len > sizeof cur_dcid) { *send_err = 1; return 0; }
-    memcpy(cur_dcid, cur.dg[0] + first.dcid_off, cur_dcid_len);
-    uint32_t version = first.version;
-    uint8_t dst[16];
-    int family = qp_addr_parse(addr, dst);
-    if (!family) { *send_err = 1; return 0; }
-    struct sockaddr_storage a;
-    memset(&a, 0, sizeof a);
-    socklen_t alen;
-    if (family == AF_INET6) {
-        struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&a;
-        v6->sin6_family = AF_INET6; v6->sin6_port = htons(port);
-        memcpy(&v6->sin6_addr, dst, 16); alen = sizeof *v6;
-    } else {
-        struct sockaddr_in *v4 = (struct sockaddr_in *)&a;
-        v4->sin_family = AF_INET; v4->sin_port = htons(port);
-        memcpy(&v4->sin_addr, dst, 4); alen = sizeof *v4;
-    }
-    int mk = (mark == 0);
-    int fd = qp_open_fresh(family, (struct sockaddr *)&a, alen, 0, mark, &mk);
-    if (marked) *marked = mk;
-    if (fd < 0) { *send_err = 1; return 0; }
-    if (qp_snap_send_pack(fd, q, packbuf, packlen, mark) != 0) {
-        close(fd); *send_err = 1; return 0;
-    }
-    uint32_t w = wait_ms ? wait_ms : 500;
-    int64_t deadline = qp_now_ms() + w;
-    uint8_t rscid[D2K_QW_CID_MAX], tok[600];
-    size_t rscid_len = 0, tok_len = 0;
-    int got = 0;
-    for (int phase = 0; phase < 2; phase++) {
-        got = qp_snap_wait(fd, deadline, cur_dcid, cur_dcid_len, version,
-                           rscid, &rscid_len, tok, &tok_len);
-        if (got == 2) break;
-        if (got == 1 && phase == 0) {
-            if (d2k_qsnap_retry(&cur, rscid, rscid_len, tok, tok_len,
-                                packbuf, sizeof packbuf, &packlen) != 0)
-                break;
-            memcpy(cur_dcid, rscid, rscid_len);
-            cur_dcid_len = rscid_len;
-            if (qp_snap_send_pack(fd, q, packbuf, packlen, mark) != 0) {
-                close(fd); *send_err = 1; return 0;
-            }
-            deadline = qp_now_ms() + w;
-            continue;
-        }
-        break;
-    }
-    close(fd);
-    return got == 2;
-}
-
-/* Снимок клиента, 3 повтора на свежих сокетах. */
+/* One question, independent attempts on fresh connected ports. Only the
+   current IDs and deadline survive a send. The original snapshot is immutable:
+   both recid and Retry preserve its SCID and CRYPTO spans. One shared work
+   buffer suffices even if all three sockets receive Retry at once. */
 static void qp_snap_probe(const d2k_quic_arm_question *q, uint16_t port,
                           uint32_t wait_ms, uint32_t mark,
                           d2k_quic_arm_data *out) {
-    int pass = 0, marked = 0, send_err = 0;
-    for (int i = 0; i < D2K_QUIC_REPEATS; i++) {
-        int mk = 0;
-        if (qp_snap_once(q->addr, port, q, wait_ms, mark, &mk, &send_err) != 0)
-            pass++;
-        if (i == 0) marked = mk;
-        else if (!mk) marked = 0;
-        if (send_err) break;
+    d2k_qsnap snap;
+    uint8_t dst[16], pack[2 * D2K_QSNAP_MAX_DGRAMS * 1500 + 64];
+    int family = qp_addr_parse(q->addr, dst);
+    struct sockaddr_storage addr = {0};
+    socklen_t alen;
+    struct pollfd fds[D2K_QUIC_REPEATS];
+    qp_snap_attempt attempts[D2K_QUIC_REPEATS] = {0};
+    int pass = 0, pending = D2K_QUIC_REPEATS;
+    for (int i = 0; i < D2K_QUIC_REPEATS; i++)
+        fds[i] = (struct pollfd){.fd = -1, .events = POLLIN};
+    if (!family || qp_cancelled() || d2k_qsnap_parse(q->snap, q->snap_len, &snap) || !snap.n)
+        goto done;
+    if (family == AF_INET6) {
+        struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&addr;
+        v6->sin6_family = AF_INET6; v6->sin6_port = htons(port);
+        memcpy(&v6->sin6_addr, dst, 16); alen = sizeof *v6;
+    } else {
+        struct sockaddr_in *v4 = (struct sockaddr_in *)&addr;
+        v4->sin_family = AF_INET; v4->sin_port = htons(port);
+        memcpy(&v4->sin_addr, dst, 4); alen = sizeof *v4;
     }
-    (void)marked;
-    if (send_err) {
+    for (int i = 0; i < D2K_QUIC_REPEATS; i++) {
+        qp_snap_attempt *a = &attempts[i];
+        d2k_qsnap cur;
+        d2k_qw_hdr h;
+        size_t len = 0;
+        int marked = 0;
+        if (qp_cancelled() || d2k_qsnap_recid(&snap, pack, sizeof pack, &len) ||
+            d2k_qsnap_parse(pack, len, &cur) || !cur.n ||
+            d2k_qw_hdr_parse(cur.dg[0], cur.len[0], 0, &h) || !h.long_hdr ||
+            !h.dcid_len || h.dcid_len > sizeof a->dcid || h.scid_len > sizeof a->scid)
+            goto done;
+        a->version = h.version;
+        memcpy(a->dcid, cur.dg[0] + h.dcid_off, a->dcid_len = h.dcid_len);
+        memcpy(a->scid, cur.dg[0] + h.scid_off, a->scid_len = h.scid_len);
+        fds[i].fd = qp_open_fresh(family, (struct sockaddr *)&addr, alen, 0, mark, &marked);
+        if (fds[i].fd < 0 || !marked || qp_cancelled() ||
+            qp_snap_send_pack(fds[i].fd, q, pack, len, mark)) goto done;
+        a->deadline = qp_now_ms() + wait_ms;
+    }
+    while (pending && !qp_cancelled()) {
+        int64_t now = qp_now_ms();
+        /* Interruptible waits check the existing cancellation flag without
+           shortening any attempt's network deadline. */
+        int timeout = qp_cancel_flag ? 50 : 1000;
+        for (int i = 0; i < D2K_QUIC_REPEATS; i++) {
+            if (fds[i].fd < 0) continue;
+            int64_t left = attempts[i].deadline - now;
+            if (left <= 0) {
+                close(fds[i].fd); fds[i].fd = -1;
+                pending--;
+            } else if (left < timeout) timeout = (int)left;
+        }
+        if (!pending) break;
+        int n = poll(fds, D2K_QUIC_REPEATS, timeout);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            goto done;
+        }
+        if (!n) continue;
+        /* One datagram per ready descriptor so that a busy socket cannot
+           starve the other two attempts or delay cancellation. */
+        for (int i = 0; i < D2K_QUIC_REPEATS; i++) {
+            if (fds[i].fd < 0 || !fds[i].revents) continue;
+            if (qp_cancelled() || (fds[i].revents & (POLLERR | POLLHUP | POLLNVAL))) goto done;
+            uint8_t buf[2048];
+            ssize_t rn = recv(fds[i].fd, buf, sizeof buf, MSG_DONTWAIT);
+            if (rn < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                goto done;
+            }
+            qp_snap_attempt *a = &attempts[i];
+            d2k_qw_hdr retry;
+            int kind = qp_snap_reply(buf, (size_t)rn, a, &retry);
+            if (kind == 2) {
+                pass++;
+                close(fds[i].fd); fds[i].fd = -1;
+                pending--;
+            } else if (kind == 1) {
+                size_t len = 0;
+                if (d2k_qsnap_retry(&snap, buf + retry.scid_off, retry.scid_len,
+                                    buf + retry.token_off, retry.token_len,
+                                    pack, sizeof pack, &len) || qp_cancelled() ||
+                    qp_snap_send_pack(fds[i].fd, q, pack, len, mark)) goto done;
+                a->retried = 1;
+                memcpy(a->dcid, buf + retry.scid_off, a->dcid_len = retry.scid_len);
+                a->deadline = qp_now_ms() + wait_ms;
+            }
+        }
+    }
+done:
+    for (int i = 0; i < D2K_QUIC_REPEATS; i++)
+        if (fds[i].fd >= 0) close(fds[i].fd);
+    if (pending || qp_cancelled()) {
         out->verdict = D2K_QAD_NOT_RUN;
-        snprintf(out->reason, sizeof out->reason, "снимок не ушёл на провод");
+        snprintf(out->reason, sizeof out->reason, "серия повторов снимка %s",
+                 qp_cancelled() ? "отменена" : "не измерена");
         return;
     }
     /* Replay cannot read HTTP/3. A ServerHello is not application data. */
     out->app_bytes = 0;
-    out->verdict = pass == D2K_QUIC_REPEATS ? D2K_QAD_SERVER_HELLO : D2K_QAD_NO_HANDSHAKE;
+    out->verdict = pass == D2K_QUIC_REPEATS ? D2K_QAD_SERVER_HELLO :
+                   pass ? D2K_QAD_MIXED : D2K_QAD_NO_HANDSHAKE;
     snprintf(out->reason, sizeof out->reason,
              "снимок клиента: ServerHello %d/%d", pass, D2K_QUIC_REPEATS);
 }
@@ -1909,16 +1910,6 @@ static d2k_quic_arm_data quic_arm_data(const d2k_quic_arm_question *q, const cha
     return d;
 }
 d2k_quic_arm_data_wire_fn d2k_quic_arm_data_hook=quic_arm_data;
-
-static __thread const volatile sig_atomic_t *qp_cancel_flag;
-
-void d2k_quic_set_cancel(const volatile sig_atomic_t *flag) {
-    qp_cancel_flag = flag;
-}
-
-static int qp_cancelled(void) {
-    return qp_cancel_flag && __atomic_load_n(qp_cancel_flag, __ATOMIC_RELAXED);
-}
 
 /* Этап данных на уже установленном соединении c: управляющий поток HTTP/3,
  * запрос к sni по path и чтение ответа до вердикта. Соединение не
@@ -3125,7 +3116,12 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                        2 × бюджет датаграмм или тишины сервера. */
                     dq.budget_pk = arm_budget ? arm_budget : D2K_QUIC_BOX_BUDGET_PKTS;
                     d2k_quic_arm_data dd = {0}, dd2 = {0};
-                    int cached_handshake_stall = seeded && seed->quic_handshake_stall;
+                    /* The ACK/Retry filter and ServerHello answer different questions.
+                       A direct snapshot already covers three independent connections.
+                       Keep the witness tied to this input across the catalog phase. */
+                    int snapshot_check = handshake_replay_only && dq.snap && dq.snap_len;
+                    int cached_handshake_stall = seeded && seed->quic_handshake_stall &&
+                        (!handshake_replay_only || snapshot_check);
                     if (cached_handshake_stall) {
                         dd.verdict = dd2.verdict = D2K_QAD_NO_HANDSHAKE;
                     } else {
@@ -3144,12 +3140,14 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                         if (qp_interrupted(&start, &r)) return r;
                     }
                     if (dd.verdict == D2K_QAD_NO_HANDSHAKE &&
-                        dd2.verdict == D2K_QAD_NO_HANDSHAKE) {
+                        (snapshot_check || dd2.verdict == D2K_QAD_NO_HANDSHAKE)) {
                         r.verdict = D2K_V_INCONCLUSIVE;
                         arm->handshake_stall_seen = 1;
                         arm->handshake_deadline_ms = 2 * dyn_wait;
-                        reason_set(&r, "Initial отвечает (%d/%d), оба прямых HTTP/3-зонда без "
-                                   "рукопожатия", base.pass, D2K_QUIC_REPEATS);
+                        reason_set(&r, snapshot_check
+                            ? "Initial отвечает (%d/%d), повтор снимка не получил ни одного ServerHello"
+                            : "Initial отвечает (%d/%d), оба прямых HTTP/3-зонда без рукопожатия",
+                            base.pass, D2K_QUIC_REPEATS);
                         if (!prefer_known_handshake && data_cut != 2 && budget_left(&start)) {
                             /* Для многодатаграммного ClientHello стратегия идёт
                                сразу полным обменом d2k_qc формы клиента (ask_q,
@@ -3160,7 +3158,7 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                             d2k_quic_arm_context context = {.pool=pool, .n_pool=1, .marked=all_marked,
                                 .can_ask=arm_budget_left, .limit_user=&start, .spent=arm_budget_spent,
                                 .path=arm_path[0]?arm_path:NULL, .no_split=arm_split_unfit,
-                                .need_complete=1, .measured_only=multi_form ? 0 : 1,
+                                .need_complete=!snapshot_check, .measured_only=multi_form ? 0 : 1,
                                 .form=dq.form, .snap=dq.snap, .snap_len=dq.snap_len,
                                 .profile_blob=profile_blob, .profile_copies=profile_copies};
                             *arm = d2k_quic_strategy_measure(&context, port, trigger, control,
@@ -3171,9 +3169,12 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                             if (!context.marked) all_marked = 0;
                             if (context.marked && arm->kind != D2K_QA_NOT_FOUND &&
                                 arm->kind != D2K_QA_FLAKY && arm->n_trace &&
-                                arm->trace[arm->n_trace-1].data == D2K_QAD_PASS) {
+                                arm->trace[arm->n_trace-1].data ==
+                                    (snapshot_check ? D2K_QAD_SERVER_HELLO : D2K_QAD_PASS)) {
                                 r.verdict = D2K_V_OPAQUE;
-                                reason_append(&r, "; измеренное воздействие завершило HTTP/3");
+                                reason_append(&r, snapshot_check
+                                    ? "; под воздействием получен ServerHello, передача не измерена"
+                                    : "; измеренное воздействие завершило HTTP/3");
                             } else if (arm->probes) {
                                 reason_append(&r, "; воздействие не подтверждено (%d зондов)", arm->probes);
                             }
@@ -3188,6 +3189,9 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                         r.verdict = D2K_V_INCONCLUSIVE;
                         reason_set(&r, "Initial проходит (%d/%d), второй свой запрос HTTP/3 не "
                                        "измерен: %.120s", base.pass, D2K_QUIC_REPEATS, dd2.reason);
+                    } else if (dd.verdict == D2K_QAD_MIXED) {
+                        r.verdict = D2K_V_FLAKY;
+                        reason_set(&r, "рукопожатие неустойчиво, %.120s", dd.reason);
                     } else if (dd.verdict == D2K_QAD_SERVER_HELLO) {
                         r.verdict = D2K_V_INCONCLUSIVE;
                         reason_set(&r, "прямой повтор снимка: ServerHello 3/3, передача HTTP/3 не измерена");

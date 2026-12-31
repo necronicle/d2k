@@ -1719,7 +1719,7 @@ int d2k_verify_https_form_set(const uint8_t *b,size_t n,const char *sni,int grea
     q+=1+b[q];
     if(q+2>n || q+2+dns16(b+q)!=n)return 0;
     q+=2;
-    unsigned names=0,protocols=0;
+    unsigned names=0,protocols=0,settings=0;
     while(q+4<=n) {
         unsigned type=dns16(b+q), z=dns16(b+q+2);
         if(q+4+z>n)return 0;
@@ -1734,8 +1734,14 @@ int d2k_verify_https_form_set(const uint8_t *b,size_t n,const char *sni,int grea
             if(z!=5 || memcmp(b+q+4,"\1\0\0\0\0",5))return 0;
             break;
         case 18: case 22: case 23: case 49: if(z)return 0;break;
+        case 17513: case 17613: {
+            unsigned bit=type==17513?1:2;
+            if(settings&bit)return 0;
+            settings|=bit;
+            break;
+        }
         case 10: case 11: case 13: case 28: case 34: case 35: case 41:
-        case 43: case 45: case 50: case 51: case 17513: case 17613:
+        case 43: case 45: case 50: case 51:
         case 0xca34: case 0xfe0d: case 0xff01: break;
         default:
             if((type&0x0f0f)!=0x0a0a || type>>8!=(type&255) || z>1)return 0;
@@ -1744,7 +1750,8 @@ int d2k_verify_https_form_set(const uint8_t *b,size_t n,const char *sni,int grea
     }
     if(q!=n || !names)return 0;
     active_form=f;
-    return f.compression ? 2 : 1;
+    return (f.compression ? D2K_FORM_NO_COMPRESSION : D2K_FORM_SUPPORTED) |
+           (settings ? D2K_FORM_NO_ALPS : 0);
 }
 
 /* The embedded TLS reader checks names on Certificate, and has no

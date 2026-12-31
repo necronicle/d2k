@@ -1791,6 +1791,78 @@ static void failed_synthesis_waits_for_new_own_plan(void) {
     d2k_sched_tcp_base_hook=saved;d2k_sched_free(s);d2k_catalog_free(&cat);
 }
 
+static int family_ack_status,family_ack_calls;
+static int family_ack_probe(const char *ip,uint16_t port,uint32_t mark,
+                            const volatile sig_atomic_t *stop,int *probes,int pair_allowed) {
+    CHECK(pair_allowed==(family_ack_status==0));
+    CHECK(!strcmp(ip,"127.0.0.1") && port==443 && mark==0x2d && !*stop);
+    family_ack_calls++;
+    *probes=family_ack_status==0?3:1;
+    return family_ack_status;
+}
+static void family_endpoint_failed(void *ctx,const char *name,const char *ip,uint16_t port) {
+    CHECK(!strcmp(name,"new.example.com") && !strcmp(ip,"127.0.0.1") && port==443);
+    (*(int *)ctx)++;
+}
+/* Searches 9 and 10 entered the installed family's verifier before the
+ * neutral question. Neither the inherited rule nor a reset proves silence. */
+static void family_endpoint_first(d2k_catalog *cat,const installed_area *area) {
+    enum { DEAD, LIVE, LOCAL, REPEAT, SNAPSHOT, DEAD_SNAPSHOT, WITHDRAWN,
+           RST, NO_DNS, NO_CHECK, SILENCE, OTHER_PORT };
+    d2k_sched_tcp_ack_fn saved=d2k_sched_tcp_ack_hook;
+    for(int mode=DEAD;mode<=OTHER_PORT;mode++){
+        d2k_sched *s=d2k_sched_new(cat,-1,0x2d);
+        task *t=fixture(s);
+        CHECK(!area_reserve(s,1));
+        s->areas[0]=*area;s->n_areas=1;
+        strcpy(t->name,"new.example.com");
+        t->trigger_code=mode==REPEAT?D2K_SUSPECT_REPEAT:mode==RST?D2K_SUSPECT_RST:
+                        mode==SILENCE?D2K_SUSPECT_SILENT:D2K_SUSPECT_RST_CUT;
+        t->trigger_planned=D2K_LINK_PLANNED_YES;
+        t->trigger_shape=D2K_SHAPE_MODERN;
+        if(mode==OTHER_PORT)t->port=8443;
+        int failures=0;
+        if(mode!=NO_DNS)d2k_sched_on_address_failure(s,family_endpoint_failed,&failures);
+        d2k_sched_tcp_ack_hook=mode==NO_CHECK?NULL:family_ack_probe;
+        family_ack_calls=0;
+        family_ack_status=(mode==LIVE || mode==SNAPSHOT || mode==WITHDRAWN)?1:mode==LOCAL?-1:0;
+        s->cpu_valid=s->mem_valid=s->ct_valid=1;
+        s->meas_limit=family_ack_status==0?4:1;
+        captured_worker=NULL;capture_spawn=1;
+        CHECK(start_search(s,t));
+        CHECK(t->family_fast==1 && t->n_plans==1 && !t->next_plan);
+        if(mode<=RST){
+            CHECK(t->state==T_ASKING && t->addr_recheck && captured_worker && !failures);
+            if(captured_worker && t->addr_recheck){
+                if(mode==SNAPSHOT || mode==DEAD_SNAPSHOT){
+                    t->snap_stop=1;t->snap_len=t->trig_len;
+                    memcpy(t->snap,t->trig,t->snap_len);
+                }
+                progress_sink previous=g_progress_sink;
+                worker_run(captured_worker);g_progress_sink=previous;
+                t->th_live=0;captured_worker=NULL;
+                CHECK(family_ack_calls==1 && !failures && t->res_ready);
+                if(mode==WITHDRAWN)s->areas[0].confirmed=0;
+                d2k_sched_tick(s,1100);
+                CHECK(!s->confirms);
+                if(mode==SNAPSHOT)CHECK(t->reasked && t->trig_snapped);
+                if(mode!=WITHDRAWN)CHECK(!captured_worker);
+                if(family_ack_status==0) {
+                    CHECK(failures==1 && dead_find(s,"new.example.com",6,4,"127.0.0.1"));
+                    CHECK(t->state!=T_PLANNING && cat->boxes[0].binds[0].enabled);
+                }else if(mode==WITHDRAWN){
+                    CHECK(!failures && t->state==T_ASKING && captured_worker &&
+                          !t->n_plans && !t->addr_recheck && t->family_fast!=1);
+                }else CHECK(!failures && t->state==T_PLANNING && t->family_fast==1 &&
+                           t->n_plans==1 && !t->next_plan && !t->addr_recheck);
+            }
+        }else CHECK(!failures && !captured_worker && t->state==T_PLANNING && !family_ack_calls);
+        capture_spawn=0;t->th_live=0;captured_worker=NULL;
+        d2k_sched_free(s);
+    }
+    d2k_sched_tcp_ack_hook=saved;
+}
+
 static void installed_family_skips_plan_news(void) {
     d2k_catalog cat={0};
     d2k_group_state *groups=calloc(1,sizeof *groups);
@@ -1827,6 +1899,7 @@ static void installed_family_skips_plan_news(void) {
         if(installed) {
             s->areas[0].confirmed=1;s->areas[0].confirmed_event=1;
             s->n_areas=1;s->now_ms=1000;
+            family_endpoint_first(&cat,s->areas);
             target_cooldown *c=&s->cooldowns[0];
             c->used=c->exhausted=1;c->transport=6;c->family=4;
             c->port=443;c->trigger_shape=D2K_SHAPE_MODERN;c->until_ms=61000;
@@ -2282,6 +2355,19 @@ static void plan_news_scope(void) {
         d2k_sched_tcp_fn saved=d2k_sched_tcp_base_hook;
         d2k_sched_tcp_base_hook=d2k_sched_tcp_hook;
         capture_spawn=1;s->plan_news=1;s->plan_gen=1;
+        if(mode==HAVE_LEGACY || mode==HAVE_MODERN) {
+            task *live=test_task_at(s,1);
+            s->meas_limit=1;
+            live->state=mode==HAVE_LEGACY?T_ASKING:T_QUEUED;
+            strcpy(live->name,"busy.example");
+            plan_news_tick(s,990);
+            CHECK(s->plan_news && c->plan_gen!=s->plan_gen && t->state==T_RESTING);
+            live->state=T_FREE;
+            s->measure_start_seen=1;s->last_measure_start_ms=990;
+            plan_news_tick(s,999);
+            CHECK(c->plan_gen!=s->plan_gen && t->state==T_RESTING);
+            s->measure_start_seen=0;
+        }
         plan_news_tick(s,1000);
         capture_spawn=0;d2k_sched_tcp_base_hook=saved;
         t=task_of(s,"summary.example",6,4);
@@ -2292,7 +2378,8 @@ static void plan_news_scope(void) {
             const d2k_cat_binding *old=binding_for(s,"summary.example",6,4);
             CHECK(old && old->enabled && !old->recheck_since && !strcmp(old->plan_id,"old-plan"));
             if(mode==COVERED)CHECK(!t || t->state!=T_ASKING);
-            else CHECK(t && t->state==T_ASKING && t->trigger_shape==shape && t->plan_retry);
+            else CHECK(t && t->state==T_ASKING && t->trigger_shape==shape && t->plan_retry &&
+                       s->measure_start_seen && s->last_measure_start_ms==1000);
         }
         CHECK(c->until_ms==until);
         if(t)t->th_live=0;
@@ -2754,6 +2841,84 @@ static int client_at_close(const d2k_ct_tuple *tuple,d2k_ct_info *info) {
     (void)tuple;
     *info=close_counters;
     return 0;
+}
+
+/* A probe and even one bound response still say nothing about the
+   transfer on a fresh connection from the client that triggered it. */
+static void client_recovery_clock(void) {
+    enum { OK_TCP, OK_QUIC, OTHER_CLIENT, OTHER_IP, OLD_BINDING, OTHER_GENERATION,
+           OTHER_PLAN, OTHER_EXECUTION, TEMPORARY, NO_APPLIED, LOST, REUSED,
+           PROBE, ONE_REPLY, NO_EPOCH, NO_COUNTERS, NO_EXCHANGE, NO_NAME, OTHER_KEY };
+    for(int mode=OK_TCP;mode<=OTHER_KEY;mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0);
+        d2k_sched_set_say(s,collect,NULL);
+        d2k_sched_set_ct_query(s,client_at_close);
+        task *t=fixture(s);
+        int quic=mode==OK_QUIC;
+        t->state=T_VERIFY;
+        t->transport=quic?17:6;
+        t->quic_ech=quic;
+        t->trigger_shape=quic?D2K_LINK_SHAPE_QUIC:D2K_SHAPE_MODERN;
+        strcpy(t->ip,"93.184.216.21");
+        t->trigger_flow=(d2k_flowkey){.family=4,.transport=t->transport,.a_port=50101,.b_port=443};
+        inet_pton(AF_INET,"192.168.1.90",t->trigger_flow.a_ip);
+        inet_pton(AF_INET,t->ip,t->trigger_flow.b_ip);
+        t->trigger_binding=(d2k_binding_context){.kind=quic?D2K_BIND_ADDR:D2K_BIND_NAME,
+            .family=4,.shape=t->trigger_shape,.epoch={1},.generation=41};
+        search_report_plan(s,t,1000,"probe-confirmed","own-plan","test","plan-01234567");
+        t->state=T_WATCHING;
+        CHECK(strstr(rows,"elapsed_ms=900") && strstr(rows,"live=unknown"));
+        d2k_ev e={.kind=D2K_EV_HELLO,.family=4,.transport=t->transport,.low_port=50102,
+                  .high_port=443,.client_side=D2K_CLIENT_SIDE_LOW,.client_shape=t->trigger_shape};
+        memcpy(e.low_ip,t->trigger_flow.a_ip,16);
+        memcpy(e.high_ip,t->trigger_flow.b_ip,16);
+        if(mode==OTHER_CLIENT)e.low_ip[3]++;
+        if(mode==OTHER_IP)e.high_ip[3]++;
+        if(mode==PROBE) { t->ver_flow=t->trigger_flow;t->ver_flow.a_port=e.low_port; }
+        if(mode!=NO_NAME)strcpy(e.name,t->name);
+        s->now_ms=1100;
+        remember(s,&e);
+        e.kind=D2K_EV_APPLIED;e.execution_id=81;
+        e.execution_binding=t->trigger_binding;
+        if(mode!=OLD_BINDING)e.execution_binding.generation++;
+        if(mode==OTHER_KEY)e.execution_binding.kind=D2K_BIND_ADDR;
+        if(mode==TEMPORARY)e.execution_binding.temporary=1;
+        strcpy((char *)e.plan_id,mode==OTHER_PLAN?"plan-76543210":"plan-01234567");
+        e.name[0]=0;
+        if(mode!=NO_APPLIED)d2k_sched_event(s,&e);
+        CHECK(!strstr(rows,"live=progress"));
+        s->now_ms=1300;
+        e.kind=D2K_EV_EXCHANGE;e.planned=D2K_LINK_PLANNED_YES;
+        e.flow_incarnation=74;e.flow_epoch[0]=mode!=NO_EPOCH;
+        e.num=1200;e.server_hello=!quic;e.seen_types=quic?0:8;
+        e.code=quic?D2K_UDP_PROOF_NONE:22;
+        if(mode==OTHER_GENERATION)e.execution_binding.generation++;
+        if(mode==OTHER_EXECUTION)e.execution_id++;
+        if(mode!=NO_EXCHANGE)d2k_sched_event(s,&e);
+        close_counters=(d2k_ct_info){.counters_known=1,.orig_pkts=4,.orig_bytes=1700,
+                                     .reply_pkts=1,.reply_bytes=1200};
+        flowwatch_tick(s,1500);
+        CHECK(!strstr(rows,"live=progress"));
+        if(mode==LOST)s->dropped_seen++;
+        if(mode==REUSED) {e.kind=D2K_EV_HELLO;remember(s,&e);}
+        if(mode!=ONE_REPLY) {
+            close_counters.reply_bytes=72000;close_counters.reply_pkts=60;
+            close_counters.orig_bytes=6000;close_counters.orig_pkts=39;
+        }
+        if(mode==NO_COUNTERS)close_counters.counters_known=0;
+        s->now_ms=6500;
+        flowwatch_tick(s,s->now_ms);
+        s->now_ms=11500;
+        flowwatch_tick(s,s->now_ms);
+        if(mode==OK_TCP || mode==OK_QUIC) {
+            CHECK(strstr(rows,"probe_ms=900 exchange_ms=1200 client_ms=6400"));
+            CHECK(strstr(rows,"live=progress") && strstr(rows,"application=unknown"));
+            CHECK(!strstr(rows,"client_ms=11400"));
+        } else CHECK(!strstr(rows,"live=progress"));
+        CHECK(!s->confirms && !cat.n_boxes);
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
 }
 
 /* #86, field search 35. A reset was already being measured when two
@@ -3295,6 +3460,7 @@ static void client_after_cut(int repeat,int grease,uint8_t trigger) {
     ack.trial_id[0]^=1;
     d2k_sched_event(s,&ack);
     CHECK(strstr(rows,"outcome=client-progress") && !s->confirms && !cat.n_boxes);
+    CHECK(strstr(rows,"live=progress") && strstr(rows,"client_ms=") && strstr(rows,"application=unknown"));
     CHECK(history && history->count==(grease?0u:1u));
     if(history && !grease)CHECK(!history->rows[0].direct && !history->rows[0].confirmed &&
         !history->rows[0].rx_pass && t16_fresh(&history->rows[0],wall_s(s,s->now_ms)));
@@ -3424,6 +3590,75 @@ static void cold_start_resource_boundary(void) {
     CHECK(!strcmp(t->measure_path,"/cold/only.png") && t->measure_contract);
     CHECK(strstr(rows,"по контракту прибора")!=NULL);
     d2k_sched_free(s); d2k_catalog_free(&cat);
+}
+
+/* #154: repeated authenticated unexpected_message before any HTTP response.
+   The same candidate, no APPLIED, or a different exchange cannot corroborate. */
+static void repeated_form_alert(void) {
+    enum { SAME_ALERT, CLIENT_CUT, SAME_PLAN, OTHER_FORM, OTHER_ENDPOINT,
+           UNAPPLIED, OTHER_PROTO, OTHER_ALERT, FOREIGN_NAME, LOST, LOCAL, REUSED_TRIAL,
+           WRONG_CLIENT, ALREADY_WORKS, ALERT_CASES };
+    for(int i=0;i<ALERT_CASES;i++) {
+        int fd[2];
+        if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)){CHECK(0);return;}
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+        d2k_sched_set_say(s,collect,NULL);
+        task *t=fixture(s);
+        t->researched=1;t->started_ms=900;t->n_plans=SCHED_MAX_PLANS;
+        t->rx_retry_after_ms=2000; /* this fixture injects each completed trial */
+        t->trigger_shape=D2K_SHAPE_MODERN;t->trigger_code=D2K_SUSPECT_TCP_STALL;
+        t->trigger_planned=D2K_LINK_PLANNED_NO;t->trig_own=t->trig_snapped=1;
+        t->trigger_flow=(d2k_flowkey){.family=4,.transport=6,.a_port=51771,.b_port=443};
+        inet_pton(AF_INET,"100.64.0.2",t->trigger_flow.a_ip);
+        inet_pton(AF_INET,t->ip,t->trigger_flow.b_ip);
+        CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,t->name,t->trig,sizeof t->trig,&t->trig_len));
+        if(i==CLIENT_CUT || i==WRONG_CLIENT || i==ALREADY_WORKS) {
+            t->vol.rx_from_client=t->vol.rx_cut=t->flow_data_retry=1;
+            t->flow_cut_kb=t->vol.rx_at_kb=22;
+            if(i==WRONG_CLIENT)t->trigger_flow.b_ip[3]^=1;
+            if(i==ALREADY_WORKS)t->vol.rx_direct_complete=1;
+        }
+        for(int attempt=0;attempt<2;attempt++) {
+            t->state=T_VERIFY;t->trial_installed=t->verify_ack_seen=t->res_ready=1;
+            t->trial_shape=D2K_SHAPE_MODERN;
+            t->next_plan=1+attempt;t->ver_seen=t->ver_ok=0;
+            snprintf(t->plans[attempt],sizeof t->plans[0],
+                "d2k-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\n"
+                "wire detect-tcp-v1\nsplit payload_start +%d\norder forward\n",1+(i!=SAME_PLAN?attempt:0));
+            t->ver=(d2k_ver_result){.fd=-1,.level=D2K_VER_HANDSHAKE,.name_ok=1,
+                .local_port=41922+attempt,.negotiated_tls=0x0304,.http_version=2,
+                .http_request_sent=1,.rx_tls_alert=10,.local_ip4={127,0,0,2}};
+            if(attempt) {
+                if(i==OTHER_FORM)t->trig[14]^=1;
+                if(i==OTHER_ENDPOINT)strcpy(t->ip,"127.0.0.3");
+                if(i==OTHER_PROTO)t->ver.http_version=1;
+                if(i==OTHER_ALERT)t->ver.rx_tls_alert=40;
+                if(i==FOREIGN_NAME)t->ver.name_ok=0;
+                if(i==LOST)s->dropped_seen++;
+                if(i==LOCAL)t->ver.local_limit=1;
+            }
+            memset(t->trial_ack_id,0,sizeof t->trial_ack_id);
+            memset(t->ver_plan_id,0,sizeof t->ver_plan_id);
+            t->trial_ack_id[0]=i==REUSED_TRIAL?1:attempt+1;t->ver_plan_id[0]=attempt+5;
+            d2k_ev e={.kind=D2K_EV_APPLIED,.transport=6,.family=4,
+                .low_port=t->ver.local_port,.high_port=443};
+            inet_pton(AF_INET,t->ip,e.high_ip);memcpy(e.low_ip,t->ver.local_ip4,4);
+            e.plan_id[0]=t->ver_plan_id[0];e.trial_id[0]=t->trial_ack_id[0];
+            if(!attempt || i!=UNAPPLIED)d2k_sched_event(s,&e);
+            (void)d2k_sched_tick(s,1000+attempt*100);
+            CHECK(!cat.n_boxes && !s->confirms);
+            if(!attempt)CHECK(!strstr(rows,"outcome=") && t->state!=T_CLIENT_WAIT);
+        }
+        if(i==CLIENT_CUT) {
+            CHECK(t->state==T_CLIENT_WAIT && t->rx_client_wait && t->rx_client_goal==45056);
+            CHECK(!t->trial_installed && !strstr(rows,"outcome="));
+        } else if(i==SAME_ALERT || i==WRONG_CLIENT || i==ALREADY_WORKS) {
+            CHECK(t->state==T_RESTING && !t->trial_installed && strstr(rows,"outcome=inconclusive"));
+        } else CHECK(!strstr(rows,"повтор TLS alert 10") && !t->rx_client_wait);
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+    }
+    puts("TLS alert 10: independent HTTP/2 trials, scoped client cut or inconclusive, no plan promotion");
 }
 
 static void alert_ladder_cases(void) {
@@ -3986,6 +4221,310 @@ static void bound_h3_stall(void) {
     CHECK(quic_deny_active(s,t->name,6) && !quic_deny_active(s,t->name,4));
     CHECK(cat.boxes[0].binds[1].recheck_since && !cat.boxes[0].binds[0].recheck_since);
     d2k_sched_free(s); d2k_catalog_free(&cat); close(fd[0]); close(fd[1]);
+}
+
+static void count_dns_failure(void *ctx,const char *name,const char *ip,uint16_t port) {
+    CHECK(!strcmp(name,"summary.example") && !strcmp(ip,"127.0.0.1") && port==443);
+    (*(int *)ctx)++;
+}
+
+static void idle_dns_evidence(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    task *t=fixture(s);
+    int calls=0;
+    d2k_sched_on_address_failure(s,count_dns_failure,&calls);
+    const uint8_t addr[16]={127,0,0,1},other[16]={127,0,0,2};
+    CHECK(!d2k_sched_dns_retry(s,t->name,addr,4,164900));
+    dead_step(s,t);
+    dead_address *d=dead_find(s,t->name,6,4,t->ip);
+    CHECK(calls==1 && d);
+    int64_t until=d->until_ms;
+    CHECK(!d2k_sched_dns_retry(s,t->name,addr,4,30899));
+    CHECK(!d2k_sched_dns_retry(s,"other.example",addr,4,164900));
+    CHECK(!d2k_sched_dns_retry(s,t->name,other,4,164900));
+    CHECK(!d2k_sched_dns_retry(s,t->name,addr,16,164900));
+    CHECK(!d2k_sched_dns_retry(s,t->name,addr,6,164900));
+    CHECK(d2k_sched_dns_retry(s,t->name,addr,4,164900));
+    CHECK(!d2k_sched_dns_retry(s,t->name,addr,4,164901));
+    CHECK(!d2k_sched_dns_retry(s,t->name,addr,4,until));
+    d->dns_retry_ms=0;
+    CHECK(!d2k_sched_dns_retry(s,t->name,addr,4,until-1));
+    CHECK(d->until_ms==until && d->streak==1 && calls==2);
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+static int silent_address(const char *ip,uint16_t port,uint32_t mark,
+                          const volatile sig_atomic_t *stop,int *probes,int pair_allowed) {
+    CHECK(!pair_allowed);
+    CHECK(!strcmp(ip,"127.0.0.1") && port==443 && mark==0x2d && !*stop);
+    *probes=3;
+    return 0;
+}
+/* A regular early RST on a planned connection took 17 probes before
+ * the final three showed that this address was silent (field search 5). */
+static void early_planned_reset(void) {
+    d2k_sched_tcp_fn saved=d2k_sched_tcp_base_hook;
+    d2k_sched_tcp_ack_fn ack=d2k_sched_tcp_ack_hook;
+    d2k_sched_tcp_base_hook=d2k_sched_tcp_hook;
+    d2k_sched_tcp_ack_hook=silent_address;
+    enum { PLANNED, NO_PLAN, NO_CANDIDATE, WRONG_PORT, LATE };
+    for(int mode=PLANNED;mode<=LATE;mode++) {
+        d2k_catalog cat={0};d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        int calls=0;
+        d2k_sched_on_address_failure(s,count_dns_failure,&calls);
+        const char *text="d2k-plan 1 5\nproto tcp tls\nsplit payload_start +1\norder forward\n";
+        if(mode!=NO_CANDIDATE)CHECK(!bind_confirmed(&cat,"new-box","new-plan",text,"tls","donor.example","name",6,4,
+            D2K_SHAPE_MODERN,0,D2K_VERBY_PROBE,0,1,NULL,NULL,NULL));
+        t->trigger_code=mode==LATE?D2K_SUSPECT_RST_AFTER_APP:D2K_SUSPECT_RST;
+        t->trigger_planned=mode==NO_PLAN?D2K_LINK_PLANNED_NO:D2K_LINK_PLANNED_YES;
+        t->trigger_shape=D2K_SHAPE_MODERN;
+        if(mode==WRONG_PORT)t->port=8443;
+        captured_worker=NULL;capture_spawn=1;
+        CHECK(start_search(s,t));
+        capture_spawn=0;
+        CHECK(captured_worker && t->addr_recheck==(mode==PLANNED) && !calls);
+        if(mode==PLANNED && t->addr_recheck && captured_worker) {
+            progress_sink previous=g_progress_sink;
+            worker_run(captured_worker);g_progress_sink=previous;
+            t->th_live=0;
+            d2k_sched_tick(s,1100);
+            CHECK(calls==1 && !s->confirms && cat.boxes[0].binds[0].enabled);
+        }
+        captured_worker=NULL;t->th_live=0;
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+    d2k_sched_tcp_base_hook=saved;
+    d2k_sched_tcp_ack_hook=ack;
+}
+
+/* Field 31 Dec, search 104. The ordinary measurement period ran out with
+ * useful answers, then a 10 minute cooldown discarded the entire run. */
+static void tcp_question_resume(void) {
+    enum { PROGRESS, EMPTY, LOCAL, ADDRESS, CANCELLED, UNRELATED };
+    for(int mode=PROGRESS;mode<=UNRELATED;mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        CHECK(!fill_hellos(s,t));
+        t->state=T_ASKING;t->started_ms=100;t->queued_ms=0;
+        t->researched=1;t->own_first=3;t->res_ready=1;t->job=JOB_CLASSIFY;
+        t->res.verdict=D2K_V_INCONCLUSIVE;t->res.probes=7;
+        /* bridge_input owns the search, including unfinished measurements. */
+        t->res.owns_search=1;t->res.questions_pending=mode!=UNRELATED;
+        snprintf(t->res.reason,sizeof t->res.reason,"срок замера истёк — проверены не все свойства и гипотезы; повтор позже");
+        if(mode==LOCAL)t->res.dial_deadline=1;
+        if(mode==ADDRESS)t->by_addr=1;
+        if(mode==CANCELLED)t->stop=1;
+        if(mode==UNRELATED)strcpy(t->res.reason,"не измерено");
+        const int key=1;
+        CHECK(d2k_run_cache_bind(&t->run_cache,t->trig,t->trig_len));
+        if(mode!=EMPTY)d2k_run_cache_put(&t->run_cache,&key,sizeof key,NULL,0,0,3);
+        uint64_t search=t->report_id;
+        s->meas_limit=1;s->measure_start_seen=1;s->last_measure_start_ms=999;
+        capture_spawn=1;captured_worker=NULL;
+        d2k_sched_tick(s,1000);
+        CHECK(!s->confirms && !captured_worker);
+        if(mode==PROGRESS) {
+            CHECK(t->state==T_QUEUED && !t->report_closed && t->report_id==search);
+            CHECK(!cooldown_find(s,"summary.example",6,4) && t->run_cache.entries);
+            task *fresh=test_task_at(s,1);
+            fresh->queued_ms=1099;fresh->state=T_QUEUED;fresh->transport=6;
+            CHECK(queued_before(fresh,t) && !queued_before(t,fresh));
+            fresh->state=T_FREE;
+            s->measure_start_seen=0;
+            d2k_sched_tick(s,1400);
+            CHECK(t->state==T_ASKING && captured_worker && captured_worker->t==t);
+            CHECK(t->report_id==search && t->report_queue_ms==450 && t->began_ms==100);
+            CHECK(t->run_cache.entries && !t->res_ready && t->own_first==3);
+            if(captured_worker) {
+                t->th_live=0;captured_worker=NULL;
+                t->res_ready=1;t->res.verdict=D2K_V_INCONCLUSIVE;
+                t->res.questions_pending=1;
+                strcpy(t->res.reason,"срок замера истёк");
+                s->meas_limit=0;
+                d2k_sched_tick(s,1500);
+                CHECK(t->state!=T_QUEUED && !captured_worker && !s->confirms);
+            }
+        } else CHECK(t->state!=T_QUEUED);
+        capture_spawn=0;t->th_live=0;
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
+static void parallel_admission(void) {
+    enum { FREE, ONE_SLOT, CPU, NO_CPU, NO_CT, NO_MEM, FULL, QUIC };
+    for(int mode=FREE;mode<=QUIC;mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        s->meas_limit=mode==ONE_SLOT?1:4;
+        s->cpu_valid=mode!=NO_CPU;s->ct_valid=mode!=NO_CT;s->mem_valid=mode!=NO_MEM;
+        s->limiter=mode==CPU?MEAS_LIM_CPU:0;
+        t->transport=mode==QUIC?17:6;t->own_first=mode==FULL?0:1;
+        t->state=T_ASKING;
+        captured_worker=NULL;capture_spawn=1;
+        CHECK(!start_worker(s,t,JOB_CLASSIFY));
+        capture_spawn=0;
+        CHECK(captured_worker && captured_worker->parallel_base==(mode==FREE));
+        t->th_live=0;captured_worker=NULL;
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
+static d2k_vres snapshot_no_hello(const char *ip,uint16_t port,const char *sni,
+    d2k_hello trig,d2k_hello ctl,uint32_t mark,d2k_quic_arm *arm,const d2k_base_seed *seed) {
+    (void)ip;(void)port;(void)sni;(void)ctl;(void)mark;
+    CHECK(seed && seed->pass==3 && arm->handshake_replay_only);
+    CHECK(quic_snap_is_multi(trig.bytes,trig.len));
+    arm->handshake_stall_seen=1;
+    return (d2k_vres){.verdict=D2K_V_INCONCLUSIVE,.marked=1,.probes=3};
+}
+
+/* A quiet controller has no periodic event between the completed baseline
+ * and the next 3 s accounting tick. Drive a real trial over the local link. */
+static void known_plan_wakes_idle_controller(void) {
+    for(int bootstrap=0;bootstrap<=1;bootstrap++)
+    for(int v6=0;v6<=1;v6++){
+        int fd[2];
+        if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)){CHECK(0);return;}
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,fd[0],0); /* no SO_MARK on local socketpair */
+        task *t=fixture(s);
+        if(v6){strcpy(t->ip,"::1");t->family=6;}
+        d2k_sched_set_say(s,collect,NULL);
+        const char *plan="d2k-plan 1 5\nid 00000000000000000000000000000000\n"
+                         "proto tcp tls\nwire detect-tcp-v1\nsplit payload_start +1\norder forward\n";
+        CHECK(!bind_confirmed(&cat,"known","plan",plan,"tls",bootstrap?t->name:"donor.example",
+            "name",6,t->family,D2K_SHAPE_MODERN,0,D2K_VERBY_PROBE,0,1,NULL,NULL,NULL));
+        t->trigger_code=D2K_SUSPECT_SILENT;t->trigger_planned=D2K_LINK_PLANNED_NO;
+        t->trigger_shape=t->asked_shape=D2K_SHAPE_MODERN;
+        CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,t->name,t->trig,sizeof t->trig,&t->trig_len));
+        t->trig_snapped=1;t->state=T_ASKING;t->job=JOB_CLASSIFY;t->started_ms=900;
+        t->own_first=1;t->res_ready=1;
+        t->res=(d2k_vres){.verdict=D2K_V_INCONCLUSIVE,.base_blocked=1,.probes=3,
+            .base={.valid=1,.repeats=3,.fail=3}};
+        if(bootstrap){
+            t->own_first=0;t->rx_volume_only=1;
+            t->vol.rx_tls_unavailable=1;t->vol.verdict=D2K_VOL_UNREACHABLE;
+            t->res=(d2k_vres){.verdict=D2K_V_INCONCLUSIVE,.probes=2};
+        }
+        wake_loop(s);
+        d2k_sched_tick(s,6900);
+        CHECK(t->state==T_PLANNING && t->n_known==1 && !t->next_plan && !s->confirms);
+        CHECK(t->rx_bootstrap_only==bootstrap);
+        struct pollfd wake={d2k_sched_wake_fd(s),POLLIN,0};
+        int wait=d2k_sched_queue_wait_ms(s,6900);
+        CHECK(wait==0 || poll(&wake,1,0)==1);
+        d2k_sched_tick(s,6901);
+        if(t->state!=T_TRIAL_SETTLE)
+            fprintf(stderr,"known V%d state=%d next=%zu, wait=%d: %s\n",t->family,t->state,t->next_plan,wait,rows);
+        CHECK(t->state==T_TRIAL_SETTLE && t->next_plan==1 && !s->confirms);
+        CHECK(poll(&wake,1,0)==0 && d2k_sched_queue_wait_ms(s,6901)!=0);
+        CHECK(d2k_sched_queue_wait_ms(s,6901)==SCHED_TRIAL_SETTLE_MS);
+        CHECK(d2k_sched_queue_wait_ms(s,6901+SCHED_TRIAL_SETTLE_MS)==0);
+        CHECK(cat.n_boxes==1 && cat.boxes[0].n_binds==1);
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+    }
+}
+
+/* Reproduce the phone's second stage after a successful Initial filter.
+   The first actual trial must reuse the available plan, not enter RESTING. */
+static void snapshot_known_plan(void) {
+    d2k_sched_quic_seeded_fn saved=d2k_sched_quic_seeded_hook;
+    d2k_sched_quic_seeded_hook=snapshot_no_hello;
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    task *t=fixture(s);
+    const char *plan="d2k-plan 1 1\nproto udp quic\n";
+    CHECK(!bind_confirmed(&cat,"from-quic","available",plan,"quic","other.example",
+        "name",17,4,D2K_LINK_SHAPE_QUIC,0,D2K_VERBY_PROBE,0,1,NULL,NULL,NULL));
+    uint8_t first[1500],second[1500];size_t lengths[2]={0};
+    const uint8_t *dg[]={first,second};
+    CHECK(!d2k_test_pq_initials(t->name,first,lengths,second,lengths+1));
+    t->trig_len=d2k_qsnap_pack(dg,lengths,2,t->trig,sizeof t->trig);
+    t->transport=17;t->trig_snapped=t->quic_ech=1;t->own_first=3;
+    t->trigger_code=D2K_SUSPECT_SILENT;t->trigger_shape=D2K_LINK_SHAPE_QUIC;
+    t->state=T_ASKING;t->job=JOB_CLASSIFY;t->started_ms=900;
+    t->seed=(d2k_base_seed){.valid=1,.pass=3,.direct_asked=1,.direct_marked=1};
+    t->seed_use=1;t->seed_input=seed_input_of(t->trig,t->trig_len,t->ip,t->port);
+    worker_arg *arg=calloc(1,sizeof *arg);
+    arg->s=s;arg->t=t;arg->trig_len=t->trig_len;arg->trig_snapped=1;arg->use_fd=-1;
+    memcpy(arg->trig,t->trig,t->trig_len);
+    progress_sink previous=g_progress_sink;
+    worker_run(arg);free(arg);g_progress_sink=previous;
+    d2k_sched_quic_seeded_hook=saved;
+    CHECK(pthread_create(&t->th,NULL,finished_worker,NULL)==0);
+    t->th_live=1;
+    (void)d2k_sched_tick(s,1000);
+    CHECK(t->state==T_PLANNING && t->n_known==1 && !strcmp(t->plans[0],plan));
+    CHECK(t->seed_use && t->seed.quic_handshake_stall && !s->confirms);
+    CHECK(cat.n_boxes==1 && cat.boxes[0].n_binds==1);
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+/* ECH observations are saved by address. They are eligible only for
+   a fresh test at that exact endpoint with a matching client snapshot. */
+static void snapshot_address_candidate(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    task *t=fixture(s);
+    const char *plan="d2k-plan 1 1\nproto udp quic\n";
+    CHECK(!bind_confirmed(&cat,"ech","endpoint",plan,"quic",t->ip,"addr",17,4,
+        D2K_LINK_SHAPE_QUIC,0,D2K_VERBY_REPLAY_HANDSHAKE,D2K_INPUT_CLIENT,1,NULL,NULL,NULL));
+    d2k_cat_binding *bd=cat.boxes[0].binds;
+    uint8_t first[1500],second[1500];size_t lengths[2]={0};
+    const uint8_t *dg[]={first,second};
+    CHECK(!d2k_test_pq_initials(t->name,first,lengths,second,lengths+1));
+    t->trig_len=d2k_qsnap_pack(dg,lengths,2,t->trig,sizeof t->trig);
+    t->transport=17;t->trig_snapped=t->quic_ech=1;
+    t->trigger_shape=D2K_LINK_SHAPE_QUIC;t->trigger_code=D2K_SUSPECT_SILENT;
+    CHECK(own_first_plans(s,t,0)==1);
+    t->trig_snapped=0;CHECK(!own_first_plans(s,t,0));t->trig_snapped=1;
+    t->quic_ech=0;CHECK(!own_first_plans(s,t,0));t->quic_ech=1;
+    strcpy(t->ip,"127.0.0.2");CHECK(!own_first_plans(s,t,0));strcpy(t->ip,"127.0.0.1");
+    t->port=8443;CHECK(!own_first_plans(s,t,0));t->port=443;
+    bd->family=6;CHECK(!own_first_plans(s,t,0));bd->family=4;
+    bd->verified_by=D2K_VERBY_CLIENT;CHECK(!own_first_plans(s,t,0));
+    bd->verified_by=D2K_VERBY_REPLAY_HANDSHAKE;
+    bd->recheck_since=1;CHECK(!own_first_plans(s,t,0));bd->recheck_since=0;
+    bd->enabled=0;CHECK(!own_first_plans(s,t,0));bd->enabled=1;
+    CHECK(own_first_plans(s,t,1)==1 && !strcmp(t->plans[0],plan));
+    CHECK(!s->confirms && bd->successes==1 && cat.boxes[0].n_binds==1);
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+/* If even the QUIC control and version exchange were silent, a new failed
+   connection can establish reachability. A repeated packet cannot. */
+static void quic_silent_reconsider(void) {
+    for(int mode=0;mode<4;mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        t->transport=17;t->trigger_shape=D2K_LINK_SHAPE_QUIC;
+        t->trigger_code=D2K_SUSPECT_SILENT;t->trig_snapped=1;
+        t->res.verdict=mode==2?D2K_V_FLAKY:D2K_V_ADDRESS;
+        t->res.marked=mode!=1;
+        d2k_ev ev={.kind=D2K_EV_SUSPECT,.transport=17,.family=4,
+            .low_port=443,.high_port=47152,.client_side=D2K_CLIENT_SIDE_HIGH,
+            .code=D2K_SUSPECT_SILENT,.planned=D2K_LINK_PLANNED_NO};
+        inet_pton(AF_INET,t->ip,ev.low_ip);
+        inet_pton(AF_INET,"192.0.2.2",ev.high_ip);
+        t->trigger_flow=(d2k_flowkey){.transport=17,.family=4,.a_port=443,.b_port=47152};
+        memcpy(t->trigger_flow.a_ip,ev.low_ip,16);memcpy(t->trigger_flow.b_ip,ev.high_ip,16);
+        cooldown_record(s,t,mode==3?1:2);
+        CHECK(cooldown_blocks(s,t->name,17,4,ev.code,&ev,NULL));
+        ev.high_port++;
+        CHECK(cooldown_blocks(s,t->name,17,4,ev.code,&ev,NULL)==(mode!=0));
+        if(!mode) {
+            t->trigger_flow.b_port=ev.high_port;
+            cooldown_record(s,t,2);
+            ev.high_port++;
+            CHECK(cooldown_blocks(s,t->name,17,4,ev.code,&ev,NULL));
+        }
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
 }
 
 static void late_quic_plan(void) {
@@ -4679,6 +5218,14 @@ int main(void) {
     }
     survey_resume_cases();
     quic_family_evidence();
+    early_planned_reset();
+    idle_dns_evidence();
+    tcp_question_resume();
+    parallel_admission();
+    known_plan_wakes_idle_controller();
+    snapshot_known_plan();
+    snapshot_address_candidate();
+    quic_silent_reconsider();
     for(int mode=0;mode<=11;mode++)stalled_multi_case(mode);
     stalled_profile(H3_INSTALLED);
     stalled_profile(H3_COLD_CUT);
@@ -4690,6 +5237,7 @@ int main(void) {
     client_packet_boundary();
     for(int i=PRIORITY_LATE;i<=PRIORITY_LATE_DROP;i++)client_retry_during_probe(i);
     client_close_sample();
+    client_recovery_clock();
     for(int grease=0;grease<=1;grease++) {
         for(int repeat=0;repeat<=3;repeat++)
             client_after_cut(repeat,grease,D2K_SUSPECT_RST_AFTER_APP);
@@ -4699,6 +5247,7 @@ int main(void) {
     missing_https_resource();
     cold_start_resource_boundary();
     alert_ladder_cases();
+    repeated_form_alert();
     raw_snapshot_origin();
     client_snapshot_cases();
     quic_delayed_stall();

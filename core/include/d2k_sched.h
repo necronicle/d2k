@@ -207,6 +207,7 @@ typedef struct {
        следующего вопроса. NULL/0 — опровергнутых нет. */
     const char         (*refuted)[64];
     int                  n_refuted;
+    int                  parallel_base; /* spare resources at admission */
 } d2k_sched_tcp_extra;
 
 typedef d2k_vres (*d2k_sched_tcp_fn)(const char *ip, uint16_t port,
@@ -326,10 +327,12 @@ extern d2k_sched_tcp_fn  d2k_sched_tcp_base_hook;
  * любого зонда с триггером: один нейтральный байт, ожидание подтверждения TCP
  * сервера (d2k_probe_data_ack), до первого подтверждения из трёх.
  * Возврат: 1 — подтверждён; 0 — тишина на всех повторах; <0 — не измерено.
- * probes — сколько соединений стоил вопрос. NULL — вопроса нет, перепроверка
+ * pair_allowed разрешает совместить только последние два ожидания после
+ * полной тишины первого. probes — сколько соединений стоил вопрос.
+ * NULL — вопроса нет, перепроверка
  * идёт обычным путём. */
 typedef int (*d2k_sched_tcp_ack_fn)(const char *ip, uint16_t port, uint32_t mark,
-                                    const volatile sig_atomic_t *stop, int *probes);
+                                    const volatile sig_atomic_t *stop, int *probes, int pair_allowed);
 extern d2k_sched_tcp_ack_fn d2k_sched_tcp_ack_hook;
 /* То же для QUIC: базовый вопрос — контроль живости и прямой зонд нашим
  * Initial (d2k_quic_base); полный прогон с ответом — d2k_quic_run_seeded.
@@ -589,6 +592,7 @@ int d2k_sched_wake_fd(const d2k_sched *s);
  * Only a measured named IPv4 or IPv6 TCP address failure reaches this hook. */
 typedef void (*d2k_sched_address_fn)(void *,const char *name,const char *ip,uint16_t port);
 void d2k_sched_on_address_failure(d2k_sched *,d2k_sched_address_fn,void *);
+int d2k_sched_dns_retry(void *,const char *,const uint8_t *,unsigned width,int64_t now_ms);
 typedef void (*d2k_sched_say_fn)(void *ctx, const char *line);
 void d2k_sched_set_say(d2k_sched *s, d2k_sched_say_fn fn, void *ctx);
 

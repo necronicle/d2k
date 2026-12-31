@@ -84,6 +84,15 @@ static size_t count_journal_kind(const d2k_session *s, int kind) {
     return c;
 }
 
+static uint8_t named_hello_side(const d2k_session *s) {
+    const d2k_journal *j=d2k_session_journal(s);
+    for(size_t i=0;i<d2k_journal_count(j);i++) {
+        const d2k_jrn_entry *e=d2k_journal_at(j,i);
+        if(e && e->kind==D2K_JRN_HELLO_SNI)return e->d_client_side;
+    }
+    return 0;
+}
+
 /* Встречалась ли запись такого вида С ТАКИМ КОДОМ. Вид без кода у обмена
    ничего не говорит: весь смысл D2K_JRN_EXCHANGE для UDP лежит в коде
    (D2K_UDP_PROOF_*), и «обмен был» без него читается как успех, которым он
@@ -3246,6 +3255,7 @@ static void test_quic_no_proof_ask(void) {
         /* Заглушённый на вид: от сервера только длинные заголовки, коротких
            полётов шесть, рукопожатие не кончилось. */
         d2k_session *s = quic_flow_first_byte(50420, 6, 0xc3);
+        CHECK(named_hello_side(s)==D2K_CLIENT_SIDE_HIGH,"IPv4 QUIC HELLO lost client side");
         CHECK(count_journal_kind(s, D2K_JRN_HELLO_SNI) == 1,
               "стенд не записал приветствие с именем");
         CHECK(count_journal_kind(s, D2K_JRN_EXCHANGE) == 1,
@@ -4261,6 +4271,7 @@ int main(void) {
               "IPv6 QUIC plan did not emit native IPv6");
         CHECK(r6.key.family == 6 && count_journal_kind(s6, D2K_JRN_HELLO_SNI) == 1,
               "IPv6 QUIC hello/key lost");
+        CHECK(named_hello_side(s6)==D2K_CLIENT_SIDE_LOW,"IPv6 QUIC HELLO lost client side");
         CHECK(d2k_session_want_shape_family(s6, (const uint8_t *)"example.com", 11, 17, 6) == 1,
               "IPv6 QUIC original snapshot missing");
         CHECK(d2k_session_want_shape(s6, (const uint8_t *)"example.com", 11, 17) == 0,

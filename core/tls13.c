@@ -345,7 +345,8 @@ static int traffic_keys(const d2k_tls *t, const uint8_t *secret, uint8_t *key, u
    заменены только поля, обязанные быть новыми у нового соединения: Random,
    session_id той же длины, открытые ключи key_share тех же групп и длин
    (X25519, X25519MLKEM768, P-256 — свои ключи; прочие, в том числе GREASE,
-   — свои случайные байты). Порядок и состав расширений — клиента.
+   — свои случайные байты). Порядок и размеры расширений — клиента.
+   ALPS заменяется равным по длине GREASE, см. ниже.
    A captured PSK ticket is not ours. Replace its opaque identity with fresh
    bytes of the same length: the server must ignore an unknown ticket and use
    the offered full handshake. Preserve the observed extension layout. */
@@ -377,9 +378,18 @@ static size_t form_prepare(d2k_tls *t, const uint8_t *form, size_t n,
     q += 2;
     if (end != rec) goto bad;
     int offers_tls13 = 0;
+    unsigned grease_used = 0;
+    size_t settings[2] = {0};
     while (q + 4 <= end) {
         unsigned et = (unsigned)ch[q] << 8 | ch[q + 1];
         size_t el = (size_t)ch[q + 2] << 8 | ch[q + 3];
+        if ((et & 0x0f0f) == 0x0a0a && (et >> 8) == (et & 255))
+            grease_used |= 1u << (et >> 12);
+        if (et == 17513 || et == 17613) {
+            unsigned slot = et == 17613;
+            if (settings[slot]) goto bad;
+            settings[slot] = q;
+        }
         q += 4;
         if (q + el > end) goto bad;
         /* SessionTicket (RFC 5077) can be nonempty even on a client
@@ -466,6 +476,20 @@ static size_t form_prepare(d2k_tls *t, const uint8_t *form, size_t n,
         q += el;
     }
     if (q != end) goto bad;
+    /* ALPS would require a client EncryptedExtensions before Finished.
+       Don't promise that flight. RFC 8701 §3.1 permits arbitrary GREASE
+       contents. Pick unused codes only after seeing the whole extension
+       vector, leaving ALPN, SNI, padding and all offsets untouched. */
+    for (unsigned i = 0; i < 2; i++) {
+        if (!settings[i]) continue;
+        unsigned slot = 0;
+        while (slot < 16 && (grease_used & (1u << slot))) slot++;
+        if (slot == 16) goto bad;
+        grease_used |= 1u << slot;
+        uint8_t *ext = ch + settings[i];
+        put16(ext, (uint16_t)(0x0a0a + slot * 0x1010));
+        memset(ext + 4, 0, get16(ext + 2));
+    }
     if (offers_tls13 && !t->fk_x && !t->fk_mk && !t->fk_p) {
         say(err, errcap, "форма клиента: в key_share нет группы, для которой у нас есть ключ");
         return 0;

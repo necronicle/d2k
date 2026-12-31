@@ -2588,7 +2588,10 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
         s->hellos++;
         s->with_sni++;
         if (!fl->controller_probe) {
-            d2k_journal_add(s->jrn, now_ns, &key, D2K_JRN_HELLO_SNI, 0, 0, NULL,
+            d2k_jrn_detail hello_detail={0};
+            if(fl->dir_known)
+                hello_detail.client_side=fl->init_low?D2K_CLIENT_SIDE_LOW:D2K_CLIENT_SIDE_HIGH;
+            d2k_journal_add(s->jrn, now_ns, &key, D2K_JRN_HELLO_SNI, 0, 0, &hello_detail,
                             (const uint8_t *)name, name_len, NULL);
         }
     }

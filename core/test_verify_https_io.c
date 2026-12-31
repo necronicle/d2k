@@ -98,6 +98,54 @@ static int contains(const char *s) {
     return 0;
 }
 static long h2_packets(int fd) {(void)fd;return position==nrx?12:3;}
+/* Exercise the real TLS form preparation, upstream of the HTTP mock. The
+ * first flight must not advertise a client EncryptedExtensions message
+ * that this probe never sends. Keep h2 and every extension offset. */
+static void client_settings_offer(void) {
+    uint8_t observed[4096],original[4096];size_t n=0;
+    assert(!d2k_hello_from_profile(D2K_SHAPE_MODERN,"example.com",observed,sizeof observed,&n));
+    size_t q=44u+observed[43];
+    q+=2+dns16(observed+q);q+=1+observed[q];
+    size_t ext=q,first=q+2;
+    assert(first+dns16(observed+ext)==n);
+    const uint8_t settings[]={0x44,0x69,0,5,0,3,2,'h','2'};
+    size_t add=sizeof settings;
+    /* Include GREASE both before and after the offer. */
+    size_t pos=first+4+dns16(observed+first+2);
+    assert(pos<n && n+add<=sizeof observed);
+    memmove(observed+pos+add,observed+pos,n-pos);
+    memcpy(observed+pos,settings,add);n+=add;
+    observed[3]=(n-5)>>8;observed[4]=n-5;
+    observed[7]=(n-9)>>8;observed[8]=n-9;
+    observed[ext]=(n-first)>>8;observed[ext+1]=n-first;
+    for(int old=0;old<=1;old++) {
+        observed[pos+1]=old?0x69:0xcd;
+        memcpy(original,observed,n);
+        assert(d2k_verify_https_form_set(observed,n,"example.com",0)==
+               (D2K_FORM_NO_COMPRESSION|D2K_FORM_NO_ALPS));
+        uint8_t hello[4096];https_form_bytes(&active_form,hello);
+        char err[160]={0};size_t wire=0;
+        d2k_tls_form_probe *p=d2k_tls_form_probe_new(hello,n,err,sizeof err);
+        assert(p);
+        const uint8_t *out=d2k_tls_form_probe_hello(p,&wire);
+        assert(wire==n && !memcmp(original,observed,n));
+        unsigned types=0;
+        for(q=first;q+4<=wire;q+=4+dns16(out+q+2)) {
+            unsigned code=dns16(out+q),len=dns16(out+q+2);
+            assert(code!=17513 && code!=17613 && len==dns16(hello+q+2));
+            if(q!=pos)assert(code==dns16(hello+q));
+            if(!code || code==16)assert(!memcmp(out+q,observed+q,4+len));
+            if((code&0x0f0f)==0x0a0a && (code>>8)==(code&255)) {
+                unsigned bit=1u<<(code>>12);
+                assert(!(types&bit));types|=bit;
+            } else assert(q!=pos);
+        }
+        assert(q==wire);
+        d2k_tls_form_probe_free(p);
+        d2k_verify_https_form_set(NULL,0,NULL,0);
+    }
+    puts("TLS form: both ALPS offers suppressed, ALPN, SNI, length and offsets preserved");
+}
 static void https_h2_cases(void) {
     uint8_t hello[4096];size_t n=0;
     assert(!d2k_hello_from_profile(D2K_SHAPE_MODERN,"example.com",hello,sizeof hello,&n));
@@ -196,6 +244,7 @@ static int unused_write(void *ctx,const uint8_t *buf,size_t n,char *err,size_t c
     (void)ctx;(void)buf;(void)n;(void)err;(void)cap;assert(0);return -1;
 }
 int main(void) {
+    client_settings_offer();
     d2k_tls_io io={NULL,unused_read,unused_write};
     d2k_tls_probe_seed *seed=d2k_tls_probe_seed_new();assert(seed);
     expected_io=&io;expected_seed=seed;

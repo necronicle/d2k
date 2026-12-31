@@ -43,8 +43,40 @@ static void short_lived_aaaa(void) {
     d2k_dns_cache_free(c);
 }
 
+/* An active second AAAA can schedule verification of this name only. */
+static void client_aaaa(void) {
+    d2k_dns_cache *c=d2k_dns_cache_new();
+    d2k_dns_origin old={.width=16,.port=443,.ip={0x2a,3,0x28,0x80,1}},due={0};
+    const uint8_t ips[32]={0x2a,3,0x28,0x80,2,[16]=0x2a,3,0x28,0x80,3};
+    uint8_t q[512],out[512];
+    const char *name="edge.example";
+    char host[254];
+    size_t n=d2k_dns_question(name,28,7,q,sizeof q);
+    CHECK(c && n && d2k_dns_store(c,name,ips,2,90,100,&old));
+    d2k_dns_cache_client(c,name,old.ip,16,160);
+    d2k_dns_cache_client(c,name,ips,4,160);
+    CHECK(!d2k_dns_cache_timer(c,160,host,&due) && !due.width);
+    d2k_dns_cache_client(c,"EDGE.example.",ips+16,16,160);
+    CHECK(d2k_dns_cache_timer(c,160,host,&due)==175 && !due.width);
+    CHECK(d2k_dns_cache_timer(c,175,host,&due)==178 && due.width==16);
+    CHECK(!memcmp(due.ip,old.ip,16) && !strcmp(host,name));
+    memset(&due,0,sizeof due);
+    CHECK(!d2k_dns_cache_timer(c,178,host,&due) && due.width==16);
+    CHECK(d2k_dns_cache_reply(c,q,n,out,sizeof out,189)==n+56 && out[n+9]==1);
+    d2k_dns_cache_client(c,name,ips,16,190);
+    CHECK(!d2k_dns_cache_reply(c,q,n,out,sizeof out,190));
+    memset(&due,0,sizeof due);
+    CHECK(!d2k_dns_cache_timer(c,200,host,&due) && !due.width);
+    old.port=0;
+    CHECK(d2k_dns_store(c,name,ips,1,30,200,&old));
+    d2k_dns_cache_client(c,name,ips,16,201);
+    CHECK(!d2k_dns_cache_timer(c,201,host,&due) && !due.width);
+    d2k_dns_cache_free(c);
+}
+
 int main(void) {
     short_lived_aaaa();
+    client_aaaa();
     d2k_dns_cache *c=d2k_dns_cache_new();
     uint8_t q[512],out[512],ips[]={172,240,41,64,172,240,41,96};
     const char *name="FaFdUtFuFmA.in";

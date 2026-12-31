@@ -58,6 +58,7 @@
 #include "d2k_sched.h"
 #ifdef D2K_DNS_PILOT
 #include "d2k_dns_runtime.h"
+#include "d2k_journal.h"
 #define DNS_EXTRA_FDS D2K_DNS_FDS
 #else
 #define DNS_EXTRA_FDS 0
@@ -360,7 +361,7 @@ d2k_vres d2k_detect_sched_tcp_base(const char *ip, uint16_t port,
                                    const d2k_sched_tcp_extra *extra);
 /* Нейтральный байт перепроверки мёртвого адреса (задача 54). */
 int d2k_detect_sched_tcp_ack(const char *ip, uint16_t port, uint32_t mark,
-                             const volatile sig_atomic_t *stop, int *probes);
+                             const volatile sig_atomic_t *stop, int *probes, int pair_allowed);
 
 /* Период тика. Унаследован с Go-стороны (controller.go: time.NewTicker(3 *
    time.Second)) и там же обоснован: счётчики ядра опрашиваются по часам, а не
@@ -534,12 +535,23 @@ static int publish_meta_names(const char *livepath) {
 }
 
 #ifdef D2K_TRUSTED_DOH
+typedef struct {
+    d2k_sched *sched;
+#ifdef D2K_DNS_PILOT
+    d2k_dns_runtime *runtime;
+#endif
+} dns_observer;
 static void observe_dns_answer(void *context,const d2k_dns_answer *answer) {
-    d2k_sched_dns_observe_answer(context,answer,now_ms());
+    dns_observer *o=context;
+    int64_t now=now_ms();
+    d2k_sched_dns_observe_answer(o->sched,answer,now);
+#ifdef D2K_DNS_PILOT
+    d2k_dns_runtime_native(o->runtime,answer,now);
+#endif
     if(provider_ips_path)(void)d2k_provider_ips_observe(&provider_ips,answer,(uint64_t)time(NULL));
 }
 static void observe_dns_question(void *context,const char *name,uint16_t type) {
-    d2k_sched_dns_observe_question(context,name,type,now_ms());
+    d2k_sched_dns_observe_question(((dns_observer *)context)->sched,name,type,now_ms());
     if(type==1 || type==28)observe_meta_name(name);
 }
 #endif
@@ -1013,7 +1025,6 @@ int main(int argc, char **argv) {
     const char *pilot_hosts=getenv("D2K_DNS_PILOT_HOSTS");
     const char *pilot_ranges="/opt/d2k/files/meta-ranges.txt";
     pid_t pilot_pid=0;
-    int pilot_fd=pilot_hosts?d2k_dns_worker_open(pilot_ranges,&pilot_pid):-1;
 #endif
     /* СВОЯ ДОЛЯ ЯДРА. 500 — половина одного ядра; 0 выключает квоту.
        Значение читается окружением и флагом, чтобы на слабом роутере долю
@@ -1088,6 +1099,11 @@ int main(int argc, char **argv) {
         fprintf(stderr,"d2kc: SYNTHESIS_ONLY requires SHADOW and NEWCHAIN\n");return 2;
     }
     if(newchain_store && !shadow_queue) {fprintf(stderr,"d2kc: NEWCHAIN requires SHADOW (--shadow-queue)\n");return 2;}
+#ifdef D2K_DNS_PILOT
+    /* Parse --mark before forking. DNS address checks need the verifier
+     * mark, not the separate raw measurement mark. Still before threads. */
+    int pilot_fd=pilot_hosts?d2k_dns_worker_open(pilot_ranges,&pilot_pid,mark):-1;
+#endif
 
     /* Тот же приём, что в d2kd.c и ctlprobe.c: процесс не имеет права умирать
        оттого, что собеседник отвалился между записями. */
@@ -1454,6 +1470,7 @@ int main(int argc, char **argv) {
     }
 #ifdef D2K_TRUSTED_DOH
     struct d2k_dns_capture *dns_capture=dns_configuration ? d2k_dns_capture_open() : NULL;
+    dns_observer dns_observed={.sched=s};
 #endif
 #ifdef D2K_DNS_PILOT
     d2k_dns_runtime *dns_pilot=NULL;
@@ -1477,7 +1494,7 @@ int main(int argc, char **argv) {
             d2k_dns_runtime_close(dns_pilot);dns_pilot=NULL;
             d2k_dns_worker_close(pilot_pid);pilot_pid=0;
         } else {
-            int watching=bridge && d2k_dns_capture_syn(dns_capture,bridge,d2k_dns_pending_failed,
+            int watching=bridge && d2k_dns_capture_syn(dns_capture,bridge,d2k_dns_pending_syn_failed,
                                                         d2k_dns_runtime_queue(dns_pilot));
             if(bridge && !watching)fprintf(stderr,"d2kc: DNS SYN observation unavailable\n");
 #ifdef D2K_RETRY_RUNTIME
@@ -1491,17 +1508,22 @@ int main(int argc, char **argv) {
             if(bridge && migration && !d2k_dns_runtime_migrate(dns_pilot,migration))
                 fprintf(stderr,"d2kc: DNS migration unavailable, retry on start\n");
             d2k_sched_on_address_failure(s,d2k_dns_pending_failed,d2k_dns_runtime_queue(dns_pilot));
+            d2k_dns_runtime_on_retry(dns_pilot,d2k_sched_dns_retry,s);
+            if(watching)dns_observed.runtime=dns_pilot;
             fprintf(stderr,"d2kc: DNS cache %s:%u\n",lan,(unsigned)d2k_dns_runtime_port(dns_pilot));
         }
         close(pilot_fd);
     }
+#endif
+#ifdef D2K_DNS_PILOT
+    int capture_wake=d2k_dns_capture_wake_fd(dns_capture);
 #endif
     ct_worker_start();
     while (!stop_asked) {
         int64_t dns_now=now_ms();
         d2k_sched_event_time(s,dns_now);
 #ifdef D2K_TRUSTED_DOH
-        d2k_dns_capture_drain_full(dns_capture,dns_now,observe_dns_question,observe_dns_answer,s);
+        d2k_dns_capture_drain_full(dns_capture,dns_now,observe_dns_question,observe_dns_answer,&dns_observed);
         if(provider_ips.dirty && provider_ips_path && dns_now-last_ip_save>=100) {
             if(d2k_provider_ips_save(&provider_ips,provider_ips_path,(uint64_t)time(NULL)))
                 fprintf(stderr,"d2kc: provider IP registry save failed\n");
@@ -1526,7 +1548,7 @@ int main(int argc, char **argv) {
             }
         }
         (void)d2k_runtime_heartbeat(health_path, greeting.release_id, 1, 1, 1);
-        struct pollfd pfd[6+DNS_EXTRA_FDS];
+        struct pollfd pfd[7+DNS_EXTRA_FDS];
         pfd[0].fd = fd;                       pfd[0].events = POLLIN; pfd[0].revents = 0;
         pfd[1].fd = d2k_sched_wake_fd(s);     pfd[1].events = POLLIN; pfd[1].revents = 0;
         pfd[2].fd = d2k_httpsprobe_wake_fd(hp); pfd[2].events = POLLIN; pfd[2].revents = 0;
@@ -1564,6 +1586,11 @@ int main(int argc, char **argv) {
             d2k_dns_runtime_prepare(dns_pilot,pfd+5,now_ms(),&wait);
             count+=D2K_DNS_FDS;
         }
+        /* Waiting for the 3 s maintenance tick folds independent SYNs
+         * into one timestamp. Wake on the existing filtered LAN socket.
+         * The next iteration drains both queues in the usual order. */
+        nfds_t capture_slot=count;
+        if(capture_wake>=0)pfd[count++]=(struct pollfd){.fd=capture_wake,.events=POLLIN};
 #endif
 #ifdef D2K_TCP16_NET
         nfds_t net_slot=count;
@@ -1571,6 +1598,8 @@ int main(int argc, char **argv) {
 #endif
         int pr = poll(pfd, count, wait);
 #ifdef D2K_DNS_PILOT
+        if(pr>0 && capture_wake>=0 && (pfd[capture_slot].revents&(POLLERR|POLLHUP|POLLNVAL)))
+            capture_wake=-1;
         if(pr>=0 && dns_pilot) {
             d2k_dns_runtime_dispatch(dns_pilot,pfd+5,now_ms());
             if(lease_script && now_ms()>=lease_retry && !d2k_dns_runtime_gate(dns_pilot,lease_script,
@@ -1624,7 +1653,18 @@ int main(int argc, char **argv) {
                     if(networks && n16_event(networks,&ev))continue;
 #endif
                     switch (ev.kind) {
-                    case D2K_EV_HELLO:    seen_hello++; observe_meta_name(ev.name); break;
+                    case D2K_EV_HELLO:
+                        seen_hello++; observe_meta_name(ev.name);
+#ifdef D2K_DNS_PILOT
+                        if(dns_pilot && ev.transport==6 && ev.name[0] &&
+                           (ev.client_side==D2K_CLIENT_SIDE_LOW || ev.client_side==D2K_CLIENT_SIDE_HIGH)){
+                            int low=ev.client_side==D2K_CLIENT_SIDE_LOW;
+                            d2k_dns_runtime_client(dns_pilot,ev.name,low?ev.low_ip:ev.high_ip,
+                                low?ev.high_ip:ev.low_ip,ev.family,
+                                low?ev.high_port:ev.low_port,dns_now);
+                        }
+#endif
+                        break;
                     case D2K_EV_SUSPECT:  seen_suspect++; break;
                     case D2K_EV_EXCHANGE: seen_exchange++; break;
                     case D2K_EV_APPLIED:  seen_applied++; break;

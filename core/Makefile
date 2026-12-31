@@ -2066,7 +2066,7 @@ TESTS += test_dns_runtime
 .PHONY: test-dns-runtime
 test-dns-runtime: test_dns_runtime
 	./test_dns_runtime
-test_dns_runtime: test_dns_runtime.c $(DNS_PILOT_SRC) dns_message.c $(DNS_PILOT_HDR) dns_question_wire.inc
+test_dns_runtime: test_dns_runtime.c $(DNS_PILOT_SRC) dns_message.c $(DNS_PILOT_HDR) dns_question_wire.inc include/d2k_flow_io.h include/d2k_verify.h include/d2k_tls13.h
 	$(CC) $(CFLAGS) -o $@ test_dns_runtime.c $(filter-out dns_transport.c,$(DNS_PILOT_SRC)) dns_message.c
 check: test-dns-runtime
 

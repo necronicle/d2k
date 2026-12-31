@@ -8,6 +8,7 @@
 #include "d2k_dns_refresh.h"
 #include "d2k_dns_message.h"
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <arpa/inet.h>
@@ -170,6 +171,62 @@ int d2k_dns_meta_answer(d2k_dns_refresh *j,uint64_t gen,const uint8_t *b,size_t 
     return accept_answer(j,gen,b,n,now,ranges);
 }
 
+const char *d2k_dns_region_service(const char *name) {
+    /* Only scontent-<airport><cluster>-<node> uses this service origin.
+     * Never infer a region, consult a list or swap the requested TLS name. */
+    static const char prefix[]="scontent-";
+    if(!name || strncmp(name,prefix,sizeof prefix-1))return NULL;
+    const char *p=name+sizeof prefix-1;
+    for(int i=0;i<3;i++,p++)if(*p<'a' || *p>'z')return NULL;
+    size_t n=strspn(p,"0123456789");
+    if(!n || p[n]!='-')return NULL;
+    p+=n+1;
+    n=strspn(p,"0123456789");
+    return n && !strcmp(p+n,".cdninstagram.com")?"scontent.cdninstagram.com":NULL;
+}
+
+static size_t region_check(const d2k_dns_refresh *j,const uint8_t *b,size_t n,
+                           const d2k_meta_ranges *ranges,d2k_dns_refresh *edge,
+                           uint8_t *q,size_t cap,uint32_t *ttl) {
+    if(!j || !j->meta || j->width!=4 || j->port!=443 || !j->generation || j->count ||
+       !b || n>1232 || !ranges || !ranges->count ||
+       ranges->count>sizeof ranges->nets/sizeof ranges->nets[0])return 0;
+    const char *service=d2k_dns_region_service(j->name);
+    if(!service || !allowed(ranges,j->failed))return 0;
+    uint8_t plain[271];char alias[254];
+    size_t len=d2k_dns_question(j->name,1,j->id,plain,sizeof plain),count=0;
+    struct d2k_dns_address rr;
+    if(!len || !d2k_dns_ecs_matches(b,n,ecs+sizeof ecs-3) ||
+       d2k_dns_answer_addresses_owner(plain,len,b,n,&rr,1,&count,64,alias)!=D2K_DNS_ADDRESS_OK ||
+       count!=1 || !rr.ttl || alias[0] || memcmp(j->failed,rr.address,4))return 0;
+    *ttl=rr.ttl;
+    return d2k_dns_begin(1,edge,service,j->failed,4,443,j->generation,j->id^1u,q,cap);
+}
+size_t d2k_dns_region_start(const d2k_dns_refresh *j,const uint8_t *b,size_t n,
+                            const d2k_meta_ranges *ranges,uint8_t *q,size_t cap) {
+    d2k_dns_refresh edge;
+    uint32_t ttl;
+    return region_check(j,b,n,ranges,&edge,q,cap,&ttl);
+}
+int d2k_dns_region_answer(d2k_dns_refresh *j,uint64_t gen,const uint8_t *wire,size_t n,
+                          size_t original,uint64_t now,const d2k_meta_ranges *ranges) {
+    uint8_t q[D2K_DNS_ECS_MAX];
+    d2k_dns_refresh edge;
+    uint32_t ttl;
+    if(!j || gen!=j->generation || !original || original>=n || n>1232 ||
+       !region_check(j,wire,original,ranges,&edge,q,sizeof q,&ttl) || ttl>UINT64_MAX-now ||
+       !d2k_dns_meta_answer(&edge,gen,wire+original,n-original,now,ranges))return 0;
+    /* Keep both positive TTLs. An alias from the shared edge must not
+     * become a second DNS key for this regional hostname. */
+    j->canonical[0]=0;
+    for(size_t i=0;i<edge.count;i++){
+        d2k_dns_choice *a=&j->choices[j->count++];
+        *a=edge.choices[i];
+        if(a->until>now+ttl)a->until=now+ttl;
+    }
+    return j->count!=0;
+}
+
 int d2k_dns_refresh_confirm(d2k_dns_refresh *j,uint64_t gen,const char *name,
                              const uint8_t *ip,uint32_t ms,uint64_t until) {
     if(!j || !gen || gen!=j->generation || !name || !ip || !until || strcmp(name,j->name)) return 0;
@@ -220,7 +277,12 @@ int d2k_dns_refresh_commit(d2k_dns_refresh *j,uint64_t gen,d2k_dns_cache *cache,
 /* Keep the event loop independent of DNS and TLS latency. On saturation,
  * retain the current cache and let subsequent scheduler observations retry. */
 enum { QUEUE_SIZE=8 };
-typedef struct { char name[254]; uint8_t failed[16],meta,width,renewal; uint16_t port; } pending_name;
+typedef struct {
+    uint64_t generation;
+    char name[254],expected_terminal[254];
+    uint8_t failed[16],meta,width,renewal;
+    uint16_t port;
+} pending_name;
 static int same(const pending_name *a,const pending_name *b) {
     return a->width==b->width && a->port==b->port && !strcmp(a->name,b->name) &&
            !memcmp(a->failed,b->failed,a->width);
@@ -250,7 +312,14 @@ void d2k_dns_pending_reset(d2k_dns_pending *p) {
     d2k_dns_cache_clear(p->cache);
 }
 
-static void enqueue(d2k_dns_pending *p,const char *name,const char *ip,uint16_t port,int renewal) {
+static void merge_failure(pending_name *q,const pending_name *item) {
+    if(item->renewal)return;
+    /* A direct failure for the actual name is independent evidence. */
+    if(q->renewal || !item->expected_terminal[0])strcpy(q->expected_terminal,item->expected_terminal);
+    q->renewal=0;
+}
+
+static void enqueue(d2k_dns_pending *p,const char *name,const char *ip,uint16_t port,int renewal,int syn) {
     uint8_t addr[16]={0},wire[D2K_DNS_ECS_MAX];
     d2k_dns_refresh j;
     if(!p || !ip)return;
@@ -259,35 +328,61 @@ static void enqueue(d2k_dns_pending *p,const char *name,const char *ip,uint16_t 
     if(!d2k_dns_begin(0,&j,name,addr,w,port,1,0,wire,sizeof wire) &&
        !d2k_dns_begin(1,&j,name,addr,w,port,1,0,wire,sizeof wire))return;
     pending_name item={.width=w,.port=port,.meta=j.meta,.renewal=renewal};
-    strcpy(item.name,j.name);
+    /* There is no TLS name at SYN time. A stub resolver can keep just the
+     * terminal name long after the A lease expired. Only use a prior link
+     * to choose a new question for the exact failed endpoint. */
+    if(syn && j.meta && port==443 && w==4 &&
+       d2k_dns_cache_owner_hint(p->cache,j.name,addr,item.name))
+        strcpy(item.expected_terminal,j.name);
+    else strcpy(item.name,j.name);
     memcpy(item.failed,addr,w);
     /* Coalesce work, but retain a real failure observed during a refresh. */
     if(p->active && same(&p->current,&item)){
-        if(!renewal)p->current.renewal=0;
+        merge_failure(&p->current,&item);
         return;
     }
     for(unsigned i=0;i<p->count;i++){
         pending_name *queued=&p->queue[(p->head+i)%QUEUE_SIZE];
         if(same(queued,&item)){
-            if(!renewal)queued->renewal=0;
+            merge_failure(queued,&item);
             return;
         }
     }
-    if(p->count<QUEUE_SIZE)p->queue[(p->head+p->count++)%QUEUE_SIZE]=item;
+    /* A client can arrive while an unrelated job owns the worker. Give
+     * this exact job an identity before it reaches the front of the FIFO. */
+    if(p->count<QUEUE_SIZE && p->serial!=UINT64_MAX){
+        item.generation=++p->serial;
+        p->queue[(p->head+p->count++)%QUEUE_SIZE]=item;
+    }
+}
+
+uint64_t d2k_dns_pending_generation(const d2k_dns_pending *p,const char *name,const uint8_t *ip,unsigned w) {
+    if(!p || !name || !ip || (w!=4 && w!=16))return 0;
+    for(unsigned i=0;i<=p->count;i++){
+        if(!i && !p->active)continue;
+        const pending_name *q=i?&p->queue[(p->head+i-1)%QUEUE_SIZE]:&p->current;
+        if(q->port==443 && q->meta && q->width==w && !memcmp(q->failed,ip,w) &&
+           !strcmp(q->name,name))return q->generation;
+    }
+    return 0;
 }
 
 void d2k_dns_pending_failed(void *ctx,const char *name,const char *ip,uint16_t port) {
-    enqueue(ctx,name,ip,port,0);
+    enqueue(ctx,name,ip,port,0,0);
+}
+
+void d2k_dns_pending_syn_failed(void *ctx,const char *name,const char *ip,uint16_t port) {
+    enqueue(ctx,name,ip,port,0,1);
 }
 
 size_t d2k_dns_pending_take(d2k_dns_pending *p,uint16_t id,d2k_dns_refresh *job,
                             uint8_t *query,size_t cap) {
-    if(!p || p->active || !p->count || p->serial==UINT64_MAX) return 0;
+    if(!p || p->active || !p->count) return 0;
     pending_name *q=&p->queue[p->head];
-    size_t n=d2k_dns_begin(q->meta,job,q->name,q->failed,q->width,q->port,p->serial+1,id,query,cap);
+    size_t n=d2k_dns_begin(q->meta,job,q->name,q->failed,q->width,q->port,q->generation,id,query,cap);
     if(!n) return 0;
     p->current=*q;
-    p->active=++p->serial;
+    p->active=q->generation;
     p->head=(p->head+1)%QUEUE_SIZE;
     p->count--;
     return n;
@@ -300,6 +395,12 @@ int d2k_dns_pending_finish(d2k_dns_pending *p,d2k_dns_refresh *j,uint64_t now) {
        j->meta!=p->current.meta) return 0;
     uint64_t generation=p->active;
     p->active=0;
+    if(p->current.expected_terminal[0]){
+        char original[254];
+        if(strcasecmp(j->canonical,p->current.expected_terminal) ||
+           !d2k_dns_cache_owner_hint(p->cache,j->canonical,j->failed,original) ||
+           strcmp(j->name,original))return 0;
+    }
     return commit(j,generation,p->cache,now,p->current.renewal);
 }
 
@@ -308,16 +409,23 @@ uint64_t d2k_dns_pending_timer(d2k_dns_pending *p,uint64_t now) {
     char name[254],addr[INET6_ADDRSTRLEN];d2k_dns_origin failed={0};
     uint64_t next=d2k_dns_cache_timer(p->cache,now,name,&failed);
     if(failed.width && inet_ntop(failed.width==16?AF_INET6:AF_INET,failed.ip,addr,sizeof addr))
-        enqueue(p,name,addr,failed.port,1);
+        enqueue(p,name,addr,failed.port,1,0);
     return next;
+}
+void d2k_dns_pending_client(d2k_dns_pending *p,const char *name,const uint8_t *ip,unsigned width,uint64_t now) {
+    if(p)d2k_dns_cache_client(p->cache,name,ip,width,now);
 }
 size_t d2k_dns_pending_reply(d2k_dns_pending *p,const uint8_t *q,size_t n,
                              uint8_t *out,size_t cap,uint64_t now) {
+    return d2k_dns_pending_lookup(p,q,n,out,cap,now,NULL);
+}
+size_t d2k_dns_pending_lookup(d2k_dns_pending *p,const uint8_t *q,size_t n,
+                              uint8_t *out,size_t cap,uint64_t now,d2k_dns_origin *expired) {
     if(!p)return 0;
     char name[254],addr[INET6_ADDRSTRLEN];d2k_dns_origin failed={0};
-    size_t hit=d2k_dns_cache_lookup(p->cache,q,n,out,cap,now,name,&failed);
+    size_t hit=d2k_dns_cache_lookup(p->cache,q,n,out,cap,now,name,&failed,expired);
     if(failed.width &&
        inet_ntop(failed.width==16?AF_INET6:AF_INET,failed.ip,addr,sizeof addr))
-        enqueue(p,name,addr,failed.port,1);
+        enqueue(p,name,addr,failed.port,1,0);
     return hit;
 }
