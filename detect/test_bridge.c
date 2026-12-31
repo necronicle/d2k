@@ -54,6 +54,8 @@ unsigned long d2k_raw_dial_count(void) { return (unsigned long)dialled; }
 static int progress_calls, progress_probes;
 static int trace_calls;
 static int emit_gate_progress;
+static int whole_case, silent_notifications;
+static void note_silent(void) { silent_notifications++; }
 static char gate_progress_trace[640];
 d2k_run_cache *d2k_sched_measure_cache(void) { return NULL; }
 void d2k_sched_measure_trace(const char *line) {
@@ -159,6 +161,12 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
         snprintf(whole.probe, sizeof whole.probe, "whole");
         other.fail = 3;
         whole.pass = 1; whole.fail = 2;
+        if (whole_case) {
+            whole.pass = 0; whole.fail = opt->repeats;
+            if (whole_case == 2) whole.fail--;
+            if (whole_case == 3) strcpy(whole.err, "local error");
+            if (whole_case == 4) whole.seeded = 1;
+        }
         base_stop_before = opt->cancel.fn(opt->cancel.ctx);
         opt->on_obs(opt->on_obs_ctx, &other);
         base_stop_other = opt->cancel.fn(opt->cancel.ctx);
@@ -190,6 +198,11 @@ static d2k_vres measure_base_mode(int pass,int fail,const char *err,const d2k_sc
 
 static d2k_vres measure_base(int pass,int fail,const char *err) {
     return measure_base_mode(pass,fail,err,NULL);
+}
+
+static int property_lease(void *ctx, int acquire) {
+    (void)ctx; (void)acquire;
+    return 0;
 }
 
 static d2k_vres measure(void)
@@ -470,6 +483,17 @@ int main(void)
     answer.raw_usable = 1;
     r = measure();
     CHECK(r.verdict == D2K_V_OPAQUE && r.owns_search); /* search ran, found nothing */
+    /* The controller cannot read a joined thread's TLS counters. A local
+       rule failure in this run invalidates a negative result even if only
+       a helper opened a connection. No leakage to the next run. */
+    dialled = 0;
+    answer.helper_rule_failed = answer.helper_dialled = 1;
+    r = measure();
+    CHECK(!r.owns_search && strstr(r.reason,"RST"));
+    answer.helper_rule_failed = answer.helper_dialled = 0;
+    r = measure();
+    CHECK(r.owns_search && !strstr(r.reason,"RST"));
+    dialled = 1;
     /* nft-only router: no RST rule, the self-check (handshake only) passes,
      * every poison probe is cut by OUR kernel's RST. That empty search is a
      * local limitation (donor note 04.09), never «nothing to bypass». */
@@ -596,8 +620,32 @@ int main(void)
     answer.verdict=D2K_DV_INCONCLUSIVE;answer.questions_pending=1;
     r=measure();
     CHECK(r.owns_search && r.questions_pending && r.verdict==D2K_V_INCONCLUSIVE);
-    d2k_sched_tcp_extra timing={.parallel_base=1};
+    d2k_sched_tcp_extra timing={.parallel_base=1,.property_slot=property_lease,.property_slot_ctx=&seen};
+    {
+        uint8_t hello[]={0x16,0x03};
+        d2k_hello tr={.bytes=hello,.len=sizeof hello}, none={0};
+        (void)d2k_detect_sched_tcp("192.0.2.1",443,tr,none,0x2d,0,0,0,NULL,&timing);
+        CHECK(seen.property_slot==property_lease && seen.property_slot_ctx==&seen && !seen.parallel_base);
+        CHECK(!seen.early_tcp);
+        d2k_sched_tcp_extra with_early={.early_tcp=1,.property_slot=property_lease,
+                                        .property_slot_ctx=&seen,.whole_silent=note_silent};
+        (void)d2k_detect_sched_tcp("192.0.2.1",443,tr,none,0x2d,0,0,0,NULL,&with_early);
+        CHECK(seen.early_tcp==1 && !silent_notifications);
+        for (whole_case=1;whole_case<=4;whole_case++) {
+            silent_notifications=0;
+            (void)d2k_detect_sched_tcp("192.0.2.1",443,tr,none,0x2d,3,0,0,NULL,&with_early);
+            CHECK(silent_notifications==(whole_case==1 || whole_case==4));
+        }
+        whole_case=1; silent_notifications=0;
+        d2k_sched_tcp_extra no_slot={.early_tcp=1,.whole_silent=note_silent};
+        (void)d2k_detect_sched_tcp("192.0.2.1",443,tr,none,0x2d,0,0,0,NULL,&no_slot);
+        CHECK(!seen.early_tcp);
+        (void)d2k_detect_sched_tcp_base("192.0.2.1",443,tr,none,0x2d,0,0,0,NULL,&with_early);
+        CHECK(!seen.early_tcp && !silent_notifications);
+        whole_case=0;
+    }
     r=measure_base_mode(0,3,"",&timing);
+    CHECK(!seen.property_slot);
     CHECK(seen.repeats==3 && seen.parallel_base && r.base_blocked && r.probes==3);
     progress_reset();
     r = measure_base(0, 2, "");

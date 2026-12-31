@@ -208,6 +208,11 @@ typedef struct {
     const char         (*refuted)[64];
     int                  n_refuted;
     int                  parallel_base; /* spare resources at admission */
+    int                (*property_slot)(void *ctx, int acquire);
+    void                *property_slot_ctx;
+    int                  early_tcp;
+    /* Только завершённая прямая серия без ответов и местных ошибок. */
+    void               (*whole_silent)(void);
 } d2k_sched_tcp_extra;
 
 typedef d2k_vres (*d2k_sched_tcp_fn)(const char *ip, uint16_t port,

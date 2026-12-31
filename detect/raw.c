@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -1339,7 +1339,8 @@ static int raw_dial_shaped(raw_conn *c, const uint8_t *dst, uint8_t family, uint
     }
     /* A receive must yield before the next shaped SYN retry. A fixed
      * 300-ms read otherwise swallows the executor's 60-ms retry schedule. */
-    unsigned receive_ms=c->syn_retry_ms && c->syn_retry_ms<300 ? c->syn_retry_ms : 300;
+    unsigned receive_ms=c->syn_retry_ms && c->syn_retry_ms<D2K_RAW_RECV_SLICE_MS
+                        ? c->syn_retry_ms : D2K_RAW_RECV_SLICE_MS;
     tv.tv_usec = (int)receive_ms*1000;
     if(setsockopt(c->recv_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) && c->syn_retry_ms) {
         snprintf(err,errcap,"shaped receive timeout: %s",strerror(errno));

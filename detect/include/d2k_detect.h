@@ -129,6 +129,7 @@ typedef enum {
 } d2k_accept_t;
 
 #define D2K_TRIGGER_MAX D2K_ARM_TRIGGER_MAX
+#define D2K_RAW_RECV_SLICE_MS 300
 #define D2K_TRIGGER_NAME_MAX 260 /* "tls:" + SNI до 253 + NUL, с запасом */
 
 /* Что шлём и как понимаем, что ответ пришёл. */
@@ -415,6 +416,8 @@ typedef struct {
     unsigned long rst_fail_base;
     /* Счётчик сырых соединений потока на старте: ходил ли прогон сырым слоем. */
     unsigned long raw_dial_base;
+    /* Raw socket counters are thread-local. Only this run's joined workers count. */
+    int helper_rule_failed, helper_dialled;
 
     /* Гипотезы, на которые вопросы о свойствах получили ответ сети (без
      * локальной ошибки зонда). Ответ засчитывается только при единогласии,
@@ -502,6 +505,10 @@ typedef struct {
      * транспорта (has_err у донора). Зондов база в этом прогоне не тратит. */
     int  seed_whole;
     int  parallel_base; /* scheduler admits the three ordinary whole TCP sockets */
+    int  early_tcp; /* overlap the next independent TCP question after a miss */
+    /* Optional, owner-thread only. Borrow one spare slot (1) or return it (0). */
+    int (*property_slot)(void *ctx, int acquire);
+    void *property_slot_ctx;
     int  require_ack_mark; /* scheduler address evidence must use the requested route */
     int  seed_repeats;
     int  seed_pass;

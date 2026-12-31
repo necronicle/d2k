@@ -20,10 +20,15 @@
  * Здесь сперва задаются ВОПРОСЫ, по одному на свойство, а стратегия
  * СОБИРАЕТСЯ из ответов. Перебор остаётся, но уже запасным путём.
  */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "d2k_detect.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 /* Какое поле вектора заполняет исход вопроса. В эталоне это замыкание set;
  * здесь — перечисление, потому что каждый случай записан явным литералом и
@@ -692,20 +697,193 @@ static const d2k_known_prop *known_answer(const d2k_opts *opt, const char *label
     return NULL;
 }
 
+/* Only the questions listed together here have independent inputs. The
+ * control, response, follow-up and distance questions keep their ordering.
+ * New questions are sequential unless explicitly admitted here. */
+static int property_group(prop_set set)
+{
+    switch (set) {
+    case SET_LEFT_OVERLAP: case SET_REORDER: case SET_URGENT: return 1;
+    case SET_MD5: case SET_SEQ_WINDOW: case SET_TIMESTAMPS: return 2;
+    default: return 0;
+    }
+}
+
+typedef struct { int kind; d2k_poison poison; } property_key;
+static void property_key_init(property_key *key, const d2k_poison *p)
+{
+    memset(key, 0, sizeof *key);
+    key->kind = 2;
+    key->poison = *p;
+    key->poison.decoy = NULL;
+}
+
+static int fresh_sibling(const prop_probe *q, const d2k_trigger *tr, const d2k_opts *opt)
+{
+    int8_t yes;
+    int8_t known = known_of(&opt->known, q->set, &yes);
+    if ((known != D2K_PROP_UNKNOWN && known != yes) || d2k_opts_skipped(opt, q->p.name) ||
+        (q->p.tcp_ts && !d2k_trigger_offers_ts(tr))) return 0;
+    if (!opt->run_cache) return known_answer(opt, q->label) == NULL;
+    property_key key;
+    property_key_init(&key, &q->p);
+    return !d2k_run_cache_get(opt->run_cache, &key, sizeof key, NULL, 0);
+}
+
+typedef struct {
+    const uint8_t *ip;
+    uint8_t family;
+    uint16_t port;
+    const d2k_trigger *tr;
+    const d2k_opts *opt;
+    int64_t limit_ms;
+    int stop;
+    const prop_probe *first;
+    pthread_mutex_t mu;
+    pthread_cond_t ready;
+    struct timespec until;
+    int waiting;
+} property_round;
+
+typedef struct {
+    property_round *round;
+    const prop_probe *question;
+    pthread_t thread;
+    int exited, done, pass, error, cancelled;
+    int rule_failed, dialled;
+    char err[160];
+} property_trial;
+
+static int property_stop(void *ctx)
+{
+    property_round *r = ctx;
+    return __atomic_load_n(&r->stop, __ATOMIC_RELAXED) || d2k_detect_stopped(&r->opt->cancel);
+}
+
+/* Give the first question one normal receive slice to finish cheaply.
+ * A negative sample releases the other questions immediately. The owner
+ * always wakes the helpers before joining, including on cancellation. */
+static void property_wake(property_round *r)
+{
+    if (!r->first) return;
+    pthread_mutex_lock(&r->mu);
+    r->waiting = 0;
+    pthread_cond_broadcast(&r->ready);
+    pthread_mutex_unlock(&r->mu);
+}
+
+/* One trial owns all repetitions of a single question. Only the parent ever
+ * touches the result, trace, acceptance filter, run cache and progress sink. */
+static void *property_measure(void *arg)
+{
+    property_trial *a = arg;
+    property_round *r = a->round;
+    const d2k_opts *opt = r->opt;
+    const d2k_trigger *tr = r->tr;
+    const d2k_detect_stop cancel = {property_stop, r};
+    unsigned long failures = d2k_raw_rst_fail_count(), dials = d2k_raw_dial_count();
+    if (r->first && a->question != r->first) {
+        pthread_mutex_lock(&r->mu);
+        while (r->waiting && !pthread_cond_timedwait(&r->ready, &r->mu, &r->until)) {}
+        pthread_mutex_unlock(&r->mu);
+        if (r->limit_ms > 0 && d2k_now_ms() >= r->limit_ms) a->cancelled = 1;
+    }
+    for (int j = 0; !a->cancelled && j < opt->repeats; j++) {
+        if (property_stop(r)) { a->cancelled = 1; break; }
+        int rc;
+        if (a->question->set == SET_TLSREC) {
+            size_t cut = (size_t)tr->sni_off + (size_t)tr->sni_len / 2;
+            rc = d2k_raw_probe_tlsrec_family(r->ip, r->family, r->port, tr, cut,
+                 opt->timeout_ms, opt->mark, &cancel, a->err, sizeof a->err);
+        } else {
+            rc = d2k_raw_probe_poison_family(r->ip, r->family, r->port, tr, &a->question->p,
+                 opt->timeout_ms, opt->mark, &cancel, a->err, sizeof a->err);
+        }
+        a->done++;
+        if (property_stop(r)) { a->cancelled = 1; break; }
+        if (rc < 0) { a->error = 1; break; }
+        if (!rc && a->done == 1 && a->question == r->first) property_wake(r);
+        if (rc > 0) a->pass++;
+        if (d2k_prop_majority(a->pass, opt->repeats) ||
+            !d2k_prop_majority(a->pass + opt->repeats - a->done, opt->repeats)) break;
+    }
+    a->rule_failed = d2k_raw_rst_fail_count() != failures;
+    a->dialled = d2k_raw_dial_count() != dials;
+    __atomic_store_n(&a->exited, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static int property_launch(property_trial trials[3], property_round *r,
+                           const prop_probe *first, int remaining)
+{
+    const d2k_opts *opt = r->opt;
+    int group = property_group(first->set);
+    trials[0].round = r;
+    trials[0].question = first;
+    if (!opt->property_slot || !group || remaining < 2 || opt->repeats != 3) return 1;
+
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr)) return 1;
+    int n = 1;
+    /* Raw receive and plan buffers already live on the heap. A helper never
+     * runs the classifier recursively. No fallback to an unbounded stack. */
+    if (!pthread_attr_setstacksize(&attr, 256u * 1024u)) {
+        while (n < 3 && n < remaining && property_group(first[n].set) == group &&
+               fresh_sibling(first+n, r->tr, opt) && !property_stop(r) &&
+               opt->property_slot(opt->property_slot_ctx, 1)) {
+            if (n == 1) {
+                if (clock_gettime(CLOCK_REALTIME, &r->until) || pthread_mutex_init(&r->mu, NULL)) {
+                    opt->property_slot(opt->property_slot_ctx, 0);
+                    break;
+                }
+                if (pthread_cond_init(&r->ready, NULL)) {
+                    pthread_mutex_destroy(&r->mu);
+                    opt->property_slot(opt->property_slot_ctx, 0);
+                    break;
+                }
+                r->until.tv_nsec += D2K_RAW_RECV_SLICE_MS * 1000000L;
+                r->until.tv_sec += r->until.tv_nsec / 1000000000L;
+                r->until.tv_nsec %= 1000000000L;
+                r->waiting = 1;
+                r->first = first;
+            }
+            trials[n].round = r;
+            trials[n].question = first+n;
+            if (pthread_create(&trials[n].thread, &attr, property_measure, &trials[n])) {
+                opt->property_slot(opt->property_slot_ctx, 0);
+                break;
+            }
+            n++;
+        }
+    }
+    pthread_attr_destroy(&attr);
+    return n;
+}
+
+static void property_join(property_trial *a)
+{
+    const d2k_opts *opt = a->round->opt;
+    if (pthread_join(a->thread, NULL)) {
+        /* Stack-backed arguments must outlive the last child access. */
+        while (!__atomic_load_n(&a->exited, __ATOMIC_ACQUIRE)) d2k_sleep_ms(1);
+        pthread_detach(a->thread);
+    }
+    opt->property_slot(opt->property_slot_ctx, 0);
+}
+
 int d2k_run_properties_family(const uint8_t *ip4, uint8_t family, uint16_t port,
                        const d2k_trigger *tr, const d2k_opts *opt,
                        d2k_result *res, d2k_poison *hit, int64_t limit_ms)
 {
     prop_probe pp[PROP_QUESTIONS];
     int n = prop_probes(pp, PROP_QUESTIONS);
-    int i, j;
-    char err[160];
+    int i;
 
     for (i = 0; i < n; i++) {
         d2k_poison p = pp[i].p;
         d2k_obs *obs;
         char label[200];
-        int pass = 0, done = 0, local_err = 0, got;
+        int pass = 0, got;
         int decoy_cloned = 0;
 
         if (d2k_detect_stopped(&opt->cancel)) {
@@ -852,9 +1030,8 @@ int d2k_run_properties_family(const uint8_t *ip4, uint8_t family, uint16_t port,
         }
         obs = d2k_trace_add(res, label);
         obs->delay_ms = p.gap_ms;
-        struct { int kind; d2k_poison poison; } cache_key;
-        memset(&cache_key, 0, sizeof cache_key);
-        cache_key.kind = 2; cache_key.poison = p; cache_key.poison.decoy = NULL;
+        property_key cache_key;
+        property_key_init(&cache_key, &p);
         {
             d2k_run_entry *cached = d2k_run_cache_get(opt->run_cache,
                 &cache_key, sizeof cache_key, p.decoy, p.decoy_len);
@@ -868,7 +1045,6 @@ int d2k_run_properties_family(const uint8_t *ip4, uint8_t family, uint16_t port,
                 (opt->run_cache ? NULL : known_answer(opt, pp[i].label));
             if (kn) {
                 pass = kn->pass;
-                done = kn->pass + kn->fail;
                 obs->pass = pass;
                 obs->fail = kn->fail;
                 obs->seeded = 1;
@@ -876,6 +1052,7 @@ int d2k_run_properties_family(const uint8_t *ip4, uint8_t family, uint16_t port,
                     res->answered[res->nanswered++] = p;
                 }
                 if (opt->on_obs) { opt->on_obs(opt->on_obs_ctx, obs); }
+                if (d2k_detect_stopped(&opt->cancel)) return 0;
                 got = d2k_prop_majority(pass, opt->repeats);
                 apply_set(&res->props, pp[i].set, got, &p);
                 if (got && d2k_opts_acceptable(opt, &p)) {
@@ -894,60 +1071,77 @@ int d2k_run_properties_family(const uint8_t *ip4, uint8_t family, uint16_t port,
          * задаются при режущейся базе (0/N), так что проход приёма — эффект
          * приёма, а не случайность сервера. Повторы кончаются, как только исход
          * решён: большинство набрано или уже недостижимо. */
-        for (j = 0; j < opt->repeats; j++) {
-            int rc;
-            if (pp[i].set == SET_TLSREC) {
-                size_t cut = (size_t)tr->sni_off + (size_t)tr->sni_len / 2;
-                rc = d2k_raw_probe_tlsrec_family(ip4, family, port, tr, cut,
-                                                 opt->timeout_ms, opt->mark,
-                                                 &opt->cancel, err, sizeof(err));
-            } else {
-                rc = d2k_raw_probe_poison_family(ip4, family, port, tr, &p,
-                                                 opt->timeout_ms, opt->mark,
-                                                 &opt->cancel, err, sizeof(err));
+        pp[i].p = p;
+        property_round round = {.ip=ip4, .family=family, .port=port, .tr=tr, .opt=opt,
+                                .limit_ms=limit_ms};
+        property_trial trials[3] = {0};
+        int count = property_launch(trials, &round, pp+i, n-i);
+        property_measure(&trials[0]);
+        int selected = 0;
+        for (int k = 0; k < count; k++) {
+            property_trial *a = &trials[k];
+            if (k == 1) property_wake(&round);
+            if (k) property_join(a);
+            res->probes += a->done;
+            if (a->cancelled || d2k_detect_stopped(&opt->cancel)) {
+                __atomic_store_n(&round.stop, 1, __ATOMIC_RELAXED);
+                continue;
             }
-            res->probes++;
-            done++;
-            d2k_raw_note_rc(res, family, rc);
-            if (rc < 0) {
-                local_err = 1;
-                /* Локальная ошибка — в трассу: иначе «0/3» читается как
-                 * ответ сети, а сети зонд не достиг (поле 10.10.2026). */
-                if (obs->err[0] == '\0') {
-                    snprintf(obs->err, sizeof(obs->err), "%s", err);
+            const prop_probe *q = a->question;
+            if (__atomic_load_n(&round.stop, __ATOMIC_RELAXED)) {
+                /* Only a previously completed answer can survive an earlier
+                 * winner or expiry. Keep it in the exact run cache, outside
+                 * the ordered observations and selected result. */
+                if (opt->run_cache && !a->error && !a->rule_failed) {
+                    property_key_init(&cache_key, &q->p);
+                    d2k_run_cache_put(opt->run_cache, &cache_key, sizeof cache_key,
+                                      q->p.decoy, q->p.decoy_len, a->pass, a->done - a->pass);
                 }
-                break;
+                continue;
             }
-            if (rc > 0) { pass++; }
-            if (d2k_prop_majority(pass, opt->repeats) ||
-                !d2k_prop_majority(pass + (opt->repeats - done), opt->repeats)) {
-                break;
+            /* Commit only the ordered prefix, even when the last worker
+             * finishes first. Late results cannot change the chosen plan. */
+            if (k) {
+                snprintf(label, sizeof label, "свойство:%s", q->label);
+                obs = d2k_trace_add(res, label);
+                obs->delay_ms = q->p.gap_ms;
+                property_key_init(&cache_key, &q->p);
+                res->helper_rule_failed |= a->rule_failed;
+                res->helper_dialled |= a->dialled;
+            }
+            for (int j = 0; j < a->done; j++)
+                d2k_raw_note_rc(res, family, a->error && j+1 == a->done ? -1 : 0);
+            obs->pass = a->pass;
+            obs->fail = a->done - a->pass;
+            got = d2k_prop_majority(a->pass, opt->repeats);
+            /* A silent socket after a local rule failure cannot seed a
+             * future negative answer. Positive replies still stand. */
+            int unreliable = opt->property_slot && a->rule_failed && !got;
+            if (a->error) {
+                snprintf(obs->err, sizeof obs->err, "%s", a->err[0] ? a->err : "local probe error");
+            } else if (unreliable) {
+                snprintf(obs->err, sizeof obs->err, "Не удалось подавить локальный RST");
+            } else {
+                if (res->nanswered < D2K_ANSWERED_MAX)
+                    res->answered[res->nanswered++] = q->p;
+                d2k_run_cache_put(opt->run_cache, &cache_key, sizeof cache_key,
+                                  q->p.decoy, q->p.decoy_len, obs->pass, obs->fail);
+            }
+            if (opt->on_obs) opt->on_obs(opt->on_obs_ctx, obs);
+            if (a->error || unreliable || property_stop(&round)) continue;
+            apply_set(&res->props, q->set, got, &q->p);
+            if (got && d2k_opts_acceptable(opt, &q->p)) {
+                *hit = q->p;
+                selected = 1;
+                __atomic_store_n(&round.stop, 1, __ATOMIC_RELAXED);
             }
         }
-        if (!local_err && res->nanswered < D2K_ANSWERED_MAX) {
-            res->answered[res->nanswered++] = p;
+        if (round.first) {
+            pthread_cond_destroy(&round.ready);
+            pthread_mutex_destroy(&round.mu);
         }
-        obs->pass = pass;
-        obs->fail = done - pass;
-        if (!local_err && !d2k_detect_stopped(&opt->cancel) &&
-            (d2k_prop_majority(pass, opt->repeats) ||
-             !d2k_prop_majority(pass + opt->repeats - done, opt->repeats))) {
-            d2k_run_cache_put(opt->run_cache, &cache_key, sizeof cache_key,
-                              p.decoy, p.decoy_len, obs->pass, obs->fail);
-        }
-        if (opt->on_obs) { opt->on_obs(opt->on_obs_ctx, obs); }
-        got = d2k_prop_majority(pass, opt->repeats);
-        /* A local compile/apply/send refusal is not an answer from the box. */
-        if (!local_err && !d2k_detect_stopped(&opt->cancel) &&
-            (got || !d2k_prop_majority(pass + opt->repeats - done, opt->repeats)))
-            apply_set(&res->props, pp[i].set, got, &p);
-        /* Находку, которую план не выражает (фильтр дерева, d2k_opts.accept),
-         * не берём и не останавливаемся: ответ уже в векторе, а следующие
-         * вопросы могут найти выразимый приём — в переборе их может не быть. */
-        if (got && d2k_opts_acceptable(opt, &p)) {
-            *hit = p;
-            return 1;
-        }
+        if (selected) return 1;
+        i += count - 1;
     }
     /* РАССТОЯНИЕ ДО КОРОБКИ — ПОСЛЕДНИЙ ВОПРОС ОПРОСА (23.10.2026).
      *

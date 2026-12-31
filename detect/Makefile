@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # d2k/detect — перенос инструмента «Поиск по домену» из z2k на C.
@@ -86,6 +86,9 @@ test_response: test_response.c $(OBJ) $(SHARED_OBJ) $(HDR)
 test_threads: test_threads.c poison.o $(HDR)
 	$(CC) $(CFLAGS) -o $@ test_threads.c poison.o $(LDFLAGS) -lpthread
 
+test_parallel_props: test_parallel_props.c $(OBJ) $(SHARED_OBJ) $(HDR)
+	$(CC) $(CFLAGS) -o $@ test_parallel_props.c $(filter-out props.o,$(OBJ)) $(SHARED_OBJ) $(LDFLAGS) -lpthread
+
 test_raw: ../synthesis/tls_observe.c ../synthesis/tls_observe.h ../synthesis/tls_decode.c ../synthesis/tls_decode.h
 test_raw: ../synthesis/raw_tls.c ../synthesis/raw_tls.h
 test_raw: ../synthesis/raw_tape.c ../synthesis/raw_tape.h
@@ -117,7 +120,7 @@ bridge.o: bridge.c $(HDR) ../core/include/d2k_arm.h ../core/include/d2k_verdict.
 test_raw6_live: test_raw6_live.c $(OBJ) $(SHARED_OBJ) $(HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(OBJ) $(SHARED_OBJ) $(LDFLAGS) $(LDLIBS)
 
-check: d2k-detect test_port test_tree test_repeats test_bridge test_threads test_raw test_response test_preflight
+check: d2k-detect test_port test_tree test_repeats test_bridge test_threads test_parallel_props test_raw test_response test_preflight
 	@# Отправка в сокет — только через d2k_send_nosig: SIGPIPE на мёртвом пире
 	@# воспроизводится гонкой, поэтому места вызова закреплены ещё и статически.
 	@if grep -nE '(^|[^_[:alnum:]])send\(' classify.c response.c | grep -v 'return send(fd, buf, len, flags)'; then \
@@ -128,6 +131,7 @@ check: d2k-detect test_port test_tree test_repeats test_bridge test_threads test
 	./test_repeats
 	./test_bridge
 	./test_threads
+	./test_parallel_props
 	./test_raw
 	./test_response
 
@@ -176,7 +180,7 @@ cross:
 	fi
 
 clean:
-	rm -f *.o d2k-detect test_port test_tree test_repeats test_bridge test_threads test_raw test_response test_preflight
+	rm -f *.o d2k-detect test_port test_tree test_repeats test_bridge test_threads test_parallel_props test_raw test_response test_preflight
 
 FORCE:
 

@@ -814,40 +814,479 @@ static size_t cache_trigger_pack(unsigned char *dst, const d2k_trigger *tr) {
     return (size_t)(p - dst);
 }
 
+/* Идентификатор измерения в кэше прогона: тот же ключ, что и прежде. */
+struct measure_key {
+    char kind[8], name[160];
+    int cuts[4], ncuts, gap, until_pass;
+};
+static void measure_key_init(struct measure_key *key, const char *name,
+                             const int *cuts, int ncuts, int gap, int until_pass)
+{
+    memset(key, 0, sizeof *key);
+    memcpy(key->kind, "measure", 7);
+    snprintf(key->name, sizeof key->name, "%s", name);
+    key->ncuts = ncuts; key->gap = gap; key->until_pass = until_pass;
+    for (int i = 0; i < ncuts && i < 4; i++) key->cuts[i] = cuts[i];
+}
+static d2k_run_entry *measure_cache_get(const d2k_opts *opt, const d2k_trigger *tr,
+    const char *name, const int *cuts, int ncuts, int gap, int until_pass,
+    unsigned char *input, size_t *input_len)
+{
+    struct measure_key key;
+    measure_key_init(&key, name, cuts, ncuts, gap, until_pass);
+    *input_len = cache_trigger_pack(input, tr);
+    return *input_len ? d2k_run_cache_get(opt->run_cache, &key, sizeof key,
+        input, *input_len) : NULL;
+}
+
+/* Приёмник наблюдений одного повтора: основной поток пишет прямо в
+ * результат и зовёт on_obs; помощник складывает только собственные
+ * дополнительные наблюдения (контроль восстановления связи) и ничего
+ * чужого не трогает. Владелец замера переносит их в трассу сам. */
+typedef struct {
+    d2k_result *res;
+    const d2k_opts *opt;
+    d2k_obs *extra;
+    int nextra, cap, overflow;
+    int *probes;
+} measure_sink;
+static d2k_obs *sink_add(measure_sink *sink, const char *name)
+{
+    if (sink->res) return d2k_trace_add(sink->res, name);
+    if (sink->nextra >= sink->cap) { sink->overflow = 1; return NULL; }
+    d2k_obs *o = &sink->extra[sink->nextra++];
+    memset(o, 0, sizeof *o);
+    size_t n = strlen(name);
+    if (n >= sizeof o->probe) n = sizeof o->probe - 1;
+    memcpy(o->probe, name, n);
+    o->probe[n] = '\0';
+    return o;
+}
+static void sink_done(measure_sink *sink, const d2k_obs *o)
+{
+    if (sink->res && o) obs_done(sink->opt, o);
+}
+
+typedef void (*trial_event_fn)(void *ctx, int rc, const char *err);
+
+/* Серия повторов одного вопроса. Каждый повтор — свой сокет; здесь только
+ * последовательная серия одного вопроса, без общего состояния владельца. */
+static void run_trials(const char *host, const char *port, const d2k_trigger *tr,
+                       const d2k_opts *opt, const int *cuts, int ncuts,
+                       int gap_ms, int until_pass, measure_sink *sink,
+                       d2k_tally *t, trial_event_fn on_event, void *evctx)
+{
+    int i;
+    for (i = 0; i < opt->repeats; i++) {
+        int rc;
+        if (d2k_detect_stopped(&opt->cancel)) {
+            break;
+        }
+        char err[160];
+        char raw_peer[INET6_ADDRSTRLEN] = "";
+        err[0] = '\0';
+        rc = once_probe(host, port, tr, opt, cuts, ncuts, gap_ms, err, sizeof(err),
+                        raw_peer, sizeof raw_peer);
+        (*sink->probes)++;
+        if (rc == D2K_RAW_CONNECT_TIMEOUT) {
+            /* The trigger was never sent: this is not one of its repeats.
+             * Compare a fresh kernel TCP handshake, then retry this unsent
+             * trial once. A second raw failure leaves the question unknown;
+             * never retry a negative reply after sending the trigger. */
+            d2k_obs *transport = sink_add(sink, "transport:raw-connect");
+            if (transport) {
+                transport->fail = 1;
+                snprintf(transport->err, sizeof transport->err, "%s", err);
+                sink_done(sink, transport);
+            }
+            if (!d2k_detect_stopped(&opt->cancel)) {
+                d2k_obs *control = sink_add(sink, "transport:tcp-control");
+                int fd = dial_marked_mode(raw_peer, port, opt->timeout_ms, opt->mark,
+                                          err, sizeof err, 1);
+                (*sink->probes)++;
+                if (control) {
+                    if (fd >= 0) { control->pass = 1; }
+                    else {
+                        control->fail = 1;
+                        snprintf(control->err, sizeof control->err, "%s", err);
+                    }
+                }
+                if (fd >= 0) close(fd);
+                sink_done(sink, control);
+                if (fd >= 0 && !d2k_detect_stopped(&opt->cancel)) {
+                    rc = once_probe(raw_peer, port, tr, opt, cuts, ncuts, gap_ms, err, sizeof err,
+                                    raw_peer, sizeof raw_peer);
+                    (*sink->probes)++;
+                    if (rc == D2K_RAW_CONNECT_TIMEOUT) {
+                        transport = sink_add(sink, "transport:raw-connect-retry");
+                        if (transport) {
+                            transport->fail = 1;
+                            snprintf(transport->err, sizeof transport->err, "%s", err);
+                            sink_done(sink, transport);
+                        }
+                    }
+                }
+            }
+            if (rc == D2K_RAW_CONNECT_TIMEOUT) {
+                t->has_err = 1;
+                snprintf(t->err, sizeof t->err, "%s", err);
+                if (!i && on_event) on_event(evctx, rc, err);
+                break;
+            }
+        }
+        if (rc < 0) {
+            t->fail++;
+            if (!t->has_err) {
+                t->has_err = 1;
+                snprintf(t->err, sizeof(t->err), "%s", err);
+            }
+        } else if (rc > 0) {
+            t->pass++;
+            if (until_pass) {
+                break;
+            }
+        } else {
+            t->fail++;
+        }
+        /* One direct pass already rules out an all-silent series. */
+        if (!i && rc <= 0 && on_event && !d2k_detect_stopped(&opt->cancel)) {
+            on_event(evctx, rc, err);
+        }
+    }
+}
+
+/* Раннее совмещение независимых вопросов TCP. Каждый вопрос остаётся
+ * последовательной серией; помощник ведёт только следующий самостоятельный
+ * вопрос, а владелец замера принимает решения в исходном порядке и один
+ * пишет трассу, счётчики, кэш и находку. */
+typedef struct {
+    char host[160], port[16];
+    const d2k_trigger *tr;
+    const d2k_opts *opt;
+    char name[160];
+    int cuts[4], ncuts, gap_ms, until_pass;
+    int allow_error;
+} early_req;
+
+typedef struct early_job {
+    early_req req;
+    d2k_tally t;
+    int probes;
+    /* At most three transport notes per repeat, three repeats in this mode. */
+    d2k_obs extra[3 * 3];
+    int nextra, overflow;
+    int helper_rule_failed, helper_dialled;
+    int first_fail_rc;
+    char first_fail_err[160];
+    int first_fail, done, exited, stop;
+    int held_slot, is_thread;
+    pthread_t thread;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} early_job;
+
+typedef struct {
+    int enabled;
+    early_job *helper;
+    early_job *pending;
+} early_ctx;
+
+static void early_req_init(early_req *r, const char *host, const char *port,
+                           const d2k_trigger *tr, const d2k_opts *opt,
+                           const char *name, const int *cuts, int ncuts,
+                           int gap_ms, int until_pass, int allow_error)
+{
+    memset(r, 0, sizeof *r);
+    snprintf(r->host, sizeof r->host, "%s", host);
+    snprintf(r->port, sizeof r->port, "%s", port);
+    r->tr = tr; r->opt = opt;
+    snprintf(r->name, sizeof r->name, "%s", name);
+    r->ncuts = ncuts; r->gap_ms = gap_ms; r->until_pass = until_pass;
+    r->allow_error = allow_error;
+    for (int i = 0; i < ncuts && i < 4; i++) r->cuts[i] = cuts[i];
+}
+static int early_req_matches(const early_req *r, const char *host, const char *port,
+                             const d2k_trigger *tr, const d2k_opts *opt,
+                             const char *name, const int *cuts, int ncuts,
+                             int gap_ms, int until_pass)
+{
+    if (strcmp(r->host, host) || strcmp(r->port, port) || r->tr != tr ||
+        r->opt != opt || strcmp(r->name, name)) return 0;
+    if (r->ncuts != ncuts || r->gap_ms != gap_ms || r->until_pass != until_pass) return 0;
+    for (int i = 0; i < ncuts && i < 4; i++)
+        if (r->cuts[i] != cuts[i]) return 0;
+    return 1;
+}
+/* После первого неуспеха можно начать следующий самостоятельный вопрос.
+ * Локальный отказ операции — неизвестный исход, не повод запускать соседа;
+ * ожидание установки соединения по своему сроку — повод (база→разрез). */
+static int early_fail_allows_next(int rc, const char *err, int allow_error)
+{
+    if (rc == 0) return 1;
+    if (!allow_error) return 0;
+    if (rc == D2K_RAW_CONNECT_TIMEOUT) return 1;
+    return rc < 0 && d2k_dial_deadline_err(err);
+}
+static int early_target_cached(const early_req *req)
+{
+    if (!req->opt->run_cache) return 0;
+    unsigned char input[sizeof(d2k_trigger)];
+    size_t n = 0;
+    return measure_cache_get(req->opt, req->tr, req->name, req->cuts, req->ncuts,
+                             req->gap_ms, req->until_pass, input, &n) != NULL;
+}
+static early_job *early_job_new(const early_req *req)
+{
+    early_job *j = calloc(1, sizeof *j);
+    if (!j) return NULL;
+    j->req = *req;
+    if (pthread_mutex_init(&j->mu, NULL)) {
+        free(j);
+        return NULL;
+    }
+    if (pthread_cond_init(&j->cv, NULL)) {
+        pthread_mutex_destroy(&j->mu);
+        free(j);
+        return NULL;
+    }
+    return j;
+}
+static void early_job_free(early_job *j)
+{
+    if (!j) return;
+    pthread_cond_destroy(&j->cv);
+    pthread_mutex_destroy(&j->mu);
+    free(j);
+}
+static int early_job_cancel(void *ctx)
+{
+    early_job *j = ctx;
+    return __atomic_load_n(&j->stop, __ATOMIC_RELAXED) ||
+           d2k_detect_stopped(&j->req.opt->cancel);
+}
+static void early_job_event(void *ctx, int rc, const char *err)
+{
+    early_job *j = ctx;
+    pthread_mutex_lock(&j->mu);
+    j->first_fail = 1;
+    j->first_fail_rc = rc;
+    snprintf(j->first_fail_err, sizeof j->first_fail_err, "%s", err ? err : "");
+    pthread_cond_broadcast(&j->cv);
+    pthread_mutex_unlock(&j->mu);
+}
+static void early_job_execute(early_job *j)
+{
+    d2k_opts opts = *j->req.opt;
+    opts.on_obs = NULL; opts.on_obs_ctx = NULL; opts.run_cache = NULL;
+    opts.cancel.fn = early_job_cancel; opts.cancel.ctx = j;
+    opts.seed_whole = 0; opts.parallel_base = 0;
+    opts.property_slot = NULL; opts.property_slot_ctx = NULL;
+    unsigned long rule_failed = d2k_raw_rst_fail_count();
+    unsigned long dialled = d2k_raw_dial_count();
+    measure_sink sink;
+    memset(&sink, 0, sizeof sink);
+    sink.extra = j->extra;
+    sink.cap = (int)(sizeof j->extra / sizeof j->extra[0]);
+    sink.probes = &j->probes;
+    memset(&j->t, 0, sizeof j->t);
+    run_trials(j->req.host, j->req.port, j->req.tr, &opts, j->req.cuts,
+               j->req.ncuts, j->req.gap_ms, j->req.until_pass, &sink, &j->t,
+               early_job_event, j);
+    j->nextra = sink.nextra;
+    j->overflow = sink.overflow;
+    if (j->overflow) {
+        j->t.has_err = 1;
+        snprintf(j->t.err, sizeof j->t.err, "measure trace overflow");
+    }
+    j->helper_rule_failed = d2k_raw_rst_fail_count() != rule_failed;
+    j->helper_dialled = d2k_raw_dial_count() != dialled;
+}
+static void *early_thread_main(void *arg)
+{
+    early_job *j = arg;
+    early_job_execute(j);
+    pthread_mutex_lock(&j->mu);
+    __atomic_store_n(&j->done, 1, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&j->cv);
+    pthread_mutex_unlock(&j->mu);
+    __atomic_store_n(&j->exited, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+static void early_job_join(early_job *j)
+{
+    if (!j->is_thread) return;
+    if (pthread_join(j->thread, NULL)) {
+        /* The request borrows the owner's trigger and options. */
+        while (!__atomic_load_n(&j->exited, __ATOMIC_ACQUIRE)) d2k_sleep_ms(1);
+        pthread_detach(j->thread);
+    }
+    if (j->held_slot && j->req.opt->property_slot) {
+        j->req.opt->property_slot(j->req.opt->property_slot_ctx, 0);
+        j->held_slot = 0;
+    }
+}
+static int early_launch(early_ctx *ec, const early_req *req)
+{
+    if (!ec || !ec->enabled || !req || ec->helper || ec->pending) return 0;
+    const d2k_opts *opt = req->opt;
+    if (!opt->property_slot || d2k_detect_stopped(&opt->cancel)) return 0;
+    if (early_target_cached(req)) return 0;
+    early_job *j = early_job_new(req);
+    if (!j) return 0;
+    if (!opt->property_slot(opt->property_slot_ctx, 1)) {
+        early_job_free(j);
+        return 0;
+    }
+    j->held_slot = 1;
+    j->is_thread = 1;
+    pthread_attr_t attr;
+    int created = -1;
+    if (!pthread_attr_init(&attr)) {
+        if (!pthread_attr_setstacksize(&attr, 256u * 1024u))
+            created = pthread_create(&j->thread, &attr, early_thread_main, j);
+        pthread_attr_destroy(&attr);
+    }
+    if (created) {
+        opt->property_slot(opt->property_slot_ctx, 0);
+        j->held_slot = 0;
+        early_job_free(j);
+        return 0;
+    }
+    ec->helper = j;
+    return 1;
+}
+typedef struct {
+    early_ctx *ec;
+    const early_req *next;
+} early_launch_ctx;
+static void early_launch_event(void *ctx, int rc, const char *err)
+{
+    early_launch_ctx *ev = ctx;
+    if (!ev->next) return;
+    if (early_fail_allows_next(rc, err, ev->next->allow_error))
+        (void)early_launch(ev->ec, ev->next);
+}
+static int early_run_pending(early_ctx *ec, const early_req *req)
+{
+    if (!ec || !ec->enabled || !req || ec->pending) return 0;
+    if (d2k_detect_stopped(&req->opt->cancel) || early_target_cached(req)) return 0;
+    early_job *j = early_job_new(req);
+    if (!j) return 0;
+    j->is_thread = 0;
+    early_job_execute(j);
+    __atomic_store_n(&j->done, 1, __ATOMIC_RELEASE);
+    j->exited = 1;
+    ec->pending = j;
+    return 1;
+}
+/* Владелец забирает готовый вопрос. Если помощник ещё ведёт серию и его
+ * первый повтор уже неуспешен, следующий самостоятельный вопрос (контроль
+ * после разреза) выполняется владельцем синхронно, пока помощник доигрывает
+ * оставшиеся повторы. Порядок принятия решений остаётся исходным. */
+static int early_take(early_ctx *ec, const char *host, const char *port,
+                      const d2k_trigger *tr, const d2k_opts *opt,
+                      const char *name, const int *cuts, int ncuts,
+                      int gap_ms, int until_pass, const early_req *next,
+                      d2k_result *res, d2k_obs *obs, d2k_tally *out)
+{
+    if (!ec || !ec->enabled) return 0;
+    early_job *j = NULL;
+    if (ec->pending && early_req_matches(&ec->pending->req, host, port, tr, opt,
+                                         name, cuts, ncuts, gap_ms, until_pass)) {
+        j = ec->pending;
+        ec->pending = NULL;
+    } else if (ec->helper && early_req_matches(&ec->helper->req, host, port, tr, opt,
+                                               name, cuts, ncuts, gap_ms, until_pass)) {
+        j = ec->helper;
+        if (next && !ec->pending && !__atomic_load_n(&j->done, __ATOMIC_ACQUIRE)) {
+            int ff = 0, rc = 0, done = 0;
+            char ferr[160] = "";
+            pthread_mutex_lock(&j->mu);
+            while (!j->first_fail && !__atomic_load_n(&j->done, __ATOMIC_ACQUIRE))
+                if (pthread_cond_wait(&j->cv, &j->mu)) break;
+            if (j->first_fail) {
+                ff = 1;
+                rc = j->first_fail_rc;
+                snprintf(ferr, sizeof ferr, "%s", j->first_fail_err);
+            }
+            done = __atomic_load_n(&j->done, __ATOMIC_ACQUIRE);
+            pthread_mutex_unlock(&j->mu);
+            if (ff && !done && early_fail_allows_next(rc, ferr, next->allow_error))
+                (void)early_run_pending(ec, next);
+        }
+        early_job_join(j);
+        ec->helper = NULL;
+    }
+    if (!j) return 0;
+    res->probes += j->probes;
+    res->helper_rule_failed |= j->helper_rule_failed;
+    res->helper_dialled |= j->helper_dialled;
+    {
+        for (int i = 0; i < j->nextra; i++) {
+            d2k_obs *src = &j->extra[i];
+            d2k_obs *dst = d2k_trace_add(res, src->probe);
+            *dst = *src;
+            obs_done(opt, dst);
+        }
+        *out = j->t;
+        obs->pass = out->pass;
+        obs->fail = out->fail;
+        if (out->has_err) snprintf(obs->err, sizeof obs->err, "%s", out->err);
+    }
+    early_job_free(j);
+    return 1;
+}
+static void early_cleanup(early_ctx *ec, d2k_result *res)
+{
+    if (!ec) return;
+    if (ec->helper) {
+        early_job *j = ec->helper;
+        ec->helper = NULL;
+        __atomic_store_n(&j->stop, 1, __ATOMIC_RELAXED);
+        early_job_join(j);
+        res->probes += j->probes;
+        res->helper_rule_failed |= j->helper_rule_failed;
+        res->helper_dialled |= j->helper_dialled;
+        early_job_free(j);
+    }
+    if (ec->pending) {
+        early_job *j = ec->pending;
+        ec->pending = NULL;
+        res->probes += j->probes;
+        res->helper_rule_failed |= j->helper_rule_failed;
+        res->helper_dialled |= j->helper_dialled;
+        early_job_free(j);
+    }
+}
+
 /* measure гоняет один зонд Repeats раз и записывает наблюдение в трассу.
  *
  * until_pass — остановиться на первом проходе. Это для вопроса, исход
  * которого решает ОДИН проход (контроль: «ответил ли хоть раз»): дальнейшие
  * повторы его уже не изменят. База и разрез идут все повторы — их исход
  * различает «ни разу», «частично» и «всегда». */
-static d2k_tally measure(const char *host, const char *port, const d2k_trigger *tr,
-                         const d2k_opts *opt, const char *name,
-                         const int *cuts, int ncuts, int gap_ms, d2k_result *res,
-                         int until_pass)
+static d2k_tally measure_full(const char *host, const char *port, const d2k_trigger *tr,
+                              const d2k_opts *opt, const char *name,
+                              const int *cuts, int ncuts, int gap_ms, d2k_result *res,
+                              int until_pass, early_ctx *ec, const early_req *next)
 {
     d2k_tally t;
     d2k_obs *obs;
-    int i;
-    char err[160];
+    struct measure_key key;
+    unsigned char input[sizeof(d2k_trigger)];
+    size_t input_len;
+    d2k_run_entry *cached;
 
     memset(&t, 0, sizeof(t));
     obs = d2k_trace_add(res, name);
-    for (i = 0; i < ncuts && i < 4; i++) {
+    for (int i = 0; i < ncuts && i < 4; i++) {
         obs->cuts[obs->ncuts++] = cuts[i];
     }
     obs->delay_ms = gap_ms;
-    struct measure_key {
-        char kind[8], name[160];
-        int cuts[4], ncuts, gap, until_pass;
-    } key;
-    memset(&key, 0, sizeof key);
-    memcpy(key.kind, "measure", 7);
-    snprintf(key.name, sizeof key.name, "%s", name);
-    key.ncuts = ncuts; key.gap = gap_ms; key.until_pass = until_pass;
-    unsigned char input[sizeof(d2k_trigger)];
-    size_t input_len = cache_trigger_pack(input, tr);
-    for (i = 0; i < ncuts && i < 4; i++) key.cuts[i] = cuts[i];
-    d2k_run_entry *cached = input_len ? d2k_run_cache_get(opt->run_cache, &key, sizeof key, input, input_len) : NULL;
+    measure_key_init(&key, name, cuts, ncuts, gap_ms, until_pass);
+    input_len = cache_trigger_pack(input, tr);
+    cached = input_len ? d2k_run_cache_get(opt->run_cache, &key, sizeof key,
+                                           input, input_len) : NULL;
     if (cached) {
         t.pass = obs->pass = cached->pass; t.fail = obs->fail = cached->fail;
         obs->seeded = 1;
@@ -869,81 +1308,43 @@ static d2k_tally measure(const char *host, const char *port, const d2k_trigger *
         }
         /* Pass through the regular checkpoint path. A complete base from
            the first stage is needed again if this measurement yields. */
-    } else if(opt->parallel_base && opt->repeats==3 && !ncuts && !until_pass && !strcmp(name,"whole")) {
+    } else if (early_take(ec, host, port, tr, opt, name, cuts, ncuts, gap_ms,
+                          until_pass, next, res, obs, &t)) {
+        /* Ответ помощника принят владельцем; счётчики, трасса и кэш ниже. */
+    } else if (!(ec && ec->enabled) && opt->parallel_base && opt->repeats==3 &&
+               !ncuts && !until_pass && !strcmp(name,"whole")) {
         tcp_batch(host,port,tr,opt,&res->probes,&t);
-        if(t.has_err)snprintf(obs->err,sizeof obs->err,"%s",t.err);
-    } else for (i = 0; i < opt->repeats; i++) {
-        int rc;
-        if (d2k_detect_stopped(&opt->cancel)) {
-            break;
-        }
-        char raw_peer[INET6_ADDRSTRLEN] = "";
-        rc = once_probe(host, port, tr, opt, cuts, ncuts, gap_ms, err, sizeof(err),
-                        raw_peer, sizeof raw_peer);
-        res->probes++;
-        if (rc == D2K_RAW_CONNECT_TIMEOUT) {
-            /* The trigger was never sent: this is not one of its repeats.
-             * Compare a fresh kernel TCP handshake, then retry this unsent
-             * trial once. A second raw failure leaves the question unknown;
-             * never retry a negative reply after sending the trigger. */
-            d2k_obs *transport = d2k_trace_add(res, "transport:raw-connect");
-            transport->fail = 1;
-            snprintf(transport->err, sizeof transport->err, "%s", err);
-            obs_done(opt, transport);
-            if (!d2k_detect_stopped(&opt->cancel)) {
-                d2k_obs *control = d2k_trace_add(res, "transport:tcp-control");
-                int fd = dial_marked_mode(raw_peer, port, opt->timeout_ms, opt->mark,
-                                          err, sizeof err, 1);
-                res->probes++;
-                if (fd >= 0) { control->pass = 1; close(fd); }
-                else {
-                    control->fail = 1;
-                    snprintf(control->err, sizeof control->err, "%s", err);
-                }
-                obs_done(opt, control);
-                if (fd >= 0 && !d2k_detect_stopped(&opt->cancel)) {
-                    rc = once_probe(raw_peer, port, tr, opt, cuts, ncuts, gap_ms, err, sizeof err,
-                                    raw_peer, sizeof raw_peer);
-                    res->probes++;
-                    if (rc == D2K_RAW_CONNECT_TIMEOUT) {
-                        transport = d2k_trace_add(res, "transport:raw-connect-retry");
-                        transport->fail = 1;
-                        snprintf(transport->err, sizeof transport->err, "%s", err);
-                        obs_done(opt, transport);
-                    }
-                }
-            }
-            if (rc == D2K_RAW_CONNECT_TIMEOUT) {
-                t.has_err = 1;
-                snprintf(t.err, sizeof t.err, "%s", err);
-                snprintf(obs->err, sizeof obs->err, "%s", err);
-                break;
-            }
-        }
-        if (rc < 0) {
-            t.fail++;
-            if (!t.has_err) {
-                t.has_err = 1;
-                snprintf(t.err, sizeof(t.err), "%s", err);
-                snprintf(obs->err, sizeof(obs->err), "%s", err);
-            }
-        } else if (rc > 0) {
-            t.pass++;
-            if (until_pass) {
-                break;
-            }
-        } else {
-            t.fail++;
-        }
+    } else {
+        measure_sink sink;
+        early_launch_ctx ev;
+        memset(&sink, 0, sizeof sink);
+        sink.res = res; sink.opt = opt; sink.probes = &res->probes;
+        ev.ec = ec; ev.next = next;
+        /* The next independent question starts only after this question's
+         * first non-pass, never on a direct success. */
+        run_trials(host, port, tr, opt, cuts, ncuts, gap_ms, until_pass,
+                   &sink, &t, next ? early_launch_event : NULL, &ev);
     }
     obs->pass = t.pass;
     obs->fail = t.fail;
+    if (t.has_err && !obs->err[0]) {
+        snprintf(obs->err, sizeof(obs->err), "%s", t.err);
+    }
     if (input_len && !t.has_err && !d2k_detect_stopped(&opt->cancel) &&
         (t.pass + t.fail == opt->repeats || (until_pass && t.pass > 0))) {
         d2k_run_cache_put(opt->run_cache, &key, sizeof key, input, input_len, t.pass, t.fail);
     }
     obs_done(opt, obs);
     return t;
+}
+
+d2k_tally measure(const char *host, const char *port, const d2k_trigger *tr,
+                  const d2k_opts *opt, const char *name,
+                  const int *cuts, int ncuts, int gap_ms, d2k_result *res,
+                  int until_pass)
+{
+    return measure_full(host, port, tr, opt, name, cuts, ncuts, gap_ms, res,
+                        until_pass, NULL, NULL);
 }
 
 /* --- отравление ---------------------------------------------------------- */
@@ -1579,9 +1980,14 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
     int64_t start;
     int64_t limit_ms;
     d2k_tally base, one, lng, last;
-    int cut1[1];
+    int cut1[1] = {1};
     int reass;
     int lo, hi;
+    early_ctx early;
+    early_req split_req, control_req, boundary_req;
+    int have_split_req = 0, have_control_req = 0, have_boundary_req = 0;
+
+    memset(&early, 0, sizeof early);
 
     d2k_opts_defaults(opt);
     bind_run_cache(addr, tr, opt);
@@ -1685,7 +2091,29 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
 
     /* 1. БАЗА. Триггер целиком, одной записью. Если проходит — блокировки по
      * содержимому нет, и всё остальное дерево не имеет смысла. */
-    base = measure(host, port, tr, opt, "whole", NULL, 0, opt->write_gap_ms, res, 0);
+    early.enabled = opt->early_tcp && opt->property_slot && opt->repeats == 3;
+    if (early.enabled) {
+        early_req_init(&split_req, host, port, tr, opt, "split", cut1, 1,
+                       opt->write_gap_ms, 0, 1);
+        have_split_req = 1;
+        if (opt->control.len > 0) {
+            early_req_init(&control_req, host, port, &opt->control, opt, "control",
+                           NULL, 0, opt->write_gap_ms, 1, 0);
+            have_control_req = 1;
+        }
+        {
+            int bcut = opt->fast_boundary
+                ? (2 >= (int)tr->len ? (int)tr->len - 1 : 2) : (int)tr->len - 1;
+            if (bcut > 0 && bcut < (int)tr->len) {
+                int c[1] = {bcut};
+                early_req_init(&boundary_req, host, port, tr, opt, "split", c, 1,
+                               opt->write_gap_ms, 0, 0);
+                have_boundary_req = 1;
+            }
+        }
+    }
+    base = measure_full(host, port, tr, opt, "whole", NULL, 0, opt->write_gap_ms, res, 0,
+                        &early, have_split_req ? &split_req : NULL);
     if (base.has_err && base.pass == 0 && d2k_dial_deadline_err(base.err)) {
         /* ОДИН ПЕРЕСПРОС ПО НАЗВАННОЙ ПРИЧИНЕ, А НЕ ПЕРЕБОР СРОКОВ. Истёк
            НАШ срок — значит опыта не было; прежде чем говорить о цели хоть
@@ -1699,7 +2127,8 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
         d2k_opts slow = *opt;
         slow.timeout_ms = opt->timeout_ms > 0 ? opt->timeout_ms * 2 : 12000;
         slow.seed_whole = 0;
-        base = measure(host, port, tr, &slow, "whole", NULL, 0, slow.write_gap_ms, res, 0);
+        base = measure_full(host, port, tr, &slow, "whole", NULL, 0, slow.write_gap_ms, res, 0,
+                            &early, have_split_req ? &split_req : NULL);
     }
     if (base.has_err && base.pass == 0) {
         if (d2k_dial_deadline_err(base.err)) {
@@ -1763,7 +2192,8 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
      * из возможных: в первом сегменте остаётся один байт. Если и он не
      * проходит, никакая точка разреза не пройдёт тем более. */
     cut1[0] = 1;
-    one = measure(host, port, tr, opt, "split", cut1, 1, opt->write_gap_ms, res, 0);
+    one = measure_full(host, port, tr, opt, "split", cut1, 1, opt->write_gap_ms, res, 0,
+                       &early, have_control_req ? &control_req : NULL);
     if (one.has_err) {
         res->verdict = D2K_DV_FLAKY;
         snprintf(res->reason, sizeof(res->reason), "ошибка замера разреза: %s", one.err);
@@ -1786,8 +2216,8 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
                 D2K_CLASSIFY_STOP("срок замера истёк до контроля, повтор позже");
             /* Контроль засчитывается по ОДНОМУ проходу (control_ok ниже), так
              * что после первого прохода повторы его не изменят. */
-            d2k_tally ctl = measure(host, port, &opt->control, opt, "control", NULL, 0,
-                                    opt->write_gap_ms, res, 1);
+            d2k_tally ctl = measure_full(host, port, &opt->control, opt, "control", NULL, 0,
+                                    opt->write_gap_ms, res, 1, &early, NULL);
             control_ok = ctl.pass > 0;
         }
         /* МОЛЧАНИЕ КОНТРОЛЯ — НЕ ПОВОД ЗАКОНЧИТЬ.
@@ -1926,7 +2356,8 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
     /* 3. ЕСТЬ ЛИ БУФЕР ПЕРЕСБОРКИ. Тот же разрез, но с паузой в сотни
      * миллисекунд. Коробка без буфера ведёт себя так же; коробка с буфером и
      * таймаутом успевает склеить сегменты и снова опознать сигнатуру. */
-    lng = measure(host, port, tr, opt, "split-long", cut1, 1, opt->long_gap_ms, res, 0);
+    lng = measure_full(host, port, tr, opt, "split-long", cut1, 1, opt->long_gap_ms, res, 0,
+                       &early, have_boundary_req ? &boundary_req : NULL);
     if (lng.has_err) {
         res->verdict = D2K_DV_FLAKY;
         snprintf(res->reason, sizeof(res->reason), "ошибка замера разреза: %s", lng.err);
@@ -1950,7 +2381,8 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
             d2k_tally m;
             if (probe >= (int)tr->len) probe = (int)tr->len - 1;
             c[0] = probe;
-            m = measure(host, port, tr, opt, "split", c, 1, opt->write_gap_ms, res, 0);
+            m = measure_full(host, port, tr, opt, "split", c, 1, opt->write_gap_ms, res, 0,
+                             &early, NULL);
             if (m.has_err) {
                 res->verdict = D2K_DV_FLAKY;
                 snprintf(res->reason, sizeof(res->reason), "ошибка замера разреза: %s", m.err);
@@ -1983,7 +2415,8 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
         {
             int c[1];
             c[0] = (int)tr->len - 1;
-            last = measure(host, port, tr, opt, "split", c, 1, opt->write_gap_ms, res, 0);
+            last = measure_full(host, port, tr, opt, "split", c, 1, opt->write_gap_ms, res, 0,
+                                &early, NULL);
         }
         if (last.has_err) {
             res->verdict = D2K_DV_FLAKY;
@@ -2006,7 +2439,8 @@ void d2k_classify_run(const char *addr, const d2k_trigger *tr,
         int c[1];
         d2k_tally m;
         c[0] = mid;
-        m = measure(host, port, tr, opt, "split", c, 1, opt->write_gap_ms, res, 0);
+        m = measure_full(host, port, tr, opt, "split", c, 1, opt->write_gap_ms, res, 0,
+                         &early, NULL);
         if (m.has_err) {
             res->verdict = D2K_DV_FLAKY;
             snprintf(res->reason, sizeof(res->reason), "ошибка замера разреза: %s", m.err);
@@ -2050,6 +2484,7 @@ done:
     }
 
 gate_finished:
+    early_cleanup(&early, res);
     /* Пометка ставится ОДИН раз и в конце: флаг отмены липкий (см. заголовок),
      * а проверять его в каждой точке выхода значило бы двадцать шансов забыть
      * одну. Брошенный замер не выдаётся за измеренный нигде. */

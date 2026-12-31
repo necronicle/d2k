@@ -66,6 +66,464 @@ static int summary_resolve(const char *name, uint32_t mark, d2k_ech_config *cfg)
 static int fails;
 static char rows[8192];
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"summary:%d: %s\n",__LINE__,#x); fails++; } } while (0)
+static void collect(void *ctx, const char *line);
+static task *fixture(d2k_sched *s);
+static void remember(d2k_sched *s, const d2k_ev *ev);
+
+/* T012 (early-tcp): временное слепое ожидание клиента не должно держать
+   задачу праздной все 120 с. Проверяем продолжение исходной классификации
+   по свободным ресурсам, приоритет настоящего обмена, отказ запуска,
+   истечение, очистку и явное отключение раннего замера. */
+static void summary_task_init(task *t, d2k_sched *s, size_t idx,
+                              const char *name, uint16_t family) {
+    (void)idx;
+    memset(t, 0, sizeof *t);
+    t->prop_fd = t->prop_q = t->probe_fd = t->ver.fd = t->c_fd = -1;
+    snprintf(t->name, sizeof t->name, "%s", name);
+    snprintf(t->ip, sizeof t->ip, "%s", family == 6 ? "2001:db8::1" : "10.0.0.1");
+    t->port = 443; t->transport = 6; t->family = family;
+    t->shape_armed = 1;
+    t->trigger_shape = D2K_SHAPE_MODERN;
+    t->trigger_planned = D2K_LINK_PLANNED_NO;
+    (void)d2k_hello_from_profile(D2K_SHAPE_MODERN, t->name, t->trig,
+                                 sizeof t->trig, &t->trig_len);
+    t->report_id = ++s->report_sequence;
+    t->report_admitted_ms = 100;
+    t->started_ms = s->now_ms;
+    t->state = T_ASKING;
+}
+
+/* Read the actual command. The receiver acknowledges its token, independently
+   of what the scheduler kept in its task slot. */
+static int early_lease_frame(int fd, const d2k_pf_scope *scope, int cmd, uint8_t *token) {
+    uint8_t buf[8192];
+    ssize_t n = recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+    size_t off = 6 + D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN + strlen(scope->name);
+    if (n < (ssize_t)(off+16) || (buf[4]*256+buf[5]) != cmd ||
+        buf[6]!=scope->family || buf[39]!=scope->shape ||
+        memcmp(buf+7,scope->client,16) || memcmp(buf+23,scope->server,16) ||
+        memcmp(buf+44,&scope->server_port,2) || memcmp(buf+52,scope->name,strlen(scope->name))) return 0;
+    if (cmd == D2K_CMD_DEL_PREFLIGHT_LEASE)
+        return n==(ssize_t)(off+16) && !memcmp(buf+off,token,16);
+    memcpy(token,buf+off,16);
+    return n>(ssize_t)(off+16) && memcmp(token,(uint8_t[16]){0},16) &&
+           (((uint32_t)buf[46]<<24)|((uint32_t)buf[47]<<16)|(buf[48]<<8)|buf[49])==SCHED_BLIND_CLIENT_WAIT_MS;
+}
+
+static const char early_text[] =
+    "d2k-plan 1 5\nid 11111111111111111111111111111111\n"
+    "proto tcp tls\nwire detect-tcp-v1\nsplit payload_start +1\norder forward\n";
+
+static int early_client_fixture(d2k_sched *s,task *t,int peer,d2k_ev *event,int ack) {
+    char plan[40]; uint8_t id[D2K_PLAN_ID_LEN];
+    plan_ident(early_text,plan,sizeof plan,id);
+    t->state=T_CLIENT_WAIT; t->family_reuse=2;
+    t->trigger_flow=(d2k_flowkey){.family=t->family,.transport=6,.a_port=49100,.b_port=443};
+    int v6=t->family==6;
+    inet_pton(v6?AF_INET6:AF_INET,v6?"2001:db8::2":"10.0.0.2",t->trigger_flow.a_ip);
+    inet_pton(v6?AF_INET6:AF_INET,t->ip,t->trigger_flow.b_ip);
+    d2k_pf_scope scope;
+    if(!trigger_scope(t,&scope))return 0;
+    scope.shape=D2K_SHAPE_MODERN;
+    if(blind_bind_install(s,t,early_text,plan,scope.shape,s->now_ms))return 0;
+    t->blind_bind_tries=1;
+    *event=(d2k_ev){.kind=D2K_EV_EXCHANGE,.transport=6,.family=t->family,
+        .low_port=55111,.high_port=443,.planned=D2K_LINK_PLANNED_YES,.seen_types=8,
+        .client_side=D2K_CLIENT_SIDE_LOW,.client_shape=scope.shape,.execution_id=901,
+        .execution_binding={.kind=D2K_BIND_NAME,.temporary=1,.generation=123,.epoch={8},
+                            .family=t->family,.shape=scope.shape}};
+    memcpy(event->low_ip,t->trigger_flow.a_ip,16);
+    memcpy(event->high_ip,t->trigger_flow.b_ip,16);
+    memcpy(event->plan_id,id,sizeof id);
+    strcpy(event->name,t->name);
+    if(!early_lease_frame(peer,&scope,D2K_CMD_SET_PREFLIGHT_LEASE,event->trial_id))return 0;
+    d2k_ev a={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_PREFLIGHT_LEASE,
+              .num=ack<0?0:256,.execution_binding=event->execution_binding};
+    memcpy(a.trial_id,event->trial_id,16);
+    if(ack)d2k_sched_event(s,&a);
+    return 1;
+}
+
+static void early_tcp_client_wait_cases(void) {
+    const char *p=getenv("D2K_PARALLEL_PROPERTIES"), *e=getenv("D2K_EARLY_TCP");
+    char *saved_p=p?strdup(p):NULL,*saved_e=e?strdup(e):NULL;
+    enum { OFF, OK, V6, BUSY, SPAWN_FAIL, CANCEL, EXPIRE, FAILED_EARLY,
+           FAILED_LATE, REPLACED, NO_ACK, BAD_ACK, NO_SLOT, WORKER_DONE,
+           LATE_REPLY, NO_REPLY, DIRECT, OLD_SHAPE, NO_SCOPE };
+    for(int mode=OFF;mode<=NO_SCOPE;mode++) {
+        if(mode==OK) {
+            unsetenv("D2K_PARALLEL_PROPERTIES");
+            unsetenv("D2K_EARLY_TCP");
+        } else {
+            setenv("D2K_PARALLEL_PROPERTIES","1",1);
+            setenv("D2K_EARLY_TCP",mode==OFF?"0":"1",1);
+        }
+        int pair[2];
+        if(socketpair(AF_UNIX,SOCK_DGRAM,0,pair)){CHECK(0);break;}
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,pair[0],0x2d);
+        CHECK(s && s->parallel_properties && !!early_tcp_active(s)==(mode!=OFF));
+        d2k_sched_set_say(s,collect,NULL);rows[0]=0;
+        d2k_sched_event_time(s,900);
+        task *t=fixture(s);
+        summary_task_init(t,s,0,"early-wait.example",mode==V6?6:4);
+        d2k_ev ev={0};
+        s->meas_limit=3;s->measure_start_seen=0;
+        capture_spawn=1;captured_worker=NULL;
+        if(mode==OFF || mode==NO_SCOPE) {
+            t->state=T_CLIENT_WAIT;
+            int rc=blind_bind_install(s,t,early_text,"early-off-plan",D2K_SHAPE_MODERN,s->now_ms);
+            CHECK(!t->blind_wait);
+            if(mode==OFF) {
+                CHECK(!rc && binding_for(s,t->name,6,4));
+                t->blind_until_ms=1001;
+                (void)d2k_sched_tick(s,1000);
+                CHECK(t->state==T_CLIENT_WAIT && !captured_worker);
+                (void)d2k_sched_tick(s,1001);
+                CHECK(t->state==T_ASKING && captured_worker && !binding_for(s,t->name,6,4));
+            } else CHECK(rc && !cat.n_boxes);
+            goto finish;
+        }
+        if(mode==OLD_SHAPE)t->trigger_shape=0;
+        if(!early_client_fixture(s,t,pair[1],&ev,mode==NO_ACK?0:mode==BAD_ACK?-1:1)) {
+            CHECK(0 && "missing scoped lease");
+            goto finish;
+        }
+        int64_t until=900+SCHED_BLIND_CLIENT_WAIT_MS;
+        d2k_pf_scope scope;
+        CHECK(trigger_scope(t,&scope));
+        scope.shape=D2K_SHAPE_MODERN;
+        CHECK(!binding_for(s,t->name,6,t->family));
+        if(mode==BUSY) {
+            for(size_t i=1;i<=3;i++) {
+                task *o=test_task_at(s,i);summary_task_init(o,s,i,"busy.example",4);o->th_live=1;
+            }
+        }
+        if(mode==NO_SLOT)s->measure_start_seen=1,s->last_measure_start_ms=999;
+        if(mode==SPAWN_FAIL)capture_spawn=0;
+        (void)d2k_sched_tick(s,1000);
+        if(mode==BUSY || mode==SPAWN_FAIL || mode==NO_SLOT) {
+            CHECK(t->state==T_CLIENT_WAIT && t->blind_wait && !captured_worker);
+            CHECK(t->blind_until_ms==until);
+            for(size_t i=1;i<=3 && mode==BUSY;i++)test_task_at(s,i)->th_live=0;
+            capture_spawn=1;
+            (void)d2k_sched_tick(s,mode==BUSY?until:4000);
+            CHECK(t->state==T_ASKING && captured_worker && captured_worker->t==t);
+            CHECK(!!t->blind_wait==(mode!=BUSY));
+            goto finish;
+        }
+        CHECK(t->state==T_ASKING && t->job==JOB_CLASSIFY && t->th_live && captured_worker);
+        CHECK(t->family_reuse==3 && t->skip_volume_once==1);
+        captured_worker=NULL;
+        (void)d2k_sched_tick(s,1005);
+        CHECK(!captured_worker);
+        if(mode==BAD_ACK) {CHECK(!t->blind_wait && !s->confirms);goto finish;}
+        CHECK(t->blind_wait && t->blind_until_ms==until);
+        if(mode==CANCEL || mode==EXPIRE) {
+            if(mode==EXPIRE) {
+                (void)d2k_sched_tick(s,until);
+                CHECK(!captured_worker && t->state==T_ASKING && t->job==JOB_CLASSIFY);
+            } else { t->th_live=0;task_reset(s,t); }
+            CHECK(!t->blind_wait && !s->confirms);
+            CHECK(early_lease_frame(pair[1],&scope,D2K_CMD_DEL_PREFLIGHT_LEASE,ev.trial_id));
+            goto finish;
+        }
+        if(mode==LATE_REPLY || mode==NO_REPLY || mode==DIRECT) {
+            t->th_live=0; t->res_ready=1;
+            t->res.verdict=mode==DIRECT?D2K_V_CLEAR:D2K_V_INCONCLUSIVE;
+            (void)d2k_sched_tick(s,1006);
+            if(mode==DIRECT) {
+                CHECK(!t->blind_wait && !s->confirms && t->state!=T_CLIENT_WAIT);
+                goto finish;
+            }
+            CHECK(t->state==T_CLIENT_WAIT && t->blind_wait && !t->report_closed);
+            CHECK(!cooldown_find(s,t->name,6,t->family));
+            if(mode==NO_REPLY) {
+                (void)d2k_sched_tick(s,until);
+                CHECK(!captured_worker && !t->blind_wait && t->state==T_RESTING);
+                CHECK(t->report_closed && cooldown_find(s,t->name,6,t->family));
+                goto finish;
+            }
+        }
+        if(mode==FAILED_EARLY || mode==FAILED_LATE) {
+            t->th_live=0;
+            task_finish_unsuccessful(s,t,1006,1);
+            CHECK(t->state==T_CLIENT_WAIT && t->blind_wait && !t->report_closed);
+            if(mode==FAILED_LATE) {
+                (void)d2k_sched_tick(s,until);
+                CHECK(!captured_worker && !t->blind_wait && t->state!=T_CLIENT_WAIT);
+                goto finish;
+            }
+        }
+        if(mode==REPLACED) {
+            CHECK(!bind_confirmed(&cat,"new-box","other",early_text,"tls",t->name,"name",
+                6,t->family,t->trigger_shape,0,D2K_VERBY_PROBE,D2K_INPUT_CLIENT,999,NULL,NULL,NULL));
+        }
+        if(mode==WORKER_DONE)t->th_live=0;
+        s->now_ms=1007;
+        remember(s,&ev);
+        ev.name[0]=0;
+        if(mode==OK) {
+            for(int i=0;i<10;i++) {
+                d2k_ev bad=ev;
+                if(i==0) bad.execution_binding.generation++;
+                if(i==1) bad.execution_binding.epoch[0]++;
+                if(i==2) bad.trial_id[0]^=1;
+                if(i==3) bad.plan_id[0]^=1;
+                if(i==4) bad.high_port++;
+                if(i==5) bad.client_shape=D2K_SHAPE_LEGACY;
+                if(i==6) bad.low_ip[3]++;
+                if(i==7) bad.family=6;
+                if(i==8) bad.execution_id=0;
+                if(i==9) bad.high_ip[3]++;
+                d2k_sched_event(s,&bad);
+                CHECK(!s->confirms && t->blind_wait && !t->stop);
+            }
+        }
+        d2k_sched_event(s,&ev);
+        if(mode==REPLACED || mode==NO_ACK) {
+            CHECK(!s->confirms && !t->stop);
+            if(mode==REPLACED) {
+                const d2k_cat_binding *b=binding_for(s,t->name,6,t->family);
+                CHECK(b && !strcmp(b->plan_id,"other") && b->successes==1);
+            }
+            goto finish;
+        }
+        CHECK(s->confirms==1 && !t->blind_wait);
+        CHECK(early_lease_frame(pair[1],&scope,D2K_CMD_DEL_PREFLIGHT_LEASE,ev.trial_id));
+        if(t->th_live)CHECK(t->state==T_RX_DRAIN && t->blind_drain && t->stop);
+        d2k_sched_event(s,&ev);
+        t->th_live=0;
+        (void)d2k_sched_tick(s,1010);
+        CHECK(s->confirms==1 && t->state==T_WATCHING && !t->blind_drain);
+        const d2k_cat_binding *b=binding_for(s,t->name,6,t->family);
+        CHECK(b && b->successes==1 && b->verified_by==D2K_VERBY_CLIENT);
+        task_reset(s,t);
+        CHECK(binding_for(s,"early-wait.example",6,mode==V6?6:4));
+finish:
+        t->th_live=0;capture_spawn=0;captured_worker=NULL;
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+        close(pair[0]);close(pair[1]);
+    }
+    if(saved_p){setenv("D2K_PARALLEL_PROPERTIES",saved_p,1);free(saved_p);}
+    else unsetenv("D2K_PARALLEL_PROPERTIES");
+    if(saved_e){setenv("D2K_EARLY_TCP",saved_e,1);free(saved_e);}
+    else unsetenv("D2K_EARLY_TCP");
+}
+
+/* T013 (early-tcp): кандидат, подтверждённый на другом семействе, рано
+   передаётся только в уже идущий поиск того же имени/формы/порта и только
+   проверяется на своём адресе. Общий own_first_plans не расширяется. */
+static void early_tcp_candidate_cases(void) {
+    const char *old_p = getenv("D2K_PARALLEL_PROPERTIES");
+    const char *old_e = getenv("D2K_EARLY_TCP");
+    char *saved_p = old_p ? strdup(old_p) : NULL;
+    char *saved_e = old_e ? strdup(old_e) : NULL;
+    setenv("D2K_PARALLEL_PROPERTIES", "1", 1);
+    setenv("D2K_EARLY_TCP", "1", 1);
+    const char *plan_text =
+        "d2k-plan 1 5\nid 22222222222222222222222222222222\n"
+        "proto tcp tls\nwire detect-tcp-v1\nsplit payload_start +1\norder forward\n";
+
+    /* (1) Положительный ход: IPv6 подтвердил план, идущий поиск IPv4
+       прерывается и проверяет только кандидата на своём адресе. */
+    for (int withdrawn = 0; withdrawn <= 2; withdrawn++) {
+        d2k_catalog cat = {0};
+        d2k_sched *s = d2k_sched_new(&cat, -1, 0x2d);
+        d2k_sched_set_say(s, collect, NULL);
+        rows[0] = '\0';
+        task *src = fixture(s);
+        summary_task_init(src, s, 0, "early-cand.example", 6);
+        src->state = T_VERIFY; src->trial_installed = 1;
+        src->next_plan = src->n_plans = 1;
+        snprintf(src->plans[0], sizeof src->plans[0], "%s", plan_text);
+        src->ver.fd = -1; src->ver.level = D2K_VER_APPLICATION;
+        src->ver.status = 200; src->ver.body_complete = 1;
+        src->ver.name_ok = 1; src->ver.negotiated_tls = 1;
+        src->ver.budget = D2K_BUDGET_PASSED;
+        src->ver_ok = 1; src->trial_shape = D2K_SHAPE_MODERN;
+        src->trial_ack_id[0] = 1; src->verify_ack_seen = 1;
+        task *dst = test_task_at(s, 1);
+        summary_task_init(dst, s, 1, "early-cand.example", 4);
+        dst->th_live = 1; dst->job = JOB_CLASSIFY;
+        dst->report_id = 501; dst->started_ms = 900;
+        dst->own_first = 0;
+        verify_confirm(s, src, 1000);
+        CHECK(src->state == T_WATCHING && cat.n_boxes == 1);
+        CHECK(dst->early_cand_valid);
+        CHECK(!dst->yield_to_own_plan && !dst->stop);
+        g_progress_sink = (progress_sink){s, dst};
+        note_early_silence();
+        g_progress_sink = (progress_sink){0};
+        (void)d2k_sched_tick(s, 1000);
+        CHECK(dst->yield_to_own_plan == 1 && dst->stop == 1);
+        /* Общий фильтр собственных планов не расширен на другое семейство. */
+        CHECK(own_first_plans(s, dst, 0) == 0);
+        CHECK(binding_for(s, "early-cand.example", 6, 4) == NULL);
+        /* Останавливаем «воркер» и отдаём результат: кандидат уходит в
+           планирование, но подтверждения на своём семействе ещё нет. */
+        dst->th_live = 0;
+        dst->res_ready = 1;
+        dst->res.verdict = D2K_V_INCONCLUSIVE;
+        strcpy(dst->res.reason, "обрыв");
+        dst->res.repeats = 1;
+        dst->res.qtrace[0].label[0] = 'q';
+        dst->res.qtrace[0].answered = 1;
+        dst->res.qtrace[0].sent = 1;
+        if (withdrawn) {
+            /* Catalog synchronization may retire a candidate between the
+               stop request and the worker publishing its partial answer. */
+            if (withdrawn == 1) cat.boxes[0].plans[0].enabled = 0;
+            else dst->early_cand_until_ms = 1001;
+            capture_spawn = 1; captured_worker = NULL;
+            (void)d2k_sched_tick(s, 1001);
+            CHECK(dst->state == T_ASKING && dst->job == JOB_CLASSIFY && captured_worker);
+            CHECK(dst->report_id == 501 && !dst->report_closed && !dst->early_cand_valid);
+            CHECK(!dst->n_plans && dst->seed.props_valid && dst->seed_use);
+            dst->th_live = 0; capture_spawn = 0; captured_worker = NULL;
+            task_reset(s, src); task_reset(s, dst);
+            d2k_sched_free(s); d2k_catalog_free(&cat);
+            continue;
+        }
+        (void)d2k_sched_tick(s, 1001);
+        CHECK(dst->state == T_PLANNING && dst->own_first == 2);
+        CHECK(dst->n_plans == 1 && !strcmp(dst->plans[0], plan_text));
+        CHECK(!dst->early_cand_valid && dst->early_cand_search == 0);
+        CHECK(binding_for(s, "early-cand.example", 6, 4) == NULL);
+        CHECK(dst->plan_boxes[0][0] != '\0');
+        /* Ответы вопросов прерванного прогона сохранены для продолжения. */
+        CHECK(dst->seed.props_valid == 1 && dst->seed.props_repeats == 1);
+        /* При неудаче кандидата полный замер продолжается тем же входом. */
+        dst->own_probed = 1;
+        uint64_t input = dst->seed_input;
+        capture_spawn = 1; captured_worker = NULL;
+        own_first_continue(s, dst);
+        CHECK(dst->seed_use == 1 && dst->seed_input == input);
+        CHECK(dst->seed.props_valid == 1 && dst->seed.props_repeats == 1);
+        CHECK(dst->own_first == 3);
+        dst->th_live = 0; capture_spawn = 0; captured_worker = NULL;
+        task_reset(s, src); task_reset(s, dst);
+        d2k_sched_free(s); d2k_catalog_free(&cat);
+    }
+
+    /* (2) Изоляция опытов и явное отключение раннего замера. */
+    enum { DIFF_NAME, DIFF_PORT, DIFF_SHAPE, SAME_FAMILY, OLD_DEADLINE, FLAG_OFF, QUIC, PARTIAL, CUT };
+    for (int mode = DIFF_NAME; mode <= CUT; mode++) {
+        d2k_catalog cat = {0};
+        d2k_sched *s = d2k_sched_new(&cat, -1, 0x2d);
+        d2k_sched_set_say(s, collect, NULL);
+        task *src = fixture(s);
+        summary_task_init(src, s, 0, "early-neg.example", 6);
+        src->state = T_VERIFY; src->trial_installed = 1;
+        src->next_plan = src->n_plans = 1;
+        snprintf(src->plans[0], sizeof src->plans[0], "%s", plan_text);
+        src->ver.fd = -1; src->ver.level = D2K_VER_APPLICATION;
+        src->ver.status = 200; src->ver.body_complete = 1;
+        src->ver.name_ok = 1; src->ver.negotiated_tls = 1;
+        src->ver.budget = D2K_BUDGET_PASSED;
+        src->ver_ok = 1; src->trial_shape = D2K_SHAPE_MODERN;
+        src->trial_ack_id[0] = 1; src->verify_ack_seen = 1;
+        if (mode == QUIC) {
+            src->transport = 17; src->family = 6;
+            src->trigger_shape = D2K_LINK_SHAPE_QUIC;
+        }
+        task *dst = test_task_at(s, 1);
+        summary_task_init(dst, s, 1, "early-neg.example", 4);
+        dst->th_live = 1; dst->job = JOB_CLASSIFY;
+        dst->report_id = 502; dst->started_ms = 900;
+        if (mode == DIFF_NAME) strcpy(dst->name, "other-neg.example");
+        if (mode == DIFF_PORT) dst->port = 8443;
+        if (mode == DIFF_SHAPE) {
+            (void)d2k_hello_from_profile(D2K_SHAPE_LEGACY, dst->name,
+                                         dst->trig, sizeof dst->trig, &dst->trig_len);
+            dst->trigger_shape = D2K_SHAPE_LEGACY;
+        }
+        if (mode == SAME_FAMILY) {
+            dst->family = 6;
+            snprintf(dst->ip, sizeof dst->ip, "2001:db8::1");
+            dst->started_ms = 900;
+        }
+        if (mode == OLD_DEADLINE) {
+            dst->started_ms = 1000 - SCHED_TASK_LIFE_MS - 1;
+        }
+        if (mode == FLAG_OFF) { s->early_tcp = 0; }
+        if (mode == PARTIAL) src->partial_finishing = 1;
+        if (mode == CUT) src->ver.budget = D2K_BUDGET_CUT;
+        verify_confirm(s, src, 1000);
+        CHECK(src->state == T_WATCHING);
+        CHECK(!dst->early_cand_valid);
+        if (mode == SAME_FAMILY) {
+            /* Своё семейство идёт прежним путём own_first_plans, не T013. */
+            CHECK(dst->yield_to_own_plan == 1 && dst->stop == 1);
+            CHECK(own_first_plans(s, dst, 0) > 0);
+        } else {
+            CHECK(dst->yield_to_own_plan == 0 && dst->stop == 0);
+            CHECK(own_first_plans(s, dst, 0) == 0);
+        }
+        task_reset(s, src); task_reset(s, dst);
+        d2k_sched_free(s); d2k_catalog_free(&cat);
+    }
+
+    /* (3) Прямая база ответила «рукопожатие режется» — кандидат с другого
+       семейства проверяется; без основания — не проверяется. */
+    enum { DIRECT_CLEAR, DIRECT_BLOCKED, DISABLED, RECHECK, EXPIRED, NEW_SEARCH };
+    for (int mode = DIRECT_CLEAR; mode <= NEW_SEARCH; mode++) {
+        int blocked = mode != DIRECT_CLEAR;
+        d2k_catalog cat = {0};
+        d2k_sched *s = d2k_sched_new(&cat, -1, 0x2d);
+        d2k_sched_set_say(s, collect, NULL);
+        task *src = fixture(s);
+        summary_task_init(src, s, 0, "early-base.example", 6);
+        src->state = T_VERIFY; src->trial_installed = 1;
+        src->next_plan = src->n_plans = 1;
+        snprintf(src->plans[0], sizeof src->plans[0], "%s", plan_text);
+        src->ver.fd = -1; src->ver.level = D2K_VER_APPLICATION;
+        src->ver.status = 200; src->ver.body_complete = 1;
+        src->ver.name_ok = 1; src->ver.negotiated_tls = 1;
+        src->ver.budget = D2K_BUDGET_PASSED;
+        src->ver_ok = 1; src->trial_shape = D2K_SHAPE_MODERN;
+        src->trial_ack_id[0] = 1; src->verify_ack_seen = 1;
+        task *dst = test_task_at(s, 1);
+        summary_task_init(dst, s, 1, "early-base.example", 4);
+        dst->th_live = 1; dst->job = JOB_CLASSIFY;
+        dst->report_id = 503; dst->started_ms = 900;
+        dst->own_first = 1;
+        verify_confirm(s, src, 1000);
+        CHECK(dst->early_cand_valid && !dst->yield_to_own_plan);
+        if (mode == DISABLED) cat.boxes[0].plans[0].enabled = 0;
+        if (mode == RECHECK) cat.boxes[0].binds[0].recheck_since = 1;
+        if (mode == EXPIRED) dst->early_cand_until_ms = 1001;
+        if (mode == NEW_SEARCH) dst->report_id++;
+        dst->th_live = 0;
+        dst->res_ready = 1;
+        dst->res.verdict = D2K_V_INCONCLUSIVE;
+        dst->res.base_blocked = blocked;
+        dst->res.base.valid = 1;
+        dst->res.base.pass = blocked ? 0 : 3;
+        dst->res.base.fail = blocked ? 3 : 0;
+        capture_spawn = 1; captured_worker = NULL;
+        (void)d2k_sched_tick(s, 1001);
+        if (mode == DIRECT_BLOCKED) {
+            CHECK(dst->state == T_PLANNING && dst->own_first == 2);
+            CHECK(dst->n_plans == 1 && !strcmp(dst->plans[0], plan_text));
+            CHECK(!dst->early_cand_valid);
+        } else {
+            CHECK(!dst->early_cand_valid);
+            CHECK(dst->state != T_PLANNING || dst->own_first != 2 ||
+                  dst->n_plans == 0 || strcmp(dst->plans[0], plan_text));
+        }
+        if (dst->th_live) dst->th_live = 0;
+        capture_spawn = 0; captured_worker = NULL;
+        task_reset(s, src); task_reset(s, dst);
+        d2k_sched_free(s); d2k_catalog_free(&cat);
+    }
+
+    if (saved_p) { setenv("D2K_PARALLEL_PROPERTIES", saved_p, 1); free(saved_p); }
+    else unsetenv("D2K_PARALLEL_PROPERTIES");
+    if (saved_e) { setenv("D2K_EARLY_TCP", saved_e, 1); free(saved_e); }
+    else unsetenv("D2K_EARLY_TCP");
+}
+
 static void collect(void *ctx, const char *line) {
     (void)ctx;
     size_t used = strlen(rows);
@@ -4885,6 +5343,78 @@ static void tcp_question_resume(void) {
     }
 }
 
+static int borrowed, visited;
+static d2k_vres ask_for_slots(const char *ip,uint16_t port,d2k_hello a,d2k_hello b,
+    uint32_t mark,int repeats,uint32_t gap,uint32_t wait,const volatile sig_atomic_t *stop,
+    const d2k_sched_tcp_extra *extra) {
+    (void)ip;(void)port;(void)a;(void)b;(void)mark;(void)repeats;(void)gap;(void)wait;(void)stop;
+    visited++;
+    if(extra && extra->property_slot) {
+        void *ctx=extra->property_slot_ctx;
+        while(borrowed<4 && extra->property_slot(ctx,1))borrowed++;
+        for(int i=0;i<borrowed;i++)CHECK(extra->property_slot(ctx,0));
+        if(borrowed) {
+            CHECK(extra->property_slot(ctx,1));
+            CHECK(extra->property_slot(ctx,0));
+        }
+    }
+    return (d2k_vres){.verdict=D2K_V_INCONCLUSIVE,.owns_search=1};
+}
+
+static void parallel_properties_admission(void) {
+    enum { DISABLED, ROOM, SINGLE, BUSY, LOW_CPU, LOW_RAM, NO_CT, FULL_CT, QUEUED };
+    d2k_sched_tcp_fn old=d2k_sched_tcp_hook;
+    progress_sink previous=g_progress_sink;
+    const char *value=getenv("D2K_PARALLEL_PROPERTIES");
+    char *saved=value?strdup(value):NULL;
+    d2k_sched_tcp_hook=ask_for_slots;
+    for(int mode=DISABLED;mode<=QUEUED;mode++) {
+        if(mode==ROOM)unsetenv("D2K_PARALLEL_PROPERTIES");
+        else setenv("D2K_PARALLEL_PROPERTIES",mode==DISABLED?"0":"1",1);
+        d2k_catalog cat={0};d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        t->state=T_ASKING;t->skip_volume_once=1;
+        CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,t->name,t->trig,sizeof t->trig,&t->trig_len));
+        s->meas_limit=mode==SINGLE?2:3;
+        s->cpu_valid=s->mem_valid=1;s->ct_valid=mode!=NO_CT;
+        s->cpu_free_u=mode==LOW_CPU?100000:800000;
+        s->mem_avail_kb=mode==LOW_RAM?SCHED_MEM_RESERVE_MIN_KB+SCHED_MEM_PER_MEASURE_KB:80000;
+        s->ct_count=mode==FULL_CT?600:10;s->ct_max=1000;
+        if(mode==QUEUED)test_task_at(s,1)->state=T_QUEUED;
+        if(mode==BUSY) {
+            test_task_at(s,1)->state=T_ASKING;
+            test_task_at(s,2)->state=T_ASKING;
+        }
+        borrowed=visited=0;capture_spawn=1;captured_worker=NULL;
+        CHECK(!start_worker(s,t,JOB_CLASSIFY));
+        if(captured_worker)worker_run(captured_worker);
+        CHECK(visited==1 && borrowed==(mode==ROOM?2:mode==SINGLE?1:0));
+        capture_spawn=t->th_live=0;captured_worker=NULL;
+        g_progress_sink=previous;
+        if(mode==ROOM) {
+            CHECK(measurements_in_flight(s)==1);
+            CHECK(property_slot(s,1) && measurements_in_flight(s)==2);
+            /* Another suspicion arrives between ticks. Even if its start
+               must be paced, it owns the remaining free capacity. */
+            task *next=test_task_at(s,1);
+            task_reset(s,next);next->state=T_RESTING;next->transport=6;
+            s->last_measure_start_ms=s->now_ms;s->measure_start_seen=1;
+            launch_or_queue(s,next);
+            CHECK(next->state==T_QUEUED);
+            int extra=property_slot(s,1);
+            CHECK(!extra);
+            if(extra)property_slot(s,0);
+            CHECK(property_slot(s,0) && measurements_in_flight(s)==1);
+            task_reset(s,next);property_capacity_update(s);
+            CHECK(property_slot(s,1) && property_slot(s,0));
+        }
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+    if(saved){setenv("D2K_PARALLEL_PROPERTIES",saved,1);free(saved);}
+    else unsetenv("D2K_PARALLEL_PROPERTIES");
+    d2k_sched_tcp_hook=old;
+}
+
 static void parallel_admission(void) {
     enum { FREE, ONE_SLOT, CPU, NO_CPU, NO_CT, NO_MEM, FULL, QUIC };
     for(int mode=FREE;mode<=QUIC;mode++) {
@@ -5718,6 +6248,8 @@ static void tcp16_cooldown_cases(void) {
 }
 
 int main(void) {
+    early_tcp_client_wait_cases();
+    early_tcp_candidate_cases();
     for(int i=0;i<3;i++)late_close_repeat(i);
     tcp16_storage_cases();
     tcp16_cooldown_cases();
@@ -5754,6 +6286,7 @@ int main(void) {
     idle_dns_evidence();
     tcp_question_resume();
     parallel_admission();
+    parallel_properties_admission();
     known_plan_wakes_idle_controller();
     snapshot_known_plan();
     snapshot_address_candidate();

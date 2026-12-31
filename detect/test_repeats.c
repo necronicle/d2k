@@ -23,6 +23,12 @@
 #include <netdb.h>
 static int transport_getaddrinfo(const char *, const char *, const struct addrinfo *, struct addrinfo **);
 static int transport_setsockopt(int, int, int, const void *, socklen_t);
+static __thread unsigned transport_connects;
+static int transport_connect(int fd, const struct sockaddr *a, socklen_t n) {
+    transport_connects++;
+    return connect(fd, a, n);
+}
+#define connect transport_connect
 #define getaddrinfo transport_getaddrinfo
 #define setsockopt transport_setsockopt
 #define d2k_raw_probe_handshake_as     fake_handshake
@@ -37,6 +43,7 @@ static int ack_queue_value(int);
 #define D2K_ACK_QUEUE ack_queue_value
 #define d2k_probe_preflight fake_preflight
 #include "classify.c"
+#undef connect
 #include "props.c"
 #undef d2k_probe_preflight
 static int gate_probe_calls, gate_silent;
@@ -1875,7 +1882,9 @@ static void test_ack_tail(void) {
         transport_fail_mark=mode==MARK_FAIL;
         ack_pending=mode==LIVE?-2:mode==LOCAL?-1:1;
         int used=0,rc=0;
+        transport_connects=0;
         rc=d2k_probe_data_ack_pair("127.0.0.1",port,&opt,&used);
+        unsigned attempts=transport_connects;
         int64_t elapsed=d2k_now_ms()-start;
         if(mode==MARK_FAIL){
             char err[128];
@@ -1897,7 +1906,11 @@ static void test_ack_tail(void) {
             if(n==1 && buf[0]=='x')received++;
             close(fd);
         }
-        CHECK(used==opened && (mode!=QUIET || received==2),"ACK accounting or payload");
+        /* A local error closes outstanding nonblocking connects immediately.
+           The listener need not see those sockets, the sender still paid for them. */
+        CHECK(attempts==(unsigned)used && used==(mode==MARK_FAIL?0:2),"ACK attempts");
+        CHECK(opened<=used && (mode==LOCAL || opened==used) &&
+              (mode!=QUIET || received==2),"ACK accounting or payload");
         close(server);
     }
 }
@@ -1960,6 +1973,358 @@ static void test_parallel_base(void) {
                 CHECK(elapsed>=140 && elapsed<340,"three serial timeouts");
             }
         }
+    }
+}
+
+/* --- раннее совмещение независимых вопросов TCP (T010/T011) --- */
+struct early_silent_fixture {
+    int lfd, stop;
+    pthread_t th;
+    char addr[64];
+};
+static void *early_silent_serve(void *arg)
+{
+    struct early_silent_fixture *f = arg;
+    int held[128], nheld = 0;
+    while (!__atomic_load_n(&f->stop, __ATOMIC_RELAXED)) {
+        struct pollfd ev = {f->lfd, POLLIN, 0};
+        if (poll(&ev, 1, 5) != 1) continue;
+        int c = accept(f->lfd, NULL, NULL);
+        if (c >= 0) {
+            if (nheld < 128) held[nheld++] = c; else close(c);
+        }
+    }
+    for (int i = 0; i < nheld; i++) close(held[i]);
+    return NULL;
+}
+static int early_silent_start(struct early_silent_fixture *f)
+{
+    int one = 1;
+    struct sockaddr_in a = {0};
+    socklen_t len = sizeof a;
+    memset(f, 0, sizeof *f);
+    f->lfd = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(f->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(0x7f000001u);
+    if (f->lfd < 0 || bind(f->lfd, (struct sockaddr *)&a, len) ||
+        listen(f->lfd, 32) || getsockname(f->lfd, (struct sockaddr *)&a, &len)) return 0;
+    snprintf(f->addr, sizeof f->addr, "127.0.0.1:%u", (unsigned)ntohs(a.sin_port));
+    return pthread_create(&f->th, NULL, early_silent_serve, f) == 0;
+}
+static void early_silent_stop(struct early_silent_fixture *f)
+{
+    __atomic_store_n(&f->stop, 1, __ATOMIC_RELAXED);
+    pthread_join(f->th, NULL);
+    close(f->lfd);
+}
+static int early_slot_used, early_slot_peak, early_slot_limit = 1, early_slot_wrong;
+static pthread_t early_slot_owner;
+static int early_slot(void *ctx, int acquire)
+{
+    (void)ctx;
+    if (!pthread_equal(early_slot_owner, pthread_self())) early_slot_wrong = 1;
+    if (acquire) {
+        if (early_slot_used >= early_slot_limit) return 0;
+        early_slot_used++;
+        if (early_slot_used > early_slot_peak) early_slot_peak = early_slot_used;
+    } else {
+        early_slot_used--;
+    }
+    return 1;
+}
+static void early_make_opts(d2k_opts *opt, int early, int slots, int seeded)
+{
+    memset(opt, 0, sizeof *opt);
+    opt->repeats = 3; opt->timeout_ms = 160; opt->write_gap_ms = 2;
+    opt->long_gap_ms = 10; opt->no_raw = 1; opt->allow_loopback = 1;
+    opt->preflight_auto = 0; opt->mark = 0x2f;
+    opt->control.len = 3; opt->control.accept = D2K_ACCEPT_TLSRECORD;
+    opt->control.payload[0] = 0x16; opt->control.payload[1] = 0x03;
+    opt->control.payload[2] = 1;
+    if (early) opt->early_tcp = 1;
+    if (slots >= 0) opt->property_slot = early_slot;
+    if (seeded) {
+        opt->seed_whole = 1; opt->seed_repeats = 3; opt->seed_fail = 3;
+    }
+}
+static void early_silent_run(const char *addr, d2k_opts *opt, d2k_result *res,
+                             d2k_run_cache *cache)
+{
+    d2k_trigger tr = {0};
+    tr.accept = D2K_ACCEPT_SERVERHELLO;
+    tr.len = 2; tr.payload[0] = 0x16; tr.payload[1] = 0x03;
+    memset(res, 0, sizeof *res);
+    if (cache) opt->run_cache = cache;
+    early_slot_used = early_slot_peak = early_slot_wrong = 0;
+    early_slot_owner = pthread_self();
+    d2k_classify_run(addr, &tr, opt, res);
+}
+struct early_loss_fixture {
+    int lfd, stop;
+    long long loss_ms;
+    pthread_t th;
+    char addr[64];
+};
+static void *early_loss_serve(void *arg)
+{
+    struct early_loss_fixture *f = arg;
+    const uint8_t reply[] = {22, 3, 3, 0, 1, 2};
+    int held[128], nheld = 0;
+    int64_t first = -1;
+    while (!__atomic_load_n(&f->stop, __ATOMIC_RELAXED)) {
+        struct pollfd ev = {f->lfd, POLLIN, 0};
+        if (poll(&ev, 1, 5) != 1) continue;
+        int c = accept(f->lfd, NULL, NULL);
+        if (c < 0) continue;
+        if (nheld < 128) held[nheld++] = c; else { close(c); continue; }
+        struct pollfd in = {c, POLLIN, 0};
+        uint8_t b;
+        if (poll(&in, 1, 100) == 1 && recv(c, &b, 1, 0) == 1) {
+            int64_t now = d2k_now_ms();
+            if (first < 0) first = now;
+            /* Negative duration drops only the second request. */
+            if (f->loss_ms < 0 ? nheld != 2 : now - first >= f->loss_ms)
+                (void)d2k_send_nosig(c, reply, sizeof reply);
+        }
+    }
+    for (int i = 0; i < nheld; i++) close(held[i]);
+    return NULL;
+}
+static int early_loss_start(struct early_loss_fixture *f, long long loss_ms)
+{
+    int one = 1;
+    struct sockaddr_in a = {0};
+    socklen_t len = sizeof a;
+    memset(f, 0, sizeof *f);
+    f->loss_ms = loss_ms;
+    f->lfd = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(f->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(0x7f000001u);
+    if (f->lfd < 0 || bind(f->lfd, (struct sockaddr *)&a, len) ||
+        listen(f->lfd, 32) || getsockname(f->lfd, (struct sockaddr *)&a, &len)) return 0;
+    snprintf(f->addr, sizeof f->addr, "127.0.0.1:%u", (unsigned)ntohs(a.sin_port));
+    return pthread_create(&f->th, NULL, early_loss_serve, f) == 0;
+}
+static void early_loss_stop(struct early_loss_fixture *f)
+{
+    __atomic_store_n(&f->stop, 1, __ATOMIC_RELAXED);
+    pthread_join(f->th, NULL);
+    close(f->lfd);
+}
+struct early_cancel_ctx { int stop; };
+static int early_cancel_stop(void *ctx)
+{
+    return __atomic_load_n(&((struct early_cancel_ctx *)ctx)->stop, __ATOMIC_RELAXED);
+}
+static void *early_cancel_timer(void *ctx)
+{
+    d2k_sleep_ms(220);
+    __atomic_store_n(&((struct early_cancel_ctx *)ctx)->stop, 1, __ATOMIC_RELAXED);
+    return NULL;
+}
+static void test_early_tcp_overlap(void)
+{
+    struct early_silent_fixture f;
+    d2k_result serial, early, denied, seeded_serial, seeded_early, cached;
+    d2k_opts opt;
+    long long t0, serial_ms, early_ms, denied_ms, sseed_ms, eseed_ms;
+    CHECK(early_silent_start(&f), "early silent listener");
+
+    early_make_opts(&opt, 0, -1, 0);
+    t0 = d2k_now_ms();
+    early_silent_run(f.addr, &opt, &serial, NULL);
+    serial_ms = d2k_now_ms() - t0;
+
+    early_slot_limit = 1;
+    early_make_opts(&opt, 1, 1, 0);
+    t0 = d2k_now_ms();
+    early_silent_run(f.addr, &opt, &early, NULL);
+    early_ms = d2k_now_ms() - t0;
+    printf("early TCP overlap: serial=%lld ms early=%lld ms probes=%d/%d peak=%d\n",
+           serial_ms, early_ms, serial.probes, early.probes, early_slot_peak);
+    CHECK(early_ms + 200 < serial_ms, "independent base/split/control did not overlap");
+    CHECK(early.probes == serial.probes && !early_slot_used && !early_slot_wrong,
+          "overlap changed probes or left slot held");
+    CHECK(early_slot_peak >= 1, "early path never borrowed a helper slot");
+    CHECK(early.verdict == serial.verdict && early.ntrace == serial.ntrace,
+          "overlap changed verdict or trace size");
+    for (int i = 0; i < serial.ntrace && i < early.ntrace; i++)
+        CHECK(!strcmp(early.trace[i].probe, serial.trace[i].probe) &&
+              early.trace[i].pass == serial.trace[i].pass &&
+              early.trace[i].fail == serial.trace[i].fail,
+              "ordered observation %d differs", i);
+    CHECK(find_obs(&early, "whole") && find_obs(&early, "split") &&
+          find_obs(&early, "control"), "independent questions missing from trace");
+
+    /* Нет свободного места — последовательный путь без запуска помощника. */
+    early_slot_limit = 0;
+    early_make_opts(&opt, 1, 1, 0);
+    t0 = d2k_now_ms();
+    early_silent_run(f.addr, &opt, &denied, NULL);
+    denied_ms = d2k_now_ms() - t0;
+    CHECK(early_slot_peak == 0 && denied.probes == serial.probes &&
+          denied.verdict == serial.verdict && denied_ms + 150 > serial_ms,
+          "denied helper slot left sequential path changed");
+
+    /* База из seed: разрез идёт основным потоком, контроль стартует после
+       первого неуспеха разреза и укладывается в тот же слот. */
+    early_slot_limit = 1;
+    early_make_opts(&opt, 0, -1, 1);
+    t0 = d2k_now_ms();
+    early_silent_run(f.addr, &opt, &seeded_serial, NULL);
+    sseed_ms = d2k_now_ms() - t0;
+    early_make_opts(&opt, 1, 1, 1);
+    t0 = d2k_now_ms();
+    early_silent_run(f.addr, &opt, &seeded_early, NULL);
+    eseed_ms = d2k_now_ms() - t0;
+    printf("early split/control: serial=%lld ms early=%lld ms probes=%d/%d\n",
+           sseed_ms, eseed_ms, seeded_serial.probes, seeded_early.probes);
+    CHECK(eseed_ms + 150 < sseed_ms, "split/control waits did not overlap");
+    CHECK(seeded_early.probes == seeded_serial.probes && !early_slot_used,
+          "split/control overlap changed probes or leaked slot");
+    CHECK(seeded_early.verdict == seeded_serial.verdict &&
+          find_obs(&seeded_early, "whole")->seeded &&
+          find_obs(&seeded_early, "control")->fail == 3,
+          "seeded split/control result differs");
+
+    /* Кэш заполняет только владелец: повтор не спрашивает завершённое. */
+    {
+        d2k_run_cache cache = {0};
+        early_slot_limit = 1;
+        early_make_opts(&opt, 1, 1, 0);
+        early_silent_run(f.addr, &opt, &early, &cache);
+        early_make_opts(&opt, 1, 1, 0);
+        early_silent_run(f.addr, &opt, &cached, &cache);
+        CHECK(cached.probes == 1 && find_obs(&cached, "whole")->seeded &&
+              find_obs(&cached, "split")->seeded &&
+              find_obs(&cached, "control")->seeded && !early_slot_used,
+              "prefetched result not checkpointed exactly once: probes=%d", cached.probes);
+        d2k_run_cache_clear(&cache);
+    }
+
+    /* Отказ локальной операции разреза — неизвестный исход: не 0/3 и не
+       блокировка, контроль не запускается, кэш не заполняется, слот возвращается. */
+    {
+        d2k_result local;
+        early_slot_limit = 1;
+        early_make_opts(&opt, 1, 1, 0);
+        opt.no_raw = 0;
+        g_split_success = -1;
+        early_silent_run(f.addr, &opt, &local, NULL);
+        g_split_success = 0;
+        CHECK(local.verdict == D2K_DV_FLAKY && local.probes == 6 &&
+              early_slot_peak >= 1 && !early_slot_used && !early_slot_wrong &&
+              find_obs(&local, "whole") && find_obs(&local, "split") &&
+              find_obs(&local, "split")->err[0] &&
+              !find_obs(&local, "control"),
+              "local split refusal became a network answer: verdict=%s probes=%d",
+              d2k_verdict_name(local.verdict), local.probes);
+    }
+
+    /* Восстановление связи в помощнике сохраняет контрольное наблюдение и
+       переносит его в исходном порядке после основного наблюдения. */
+    {
+        d2k_result rec;
+        early_slot_limit = 1;
+        early_make_opts(&opt, 1, 1, 0);
+        opt.no_raw = 0;
+        g_split_success = 1; g_split_connect_failures = 1; g_split_calls = 0;
+        early_silent_run(f.addr, &opt, &rec, NULL);
+        g_split_success = 0; g_split_connect_failures = 0;
+        int isplit = -1, iraw = -1, ictl = -1;
+        for (int i = 0; i < rec.ntrace; i++) {
+            if (!strcmp(rec.trace[i].probe, "split") && isplit < 0) isplit = i;
+            if (!strcmp(rec.trace[i].probe, "transport:raw-connect") && iraw < 0) iraw = i;
+            if (!strcmp(rec.trace[i].probe, "transport:tcp-control") && ictl < 0) ictl = i;
+        }
+        CHECK(isplit >= 0 && iraw == isplit + 1 && ictl == isplit + 2 &&
+              rec.trace[isplit].pass == 3 && rec.trace[isplit].fail == 0 &&
+              rec.trace[iraw].fail == 1 && rec.trace[ictl].pass == 1 &&
+              rec.verdict == D2K_DV_WHOLE_PACKET && !early_slot_used,
+              "helper transport recovery lost control observation: split=%d raw=%d ctl=%d",
+              isplit, iraw, ictl);
+    }
+    early_silent_stop(&f);
+
+    /* Отмена во время работы помощника дожидается его и возвращает слот. */
+    {
+        struct early_silent_fixture cf;
+        struct early_cancel_ctx cancel = {0};
+        d2k_result stopped_res;
+        pthread_t timer;
+        CHECK(early_silent_start(&cf), "early cancel listener");
+        early_slot_limit = 1;
+        early_make_opts(&opt, 1, 1, 0);
+        opt.timeout_ms = 160;
+        opt.cancel.fn = early_cancel_stop;
+        opt.cancel.ctx = &cancel;
+        t0 = d2k_now_ms();
+        if (pthread_create(&timer, NULL, early_cancel_timer, &cancel) == 0) {
+            early_silent_run(cf.addr, &opt, &stopped_res, NULL);
+            pthread_join(timer, NULL);
+        } else {
+            CHECK(0, "cancel timer");
+        }
+        denied_ms = d2k_now_ms() - t0;
+        early_silent_stop(&cf);
+        CHECK(stopped_res.stopped && denied_ms < 700 && early_slot_peak >= 1 &&
+              !early_slot_used && !early_slot_wrong &&
+              !find_obs(&stopped_res, "split") && stopped_res.probes >= 2,
+              "cancel did not join helper or release slot: ms=%lld probes=%d held=%d",
+              denied_ms, stopped_res.probes, early_slot_used);
+    }
+
+    /* Кратковременная потеря: серия каждого вопроса последовательна, база
+       даёт смешанный исход, а не ложное 0/3. */
+    for (int li = 0; li < 2; li++) {
+        long long loss = li ? 240 : 80;
+        struct early_loss_fixture lf;
+        d2k_result early_loss, serial_loss;
+        d2k_opts lo;
+        d2k_trigger tr = {0};
+        tr.accept = D2K_ACCEPT_SERVERHELLO; tr.len = 2;
+        tr.payload[0] = 0x16; tr.payload[1] = 0x03;
+        CHECK(early_loss_start(&lf, loss), "loss listener");
+        early_make_opts(&lo, 1, 1, 0);
+        early_slot_owner = pthread_self();
+        early_slot_used = early_slot_peak = early_slot_wrong = 0;
+        memset(&early_loss, 0, sizeof early_loss);
+        d2k_classify_run(lf.addr, &tr, &lo, &early_loss);
+        int early_held = early_slot_used, early_peak = early_slot_peak;
+        early_loss_stop(&lf);
+
+        CHECK(early_loss_start(&lf, loss), "serial loss listener");
+        early_make_opts(&lo, 0, -1, 0);
+        memset(&serial_loss, 0, sizeof serial_loss);
+        d2k_classify_run(lf.addr, &tr, &lo, &serial_loss);
+        early_loss_stop(&lf);
+
+        const d2k_obs *ew = find_obs(&early_loss, "whole");
+        const d2k_obs *sw = find_obs(&serial_loss, "whole");
+        int ep = li ? 1 : 2, ef = 3 - ep;
+        CHECK(ew && sw && ew->pass == ep && ew->fail == ef &&
+              sw->pass == ep && sw->fail == ef,
+              "loss %lld changed mixed base: early=%d/%d serial=%d/%d", loss,
+              ew ? ew->pass : -1, ew ? ew->fail : -1, sw ? sw->pass : -1, sw ? sw->fail : -1);
+        CHECK(early_loss.verdict == D2K_DV_FLAKY && serial_loss.verdict == D2K_DV_FLAKY &&
+              !find_obs(&early_loss, "split") && !early_held && early_peak >= 1,
+              "loss %lld produced false block or used unfinished base", loss);
+        CHECK(early_loss.probes >= serial_loss.probes, "loss probe accounting decreased");
+    }
+    /* After a direct reply a later missed repeat can only give a mixed
+       baseline. The next question cannot change that result. */
+    {
+        struct early_loss_fixture lf;
+        CHECK(early_loss_start(&lf, -1), "second repeat listener");
+        early_slot_limit = 1;
+        early_make_opts(&opt, 1, 1, 0);
+        early_silent_run(lf.addr, &opt, &early, NULL);
+        early_loss_stop(&lf);
+        const d2k_obs *b = find_obs(&early, "whole");
+        CHECK(b && b->pass == 2 && b->fail == 1 && early.verdict == D2K_DV_FLAKY,
+              "a single missing repeat must not classify a block");
+        CHECK(!early_slot_peak && early.probes == 3,
+              "direct reply already excludes split: probes=%d peak=%d", early.probes, early_slot_peak);
     }
 }
 
@@ -2179,6 +2544,7 @@ int main(void)
 {
     test_ack_tail();
     test_parallel_base();
+    test_early_tcp_overlap();
     if(getenv("BASE_ONLY"))return fails ? 1 : 0;
     test_gate_question_not_repeated();
     if (getenv("GATE_ONLY")) return fails ? 1 : 0;

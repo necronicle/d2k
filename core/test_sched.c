@@ -1661,7 +1661,7 @@ static size_t collect_addr_probes(uint8_t dst[][4], uint8_t trial[][D2K_TRIAL_ID
 
 /* Read the last REC_ID from complete command frames. Trial IDs are binary,
    not a printable catalog hash; never derive the expectation from the plan. */
-static int last_plan_identity(uint8_t out[16],uint8_t trial[16]) {
+static int read_plan_identity(uint8_t out[16],uint8_t trial[16],const d2k_ev *lease) {
     int found = 0;
     for (size_t off = 0; off + 6 <= sent_len;) {
         const uint8_t *p = sentbuf + off;
@@ -1671,6 +1671,20 @@ static int last_plan_identity(uint8_t out[16],uint8_t trial[16]) {
         uint16_t type = (uint16_t)(((uint16_t)p[4] << 8) | p[5]);
         const uint8_t *body = p + 6;
         size_t len = n - 2, start = len;
+        if (lease) {
+            const size_t fixed = D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN;
+            size_t nl = strlen(lease->name);
+            uint16_t port = htons(lease->low_port);
+            if (type != D2K_CMD_SET_PREFLIGHT_LEASE || len < fixed + nl + D2K_TRIAL_ID_LEN ||
+                body[0] != lease->family || memcmp(body + 1, lease->high_ip, 16) ||
+                memcmp(body + 17, lease->low_ip, 16) || body[33] != D2K_SHAPE_MODERN ||
+                memcmp(body + 38, &port, 2) || (((size_t)body[44] << 8) | body[45]) != nl ||
+                memcmp(body + fixed, lease->name, nl)) {
+                off += 4 + n;
+                continue;
+            }
+            start = fixed + nl + D2K_TRIAL_ID_LEN;
+        }
         if (type == D2K_CMD_SET_NAME_PROBE && len >= D2K_TRIAL_ID_LEN) {
             len -= D2K_TRIAL_ID_LEN; /* v8: хвост — trial ID, не план */
         }
@@ -1694,6 +1708,7 @@ static int last_plan_identity(uint8_t out[16],uint8_t trial[16]) {
                         if(type==D2K_CMD_SET_NAME_PROBE)memcpy(trial,p+4+n-16,16);
                         if(type==D2K_CMD_SET_ADDR_PROBE)memcpy(trial,body+38,16);
                         if(type==D2K_CMD_SET_RAW_PROBE)memcpy(trial,body+D2K_RM_REPORT_LEN,16);
+                        if(type==D2K_CMD_SET_PREFLIGHT_LEASE)memcpy(trial,body+start-D2K_TRIAL_ID_LEN,D2K_TRIAL_ID_LEN);
                     }
                     found = 1;
                 }
@@ -1703,6 +1718,10 @@ static int last_plan_identity(uint8_t out[16],uint8_t trial[16]) {
         off += 4 + n;
     }
     return found;
+}
+
+static int last_plan_identity(uint8_t out[16],uint8_t trial[16]) {
+    return read_plan_identity(out,trial,NULL);
 }
 
 /* Local port in the last scoped name installation, in host byte order. */
@@ -3687,6 +3706,48 @@ static void record_address_failure(void *ctx,const char *name,const char *ip,uin
     CHECK(!strcmp(name,"dead.address.example") && !strcmp(ip,"127.0.0.1") && port==g_server_port,
           "DNS refresh: wrong failed endpoint");
     (*(unsigned *)ctx)++;
+}
+
+/* The IPv4 plan may be tried by this IPv6 client while the worker runs.
+   Neither installing the lease nor a reply from another trial confirms it. */
+static void check_early_family_reply(d2k_sched *s, d2k_catalog *c, const d2k_ev *h) {
+    CHECK(sent_command_count(D2K_CMD_SET_PREFLIGHT_LEASE, NULL, 0) == 1 &&
+          !sent_command_count(D2K_CMD_SET_NAME, NULL, 0) && total_bindings(c) == 1,
+          "blind IPv6 trial must start with one scoped lease and no new binding");
+    d2k_ev x = ev_exchange(6, 40444, 1);
+    x.family = h->family; x.low_port = h->low_port; x.planned = D2K_LINK_PLANNED_YES;
+    x.client_side = D2K_CLIENT_SIDE_HIGH; x.client_shape = D2K_SHAPE_MODERN;
+    memcpy(x.low_ip, h->low_ip, 16); memcpy(x.high_ip, h->high_ip, 16);
+    int found = read_plan_identity(x.plan_id, x.trial_id, h);
+    CHECK(found && memcmp(x.trial_id, (uint8_t[16]){0}, 16),
+          "IPv6 lease missing the client, destination, name, plan or trial ID");
+    if (!found) return;
+    x.execution_id = 901;
+    x.execution_binding = (d2k_binding_context){.kind=D2K_BIND_NAME, .temporary=1,
+        .generation=123, .epoch={8}, .family=x.family, .shape=x.client_shape};
+    d2k_ev ack = {.kind=D2K_EV_ACK, .code=D2K_CMD_SET_PREFLIGHT_LEASE, .num=256,
+                  .execution_binding=x.execution_binding};
+    memcpy(ack.trial_id, x.trial_id, sizeof ack.trial_id);
+    d2k_sched_event(s, &ack);
+    d2k_ev retry = *h;
+    retry.high_port = x.high_port; retry.client_side = x.client_side; retry.client_shape = x.client_shape;
+    d2k_sched_event(s, &retry);
+    d2k_ev wrong = x;
+    wrong.trial_id[0] ^= 1;
+    d2k_sched_event(s, &wrong);
+    CHECK(total_bindings(c) == 1, "lease ACK or unrelated IPv6 reply confirmed the plan");
+    d2k_sched_event(s, &x);
+    tick_once(s);
+    d2k_cat_binding *done = NULL;
+    for (size_t bi = 0; bi < c->n_boxes; bi++)
+        for (size_t k = 0; k < c->boxes[bi].n_binds; k++) {
+            d2k_cat_binding *b = &c->boxes[bi].binds[k];
+            if (b->family == 6 && !strcmp(b->target, h->name)) done = b;
+        }
+    CHECK(total_bindings(c) == 2 && done && done->successes == 1 &&
+          done->verified_by == D2K_VERBY_CLIENT, "IPv6 lease reply did not confirm the client binding");
+    CHECK(sent_command_count(D2K_CMD_DEL_PREFLIGHT_LEASE, NULL, 0) == 1 &&
+          !said("ответа не дал"), "confirmed IPv6 lease was not retired once");
 }
 
 int main(int argc, char **argv) {
@@ -13340,6 +13401,9 @@ rx_volume_tests:
         /* 1 (рукопожатие без прикладного ответа) и 4 (обрыв на рукопожатии) —
            оба слепые: прикладного ответа зонд не получил ни байта. */
         int blind_case = (outcome == 1 || outcome == 4);
+        const char *par = getenv("D2K_PARALLEL_PROPERTIES"), *early = getenv("D2K_EARLY_TCP");
+        int scoped = (!par || !strcmp(par, "1")) && (!early || !strcmp(early, "1"));
+        uint16_t client_cmd = scoped ? D2K_CMD_SET_PREFLIGHT_LEASE : D2K_CMD_SET_NAME;
         for (int i = 0; i < 2000; i++) {
             tick_once(s);
             size_t n = sent_command_count(D2K_CMD_SET_NAME_PROBE, NULL, 0);
@@ -13351,11 +13415,13 @@ rx_volume_tests:
                 if (outcome == 2) ap.plan_id[0] ^= 1;
                 d2k_sched_event(s, &ap);
             }
-            if ((blind_case && sent_command_count(D2K_CMD_SET_NAME, NULL, 0) > 0) ||
+            if ((blind_case && sent_command_count(client_cmd, NULL, 0) > 0) ||
                 (outcome == 0 && total_bindings(&c) == 2) ||
                 (!blind_case && outcome != 0 && tcp_calls)) break;
         }
-        if (blind_case) {
+        if (blind_case && scoped) {
+            check_early_family_reply(s, &c, &h);
+        } else if (blind_case) {
             CHECK(tcp_calls == 0 && sent_command_count(D2K_CMD_SET_NAME, NULL, 0) > 0,
                   "blind IPv6 verifier refuted the other-family plan without trying the client");
             CHECK(total_bindings(&c) == 2,
@@ -13390,6 +13456,8 @@ rx_volume_tests:
                 tick_once(s);
                 CHECK(!said("ответа не дал"), "confirmed blind plan was dropped on the deadline");
             }
+        }
+        if (blind_case) {
             d2k_sched_free(s); d2k_catalog_free(&c);
             d2k_sched_rx_ver_hook = stub_ver;
             vol_rx_tls_unavailable = 0; vol_answer = D2K_VOL_PASSED;

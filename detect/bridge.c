@@ -54,7 +54,7 @@
  * d2k_detect.h — на нём держится пометка «замер брошен». */
 static volatile sig_atomic_t g_stop_all;
 
-void d2k_detect_stop_all(void) { g_stop_all = 1; }
+void d2k_detect_stop_all(void) { __atomic_store_n(&g_stop_all, 1, __ATOMIC_RELAXED); }
 
 /* Две причины бросить, и обе обязаны читаться: флаг ЭТОЙ задачи (у неё истёк
  * срок) и общий флаг остановки службы. Задачный важнее по смыслу — чужой
@@ -62,8 +62,8 @@ void d2k_detect_stop_all(void) { g_stop_all = 1; }
 static int stop_asked(void *ctx)
 {
     const volatile sig_atomic_t *task_stop = ctx;
-    if (g_stop_all) { return 1; }
-    return task_stop && *task_stop;
+    if (__atomic_load_n(&g_stop_all, __ATOMIC_RELAXED)) { return 1; }
+    return task_stop && __atomic_load_n(task_stop, __ATOMIC_RELAXED);
 }
 
 static d2k_synthesis_provider synthesis_provider;
@@ -323,6 +323,11 @@ static int bridge_input(const char *ip, uint16_t port,
  * уходит в d2k_sched_progress_note: полный прогон на трудной цели идёт
  * минутами, и без этого панель видит «0 зондов» и ни одного вопроса.
  * Наблюдение то же, что печатает --progress, ни на что в дереве не влияет. */
+typedef struct {
+    int seeded_whole, repeats;
+    void (*whole_silent)(void);
+} tcp_progress;
+
 static void progress_seen(void *ctx, const d2k_obs *o)
 {
     char line[640];
@@ -334,11 +339,16 @@ static void progress_seen(void *ctx, const d2k_obs *o)
     /* С ответом базы (seeded) наблюдение "whole" несёт счёт ПРОШЛОГО
        прогона, зондов в этом не было: вопрос виден, зонды — нет (задача 49:
        иначе ход обгонял итог, и карточка потом падала). */
-    int *seeded_whole = ctx;
-    if (seeded_whole && *seeded_whole && strcmp(o->probe, "whole") == 0) {
-        *seeded_whole = 0;
-        d2k_sched_progress_note(o->probe, 0, 0);
-        return;
+    tcp_progress *p = ctx;
+    if (p && !strcmp(o->probe, "whole")) {
+        if (p->whole_silent && !o->err[0] && !o->pass &&
+            p->repeats > 0 && o->fail == p->repeats)
+            p->whole_silent();
+        if (p->seeded_whole) {
+            p->seeded_whole = 0;
+            d2k_sched_progress_note(o->probe, 0, 0);
+            return;
+        }
     }
     /* Ответ из прежнего прогона (этап 25): вопрос виден, зондов в этом прогоне нет. */
     if (o->seeded || o->from_known) { d2k_sched_progress_note(o->probe, 0, 0); return; }
@@ -470,31 +480,37 @@ static int retry_base_timeout(const char *err) {
     return err && !strncmp(err, "dial tcp ", 9) && strstr(err, ": i/o timeout") != NULL;
 }
 
-/* Полный прогон; seed — ответ уже заданного базового вопроса тем же входом
- * (d2k_opts.seed_whole), NULL — прогон спрашивает базу сам. */
-static d2k_vres sched_tcp(const char *ip, uint16_t port,
-                          d2k_hello trigger, d2k_hello control, d2k_hello white,
-                          const char *response_probe_name,
-                          uint32_t mark, int repeats,
-                          uint32_t gap_us, uint32_t wait_ms,
-                          const volatile sig_atomic_t *stop, const d2k_base_seed *seed,
-                          const d2k_box_props *known,
-                          const char (*refuted)[64], int n_refuted)
+/* КРЮЧОК ПЛАНИРОВЩИКА — ОДИН, ДОПОЛНЕНИЯ ОДНОЙ СТРУКТУРОЙ (23.10.2026).
+ *
+ * Прежде входов было четыре: прогон, прогон с белым именем, прогон с ответом
+ * базы, прогон с тем и другим. Дополнения ортогональны, и каждое новое
+ * удваивало их число — знание о коробке стало бы восьмым входом. Теперь
+ * планировщик зовёт один крючок и кладёт в d2k_sched_tcp_extra то, что у него
+ * есть; пустое поле значит «дополнения нет». extra == NULL тоже законен. */
+d2k_vres d2k_detect_sched_tcp(const char *ip, uint16_t port,
+                              d2k_hello trigger, d2k_hello control,
+                              uint32_t mark, int repeats,
+                              uint32_t gap_us, uint32_t wait_ms,
+                              const volatile sig_atomic_t *stop,
+                              const d2k_sched_tcp_extra *extra)
 {
+    const d2k_sched_tcp_extra empty = {0};
+    if (!extra) extra = &empty;
+    const d2k_base_seed *seed = extra->seed;
     d2k_vres out;
     d2k_opts opt;
     d2k_trigger tr;
     d2k_result res;
     char addr[96];
 
-    if (bridge_input(ip, port, trigger, control, white, mark, repeats, gap_us, wait_ms, stop,
+    if (bridge_input(ip, port, trigger, control, extra->white, mark, repeats, gap_us, wait_ms, stop,
                      &tr, &opt, addr, &out) != 0) {
         return out;
     }
     const char *preflight = getenv("D2K_PREFLIGHT");
     opt.preflight_auto = !preflight || !strcmp(preflight, "1");
     opt.preflight_combined = opt.preflight_auto;
-    opt.response_probe_name = response_probe_name;
+    opt.response_probe_name = extra->response_probe_name;
     const char *preflight_ipv6 = getenv("D2K_PREFLIGHT_V6");
     opt.preflight_ipv6 = preflight_ipv6 && !strcmp(preflight_ipv6, "1");
     opt.fast_boundary = tr.accept == D2K_ACCEPT_ANY;
@@ -519,6 +535,9 @@ static d2k_vres sched_tcp(const char *ip, uint16_t port,
         memset(&out,0,sizeof out);out.owns_search=1;
     }
     opt.run_cache = d2k_sched_measure_cache();
+    opt.property_slot = extra->property_slot;
+    opt.property_slot_ctx = extra->property_slot_ctx;
+    opt.early_tcp = extra->early_tcp && extra->property_slot != NULL;
     /* Ответы вопросов о свойствах прерванного прогона тем же входом (этап 25):
        контекст (цель/порт/байты) сверил планировщик (seed_input), число
        повторов сверяется здесь. Берутся только измеренные исходы. */
@@ -541,11 +560,11 @@ static d2k_vres sched_tcp(const char *ip, uint16_t port,
         opt.seed_fail = seed->fail;
         snprintf(opt.seed_err, sizeof(opt.seed_err), "%s", seed->err);
     }
-    if (known) {
+    if (extra->known) {
         /* Знание о коробке из каталога: вопрос, чей записанный ответ означает
            промах приёма, опрос не задаёт (detect/props.c). Вопрос с известным
            проходом задаётся всё равно — он и есть доказательство (§0.1). */
-        opt.known = *known;
+        opt.known = *extra->known;
     }
     /* ОПРОВЕРГНУТЫЙ ПРИЁМ — В СПИСОК «НЕ ПРОБОВАТЬ». Тот же список, которым
        пользуется CLI (detect/main.c) и дерево (detect/classify.c): опрос
@@ -553,13 +572,14 @@ static d2k_vres sched_tcp(const char *ip, uint16_t port,
        невозможно в практике (вопросов 13, D2K_SKIP_MAX 32), но обрезка
        молчаливой быть не должна — лишние имена просто не попадут, и опрос
        предложит то, что уже отвергнуто; это видно по повтору в журнале. */
-    for (int k = 0; k < n_refuted && refuted; k++) {
+    for (int k = 0; k < extra->n_refuted && extra->refuted; k++) {
         if (opt.nskip >= D2K_SKIP_MAX) { break; }
-        snprintf(opt.skip[opt.nskip++], sizeof(opt.skip[0]), "%s", refuted[k]);
+        snprintf(opt.skip[opt.nskip++], sizeof(opt.skip[0]), "%s", extra->refuted[k]);
     }
-    int seeded_whole = opt.seed_whole;
+    tcp_progress progress = {opt.seed_whole, opt.repeats,
+                             opt.early_tcp ? extra->whole_silent : NULL};
     opt.on_obs = progress_seen;
-    opt.on_obs_ctx = &seeded_whole;
+    opt.on_obs_ctx = &progress;
     unplannable refused;
     memset(&refused, 0, sizeof refused);
     opt.accept = plannable_hit;
@@ -644,8 +664,8 @@ static d2k_vres sched_tcp(const char *ip, uint16_t port,
     /* Счётчики — потока этого прогона (ревью detect, I1): отказ вставки в
      * соседнем рабочем потоке сюда не попадает, а пометка ставится, только
      * если прогон сам ходил сырым слоем. */
-    if (d2k_raw_rst_fail_count() != res.rst_fail_base &&
-        d2k_raw_dial_count() != res.raw_dial_base && !res.has_hit) {
+    if ((d2k_raw_rst_fail_count() != res.rst_fail_base || res.helper_rule_failed) &&
+        (d2k_raw_dial_count() != res.raw_dial_base || res.helper_dialled) && !res.has_hit) {
         /* Пометка — В НАЧАЛО: причина вердикта ограничена D2K_REASON_MAX, и
          * приписка в хвост срезалась бы первой, а она здесь главное. */
         static const char note[] =
@@ -713,28 +733,6 @@ static d2k_vres sched_tcp(const char *ip, uint16_t port,
         }
     }
     return out;
-}
-
-/* КРЮЧОК ПЛАНИРОВЩИКА — ОДИН, ДОПОЛНЕНИЯ ОДНОЙ СТРУКТУРОЙ (23.10.2026).
- *
- * Прежде входов было четыре: прогон, прогон с белым именем, прогон с ответом
- * базы, прогон с тем и другим. Дополнения ортогональны, и каждое новое
- * удваивало их число — знание о коробке стало бы восьмым входом. Теперь
- * планировщик зовёт один крючок и кладёт в d2k_sched_tcp_extra то, что у него
- * есть; пустое поле значит «дополнения нет». extra == NULL тоже законен. */
-d2k_vres d2k_detect_sched_tcp(const char *ip, uint16_t port,
-                              d2k_hello trigger, d2k_hello control,
-                              uint32_t mark, int repeats,
-                              uint32_t gap_us, uint32_t wait_ms,
-                              const volatile sig_atomic_t *stop,
-                              const d2k_sched_tcp_extra *extra)
-{
-    d2k_hello none = {0};
-    return sched_tcp(ip, port, trigger, control, extra ? extra->white : none,
-                     extra ? extra->response_probe_name : NULL,
-                     mark, repeats, gap_us, wait_ms, stop,
-                     extra ? extra->seed : NULL, extra ? extra->known : NULL,
-                     extra ? extra->refuted : NULL, extra ? extra->n_refuted : 0);
 }
 
 /* БАЗОВЫЙ ВОПРОС ДОНОРА ОТДЕЛЬНО (задача 32 d2k, d2k_sched_tcp_base_hook).
