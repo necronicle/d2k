@@ -13,6 +13,9 @@
 #define _DARWIN_C_SOURCE
 #include <unistd.h>
 #include <errno.h>
+/* glibc can raise the requested POSIX level when _DEFAULT_SOURCE is set.
+ * Let the included tcp16_net.c declare both macros again. */
+#undef _POSIX_C_SOURCE
 #undef _DEFAULT_SOURCE
 
 /* The router's MIPS libc can return the read descriptor on success. */
