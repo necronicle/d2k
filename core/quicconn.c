@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -85,6 +85,7 @@
 /* Окна, объявленные в транспортных параметрах (tp_build). */
 #define D2K_QC_STREAM_WIN 262144u
 #define D2K_QC_CONN_WIN   1048576u
+#define D2K_QC_APP_PTO_MS 300
 #define DGRAM_IN  2048
 
 typedef struct {
@@ -134,6 +135,11 @@ struct d2k_qc {
     int      retry_pending;
 
     level    lv[D2K_QW_LEVEL_COUNT];
+    struct {
+        d2k_qw_phase rx;
+        uint8_t tx_secret[32], next_rx_secret[32];
+        int64_t discard_ms;
+    } update;
     int      handshake_done;
     int      peer_cid_fixed;   /* SCID сервера принят как адрес ответа */
     int      peer_name;
@@ -322,7 +328,7 @@ static size_t seal_level(d2k_qc *c, d2k_qw_level lvl, const uint8_t *payload,
             blen += add;
         }
         size_t o = 0;
-        pkt[o++] = 0x40;                       /* короткий заголовок, фикс. бит */
+        pkt[o++] = (uint8_t)(0x40 | (c->update.rx.bit << 2));
         memcpy(pkt + o, c->dcid, c->dcid_len); o += c->dcid_len;
         hlen = o;
     } else {
@@ -751,12 +757,44 @@ static int frames_in(d2k_qc *c, d2k_qw_level lvl, const uint8_t *p, size_t n,
 
 /* --- приём ---------------------------------------------------------------- */
 
+static void discard_material(void *ptr, size_t n) {
+    volatile uint8_t *p = ptr;
+    while (n--) *p++ = 0;
+}
+
+/* Prepare the next receive key once, before any trial packet. The sender
+   follows the peer's phase only after packet authentication (RFC 9001 §6). */
+static int app_keys_start(d2k_qc *c, const uint8_t tx[32], const uint8_t rx[32]) {
+    level *app = &c->lv[D2K_QW_LEVEL_APP];
+    if (d2k_qw_keys_from_secret(c->version, tx, &app->tx) ||
+        d2k_qw_keys_from_secret(c->version, rx, &app->rx)) return -1;
+    memcpy(c->update.tx_secret, tx, 32);
+    memcpy(c->update.next_rx_secret, rx, 32);
+    c->update.rx.next = app->rx;
+    return d2k_qw_update_keys(c->version, c->update.next_rx_secret, &c->update.rx.next);
+}
+
+static int app_keys_advance(d2k_qc *c, uint64_t pn) {
+    level *app = &c->lv[D2K_QW_LEVEL_APP];
+    d2k_qw_phase *phase = &c->update.rx;
+    phase->previous = app->rx;
+    app->rx = phase->next;
+    if (d2k_qw_update_keys(c->version, c->update.tx_secret, &app->tx) ||
+        d2k_qw_update_keys(c->version, c->update.next_rx_secret, &phase->next)) return -1;
+    phase->bit ^= 1u;
+    phase->first_pn = pn;
+    c->update.discard_ms = now_ms() + 3 * D2K_QC_APP_PTO_MS;
+    return 0;
+}
+
 /* Читает одну датаграмму (не дольше wait_ms) и разбирает ВСЕ пакеты в ней.
  * 1 — что-то разобрали, 0 — за это время ничего не пришло, -1 — отказ. */
 static int recv_dgram(d2k_qc *c, int wait_ms, char *err, size_t errcap) {
     struct pollfd pfd;
     pfd.fd = c->fd; pfd.events = POLLIN; pfd.revents = 0;
     int pr = poll(&pfd, 1, wait_ms);
+    if (c->update.rx.previous.have && now_ms() >= c->update.discard_ms)
+        discard_material(&c->update.rx.previous, sizeof c->update.rx.previous);
     if (pr == 0) { return 0; }
     if (pr < 0) {
         if (errno == EINTR) { return 0; }
@@ -829,8 +867,11 @@ static int recv_dgram(d2k_qc *c, int wait_ms, char *err, size_t errcap) {
         uint8_t plain[DGRAM_IN];
         size_t plen = 0;
         uint64_t pn = 0;
-        if (d2k_qw_open(&L->rx, &h, buf + off, L->have_rx ? L->largest_rx : 0,
-                        plain, &plen, &pn) != 0) {
+        d2k_qw_phase *phase = lvl == D2K_QW_LEVEL_APP ? &c->update.rx : NULL;
+        int step = 0;
+        if (d2k_qw_open_phase(&L->rx, &h, buf + off, L->have_rx ? L->largest_rx : 0,
+                              plain, &plen, &pn, phase, &step) != 0 ||
+            (step > 0 && L->have_rx && pn <= L->largest_rx)) {
             off += h.packet_len;
             continue;   /* не открылось — не наш пакет, а не повод падать */
         }
@@ -866,6 +907,14 @@ static int recv_dgram(d2k_qc *c, int wait_ms, char *err, size_t errcap) {
             c->peer_cid_fixed = old_peer_cid_fixed;
             off += h.packet_len;
             continue;
+        }
+        if (step > 0) {
+            if (app_keys_advance(c, pn)) {
+                say(err, errcap, "не обновились ключи QUIC");
+                return -1;
+            }
+        } else if (phase && step == 0 && pn < phase->first_pn) {
+            phase->first_pn = pn;
         }
         if (!L->have_rx || pn > L->largest_rx) { L->largest_rx = pn; }
         L->have_rx = 1;
@@ -1358,8 +1407,7 @@ int d2k_qc_connect(const d2k_qc_opts *o, d2k_qc **out, char *err, size_t errcap)
             uint8_t c_ap[32], s_ap[32];
             if (d2k_t13_schedule_ap(c->hs_secret, c->transcript, c->tr_len,
                                     c_ap, s_ap) != 0 ||
-                d2k_qw_keys_from_secret(c->version, c_ap, &c->lv[D2K_QW_LEVEL_APP].tx) != 0 ||
-                d2k_qw_keys_from_secret(c->version, s_ap, &c->lv[D2K_QW_LEVEL_APP].rx) != 0) {
+                app_keys_start(c, c_ap, s_ap) != 0) {
                 say(err, errcap, "прикладные ключи не собрались");
                 d2k_qc_close(c); return -1;
             }
@@ -1527,7 +1575,7 @@ int d2k_qc_stream_send(d2k_qc *c, uint64_t stream_id, const uint8_t *data, size_
     if (o <= sizeof c->last_app) {
         memcpy(c->last_app, fr, o);
         c->last_app_len = o;
-        c->app_pto_ms = now_ms() + 300;
+        c->app_pto_ms = now_ms() + D2K_QC_APP_PTO_MS;
         c->app_tries = 0;
     }
     return send_level(c, D2K_QW_LEVEL_APP, fr, o, 0, err, errcap);
@@ -1554,7 +1602,7 @@ long d2k_qc_stream_recv(d2k_qc *c, uint64_t *stream_out, uint8_t *buf, size_t ca
         if (c->rx_len == 0 && c->last_app_len && now_ms() >= c->app_pto_ms &&
             c->app_tries < 3) {
             c->app_tries++;
-            c->app_pto_ms = now_ms() + (300 << c->app_tries);
+            c->app_pto_ms = now_ms() + (D2K_QC_APP_PTO_MS << c->app_tries);
             (void)send_level(c, D2K_QW_LEVEL_APP, c->last_app, c->last_app_len,
                              0, err, errcap);
         }
@@ -1638,12 +1686,15 @@ int d2k_qc_release(d2k_qc *c) {
     if (!c) { return -1; }
     int fd = c->fd;
     c->fd = -1;      /* чтобы close не тронул чужой теперь дескриптор */
-    free(c);
+    d2k_qc_close(c);
     return fd;
 }
 
 void d2k_qc_close(d2k_qc *c) {
     if (!c) { return; }
     if (c->fd >= 0) { close(c->fd); }
+    discard_material(&c->update, sizeof c->update);
+    discard_material(&c->lv[D2K_QW_LEVEL_APP].tx, sizeof(d2k_qw_keys));
+    discard_material(&c->lv[D2K_QW_LEVEL_APP].rx, sizeof(d2k_qw_keys));
     free(c);
 }

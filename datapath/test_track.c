@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -108,7 +108,56 @@ static void test_external_reply_index(void) {
     d2k_track_free(table);
 }
 
+/* Deleting a flow can move the next flow into its slot. A pending timer
+ * follows its owner, disappears on expiry and is never inherited on reuse. */
+struct pending_check { unsigned seen; uint64_t active; };
+static uint64_t pending_one(void *ctx,d2k_flow *f) {
+    struct pending_check *p=ctx;
+    uint64_t bit=UINT64_C(1)<<f->first_ns;
+    CHECK((p->active&bit)!=0,"timer belongs to another flow");
+    p->active&=~bit;
+    p->seen++;
+    return f->first_ns;
+}
+static uint64_t clear_one(void *ctx,d2k_flow *f) {
+    (void)pending_one(ctx,f);
+    return 0;
+}
+static void test_pending_moves(void) {
+    d2k_table *t=d2k_track_new(16);
+    CHECK(t!=NULL,"timer table");
+    if(!t)return;
+    d2k_key k[12];
+    for(unsigned i=0;i<12;i++) {
+        k[i]=mk((uint16_t)(40000+i));
+        k[i].proto=17;
+        d2k_flow *f=d2k_track_get(t,&k[i],i+1);
+        CHECK(f!=NULL,"insert before timer");
+        if(!f)break;
+        if(i%3!=0)d2k_track_schedule(t,f);
+        CHECK(d2k_track_get(t,&k[i],i+1)==f,"scheduled slot is live");
+    }
+    d2k_track_remove(t,&k[1]);
+    d2k_track_remove(t,&k[3]);
+    CHECK(d2k_track_expire(t,14,9,NULL,NULL)==3,"scheduled entries must expire");
+    CHECK(d2k_track_get(t,&k[1],15)!=NULL,"timer slot reuse");
+    struct pending_check p={0,0};
+    for(unsigned i=5;i<12;i++)if(i%3)p.active|=UINT64_C(1)<<(i+1);
+    uint64_t expected=p.active;
+    CHECK(d2k_track_run_scheduled(t,pending_one,&p)==6,"next timer after removal");
+    CHECK(p.seen==5 && !p.active,"timer skipped or duplicated after removal");
+    p.active=expected;
+    CHECK(!d2k_track_run_scheduled(t,clear_one,&p) && !p.active,"clear timers");
+    CHECK(!d2k_track_run_scheduled(t,pending_one,&p) && p.seen==10,"timer left over");
+    CHECK(d2k_track_count(t)==8,"timer changed the live set");
+    d2k_track_free(t);
+}
+
 int main(void) {
+    test_pending_moves();
+    CHECK(sizeof(d2k_quic_tail)<=sizeof(d2k_http_request_stream),"QUIC observation grew the flow");
+    CHECK(sizeof(((d2k_flow *)0)->progress)==sizeof(d2k_sha256_ctx),
+          "batched QUIC counters grew the flow");
     test_tcp_storage_alignment();
     test_external_reply_index();
     CHECK(sizeof(((d2k_flow *)0)->quic_assembly) <= sizeof(void *),

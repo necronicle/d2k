@@ -252,8 +252,9 @@ void d2k_verify_budget_set(unsigned budget_packets);
 void d2k_verify_tcp_reuse_set(int active);
 enum { D2K_PAIR_NONE, D2K_PAIR_PASS, D2K_PAIR_SILENT, D2K_PAIR_UNKNOWN };
 void d2k_verify_tcp_pair_set(unsigned min_body_bytes);
-/* Thread-scoped, borrowed input. NULL clears it. 1 = supported form,
- * 2 = certificate compression replaced with padding, 0 = unavailable. */
+/* Thread-scoped, borrowed input. NULL clears it. Zero if unavailable,
+ * otherwise the prepared form and any unsupported options removed. */
+enum { D2K_FORM_SUPPORTED=1, D2K_FORM_NO_COMPRESSION=2, D2K_FORM_NO_ALPS=4 };
 int d2k_verify_https_form_set(const uint8_t *,size_t,const char *sni,int grease);
 /* Форма приветствия клиента для зонда QUIC (задача 66): его собственный
    первый полёт пойдёт тем же числом датаграмм той же длины, что у клиента.
@@ -267,6 +268,11 @@ void d2k_verify_quic_form_set(const d2k_quic_form *form);
 void d2k_verify_quic_read_all_set(int on);
 /* Require a full HTTP/3 response and set its deadline independently of TLS. */
 void d2k_verify_quic_full_response_set(int wait_ms);
+/* GET / can return 404 on a working content server. Only a complete
+   response with transport progress can prove a transfer. */
+static inline int d2k_quic_transfer_status(int status) {
+    return (status >= 200 && status < 400) || status == 404;
+}
 unsigned d2k_verify_budget_get(void);
 
 /* Пакеты TCP с данными обеих сторон на сокете: TCP_INFO data_segs_in +

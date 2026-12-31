@@ -17,10 +17,11 @@
  * client's recent A reply. Never infer an SNI or start a plan. */
 struct dns_syn_entry {
     uint8_t client[4],ip[4],seq[4],port[2];
+    uint8_t terminal; /* optional second string in name, exact CNAME owner */
     unsigned via6; /* 0 for native IPv4, otherwise the matching A reply generation */
     int64_t until,first,last,quiet;
     unsigned attempts,ambiguous;
-    int64_t answered_until;
+    int64_t answered_until,chain_until;
     char name[256];
 };
 /* AAAA can arrive over IPv4 DNS and the client can use a privacy IPv6.
@@ -204,23 +205,58 @@ static inline unsigned dns_syn_names(struct dns_syn_table *t,const uint8_t *pack
 }
 static inline void dns_syn_answer(struct dns_syn_table *t,const d2k_dns_answer *a,int64_t now) {
     if(a->family!=4||a->type!=1||!a->question[0])return;
+    /* A resolver may refresh the terminal RRset under its own name.
+       Only join a chain actually observed for this client and address.
+       A second origin remains ambiguous, even with the same CNAME. Long
+       pairs keep the conservative behaviour without growing the table. */
+    size_t off=strlen(a->question)+1;
+    int chain=a->name[0] && strcasecmp(a->name,a->question);
+    int remember=chain && !dns_syn_whatsapp(a->question) && !dns_syn_whatsapp(a->name) &&
+                 off+strlen(a->name)+1<=sizeof t->row[0][0].name;
+    int64_t until=now+1000*(a->ttl<60?a->ttl:60);
+    unsigned linked=0;
     /* An updated RRset supersedes previous addresses for this question. */
     for(unsigned i=0;i<64;i++)for(unsigned k=0;k<4;k++) {
         struct dns_syn_entry *e=&t->row[i][k];
-        if(e->until<=now||e->ambiguous||memcmp(e->client,a->client,4)||
-           strcasecmp(e->name,a->question))continue;
+        if(e->until<=now||e->ambiguous||memcmp(e->client,a->client,4))continue;
+        int owner=!e->via6 && e->terminal && !strcasecmp(e->name+e->terminal,a->question);
+        int reverse=remember && !e->via6 && !e->terminal && !strcasecmp(e->name,a->name);
+        if(!owner && !reverse && strcasecmp(e->name,a->question))continue;
         size_t j=0;
         while(j<a->count&&memcmp(e->ip,a->addresses[j],4))j++;
-        if(j==a->count||!a->ttl)e->until=0;
+        if(j==a->count||!a->ttl) {
+            if(!reverse)e->until=0;
+        } else if(owner) {
+            if(chain)e->until=0;
+            else {
+                /* A new A for the same client and terminal replaces the
+                 * old A lifetime. The original CNAME chain still bounds it. */
+                e->until=until<e->chain_until?until:e->chain_until;
+                linked|=1u<<j;
+            }
+        } else if(reverse) {
+            /* This question supplies the original HTTPS name. Do not
+               attribute earlier SYNs to a name learned afterwards. */
+            e->attempts=0;e->answered_until=0;
+            strcpy(e->name,a->question);
+        }
     }
     if(!a->ttl)return;
     for(size_t i=0;i<a->count;i++) {
+        if(linked&(1u<<i))continue;
         struct dns_syn_entry *e=dns_syn_find(t,a->client,a->addresses[i],now,a->question);
         if(!e)continue;
         if(e->via6){e->attempts=0;e->via6=0;}
         if(!e->name[0])strcpy(e->name,a->question);
         else if(strcasecmp(e->name,a->question))e->ambiguous=1;
-        e->until=now+1000*(a->ttl<60?a->ttl:60);
+        e->terminal=0;
+        if(remember && !e->ambiguous) {
+            e->terminal=(uint8_t)off;
+            strcpy(e->name+off,a->name);
+            unsigned ttl=a->cname_ttl?a->cname_ttl:a->ttl;
+            e->chain_until=now+1000*(ttl<60?ttl:60);
+        }
+        e->until=until;
     }
 }
 /* #98: an A record received over IPv6 has no client IPv4 in its envelope.

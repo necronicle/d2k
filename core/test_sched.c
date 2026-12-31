@@ -2477,11 +2477,22 @@ static void area_failure_isolation(d2k_catalog *cat,int fd,const d2k_domain_grou
 /* Задача 54: нейтральный байт перепроверки мёртвого адреса. */
 static int ack_calls;
 static int ack_answer;
+static int ack_wait_shape,ack_cancelled;
 static char ack_last_ip[64];
 static int stub_ack(const char *ip, uint16_t port, uint32_t mark,
-                    const volatile sig_atomic_t *stop, int *probes) {
-    (void)port; (void)mark; (void)stop;
+                    const volatile sig_atomic_t *stop, int *probes, int pair_allowed) {
+    (void)pair_allowed;
+    (void)port; (void)mark;
     ack_calls++;
+    if(ack_wait_shape && ack_calls==1){
+        pthread_mutex_lock(&snapshot_mu);
+        snapshot_entered=1;
+        pthread_cond_broadcast(&snapshot_cv);
+        while(!snapshot_release)pthread_cond_wait(&snapshot_cv,&snapshot_mu);
+        ack_cancelled=*stop!=0;
+        pthread_mutex_unlock(&snapshot_mu);
+        if(ack_cancelled)return -1;
+    }
     snprintf(ack_last_ip, sizeof ack_last_ip, "%s", ip ? ip : "");
     if (probes) *probes = ack_answer > 0 ? 1 : 3;
     return ack_answer;
@@ -3226,20 +3237,18 @@ static d2k_voice_res stub_unconfirmed_voice(const d2k_voice_opt *opt) {
 
 /* 03.12.2026: на порту первой попытки тихо, ответ приходит при смене порта. */
 static int other_voice_port_replied;
-static int query_voice_fixture(const uint8_t ip[16], int family, uint16_t port_be, int proto) {
+static int query_voice_fixture(const d2k_ct_tuple *flow, d2k_voice_progress *p) {
+    (void)p;
     static const char silent[] = "ipv4 2 udp 17 30 src=192.168.1.67 dst=127.0.0.1 "
         "sport=40212 dport=50004 packets=8 bytes=800 src=127.0.0.1 dst=192.168.1.67 "
         "sport=50004 dport=40212 packets=0 bytes=0";
     static const char answered[] = "ipv4 2 udp 17 30 src=192.168.1.67 dst=127.0.0.1 "
         "sport=58637 dport=50004 packets=8 bytes=800 src=127.0.0.1 dst=192.168.1.67 "
         "sport=50004 dport=58637 packets=12 bytes=11485";
-    d2k_ct_tuple server = {0};
-    server.family = family;
-    server.proto = proto;
-    memcpy(server.dst, ip, sizeof server.dst);
-    memcpy(server.dport_be, &port_be, sizeof port_be);
-    return ct_proc_server_reply(silent, &server) ||
-           (other_voice_port_replied && ct_proc_server_reply(answered, &server));
+    d2k_ct_info info;
+    return (d2k_ct_proc_line_match(silent,flow,&info) && info.reply_pkts) ||
+           (other_voice_port_replied && d2k_ct_proc_line_match(answered,flow,&info) &&
+            info.reply_pkts && info.orig_pkts);
 }
 
 /* 03.12.2026: перезапуск должен вернуть тот же arm до первого звонка. */
@@ -3314,6 +3323,11 @@ static void test_voice_restart(int fd, const d2k_catalog *catalog) {
                           "no scoped trial for recheck confirmation");
                     voice_execution_fixture(&ap);
                     d2k_sched_event(s,&ap);
+                    d2k_ev reply=ap;
+                    reply.kind=D2K_EV_EXCHANGE;
+                    reply.code=D2K_UDP_PROOF_VOICE_DISCOVERY;
+                    voice_reply_fixture(&reply,&ap);
+                    d2k_sched_event(s,&reply);
                     tick_frozen(s);
                     ack_service_install(s);
                     CHECK(!sent_command_prefix_count(D2K_CMD_DEL_ADDR_PROBE,key,sizeof key) &&
@@ -3478,7 +3492,19 @@ static void test_voice_watch(int fd, int answered) {
         skip_ahead(s, 3000);
         CHECK(!sent_command_count(D2K_CMD_DEL_ADDR_PROBE, NULL, 0),
               "молчание первой пятёрки досрочно сняло голосовой опыт");
-        skip_ahead(s, 11999);
+        /* A second socket to the same server has data, but no APPLIED for
+           that port belongs to this trial yet. */
+        other_voice_port_replied = 1;
+        skip_ahead(s, 1000);
+        CHECK(!sent_command_count(D2K_CMD_SET_ENDPOINT_BOUND, NULL, 0) && !cU.n_boxes,
+              "чужой порт подтвердил ещё молчащий голосовой опыт");
+        other_voice_port_replied = 0;
+        if (answered) {
+            ap.high_port = 58637;
+            ap.execution_id++;
+            d2k_sched_event(s, &ap);
+        }
+        skip_ahead(s, 10999);
         CHECK(!sent_command_count(D2K_CMD_DEL_ADDR_PROBE, NULL, 0),
               "опыт снят до конца 15-секундного окна");
         other_voice_port_replied = answered;
@@ -5397,6 +5423,73 @@ exact_program_test:
             d2k_sched_free(s);
         }
         d2k_catalog_free(&early);
+        /* A filtered reset on an already planned TLS connection can be
+           followed by complete silence on this endpoint. Only the neutral
+           check can establish address failure, never the reset by itself. */
+        const struct { uint8_t reason, planned; int ack, expect_check, expect_dns, late; } cuts[] = {
+            {D2K_SUSPECT_RST_CUT, D2K_LINK_PLANNED_YES, 0, 1, 1, 0},
+            {D2K_SUSPECT_RST_CUT, D2K_LINK_PLANNED_YES, 1, 1, 0, 0},
+            {D2K_SUSPECT_RST_CUT, D2K_LINK_PLANNED_YES,-1, 1, 0, 0},
+            {D2K_SUSPECT_RST_CUT, D2K_LINK_PLANNED_NO,  0, 0, 0, 0},
+            {D2K_SUSPECT_RST,     D2K_LINK_PLANNED_YES, 0, 0, 0, 0},
+            {D2K_SUSPECT_RST_CUT, D2K_LINK_PLANNED_YES, 0, 1, 1, 1},
+            {D2K_SUSPECT_RST_CUT, D2K_LINK_PLANNED_YES, 1, 1, 0, 1},
+            {D2K_SUSPECT_RST_CUT, D2K_LINK_PLANNED_YES,-1, 1, 0, 1},
+            {D2K_SUSPECT_REPEAT,  D2K_LINK_PLANNED_NO,  0, 1, 1, 1},
+            {D2K_SUSPECT_REPEAT,  D2K_LINK_PLANNED_NO,  1, 1, 0, 1}
+        };
+        for(size_t i=0;i<sizeof cuts/sizeof cuts[0];i++){
+            d2k_catalog cutcat={0};
+            s=d2k_sched_new(&cutcat,sv[0],0x2d);
+            CHECK(s!=NULL,"filtered reset DNS scheduler");
+            if(!s)continue;
+            unsigned calls=0;
+            d2k_sched_on_address_failure(s,record_address_failure,&calls);
+            uint16_t saved_port=g_server_port;
+            g_server_port=443;
+            tcp_calls=ack_calls=0; ack_answer=cuts[i].ack;
+            ack_wait_shape=cuts[i].late;ack_cancelled=0;
+            snapshot_entered=snapshot_release=0;
+            tcp_answer=D2K_V_INCONCLUSIVE;
+            d2k_ev hello=ev_hello(6,41470+i,"dead.address.example");
+            hello.family=4;
+            d2k_sched_event(s,&hello);
+            d2k_ev reset=ev_suspect(6,41470+i);
+            reset.family=4;
+            reset.code=cuts[i].reason;reset.planned=cuts[i].planned;
+            reset.client_shape=D2K_SHAPE_MODERN;
+            d2k_sched_event(s,&reset);
+            d2k_ev shape=hello;
+            if(cuts[i].late){
+                /* A late ClientHello supersedes the TLS profile, but the
+                 * address question is independent of both. */
+                struct timespec until;
+                clock_gettime(CLOCK_REALTIME,&until);until.tv_sec+=3;
+                pthread_mutex_lock(&snapshot_mu);
+                while(!snapshot_entered && !pthread_cond_timedwait(&snapshot_cv,&snapshot_mu,&until)){}
+                CHECK(snapshot_entered,"address question must start");
+                pthread_mutex_unlock(&snapshot_mu);
+                shape.kind=D2K_EV_SHAPE;
+                CHECK(!d2k_hello_from_profile(D2K_SHAPE_MODERN,hello.name,shape.shape,
+                          sizeof shape.shape,&shape.shape_len),"late ClientHello fixture");
+                d2k_sched_event(s,&shape);
+                pthread_mutex_lock(&snapshot_mu);
+                snapshot_release=1;pthread_cond_broadcast(&snapshot_cv);
+                pthread_mutex_unlock(&snapshot_mu);
+            }
+            settle(s);
+            CHECK(!ack_cancelled,"late ClientHello interrupted the neutral address check");
+            CHECK(ack_calls==cuts[i].expect_check,"wrong early address check on filtered reset");
+            CHECK(calls==(unsigned)cuts[i].expect_dns,"only confirmed address failure requests DNS");
+            CHECK(tcp_calls==!cuts[i].expect_dns,"address failure must preempt TLS classification");
+            if(cuts[i].late && !cuts[i].expect_dns)
+                CHECK(tcp_last_wire==shape.shape_len && tcp_last_wire<=sizeof tcp_last_trig &&
+                      !memcmp(tcp_last_trig,shape.shape,tcp_last_wire),
+                      "after address check TLS must use the late client bytes");
+            g_server_port=saved_port;
+            d2k_sched_free(s);d2k_catalog_free(&cutcat);
+            ack_wait_shape=0;
+        }
         d2k_sched_tcp_ack_hook = NULL;
         tcp_answer = D2K_V_OPAQUE;
     }
@@ -6143,13 +6236,21 @@ rx_short_test:
         quic_answer = D2K_V_OPAQUE;
     }
 
-    /* Найденное плечо — обычный кандидат, QUIC не снимается. */
-    {
+    /* После двух прямых обрывов даже найденное плечо должно провести
+       ответ целиком и пройти проверку бюджета. Проверить оба условия
+       независимо, включая старую фикстуру с одними заголовками 200. */
+    for (int complete = 0; complete <= 1; complete++)
+    for (int passed = 0; passed <= 1; passed++) {
         d2k_catalog cq = {0};
         d2k_sched *s = d2k_sched_new(&cq, sv[0], 0x2d);
+        CHECK(s != NULL, "QUIC: планировщик для проверки передачи");
         if (s) {
             settle(s);
             forget_sent();
+            ver_calls = 0;
+            quic_complete_fixture = complete;
+            ver_budget_n = passed;
+            ver_budget_seq[0] = D2K_BUDGET_PASSED;
             quic_calls = 0; quic_answer = D2K_V_OPAQUE;
             d2k_ev h = ev_hello(17, 41096, "quic-arm.test");
             d2k_sched_event(s, &h);
@@ -6158,9 +6259,18 @@ rx_short_test:
             su.planned = D2K_LINK_PLANNED_NO;
             d2k_sched_event(s, &su);
             settle(s);
-            CHECK(quic_calls == 1 && sent_quic_deny("quic-arm.test") == 0,
-                  "QUIC снят при найденном плече");
+            CHECK(quic_calls == 1 && quic_last_data_cut == 1,
+                  "QUIC: нужен один замер обрыва передачи");
+            if (complete && passed) {
+                CHECK(ver_calls == D2K_QUIC_REPEATS, "QUIC: не повторена полная передача");
+                CHECK(!sent_quic_deny("quic-arm.test"), "QUIC снят при проверенном плече");
+            } else {
+                CHECK(ver_calls == 1, "QUIC: повторена неподтверждённая передача");
+                CHECK(sent_quic_deny("quic-arm.test") == 1,
+                      "QUIC: кандидат без полной передачи и бюджета отменил переход на TCP");
+            }
             d2k_sched_free(s);
+            ver_budget_n = quic_complete_fixture = 0;
         }
         d2k_catalog_free(&cq);
     }

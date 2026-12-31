@@ -19,6 +19,10 @@ void d2k_dns_cache_free(d2k_dns_cache *);
 void d2k_dns_cache_clear(d2k_dns_cache *);
 size_t d2k_dns_cache_bytes(void);
 int d2k_dns_cache_public_v4(const uint8_t ip[4]);
+/* A prior two-way CNAME link may identify the HTTPS name to recheck.
+ * Never returns addresses or extends a lease. */
+int d2k_dns_cache_owner_hint(d2k_dns_cache *,const char *terminal,
+                             const uint8_t failed[4],char original[254]);
 int d2k_dns_cache_store(d2k_dns_cache *, const char *name,
                         const uint8_t *ipv4, size_t count, uint32_t ttl, uint64_t now);
 /* Zero means leave the original DNS path untouched, including on malformed input.
@@ -36,5 +40,10 @@ int d2k_dns_store(d2k_dns_cache *,const char *,const uint8_t *,size_t,uint32_t,u
 int d2k_dns_store_answer(d2k_dns_cache *,const char *,const uint8_t *,size_t,uint32_t,uint64_t,
                          const d2k_dns_origin *,const char *canonical);
 uint64_t d2k_dns_cache_timer(d2k_dns_cache *,uint64_t,char [254],d2k_dns_origin *);
-size_t d2k_dns_cache_lookup(d2k_dns_cache *,const uint8_t *,size_t,uint8_t *,size_t,uint64_t,char [254],d2k_dns_origin *);
+/* Client activity can request verification, never extend the reply TTL. */
+void d2k_dns_cache_client(d2k_dns_cache *,const char *name,const uint8_t *ip,unsigned width,uint64_t now);
+/* Only the failed origin can be reported on expiry, never a stale address.
+ * A CNAME's optional lookup key has no HTTPS identity of its own. */
+size_t d2k_dns_cache_lookup(d2k_dns_cache *,const uint8_t *,size_t,uint8_t *,size_t,uint64_t,
+                            char [254],d2k_dns_origin *,d2k_dns_origin *expired);
 #endif

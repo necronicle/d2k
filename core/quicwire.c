@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -332,16 +332,32 @@ int d2k_qw_initial_secret(uint32_t version, const uint8_t *dcid, size_t dcid_len
                                  out, 32);
 }
 
+static int packet_keys(uint32_t version, const uint8_t secret[32], d2k_qw_keys *out) {
+    return d2k_hkdf_expand_label(secret, label_key(version), out->key, sizeof out->key) ||
+           d2k_hkdf_expand_label(secret, label_iv(version), out->iv, sizeof out->iv);
+}
+
 int d2k_qw_keys_from_secret(uint32_t version, const uint8_t secret[32],
                             d2k_qw_keys *out) {
     if (!secret || !out) { return -1; }
     memset(out, 0, sizeof *out);
-    if (d2k_hkdf_expand_label(secret, label_key(version), out->key, sizeof out->key) != 0 ||
-        d2k_hkdf_expand_label(secret, label_iv(version), out->iv, sizeof out->iv) != 0 ||
+    if (packet_keys(version, secret, out) ||
         d2k_hkdf_expand_label(secret, label_hp(version), out->hp, sizeof out->hp) != 0) {
         return -1;
     }
     out->have = 1;
+    return 0;
+}
+
+int d2k_qw_update_keys(uint32_t version, uint8_t secret[32], d2k_qw_keys *keys) {
+    if (!secret || !keys || !keys->have) return -1;
+    const char *label = version == D2K_QW_V2 ? "quicv2 ku" : "quic ku";
+    uint8_t next[32];
+    d2k_qw_keys updated = *keys;
+    if (d2k_hkdf_expand_label(secret, label, next, sizeof next) ||
+        packet_keys(version, next, &updated)) return -1;
+    memcpy(secret, next, sizeof next);
+    *keys = updated;
     return 0;
 }
 
@@ -404,8 +420,16 @@ size_t d2k_qw_seal(const d2k_qw_keys *k, int long_hdr,
 int d2k_qw_open(const d2k_qw_keys *k, const d2k_qw_hdr *h,
                 const uint8_t *p, uint64_t largest_pn,
                 uint8_t *plain, size_t *plain_len, uint64_t *pn_out) {
+    return d2k_qw_open_phase(k, h, p, largest_pn, plain, plain_len, pn_out, NULL, NULL);
+}
+
+int d2k_qw_open_phase(const d2k_qw_keys *k, const d2k_qw_hdr *h,
+                      const uint8_t *p, uint64_t largest_pn,
+                      uint8_t *plain, size_t *plain_len, uint64_t *pn_out,
+                      const d2k_qw_phase *phase, int *step) {
     if (!k || !k->have || !h || !p || !plain || !plain_len) { return -1; }
     if (h->long_hdr && h->type == D2K_QW_LT_RETRY) { return -1; }
+    if (h->pn_offset > h->packet_len || h->packet_len - h->pn_offset < 20) return -1;
 
     size_t sample_off = h->pn_offset + 4;
     uint8_t mask[16];
@@ -432,6 +456,15 @@ int d2k_qw_open(const d2k_qw_keys *k, const d2k_qw_hdr *h,
     for (size_t i = 0; i < pn_len; i++) { truncated = (truncated << 8) | pn_bytes[i]; }
     uint64_t pn = d2k_qw_pn_decode(largest_pn, truncated, pn_len);
 
+    /* One header removal, one AEAD check. A different bit is only a hint
+       until authentication succeeds. Never derive keys on a failed packet. */
+    int change = 0;
+    if (!h->long_hdr && phase && ((byte0 >> 2) & 1u) != phase->bit) {
+        change = phase->previous.have && pn < phase->first_pn ? -1 : 1;
+        k = change < 0 ? &phase->previous : &phase->next;
+        if (!k->have) return -1;
+    }
+
     size_t aad_len = h->pn_offset + pn_len;
     uint8_t aad[D2K_QW_MAX_DGRAM];
     if (aad_len > sizeof aad) { return -1; }
@@ -454,6 +487,7 @@ int d2k_qw_open(const d2k_qw_keys *k, const d2k_qw_hdr *h,
 
     *plain_len = ct_len - 16;
     if (pn_out) { *pn_out = pn; }
+    if (step) *step = change;
     return 0;
 }
 

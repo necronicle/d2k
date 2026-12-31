@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -68,7 +68,7 @@ int d2k_key_make(d2k_key *k, uint8_t proto, const uint8_t *src_ip4, const uint8_
     return src_is_low;
 }
 
-enum { SLOT_FREE = 0, SLOT_USED = 1 };
+enum { SLOT_FREE = 0, SLOT_USED = 1, SLOT_SCHEDULED = 2 };
 
 int d2k_key_make_addr(d2k_key *k, uint8_t proto,
                      const d2k_addr *src, const d2k_addr *dst,
@@ -291,7 +291,7 @@ static void remove_at(d2k_table *t, size_t hole) {
         if (movable) {
             d2k_flow_protocol_storage *vacant = t->slots[hole].storage;
             t->slots[hole] = t->slots[j];
-            t->state[hole] = SLOT_USED;
+            t->state[hole] = t->state[j];
             t->slots[j].storage = vacant;
             t->state[j] = SLOT_FREE;
             t->slots[j].in_use = 0;
@@ -309,7 +309,7 @@ d2k_flow *d2k_track_get(d2k_table *t, const d2k_key *k, uint64_t now_ns) {
 
     for (size_t probe = 0; probe < t->cap; probe++) {
         size_t s = (i + probe) & mask;
-        if (t->state[s] == SLOT_USED) {
+        if (t->state[s] != SLOT_FREE) {
             if (key_eq(&t->slots[s].key, k)) {
                 t->slots[s].last_ns = now_ns;
                 return &t->slots[s];
@@ -384,12 +384,29 @@ void d2k_track_remove(d2k_table *t, const d2k_key *k) {
     }
 }
 
+void d2k_track_schedule(d2k_table *t, d2k_flow *f) {
+    t->state[f - t->slots] = SLOT_SCHEDULED;
+}
+
+uint64_t d2k_track_run_scheduled(d2k_table *t, uint64_t (*fn)(void *, d2k_flow *), void *ctx) {
+    /* Scan just the occupancy bytes. Do not load every flow for a timer. */
+    uint64_t next = 0;
+    uint8_t *p = t->state, *end = p + t->cap;
+    while (p < end && (p = memchr(p, SLOT_SCHEDULED, (size_t)(end - p))) != NULL) {
+        uint64_t due = fn(ctx, &t->slots[p - t->state]);
+        if (!due) { *p = SLOT_USED; }
+        else if (!next || due < next) { next = due; }
+        p++;
+    }
+    return next;
+}
+
 void d2k_track_walk(d2k_table *t, void (*fn)(void *ctx, d2k_flow *f), void *ctx) {
     if (!t || !fn) {
         return;
     }
     for (size_t s = 0; s < t->cap; s++) {
-        if (t->state[s] == SLOT_USED) {
+        if (t->state[s] != SLOT_FREE) {
             fn(ctx, &t->slots[s]);
         }
     }
@@ -409,7 +426,7 @@ size_t d2k_track_expire(d2k_table *t, uint64_t now_ns, uint64_t idle_ns,
            беззнаковое, и при времени, ушедшем назад, разность становится
            огромной — истечение молча снесло бы ВСЮ таблицу. Часы обязаны быть
            монотонными, но обязанность и гарантия — разные вещи. */
-        while (t->state[s] == SLOT_USED &&
+        while (t->state[s] != SLOT_FREE &&
                !t->slots[s].late_watch &&
                (!t->slots[s].record_shift_active || t->slots[s].record_fin_acked == 3) &&
                now_ns >= t->slots[s].last_ns &&
@@ -436,7 +453,7 @@ size_t d2k_track_remove_if(d2k_table *t, int (*gone)(void *ctx, const d2k_flow *
     /* Как в d2k_track_expire: remove_at двигает записи назад, ячейку после
        удаления надо перепроверить. */
     for (size_t s = 0; s < t->cap; s++) {
-        while (t->state[s] == SLOT_USED && gone(ctx, &t->slots[s])) {
+        while (t->state[s] != SLOT_FREE && gone(ctx, &t->slots[s])) {
             remove_at(t, s);
             freed++;
         }

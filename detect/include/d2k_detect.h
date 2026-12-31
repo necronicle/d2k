@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -369,6 +369,7 @@ typedef struct {
     /* Замер НЕ СОСТОЯЛСЯ из-за истечения нашего срока на подключение
      * (d2k_dial_deadline_err): это не отказ цели и не неубедительный замер. */
     int  dial_deadline;
+    int  questions_pending; /* ordinary measurement period ended between questions */
 
     int  trigger_len;
     int  boundary;    /* первая позиция разреза, которая УЖЕ не проходит */
@@ -500,6 +501,8 @@ typedef struct {
      * при seed_repeats == repeats (после умолчаний). err непуст — была ошибка
      * транспорта (has_err у донора). Зондов база в этом прогоне не тратит. */
     int  seed_whole;
+    int  parallel_base; /* scheduler admits the three ordinary whole TCP sockets */
+    int  require_ack_mark; /* scheduler address evidence must use the requested route */
     int  seed_repeats;
     int  seed_pass;
     int  seed_fail;
@@ -595,6 +598,9 @@ int  d2k_raw_probe_handshake(const uint8_t ip4[4], uint16_t port,
  * не наблюдается (err заполнен, соединения не было). */
 int d2k_probe_data_ack(const char *host, const char *port, const d2k_opts *opt,
                        char *err, size_t errcap);
+/* Only after one full silent sample. Return 0 only after two more complete
+ * observation periods, 1 at the first response, -1 on error or cancellation. */
+int d2k_probe_data_ack_pair(const char *host,const char *port,const d2k_opts *opt,int *used);
 
 /* --- гипотезы (poison.c) ------------------------------------------------ */
 int d2k_raw_probe_handshake_family(const uint8_t *ip, uint8_t family, uint16_t port,

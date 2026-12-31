@@ -421,7 +421,7 @@ static int n16_history_point(const n16_service *n,const n16_lane *l,
     return 1;
 }
 
-static int n16_next_point(n16_service *n,n16_lane *l,n16_target *dst,int64_t now) {
+static int n16_next_point(const n16_service *n,n16_lane *l,n16_target *dst,int64_t now) {
     unsigned prior=l->resume.until>now?l->resume.control:l->proof->control;
     if(l->cursor<0) {
         l->cursor=0;
@@ -679,6 +679,28 @@ static void n16_accept(n16_service *n,n16_worker *w,int64_t now) {
     }
 }
 
+/* A restored network can make several forms due at once. Preview the next
+ * point only for siblings of an active measurement. The worker resolves the
+ * address outside the lock, so compare immutable control IDs, never read a
+ * concurrently resolved IP. History points already have a fixed address. */
+static int n16_point_busy(const n16_service *n,const n16_lane *l,int64_t now) {
+    n16_target next;
+    const n16_target *p=l->cut?&l->cut->target:NULL;
+    for(unsigned k=0;k<N16_THREADS;k++) {
+        const n16_worker *w=n->workers+k;
+        const n16_job *j=&w->job;
+        if(w->state==IDLE || w->state==FINISHED || j->scope.family!=l->scope.family ||
+           j->scope.asn!=l->scope.asn || !n16_current(n,j))continue;
+        if(!p) {
+            n16_lane preview=*l;
+            if(!n16_next_point(n,&preview,&next,now))return 0;
+            p=&next;
+        }
+        if(p->control==j->target.control && (p->control || !strcmp(p->ip,j->target.ip)))return 1;
+    }
+    return 0;
+}
+
 static n16_lane *n16_pick(n16_service *n,int64_t now) {
     n16_lane *best=NULL;
     int score=-100000;
@@ -686,11 +708,13 @@ static n16_lane *n16_pick(n16_service *n,int64_t now) {
         for(unsigned sh=0;sh<N16_FORMS;sh++)for(unsigned i=1;i<=D2K_TCP16_COUNT;i++) {
             n16_lane *l=&n->lanes[f][sh][i];
             if(!l->enabled || l->busy || l->due>now)continue;
-            if(l->done)n16_begin(l,now);
+            /* Rank and compare the point that will actually be dispatched. */
+            if(l->done || (l->cut && (now<l->cut->time || now-l->cut->time>=T16_RETRY)))
+                n16_begin(l,now);
             int rank=10*l->priority+(l->proof->verdict==N16_CUT?25:0)-
                 (l->cursor>0?4:0)-(int)sh;
             if(l->cut)rank=l->cut->failed<2?100:-10;
-            if(!best || rank>score) { best=l;score=rank; }
+            if((!best || rank>score) && !n16_point_busy(n,l,now)) { best=l;score=rank; }
         }
     return best;
 }
@@ -703,10 +727,6 @@ static void n16_dispatch(n16_service *n,n16_worker *w,int64_t now) {
         unsigned f=l->scope.family==6;
         *j=(n16_job){.lane=l,.scope=l->scope,.generation=n->generation[f],.line=n->line[f]};
         if(l->cut) {
-            if(now<l->cut->time || now-l->cut->time>=T16_RETRY) {
-                n16_begin(l,now);
-                continue;
-            }
             const char *name=n16_choose(n,l,now);
             if(!name || !n16_program_make(&j->program,name,l->scope.shape,n->send_cap)) {
                 n16_defer(n,l,now);
@@ -857,7 +877,7 @@ n16_service *n16_start(const struct t16_history *h,int fd,uint32_t direct,uint32
     n->save_at=now+60;
     if(pthread_mutex_init(&n->lock,NULL)) { free(n);return NULL; }
     if(pthread_cond_init(&n->cond,NULL)) { pthread_mutex_destroy(&n->lock);free(n);return NULL; }
-    if(pipe(n->wake))goto fail;
+    if(pipe(n->wake)<0)goto fail;
     for(unsigned i=0;i<2;i++) {
         int flags=fcntl(n->wake[i],F_GETFL,0);
         if(flags<0 || fcntl(n->wake[i],F_SETFL,flags|O_NONBLOCK) ||

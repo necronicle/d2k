@@ -969,6 +969,38 @@ static void test_acked_hello_reset_without_tls_reply(void) {
    прислал прикладные данные, поэтому причиной поиска может стать только
    воспроизводимый обрыв ответа, измеренный контроллером. */
 static void test_late_rst_after_tls_appdata(void) {
+    /* DNS refresh and client on the same target. Replies and RSTs do not
+       carry the outbound socket mark. Only the source port differs. */
+    {
+        d2k_session *both=d2k_session_new(64,64);
+        CHECK(both!=NULL,"DNS and client session");
+        if(!both)return;
+        uint8_t hello[512],pkt[1024],buf[8192];
+        const uint8_t app[]={0x17,3,3,0,1,0};
+        d2k_result result;
+        size_t hlen=build_hello(hello);
+        size_t n=build_pkt(pkt,47804,0x18,hello,hlen);
+        d2k_session_packet(both,pkt,n,1000,buf,sizeof buf,&result);
+        size_t shapes=count_kind(both,D2K_JRN_SHAPE);
+        n=build_pkt(pkt,47805,0x18,hello,hlen);
+        d2k_session_packet_probe(both,pkt,n,2000,buf,sizeof buf,&result);
+        n=build_rev_pkt(pkt,47805,0x18,app,sizeof app);
+        d2k_session_packet(both,pkt,n,3000,buf,sizeof buf,&result);
+        n=build_rev_pkt(pkt,47805,0x14,NULL,0);
+        d2k_session_packet(both,pkt,n,4000,buf,sizeof buf,&result);
+        CHECK(count_kind(both,D2K_JRN_HELLO_SNI)==1 &&
+              count_kind(both,D2K_JRN_SHAPE)==shapes &&
+              !count_kind(both,D2K_JRN_EXCHANGE) && !last_suspect(both),
+              "DNS address verification leaked into client events");
+        n=build_rev_pkt(pkt,47804,0x18,app,sizeof app);
+        d2k_session_packet(both,pkt,n,5000,buf,sizeof buf,&result);
+        n=build_rev_pkt(pkt,47804,0x14,NULL,0);
+        d2k_session_packet(both,pkt,n,6000,buf,sizeof buf,&result);
+        const d2k_jrn_entry *e=last_suspect(both);
+        CHECK(count_kind(both,D2K_JRN_EXCHANGE)==1 && e &&
+              e->code==D2K_SUSPECT_RST_AFTER_APP,"parallel client failure lost");
+        d2k_session_free(both);
+    }
     for (unsigned variant = 0; variant < 4; variant++) {
         d2k_session *bad_session = d2k_session_new(64, 64);
         CHECK(bad_session != NULL, "invalid TLS late-close session");
@@ -3756,7 +3788,7 @@ int main(void) {
         uint8_t trial[16] = {0xd2, 0x12};
         d2k_session *g = d2k_session_new(64, 64);
         uint16_t cport = 45020;
-        uint16_t cport_be = (uint16_t)((cport >> 8) | ((cport & 0xff) << 8));
+        uint16_t cport_be = htons(cport);
         n = build_pkt(pkt, cport, 0x02, NULL, 0);
         d2k_session_packet(g, pkt, n, 1000, buf, sizeof buf, &r);
         n = build_rev_pkt(pkt, cport, 0x12, NULL, 0);
@@ -3934,7 +3966,7 @@ int main(void) {
         d2k_plan_load(plan_bytes, sizeof plan_bytes, &probe, err, sizeof err);
         const uint8_t *key = (const uint8_t *)"1.2.3.4";
         CHECK(probe && d2k_plantab_set_name_family(d2k_session_plans(g), key, 7, 1,
-                  probe, D2K_PLAN_SHAPE_MODERN, (uint16_t)((44001 >> 8) | ((44001 & 0xff) << 8)), 4) == 0,
+                  probe, D2K_PLAN_SHAPE_MODERN, htons(44001), 4) == 0,
               "без SNI: пробная запись порта с ключом-адресом");
         n = build_pkt(pkt, 44001, 0x18, nosni, nl);
         d2k_session_packet_probe(g, pkt, n, 1000, buf, sizeof buf, &r);

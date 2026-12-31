@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -732,7 +732,50 @@ static void family_fallback_proof(void) {
     unlink(path);d2k_sched_free(s);d2k_catalog_free(&cat);
 }
 
+static void ipv6_failed(void *ctx,const char *name,const char *ip,uint16_t port) {
+    assert(!strcmp(name,"origin.example.test") && !strcmp(ip,"2001:db8::11") && port==443);
+    (*(unsigned *)ctx)++;
+}
+
+/* A confirmed failure and its recovery belong to the original AAAA, even
+ * when an adjacent endpoint answers first. Never enqueue a bare address. */
+static void ipv6_address_refresh(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    assert(s);
+    task *t=calloc(1,sizeof *t);
+    assert(t);
+    unsigned calls=0;
+    d2k_sched_on_address_failure(s,ipv6_failed,&calls);
+    t->transport=6;t->port=443;t->family=6;
+    strcpy(t->name,"origin.example.test");
+    strcpy(t->ip,"2001:db8::11");
+    t->by_addr=1;
+    dead_step(s,t);
+    assert(!calls);
+    dead_clear(s,t);
+    t->by_addr=0;
+    dead_step(s,t);
+    dead_address *d=dead_find(s,t->name,6,6,t->ip);
+    assert(calls==1 && d && d->dns_retry_ms>s->now_ms);
+    for(int i=0;i<2;i++) {
+        d2k_ev e={.kind=D2K_EV_HELLO,.transport=6,.family=6,
+                  .low_port=443,.high_port=(uint16_t)(41442+i)};
+        strcpy(e.name,t->name);
+        assert(inet_pton(AF_INET6,i?t->ip:"2001:db8::12",e.low_ip)==1);
+        assert(inet_pton(AF_INET6,"fd00::15",e.high_ip)==1);
+        d2k_sched_event(s,&e);
+        e.kind=D2K_EV_EXCHANGE;e.server_hello=1;e.planned=D2K_LINK_PLANNED_NO;
+        e.code=22;e.seen_types=0x0c;e.num=1380;e.name[0]=0;
+        d2k_sched_event(s,&e);
+        assert(!!d->dns_retry_ms==!i && calls==1);
+    }
+    free(t);
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
 int main(void) {
+    ipv6_address_refresh();
     family_fallback_proof();
     journal_driven_dns();
     named_flow_address_history();

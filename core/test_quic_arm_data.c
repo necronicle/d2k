@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -50,10 +50,12 @@ static int fails;
 /* --- стенд: UDP-сервер с режимами ответа ------------------------------- */
 
 enum { M_SILENT, M_BOUND, M_RETRY, M_RETRY_BADTAG, M_RETRY_FOREIGN, M_RETRY_NOTOKEN, M_RETRY_NOSCID,
-       M_RETRY_SCID_IS_DCID, M_RETRY_BIG, M_VN, M_FAKE_KEYS, M_WRONG_CID, M_HELLO_ONLY };
+       M_RETRY_SCID_IS_DCID, M_RETRY_BIG, M_VN, M_FAKE_KEYS, M_WRONG_CID, M_HELLO_ONLY,
+       M_ONE_HELLO, M_TOGETHER, M_SNAP_RETRY, M_SNAP_OTHER, M_SNAP_CANCEL };
 
 #define MAX_SEEN 256
 static volatile int g_mode;
+static volatile sig_atomic_t snap_cancel;
 static int g_fd = -1;
 static uint16_t g_seen_port[MAX_SEEN];
 static size_t g_seen_token[MAX_SEEN]; /* длина токена Initial (после Retry) */
@@ -81,7 +83,8 @@ static size_t server_initial(const uint8_t *key_dcid, size_t key_len,
     if (d2k_qw_initial_secret(D2K_QW_V1, key_dcid, key_len, D2K_QW_SERVER, secret) != 0 ||
         d2k_qw_keys_from_secret(D2K_QW_V1, secret, &k) != 0) return 0;
     uint8_t body[40] = {0x02, 0x00, 0x00, 0x00, 0x00}; /* ACK 0, далее PADDING */
-    if (g_mode == M_HELLO_ONLY) {
+    if (g_mode == M_HELLO_ONLY || g_mode == M_ONE_HELLO || g_mode == M_TOGETHER ||
+        g_mode == M_SNAP_RETRY || g_mode == M_SNAP_OTHER) {
         /* CRYPTO offset 0, начало ServerHello. Сервер не отправляет HTTP. */
         const uint8_t start[] = {6, 0, 4, 2, 0, 0, 80};
         memcpy(body, start, sizeof start);
@@ -117,6 +120,10 @@ static long first_crypto_off(const uint8_t *p, size_t n) {
 
 static void *stand_run(void *arg) {
     (void)arg;
+    struct sockaddr_in pending[D2K_QUIC_REPEATS];
+    uint8_t replies[D2K_QUIC_REPEATS][128];
+    size_t sizes[D2K_QUIC_REPEATS];
+    int arrived=0;
     for (;;) {
         uint8_t buf[2048];
         struct sockaddr_in from;
@@ -171,8 +178,47 @@ static void *stand_run(void *arg) {
         size_t ol = 0;
         static const uint8_t other[8] = {9, 9, 9, 9, 9, 9, 9, 9};
         switch (g_mode) {
+        case M_TOGETHER: {
+            if(first_crypto_off(buf,(size_t)n)!=0)break;
+            int i=0;
+            while(i<arrived && pending[i].sin_port!=from.sin_port)i++;
+            if(i<arrived)break;
+            pending[i]=from;
+            sizes[i]=server_initial(dcid,h.dcid_len,scid,h.scid_len,replies[i],sizeof replies[i]);
+            if(++arrived==D2K_QUIC_REPEATS) {
+                /* A sequential implementation has already closed the first
+                   two sockets by the time this barrier releases. */
+                for(int j=arrived-1;j>=0;j--)
+                    (void)sendto(g_fd,replies[j],sizes[j],0,(struct sockaddr *)&pending[j],fl);
+                arrived=0;
+            }
+            break;
+        }
+        case M_SNAP_RETRY:
+            if(first_crypto_off(buf,(size_t)n)!=0)break;
+            if(!h.token_len) {
+                uint8_t id[8]={3,2,1};
+                memcpy(id+3,&from.sin_port,2);
+                ol=d2k_qw_retry_build(out,sizeof out,D2K_QW_V1,dcid,h.dcid_len,scid,h.scid_len,
+                                      id,sizeof id,id+3,2);
+            } else if(h.token_len==2 && !memcmp(buf+h.token_off,&from.sin_port,2) &&
+                      h.dcid_len==8 && !memcmp(dcid+3,&from.sin_port,2))
+                ol=server_initial(dcid,h.dcid_len,scid,h.scid_len,out,sizeof out);
+            break;
+        case M_SNAP_OTHER:
+            ol=server_initial(dcid,h.dcid_len,other,sizeof other,out,sizeof out);
+            break;
+        case M_SNAP_CANCEL:
+            if(first_crypto_off(buf,(size_t)n)==0)__atomic_store_n(&snap_cancel,1,__ATOMIC_RELAXED);
+            break;
+        case M_ONE_HELLO:
+            /* A previous 3/3 series can still have its trailing datagram
+               waiting on the stand when the first new packet arrives. */
+            if (first_crypto_off(buf, (size_t)n) != 0) break;
+            /* fall through */
         case M_HELLO_ONLY:
             ol = server_initial(dcid, h.dcid_len, scid, h.scid_len, out, sizeof out);
+            if (g_mode == M_ONE_HELLO) g_mode = M_SILENT;
             break;
         case M_BOUND:
             if (ours) ol = server_initial(dcid, h.dcid_len, scid, h.scid_len, out, sizeof out);
@@ -822,6 +868,39 @@ static void test_snap_frag_plan(uint16_t port) {
     CHECK(strstr(d.reason, "ServerHello 3/3") != NULL, "снимок получил три ServerHello");
     CHECK(d.verdict == D2K_QAD_SERVER_HELLO && !d.app_bytes,
           "три ServerHello без HTTP/3 не доказывают передачу данных");
+    g_mode = M_ONE_HELLO;
+    d = d2k_quic_arm_data_hook(&q, TARGET, "/", port, 60, 0);
+    g_mode = M_SILENT;
+    CHECK(d.verdict == D2K_QAD_MIXED && !d.app_bytes,
+          "один ServerHello из трёх не доказывает устойчивый срыв или успех");
+    g_mode=M_TOGETHER;
+    d=d2k_quic_arm_data_hook(&q,TARGET,"/",port,100,0);
+    CHECK(d.verdict==D2K_QAD_SERVER_HELLO && !d.app_bytes,
+          "сервер дождался трёх разных портов и ответил всем в обратном порядке");
+    g_mode=M_SNAP_RETRY;
+    d=d2k_quic_arm_data_hook(&q,TARGET,"/",port,100,0);
+    CHECK(d.verdict==D2K_QAD_SERVER_HELLO,"каждый Retry продолжен на своём порту с собственным токеном");
+    g_mode=M_SNAP_OTHER;
+    d=d2k_quic_arm_data_hook(&q,TARGET,"/",port,35,0);
+    CHECK(d.verdict==D2K_QAD_NO_HANDSHAKE,"ответы для чужого CID не подтверждают снимок");
+    g_mode=M_SILENT;
+    struct timespec a,b;
+    clock_gettime(CLOCK_MONOTONIC,&a);
+    d=d2k_quic_arm_data_hook(&q,TARGET,"/",port,120,0);
+    clock_gettime(CLOCK_MONOTONIC,&b);
+    CHECK(d.verdict==D2K_QAD_NO_HANDSHAKE,"при тишине все три попытки исчерпали срок");
+    printf("snapshot silence: 3 attempts x 120 ms, elapsed %.1f ms\n",
+           (b.tv_sec-a.tv_sec)*1000.0+(b.tv_nsec-a.tv_nsec)/1e6);
+    g_mode=M_SNAP_CANCEL;
+    d2k_quic_set_cancel(&snap_cancel);
+    d=d2k_quic_arm_data_hook(&q,TARGET,"/",port,120,0);
+    CHECK(d.verdict==D2K_QAD_NOT_RUN,"отмена во время ожидания не считается отсутствием ответа");
+    g_mode=M_SILENT;
+    q.frag=1;g_plan_calls=0;d2k_quic_plan_send_hook=capture_plan_send;
+    d=d2k_quic_arm_data_hook(&q,TARGET,"/",port,40,0);
+    CHECK(!g_plan_calls && d.verdict==D2K_QAD_NOT_RUN,"после отмены ничего не отправлено");
+    d2k_quic_plan_send_hook=NULL;
+    d2k_quic_set_cancel(NULL);
 }
 
 int main(void) {

@@ -39,6 +39,7 @@
 #endif
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
@@ -529,7 +530,7 @@ static int read_status_buf(uint8_t *buf, size_t capacity,
                           d2k_http_reply_result *http_reply, int *local_limit,
                           int *conn_close, body_capture *capture, char *err, size_t errcap,
                           d2k_ver_result *out) {
-    size_t used = 0;
+    size_t used = 0, scan = 0;
     if (out) out->header_eof = 0;
     if (local_limit) { *local_limit = 0; }
     if (conn_close) { *conn_close = 0; }
@@ -547,7 +548,7 @@ static int read_status_buf(uint8_t *buf, size_t capacity,
     if (location && location_cap) { location[0] = '\0'; }
     int64_t until = verify_now_ms() + (wait_ms > 0 ? wait_ms : 8000);
     for (;;) {
-        const uint8_t *end = find_hdr_end(buf, used);
+        const uint8_t *end = find_hdr_end(buf + scan, used - scan);
         if (end) {
             size_t hdr_len = (size_t)(end - buf);
             /* Ноль ВНУТРИ заголовков — ответ битый, а не «ещё не всё». */
@@ -798,8 +799,12 @@ static int read_status_buf(uint8_t *buf, size_t capacity,
             size_t consumed = hdr_len + 4;
             memmove(buf, buf + consumed, used - consumed);
             used -= consumed;
+            scan = 0;
             continue;
         }
+        /* Only the last three checked bytes can start CRLFCRLF across
+           a read boundary. Rescanning a long prefix can exhaust the timer. */
+        scan = used > 3 ? used - 3 : 0;
         if (used >= capacity - 1) {
             if (local_limit) { *local_limit = 1; }
             snprintf(err, errcap, "заголовки ответа длиннее %d байт", D2K_VERIFY_HEADER_LIMIT);
@@ -1714,7 +1719,7 @@ int d2k_verify_https_form_set(const uint8_t *b,size_t n,const char *sni,int grea
     q+=1+b[q];
     if(q+2>n || q+2+dns16(b+q)!=n)return 0;
     q+=2;
-    unsigned names=0,protocols=0;
+    unsigned names=0,protocols=0,settings=0;
     while(q+4<=n) {
         unsigned type=dns16(b+q), z=dns16(b+q+2);
         if(q+4+z>n)return 0;
@@ -1729,8 +1734,14 @@ int d2k_verify_https_form_set(const uint8_t *b,size_t n,const char *sni,int grea
             if(z!=5 || memcmp(b+q+4,"\1\0\0\0\0",5))return 0;
             break;
         case 18: case 22: case 23: case 49: if(z)return 0;break;
+        case 17513: case 17613: {
+            unsigned bit=type==17513?1:2;
+            if(settings&bit)return 0;
+            settings|=bit;
+            break;
+        }
         case 10: case 11: case 13: case 28: case 34: case 35: case 41:
-        case 43: case 45: case 50: case 51: case 17513: case 17613:
+        case 43: case 45: case 50: case 51:
         case 0xca34: case 0xfe0d: case 0xff01: break;
         default:
             if((type&0x0f0f)!=0x0a0a || type>>8!=(type&255) || z>1)return 0;
@@ -1739,7 +1750,8 @@ int d2k_verify_https_form_set(const uint8_t *b,size_t n,const char *sni,int grea
     }
     if(q!=n || !names)return 0;
     active_form=f;
-    return f.compression ? 2 : 1;
+    return (f.compression ? D2K_FORM_NO_COMPRESSION : D2K_FORM_SUPPORTED) |
+           (settings ? D2K_FORM_NO_ALPS : 0);
 }
 
 /* The embedded TLS reader checks names on Certificate, and has no
@@ -2348,19 +2360,20 @@ static int h3_read_headers(h3_recv_fn recv, void *ctx, uint8_t *rx, size_t cap,
 }
 
 typedef struct { d2k_qc *c; d2k_qstall *stall; } quic_recv_ctx;
+static int quic_transfer_state(d2k_qc *c, d2k_qstall *stall) {
+    uint64_t prog = 0, acked = 0;
+    d2k_qc_app_progress(c, &prog, NULL);
+    int have_ack = d2k_qc_outbound(c, NULL, &acked);
+    return d2k_qstall_step(stall, verify_now_ms(), prog, d2k_qc_rx_wire_bytes(c),
+                           have_ack, acked);
+}
 /* Куски по 200 мс безопасны: срок повтора запроса живёт в соединении
    (d2k_qc_stream_recv), а не в куске. */
 static long quic_recv_chunk(void *ctx, uint8_t *buf, size_t cap, char *err,
                             size_t errcap) {
     quic_recv_ctx *q = ctx;
-    if (q->stall) {
-        uint64_t prog = 0, acked = 0;
-        d2k_qc_app_progress(q->c, &prog, NULL);
-        int have_ack = d2k_qc_outbound(q->c, NULL, &acked);
-        int act = d2k_qstall_step(q->stall, verify_now_ms(), prog,
-                                    d2k_qc_rx_wire_bytes(q->c), have_ack, acked);
-        if (act == D2K_QSTALL_PROBE) d2k_qstall_send_probe(q->stall, q->c, err, errcap);
-    }
+    if (q->stall && quic_transfer_state(q->c, q->stall) == D2K_QSTALL_PROBE)
+        d2k_qstall_send_probe(q->stall, q->c, err, errcap);
     uint64_t sid = 0;
     return d2k_qc_stream_recv(q->c, &sid, buf, cap, 200, err, errcap);
 }
@@ -2391,15 +2404,39 @@ static int quic_read_body(h3_recv_fn recv, h3_progress_fn progress, void *ctx, i
 /* БЮДЖЕТ ПО QUIC: тот же порог по датаграммам обеих сторон (поле 04.10:
    25 у QUIC так же, как у TCP). Повтор — НОВЫЙ двунаправленный поток той же
    связи (номер +4) с тем же запросом; незаконченный ответ сперва дочитывается.
-   Молчание дольше deadline_ms — обрыв; закрытие связи сервером — «не
-   применимо». Ввод-вывод подменяем ради теста без сокетов. */
+   При проверке полной передачи истечение срока требует отдельного
+   подтверждения остановки транспорта. Закрытие сервером — «не применимо». */
 typedef struct {
     int  (*request)(void *ctx, uint64_t sid, char *err, size_t errcap);
     h3_recv_fn recv;
     void (*progress)(void *ctx, uint64_t *bytes, int *complete);
     long (*packets)(void *ctx);
     void *ctx;
+    int (*stalled)(void *ctx);
 } quic_budget_io;
+
+static long quic_budget_count(const quic_budget_io *io, d2k_ver_result *r) {
+    long pk = io->packets(io->ctx);
+    if (pk < 0 || (unsigned long)pk > UINT_MAX || (unsigned)pk < r->budget_packets) {
+        r->budget_uncountable = 1;
+        budget_say(r, D2K_BUDGET_NOT_APPLICABLE, "датаграммы связи не считаются — бюджет не проверен");
+        return -1;
+    }
+    r->budget_packets = (unsigned)pk;
+    return pk;
+}
+
+static void quic_budget_timeout(const quic_budget_io *io, int full, d2k_ver_result *r) {
+    if (quic_budget_count(io, r) < 0) return;
+    if (full && (!io->stalled || !io->stalled(io->ctx))) {
+        budget_say(r, D2K_BUDGET_NOT_APPLICABLE, "нет полного ответа HTTP/3 на запрос %u, "
+                   "остановка транспорта не подтверждена", r->budget_requests);
+        return;
+    }
+    budget_say(r, D2K_BUDGET_CUT, "сервер замолчал на запросе HTTP/3 %u, "
+               "после первого запроса %u датаграмм из нужных %u", r->budget_requests,
+               r->budget_packets, r->budget_need);
+}
 
 static void budget_quic(const quic_budget_io *io, int64_t deadline_ms, unsigned budget,
                         d2k_ver_result *r) {
@@ -2427,14 +2464,17 @@ static void budget_quic(const quic_budget_io *io, int64_t deadline_ms, unsigned 
     int64_t wait = deadline_ms > 0 ? deadline_ms : 5000;
     const int full = g_verify_quic_full_wait_ms > 0;
     int64_t response_until = 0;
+    int status = r->status;
     for (;;) {
-        long pk = io->packets(io->ctx);
-        if (pk < 0) {
-            r->budget_uncountable = 1;
-            budget_say(r, D2K_BUDGET_NOT_APPLICABLE, "датаграммы связи не считаются — бюджет не проверен");
+        long pk = quic_budget_count(io, r);
+        if (pk < 0) return;
+        /* Apply the same transfer rule to the first and later streams
+           before sending another request on this connection. */
+        if (full && !d2k_quic_transfer_status(status)) {
+            budget_say(r, D2K_BUDGET_NOT_APPLICABLE, "на %u-й запрос HTTP/3 получен статус %d, "
+                       "передача не подтверждена", r->budget_requests, status);
             return;
         }
-        r->budget_packets = (unsigned)pk;
         uint64_t bytes = 0;
         int complete = 0;
         io->progress(io->ctx, &bytes, &complete);
@@ -2462,12 +2502,12 @@ static void budget_quic(const quic_budget_io *io, int64_t deadline_ms, unsigned 
             }
             uint8_t hdr[4096];
             size_t got = 0;
-            int status = 0, closed = 0;
+            int closed = 0;
+            status = 0;
             response_until = verify_now_ms() + wait;
             (void)h3_read_headers(io->recv, io->ctx, hdr, sizeof hdr, response_until,
                                   &got, &status, &closed, err, sizeof err);
-            long now = io->packets(io->ctx);
-            if (now >= 0) r->budget_packets = (unsigned)now;
+            if (quic_budget_count(io, r) < 0) return;
             if (closed) {
                 budget_say(r, D2K_BUDGET_NOT_APPLICABLE, "сервер закрыл связь на %u-м запросе, %u "
                            "датаграмм из %u — бюджет не проверен: %.60s", r->budget_requests,
@@ -2481,20 +2521,7 @@ static void budget_quic(const quic_budget_io *io, int64_t deadline_ms, unsigned 
                 return;
             }
             if (!status) {
-                budget_say(r, D2K_BUDGET_CUT, "сервер замолчал посреди повторов: %u-й запрос HTTP/3, "
-                           "связь перенесла %u датаграмм из нужных %u", r->budget_requests,
-                           r->budget_packets, need);
-                return;
-            }
-            /* 4xx — такой же ответ сервера, как 200: датаграммы идут, передача
-               идёт. GET / у плеча googlevideo штатно отвечает 404, и прежняя
-               проверка «status >= 400» объявляла рабочий план непроверенным
-               (sched.c понижал уровень до рукопожатия и выбрасывал кандидата).
-               Отказом считаем 451 (юридический отказ владельца имени) и 5xx:
-               ошибка сервера передачу не подтверждает. */
-            if (full && (status < 200 || status == 451 || status >= 500)) {
-                budget_say(r, D2K_BUDGET_NOT_APPLICABLE, "на %u-й запрос HTTP/3 получен статус %d, "
-                           "передача не подтверждена", r->budget_requests, status);
+                quic_budget_timeout(io, full, r);
                 return;
             }
             continue;
@@ -2511,8 +2538,7 @@ static void budget_quic(const quic_budget_io *io, int64_t deadline_ms, unsigned 
             uint8_t sink[4096];
             long n = io->recv(io->ctx, sink, sizeof sink, err, sizeof err);
             if (n < 0) {
-                long now = io->packets(io->ctx);
-                if (now >= 0) r->budget_packets = (unsigned)now;
+                if (quic_budget_count(io, r) < 0) return;
                 budget_say(r, D2K_BUDGET_NOT_APPLICABLE, "сервер закрыл связь посреди ответа, %u "
                            "датаграмм из %u — бюджет не проверен: %.60s", r->budget_packets, need, err);
                 return;
@@ -2530,31 +2556,54 @@ static void budget_quic(const quic_budget_io *io, int64_t deadline_ms, unsigned 
             if (n > 0 || grew != bytes || done_now != complete) moved = 1;
         }
         if (!moved) {
-            budget_say(r, D2K_BUDGET_CUT, "сервер замолчал посреди ответа на %u-й запрос HTTP/3, "
-                       "связь перенесла %ld датаграмм из нужных %u", r->budget_requests, pk, need);
+            quic_budget_timeout(io, full, r);
             return;
         }
     }
 }
 
-typedef struct { d2k_qc *c; const char *host, *path; } quic_budget_ctx;
+typedef struct {
+    d2k_qc *c;
+    const char *host, *path;
+    uint64_t tx0, rx0;
+    d2k_qstall stall;
+} quic_budget_ctx;
 static int qb_request(void *ctx, uint64_t sid, char *err, size_t errcap) {
     quic_budget_ctx *q = ctx;
     uint8_t req[512];
     size_t rn = d2k_h3_request(q->host, q->path, req, sizeof req);
     if (!rn) { snprintf(err, errcap, "запрос HTTP/3 не собрался"); return -1; }
-    return d2k_qc_stream_send(q->c, sid, req, rn, 1, err, errcap);
+    int rc = d2k_qc_stream_send(q->c, sid, req, rn, 1, err, errcap);
+    /* Same origin as d2k_quic_data_stage: after the first request, before
+       reading its response. Later streams extend this same measurement. */
+    if (!rc && !sid) d2k_qc_dgrams(q->c, &q->tx0, &q->rx0);
+    if (!rc && sid && g_verify_quic_full_wait_ms)
+        d2k_qstall_init(&q->stall, d2k_qc_rtt_ms(q->c), verify_now_ms(), 0,
+                        d2k_qc_rx_wire_bytes(q->c));
+    return rc;
 }
 static long qb_recv(void *ctx, uint8_t *buf, size_t cap, char *err, size_t errcap) {
-    uint64_t sid = 0;
-    return d2k_qc_stream_recv(((quic_budget_ctx *)ctx)->c, &sid, buf, cap, 200, err, errcap);
+    quic_budget_ctx *q = ctx;
+    quic_recv_ctx rc = { .c = q->c, .stall = g_verify_quic_full_wait_ms ? &q->stall : NULL };
+    return quic_recv_chunk(&rc, buf, cap, err, errcap);
+}
+static int qb_stalled(void *ctx) {
+    quic_budget_ctx *q = ctx;
+    /* Include the ACK or progress seen by the last recv before the deadline. */
+    int state = quic_transfer_state(q->c, &q->stall);
+    return state == D2K_QSTALL_STALLED || state == D2K_QSTALL_ONEWAY;
 }
 static void qb_progress(void *ctx, uint64_t *bytes, int *complete) {
     d2k_qc_app_progress(((quic_budget_ctx *)ctx)->c, bytes, complete);
 }
 static long qb_packets(void *ctx) {
+    const quic_budget_ctx *q = ctx;
     uint64_t tx = 0, rx = 0;
-    d2k_qc_datagrams(((quic_budget_ctx *)ctx)->c, &tx, &rx);
+    d2k_qc_dgrams(q->c, &tx, &rx);
+    if (tx < q->tx0 || rx < q->rx0) return -1;
+    tx -= q->tx0;
+    rx -= q->rx0;
+    if (tx > LONG_MAX || rx > LONG_MAX - tx) return -1;
     return (long)(tx + rx);
 }
 
@@ -2668,9 +2717,8 @@ static d2k_ver_result verify_quic_response(int full_response, int use_fd, const 
         (void)d2k_qc_stream_recv(c, &sid, drop, sizeof drop, 400, err, sizeof err);
     }
 
-    uint8_t req[512];
-    size_t rn = d2k_h3_request(host, path, req, sizeof req);
-    if (rn == 0 || d2k_qc_stream_send(c, 0, req, rn, 1, err, sizeof err) != 0) {
+    quic_budget_ctx qc = { .c = c, .host = host, .path = path };
+    if (qb_request(&qc, 0, err, sizeof err) != 0) {
         snprintf(r.reason, sizeof r.reason, "запрос не ушёл: %.150s", err);
         r.fd = d2k_qc_release(c);
         return r;
@@ -2747,8 +2795,7 @@ static d2k_ver_result verify_quic_response(int full_response, int use_fd, const 
                      "заголовки HTTP/3 получены, статус %d, данных %llu байт%s", r.status,
                      (unsigned long long)bytes, complete ? ", ответ целиком" : "");
             if (g_verify_budget) {
-                quic_budget_ctx qc = { c, host, path };
-                quic_budget_io qio = { qb_request, qb_recv, qb_progress, qb_packets, &qc };
+                quic_budget_io qio = { qb_request, qb_recv, qb_progress, qb_packets, &qc, qb_stalled };
                 budget_quic(&qio, response_wait_ms, g_verify_budget, &r);
             }
         } else if (full_response) {

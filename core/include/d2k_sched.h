@@ -207,6 +207,7 @@ typedef struct {
        следующего вопроса. NULL/0 — опровергнутых нет. */
     const char         (*refuted)[64];
     int                  n_refuted;
+    int                  parallel_base; /* spare resources at admission */
 } d2k_sched_tcp_extra;
 
 typedef d2k_vres (*d2k_sched_tcp_fn)(const char *ip, uint16_t port,
@@ -326,10 +327,12 @@ extern d2k_sched_tcp_fn  d2k_sched_tcp_base_hook;
  * любого зонда с триггером: один нейтральный байт, ожидание подтверждения TCP
  * сервера (d2k_probe_data_ack), до первого подтверждения из трёх.
  * Возврат: 1 — подтверждён; 0 — тишина на всех повторах; <0 — не измерено.
- * probes — сколько соединений стоил вопрос. NULL — вопроса нет, перепроверка
+ * pair_allowed разрешает совместить только последние два ожидания после
+ * полной тишины первого. probes — сколько соединений стоил вопрос.
+ * NULL — вопроса нет, перепроверка
  * идёт обычным путём. */
 typedef int (*d2k_sched_tcp_ack_fn)(const char *ip, uint16_t port, uint32_t mark,
-                                    const volatile sig_atomic_t *stop, int *probes);
+                                    const volatile sig_atomic_t *stop, int *probes, int pair_allowed);
 extern d2k_sched_tcp_ack_fn d2k_sched_tcp_ack_hook;
 /* То же для QUIC: базовый вопрос — контроль живости и прямой зонд нашим
  * Initial (d2k_quic_base); полный прогон с ответом — d2k_quic_run_seeded.
@@ -525,10 +528,18 @@ void d2k_sched_set_measure_mark(d2k_sched *s, uint32_t mark);
 #include "d2k_ctq.h"
 typedef int (*d2k_sched_flow_ct_fn)(const d2k_ct_tuple *t, d2k_ct_info *out);
 void d2k_sched_set_ct_query(d2k_sched *s, d2k_sched_flow_ct_fn fn);
+/* A cached UDP reply is usable only if sampled after the socket was seen. */
+typedef int (*d2k_udp_snapshot_fn)(const d2k_ct_tuple *, int64_t since_ms, d2k_ct_info *);
+void d2k_sched_set_udp_snapshot_query(d2k_sched *, d2k_udp_snapshot_fn);
 
-/* 03.12.2026: при смене порта клиента ищем ответ сервера по всем потокам.
-   1 — есть принятые пакеты, 0 — ответа не обнаружено. */
-typedef int (*d2k_voice_reply_fn)(const uint8_t ip[16], int family, uint16_t port_be, int proto);
+/* Transport evidence for the latest applied voice request. Start a new
+   baseline on a port change. Discovery and STUN have their own proofs. */
+typedef struct {
+    int64_t sampled_ms;
+    uint64_t tx_pkts, rx_pkts, tx_bytes, rx_bytes;
+    uint8_t known, moving;
+} d2k_voice_progress;
+typedef int (*d2k_voice_reply_fn)(const d2k_ct_tuple *tuple, d2k_voice_progress *progress);
 void d2k_sched_set_voice_reply_query(d2k_sched *s, d2k_voice_reply_fn fn);
 
 /* Этап 38: соседние потоки к тому же адресу, порту и транспорту сервера,
@@ -578,9 +589,10 @@ int d2k_sched_wake_fd(const d2k_sched *s);
  * (controller.go, sayf), и это единственное, чем её работа наблюдаема снаружи.
  * Строка приходит УЖЕ СОБРАННОЙ и живёт только на время вызова. */
 /* The event loop may enqueue a new lookup here. Borrowed strings, no I/O.
- * Only a measured named IPv4 TCP address failure reaches this hook. */
+ * Only a measured named IPv4 or IPv6 TCP address failure reaches this hook. */
 typedef void (*d2k_sched_address_fn)(void *,const char *name,const char *ip,uint16_t port);
 void d2k_sched_on_address_failure(d2k_sched *,d2k_sched_address_fn,void *);
+int d2k_sched_dns_retry(void *,const char *,const uint8_t *,unsigned width,int64_t now_ms);
 typedef void (*d2k_sched_say_fn)(void *ctx, const char *line);
 void d2k_sched_set_say(d2k_sched *s, d2k_sched_say_fn fn, void *ctx);
 

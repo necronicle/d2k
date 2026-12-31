@@ -588,6 +588,8 @@ static void test_cut_search(void) {
           "a cut without a plan starts the base on the client's resource path");
     CHECK(strstr(f.said, "обрыв") != NULL, "the base says it is a cut, not a portal");
     CHECK(f.job.cut_bytes==33120 && f.job.range_probe,"observed boundary must reach the baseline");
+    CHECK(d2k_httpsearch_control(hs, &e, now + 1) == 1 && f.start_n == 1,
+          "a repeated cut for a running check cannot start a second search");
     d2k_hs_result r = res(&f, D2K_HS_CUT);
     r.seq = f.job.seq; r.fd = f.job.fd;
     d2k_httpsearch_result(hs, &r, now += 100);
@@ -643,11 +645,15 @@ static void test_reset_before_response_starts_direct_check(void) {
     e.high_port = 80;
     memcpy(e.high_ip, IP, 16);
     snprintf(e.name, sizeof e.name, "www.fast-torrent.ru");
-    snprintf(e.live_http_path, sizeof e.live_http_path, "/");
     e.live_request_no = 1;
+    CHECK(d2k_httpsearch_control(hs, &e, 990) == 1 && !f.start_n,
+          "an omitted reproduction path cannot be replaced by a GET of the root");
+    snprintf(e.live_http_path, sizeof e.live_http_path, "/");
     CHECK(d2k_httpsearch_control(hs, &e, 1000) == 1 && f.start_n == 1 &&
           f.job.cut == 1 && !strcmp(f.job.repeat_path, "/"),
           "a reset or repeated request before response starts an isolated direct check");
+    CHECK(d2k_httpsearch_control(hs, &e, 1001) == 1 && f.start_n == 1,
+          "one missing response opens one direct check");
     d2k_hs_result r = res(&f, closed ? D2K_HS_CLOSED : D2K_HS_SILENT);
     r.requests_sent = 1;
     r.seq = f.job.seq; r.fd = f.job.fd;

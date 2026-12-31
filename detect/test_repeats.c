@@ -33,6 +33,8 @@ static int transport_setsockopt(int, int, int, const void *, socklen_t);
 /* Настоящий вопрос определён в самом classify.c, поэтому подменяется место
  * вызова, а не имя функции. */
 #define D2K_DATA_ACK_PROBE             fake_data_ack
+static int ack_queue_value(int);
+#define D2K_ACK_QUEUE ack_queue_value
 #define d2k_probe_preflight fake_preflight
 #include "classify.c"
 #include "props.c"
@@ -1818,6 +1820,149 @@ static void *serve_prefix(void *arg)
     }
     return NULL;
 }
+/* All three fresh TCP connections must have sent the same input before
+   the peer answers any of them. A sequential implementation loses two. */
+struct base_peer {int fd,received,answers;};
+static void *serve_base_batch(void *arg) {
+    struct base_peer *p=arg;
+    int sockets[3]={-1,-1,-1};
+    uint16_t ports[3]={0};
+    const uint8_t reply[]={22,3,3,0,1,2};
+    for(int i=0;i<3;i++) {
+        struct pollfd listener={p->fd,POLLIN,0};
+        if(poll(&listener,1,900)!=1)break;
+        struct sockaddr_in peer;
+        socklen_t len=sizeof peer;
+        int c=sockets[i]=accept(p->fd,(struct sockaddr *)&peer,&len);
+        if(c<0)break;
+        ports[i]=peer.sin_port;
+        struct pollfd input={c,POLLIN,0};
+        uint8_t b;
+        if(poll(&input,1,500)!=1 || recv(c,&b,1,0)!=1 || b!=0x76)break;
+        if((!i || ports[i]!=ports[0]) && (i<2 || ports[2]!=ports[1]))p->received++;
+    }
+    if(p->received==3) {
+        for(int i=2;i>=3-p->answers;i--)(void)d2k_send_nosig(sockets[i],reply,2);
+        struct timespec delay={0,p->answers?12000000L:250000000L};
+        nanosleep(&delay,NULL);
+        for(int i=2;i>=3-p->answers;i--)(void)d2k_send_nosig(sockets[i],reply+2,4);
+    }
+    for(int i=0;i<3;i++)if(sockets[i]>=0)close(sockets[i]);
+    return NULL;
+}
+
+static int stop_batch(void *ctx) {return d2k_now_ms()>=*(int64_t *)ctx;}
+/* TCP sockets and writes are real. On loopback the kernel always ACKs,
+ * so only the number of bytes awaiting acknowledgement is scripted. */
+static int ack_pending=-2;
+static int ack_queue_value(int fd) {
+    return ack_pending==-2?unacked_bytes(fd):ack_pending;
+}
+static void test_ack_tail(void) {
+    enum { QUIET, LIVE, LOCAL, CANCEL, MARK_FAIL };
+    for(int mode=QUIET;mode<=MARK_FAIL;mode++){
+        int server=socket(AF_INET,SOCK_STREAM,0);
+        struct sockaddr_in a={0};socklen_t len=sizeof a;
+        a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(0x7f000001u);
+        if(server<0 || bind(server,(struct sockaddr *)&a,len) || listen(server,4) ||
+           getsockname(server,(struct sockaddr *)&a,&len)){
+            CHECK(0,"ACK listener");if(server>=0)close(server);return;
+        }
+        char port[16];snprintf(port,sizeof port,"%u",ntohs(a.sin_port));
+        d2k_opts opt={.timeout_ms=160,.mark=0x2f,.repeats=3,.require_ack_mark=1};
+        int64_t start=d2k_now_ms(),end=start+35;
+        if(mode==CANCEL){opt.cancel.fn=stop_batch;opt.cancel.ctx=&end;opt.timeout_ms=800;}
+        transport_fail_mark=mode==MARK_FAIL;
+        ack_pending=mode==LIVE?-2:mode==LOCAL?-1:1;
+        int used=0,rc=0;
+        rc=d2k_probe_data_ack_pair("127.0.0.1",port,&opt,&used);
+        int64_t elapsed=d2k_now_ms()-start;
+        if(mode==MARK_FAIL){
+            char err[128];
+            CHECK(d2k_probe_data_ack("127.0.0.1",port,&opt,err,sizeof err)<0,"unmarked first ACK");
+        }
+        ack_pending=-2;transport_fail_mark=0;
+        if(mode==QUIET){
+            printf("neutral-ack: tail %d sockets %lld ms\n",used,(long long)elapsed);
+            CHECK(rc==0 && used==2 && elapsed>=150 && elapsed<280,"two full independent ACK samples");
+        }else if(mode==LIVE)CHECK(rc==1 && elapsed<280,"real ACK lost");
+        else if(mode==CANCEL)CHECK(rc<0 && elapsed<200,"ACK cancellation");
+        else if(mode==MARK_FAIL)CHECK(rc<0 && !used,"unmarked ACK control");
+        else CHECK(rc<0,"local failure cannot prove a silent address");
+        struct pollfd f={.fd=server,.events=POLLIN};
+        int received=0,opened=0;
+        while(poll(&f,1,0)==1 && opened<3){
+            int fd=accept(server,NULL,NULL);if(fd<0)break;
+            uint8_t buf[3];ssize_t n=recv(fd,buf,sizeof buf,0);opened++;
+            if(n==1 && buf[0]=='x')received++;
+            close(fd);
+        }
+        CHECK(used==opened && (mode!=QUIET || received==2),"ACK accounting or payload");
+        close(server);
+    }
+}
+
+static void test_parallel_base(void) {
+    enum {ALL,MIXED,NONE,CANCEL,MARK_FAIL,SEEDED};
+    for(int mode=ALL;mode<=SEEDED;mode++) {
+        struct base_peer p={socket(AF_INET,SOCK_STREAM,0),0,mode==ALL?3:mode==MIXED?1:0};
+        struct sockaddr_in sa={0};socklen_t len=sizeof sa;
+        sa.sin_family=AF_INET;sa.sin_addr.s_addr=htonl(0x7f000001u);
+        if(p.fd<0 || bind(p.fd,(struct sockaddr *)&sa,len) || listen(p.fd,4) ||
+           getsockname(p.fd,(struct sockaddr *)&sa,&len)) {
+            CHECK(0,"batch listener");if(p.fd>=0)close(p.fd);return;
+        }
+        char port[16];snprintf(port,sizeof port,"%u",ntohs(sa.sin_port));
+        d2k_trigger tr={.accept=D2K_ACCEPT_SERVERHELLO,.len=1,.payload={0x76}};
+        d2k_opts opt={.parallel_base=1,.timeout_ms=160,.mark=0x2f,.repeats=3};
+        d2k_result result={0};
+        pthread_t thread;
+        if(mode<MARK_FAIL && pthread_create(&thread,NULL,serve_base_batch,&p)) {
+            CHECK(0,"batch peer");close(p.fd);return;
+        }
+        transport_fail_mark=mode==MARK_FAIL;
+        d2k_run_cache cache={0};
+        if(mode==SEEDED) {
+            opt.seed_whole=1;opt.seed_repeats=3;opt.seed_fail=3;
+            opt.run_cache=&cache;
+            bind_run_cache(port,&tr,&opt);
+        }
+        int64_t start=d2k_now_ms(),stop=start+35;
+        if(mode==CANCEL) {opt.cancel.fn=stop_batch;opt.cancel.ctx=&stop;opt.timeout_ms=1000;}
+        d2k_tally a=measure("127.0.0.1",port,&tr,&opt,"whole",NULL,0,0,&result,0);
+        int64_t elapsed=d2k_now_ms()-start;
+        if(mode==SEEDED) {
+            CHECK(result.trace[0].seeded && cache.entries,"lost prior base on deadline");
+            if(cache.entries) {
+                opt.seed_whole=0;
+                d2k_tally b=measure("127.0.0.1",port,&tr,&opt,"whole",NULL,0,0,&result,0);
+                CHECK(b.fail==3 && result.trace[1].seeded && !result.probes,"resumed base sent again");
+            }
+            d2k_run_cache_clear(&cache);
+        }
+        transport_fail_mark=0;
+        if(mode<MARK_FAIL) {
+            pthread_join(thread,NULL);
+            CHECK(p.received==3 && result.probes==3,"independent sockets %d, probes %d",p.received,result.probes);
+        } else {
+            struct pollfd ready={p.fd,POLLIN,0};
+            CHECK(!poll(&ready,1,0),"unmarked or seeded connection escaped");
+        }
+        close(p.fd);
+        if(mode==MARK_FAIL)CHECK(a.has_err && !a.pass,"mark failure judged as network");
+        else if(mode==CANCEL)CHECK(elapsed<220 && !a.pass && a.has_err,"cancelled batch counted");
+        else {
+            CHECK(a.pass==p.answers && a.fail==3-p.answers && !a.has_err,
+                  "base mode=%d pass=%d fail=%d",mode,a.pass,a.fail);
+            if(mode==SEEDED)CHECK(!result.probes,"repeated the seed");
+            if(mode==NONE) {
+                printf("TCP whole silent: probes=%d elapsed=%lld ms\n",result.probes,(long long)elapsed);
+                CHECK(elapsed>=140 && elapsed<340,"three serial timeouts");
+            }
+        }
+    }
+}
+
 static void test_socket_fragmented_reply(void)
 {
     for (size_t cut = 1; cut < 6; cut++) {
@@ -1976,7 +2121,7 @@ static void test_deadline_boundaries(void)
     g_budget_ms = 60000;
     fresh_process();
     run(&delayed, &r);
-    CHECK(!r.has_hit && r.verdict == D2K_DV_INCONCLUSIVE &&
+    CHECK(!r.has_hit && !r.questions_pending && r.verdict == D2K_DV_INCONCLUSIVE &&
           strstr(r.reason, "срок замера истёк") && !g_poison_calls,
           "#90: explicit whole-run deadline was extended");
     CHECK(!find_obs(&r, "neutral-ack"), "#90: ACK question started after hard deadline");
@@ -2010,7 +2155,21 @@ static void test_deadline_boundaries(void)
             CHECK(!find_obs(&r, "свойство:расстояние до коробки, TTL 64") &&
                   !find_obs(&r, "poison:badsum-x7"), "#102: continued after property deadline");
     }
-    expire_at = NULL;
+    /* The next question succeeds after the normal interval. A hard
+       caller deadline above must not request a continuation. */
+    d2k_run_cache saved_run={0};
+    fresh_process();
+    g_run_cache=&saved_run;
+    expire_at=at[0];expired_questions=0;
+    run(&delayed,&r);
+    CHECK(r.questions_pending && r.verdict==D2K_DV_INCONCLUSIVE && !r.has_hit &&
+          expired_questions==1 && saved_run.entries,"no usable measurement checkpoint");
+    expire_at=NULL;
+    run(&delayed,&r);
+    const d2k_obs *base=find_obs(&r,"whole"),*split=find_obs(&r,"split");
+    CHECK(r.has_hit && !r.questions_pending && !strcmp(r.hit.name,"badsum-x7") &&
+          base && base->seeded && split && split->seeded,"did not resume from prior measurements: %s",r.reason);
+    g_run_cache=NULL;d2k_run_cache_clear(&saved_run);
     d2k_clock_offset_ms = saved;
     fresh_process();
 }
@@ -2018,6 +2177,9 @@ static void test_deadline_boundaries(void)
 int main(void)
 
 {
+    test_ack_tail();
+    test_parallel_base();
+    if(getenv("BASE_ONLY"))return fails ? 1 : 0;
     test_gate_question_not_repeated();
     if (getenv("GATE_ONLY")) return fails ? 1 : 0;
     test_socket_fragmented_reply();
