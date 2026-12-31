@@ -2165,6 +2165,21 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
                                                (uint32_t)payload_len, &xd, fl);
             }
         }
+        /* #108: retire only the pending snapshot, even without conntrack
+           counters. An empty datagram leaves the first payload report due.
+           Keep exchange_told available for later protocol or RAW proofs. */
+        if (fl->raw_shape_done && !fl->raw_reply_told && payload_len &&
+            !fl->saw_hello && !fl->saw_initial && !fl->controller_probe &&
+            !fl->plan_done && !fl->execution_id && fl->dir_known &&
+            src_is_low != fl->init_low) {
+            d2k_jrn_detail reply = {0};
+            reply.planned = D2K_PLANNED_NO;
+            reply.client_side = fl->init_low ? D2K_CLIENT_SIDE_LOW : D2K_CLIENT_SIDE_HIGH;
+            fl->raw_reply_told = 1;
+            s->exchanges++;
+            d2k_journal_add_exchange_bound(s->jrn, now_ns, &key, D2K_UDP_PROOF_NONE,
+                                           (uint32_t)payload_len, &reply, fl);
+        }
         uint8_t raw_proof = 0;
         if (!fl->saw_hello && !fl->saw_initial && fl->plan_done && !fl->controller_probe)
             raw_proof = raw_proof_packet(fl, 0, pkt + payload_off, payload_len, 0, 0, 0);

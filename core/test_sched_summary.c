@@ -2256,7 +2256,7 @@ static void pending_udp_pair(void) {
         d2k_sched_event(s,&a);
         d2k_sched_event(s,&b);
         (void)udp_ask_drain(s);
-        CHECK(queued_measurements(s)==1 && !captured_worker);
+        CHECK(queued_measurements(s)==2 && !captured_worker);
         if(reply) {
             pending_sample.reply_pkts=1;
             pending_sample.reply_bytes=128;
@@ -2264,7 +2264,7 @@ static void pending_udp_pair(void) {
         s->meas_limit=1;
         d2k_sched_tick(s,2000);
         d2k_sched_tick(s,2100);
-        CHECK(captured_worker && !queued_measurements(s) && !s->confirms && !cat.n_boxes);
+        CHECK(captured_worker && queued_measurements(s)==(size_t)!reply && !s->confirms && !cat.n_boxes);
         if(captured_worker) {
             const worker_arg *w=captured_worker;
             CHECK(w->trig_len==48 && w->trig[0]==(reply?2:1));
@@ -2272,6 +2272,538 @@ static void pending_udp_pair(void) {
         }
         for(size_t i=0;i<s->task_count;i++)s->tasks[i]->th_live=0;
         capture_spawn=0;captured_worker=NULL;
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
+static d2k_ct_tuple game_tuple;
+static d2k_ct_info game_counters;
+static int game_ct(const d2k_ct_tuple *tuple,d2k_ct_info *info) {
+    CHECK(!memcmp(tuple,&game_tuple,sizeof game_tuple));
+    *info=game_counters;
+    return 0;
+}
+
+static d2k_ct_tuple silent_game_tuple;
+static int game_pair_ct(const d2k_ct_tuple *tuple,d2k_ct_info *info) {
+    if(memcmp(tuple,&silent_game_tuple,sizeof silent_game_tuple))return game_ct(tuple,info);
+    *info=(d2k_ct_info){.counters_known=1,.orig_bytes=1064};
+    return 0;
+}
+
+/* #109. A reply to one client must leave the other client's datagram
+   queued, even when both use the same UDP server during the start gap. */
+static void same_server_udp_flows(void) {
+    for(int v6=0;v6<2;v6++)
+    for(int change_ip=0;change_ip<2;change_ip++)
+    for(int use_ct=0;use_ct<2;use_ct++)
+    for(int answered=0;answered<2;answered++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        d2k_sched_set_say(s,collect,NULL);
+        d2k_sched_event_time(s,1000);
+        s->measure_start_seen=1;s->last_measure_start_ms=1000;
+        d2k_ev flow[2]={{.kind=D2K_EV_SHAPE,.transport=17,.family=v6?6:4,
+            .low_port=v6?3001:52827,.high_port=v6?52827:3001,.shape_len=131,.shape={1}}};
+        inet_pton(v6?AF_INET6:AF_INET,v6?"2001:db8::8":"100.64.0.2",flow[0].low_ip);
+        inet_pton(v6?AF_INET6:AF_INET,v6?"2001:db8:1::2":"192.0.2.8",flow[0].high_ip);
+        flow[1]=flow[0];
+        flow[1].shape[130]=2;
+        if(change_ip) {
+            uint8_t *client=v6?flow[1].high_ip:flow[1].low_ip;
+            client[v6?15:3]++;
+        } else if(v6)flow[1].high_port++;
+        else flow[1].low_port++;
+        const d2k_ev *silent=&flow[1-answered];
+        flow_tuple_from_ev(silent,&silent_game_tuple);
+        flow_tuple_from_ev(&flow[answered],&game_tuple);
+        game_counters=(d2k_ct_info){.counters_known=1,.orig_bytes=1064};
+        if(use_ct)d2k_sched_set_ct_query(s,game_pair_ct);
+        rows[0]=0;captured_worker=NULL;capture_spawn=1;
+        for(int i=0;i<2;i++) {
+            int now=1050+50*i;
+            d2k_sched_event_time(s,now);
+            d2k_sched_event(s,&flow[i]);
+            d2k_sched_tick(s,now);
+        }
+        if(answered==1) {
+            /* A repeated SHAPE must find the second task, not create a third. */
+            d2k_sched_event_time(s,1125);
+            d2k_sched_event(s,&flow[1]);
+            d2k_sched_tick(s,1125);
+        }
+        CHECK(!captured_worker && queued_measurements(s)==2);
+        d2k_sched_event_time(s,1150);
+        if(use_ct) {
+            game_counters.reply_pkts=1;game_counters.reply_bytes=659;
+        } else {
+            d2k_ev *reply=&flow[answered];
+            reply->kind=D2K_EV_EXCHANGE;reply->num=48;reply->planned=D2K_LINK_PLANNED_NO;
+            d2k_sched_event(s,reply);
+        }
+        const int ticks[]={1300,1600,5000};
+        int launches=0;
+        for(size_t i=0;i<sizeof ticks/sizeof ticks[0];i++) {
+            captured_worker=NULL;
+            d2k_sched_tick(s,ticks[i]);
+            if(!captured_worker)continue;
+            launches++;
+            CHECK(ev_matches_flow(silent,&captured_worker->t->trigger_flow));
+            CHECK(captured_worker->trig_len==silent->shape_len &&
+                  !memcmp(captured_worker->trig,silent->shape,silent->shape_len));
+        }
+        capture_spawn=0;
+        CHECK(launches==1 && !queued_measurements(s) && measurements_in_flight(s)==1);
+        for(size_t i=0;i<s->task_count;i++)s->tasks[i]->th_live=0;
+        captured_worker=NULL;
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
+/* A full queue has just one deferred slot. Different flows compete for it
+   under the usual freshness rule instead of adding weight to each other. */
+static void deferred_udp_flows(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    d2k_sched_event_time(s,1000);
+    s->measure_start_seen=1;s->last_measure_start_ms=1000;
+    for(size_t i=0;i<SCHED_MAX_QUEUED_MEASUREMENTS;i++)test_task_at(s,i)->state=T_QUEUED;
+    d2k_ev e={.kind=D2K_EV_SHAPE,.transport=17,.family=4,
+              .low_port=52827,.high_port=3001,.shape_len=131,.shape={1}};
+    inet_pton(AF_INET,"100.64.0.2",e.low_ip);
+    inet_pton(AF_INET,"192.0.2.8",e.high_ip);
+    for(int i=0;i<2;i++) {
+        e.low_port=52827+i;
+        d2k_sched_event(s,&e);
+        CHECK(udp_ask_drain(s)==1);
+        task *t=deferred_pick(s);
+        CHECK(t && t->hot_count==1 && ev_matches_flow(&e,&t->trigger_flow));
+    }
+    CHECK(queued_measurements(s)==SCHED_MAX_QUEUED_MEASUREMENTS);
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+static d2k_udpreplay_res endpoint_reply(const d2k_udpreplay_opt *o) {
+    CHECK(o->port==3001 && o->len==131 && o->bytes[130]==1);
+    return (d2k_udpreplay_res){.status=D2K_UDPREPLAY_ANSWERED,.reply_len=48,.attempted=1,.answered=1};
+}
+
+/* #111. Client replies cancel one flow, but a replay occupies the server
+   endpoint. A second client must not delay the next eligible endpoint. */
+static void udp_endpoint_admission(void) {
+    for(int v6=0;v6<2;v6++)
+    for(int finished=0;finished<2;finished++)
+    for(int deferred=0;deferred<2;deferred++)
+    for(int change_port=0;change_port<2;change_port++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        d2k_sched_set_say(s,collect,NULL);
+        d2k_ev e={.kind=D2K_EV_SHAPE,.transport=17,.family=v6?6:4,
+            .client_side=D2K_CLIENT_SIDE_LOW,.low_port=52827,.high_port=3001,
+            .shape_len=131,.shape={1}};
+        inet_pton(v6?AF_INET6:AF_INET,v6?"2001:db8::8":"100.64.0.2",e.low_ip);
+        inet_pton(v6?AF_INET6:AF_INET,v6?"2001:db8:1::2":"192.0.2.8",e.high_ip);
+        rows[0]=0;captured_worker=NULL;capture_spawn=1;
+        d2k_ev sibling=e;
+        for(int i=0;i<3;i++) {
+            e.low_port=52827+i;e.shape[130]=1+i;
+            if(i==1)sibling=e;
+            if(i==2) {
+                if(change_port)e.high_port++;
+                else e.high_ip[v6?15:3]++;
+            }
+            d2k_sched_event_time(s,1100+400*i);
+            d2k_sched_event(s,&e);
+        }
+        d2k_sched_tick(s,4000);
+        CHECK(captured_worker && captured_worker->trig[130]==1 && queued_measurements(s)==2);
+        task *first=captured_worker?captured_worker->t:NULL;
+        task *second=udp_replay_for_flow(s,&sibling);
+        CHECK(second && second->state==T_QUEUED);
+        if(deferred && second) {
+            second->hot_count=2;
+            CHECK(defer_suspicion(s,second));
+        }
+        if(finished && first) {
+            first->th_live=0;
+            progress_sink saved=g_progress_sink;
+            d2k_sched_udpreplay_hook=endpoint_reply;
+            worker_run(captured_worker);
+            d2k_sched_udpreplay_hook=d2k_udpreplay;
+            g_progress_sink=saved;
+            captured_worker=NULL;
+            d2k_sched_tick(s,4050);
+            CHECK(!captured_worker && first->state==T_RESTING);
+        }
+        captured_worker=NULL;
+        d2k_sched_tick(s,4250);
+        CHECK(captured_worker && ev_matches_flow(&e,&captured_worker->t->trigger_flow) &&
+              captured_worker->trig_len==131 && !memcmp(captured_worker->trig,e.shape,131));
+        if(finished && first) {
+            int64_t left=0;
+            CHECK(cooldown_blocks(s,first->name,17,e.family,D2K_SUSPECT_SILENT,NULL,&left) &&
+                  left==SCHED_INCOMPLETE_BACKOFF_MS-200);
+        }
+        CHECK(queued_measurements(s)==(size_t)(!finished && !deferred));
+        CHECK(deferred_pick(s)==(!finished && deferred?second:NULL));
+        capture_spawn=0;captured_worker=NULL;
+        for(size_t i=0;i<s->task_count;i++)s->tasks[i]->th_live=0;
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
+/* A later SHAPE may arrive after the global start gap. Even a full
+   queue of siblings must not take a second slot or force a busy poll. */
+static void busy_udp_endpoint(void) {
+    d2k_catalog cat={0};
+    d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+    d2k_sched_set_say(s,collect,NULL);
+    d2k_ev e={.kind=D2K_EV_SHAPE,.transport=17,.family=4,
+              .low_port=52827,.high_port=3001,.shape_len=131,.shape={1}};
+    inet_pton(AF_INET,"100.64.0.2",e.low_ip);
+    inet_pton(AF_INET,"192.0.2.8",e.high_ip);
+    rows[0]=0;captured_worker=NULL;capture_spawn=1;
+    d2k_sched_event_time(s,1000);
+    d2k_sched_event(s,&e);d2k_sched_tick(s,1000);
+    CHECK(captured_worker && measurements_in_flight(s)==1);
+    captured_worker=NULL;
+    d2k_sched_event_time(s,1100);
+    for(int i=0;i<SCHED_MAX_QUEUED_MEASUREMENTS;i++) {
+        e.low_port++;
+        d2k_sched_event(s,&e);
+        CHECK(udp_ask_drain(s)==1);
+    }
+    d2k_ev other=e;other.high_port++;
+    d2k_sched_event(s,&other);d2k_sched_tick(s,1100);
+    CHECK(queued_measurements(s)==SCHED_MAX_QUEUED_MEASUREMENTS && deferred_pick(s));
+    CHECK(d2k_sched_queue_wait_ms(s,1100)==150);
+    other.kind=D2K_EV_EXCHANGE;other.num=48;other.planned=D2K_LINK_PLANNED_NO;
+    d2k_sched_event(s,&other);
+    CHECK(!deferred_pick(s));
+    d2k_sched_event_time(s,1500);
+    e.low_port++;
+    d2k_sched_event(s,&e);
+    d2k_sched_tick(s,1500);
+    CHECK(!captured_worker && d2k_sched_queue_wait_ms(s,1500)==-1);
+    CHECK(queued_measurements(s)==SCHED_MAX_QUEUED_MEASUREMENTS && deferred_pick(s));
+    e.kind=D2K_EV_EXCHANGE;e.num=48;e.planned=D2K_LINK_PLANNED_NO;
+    d2k_sched_event(s,&e);
+    CHECK(!deferred_pick(s) && measurements_in_flight(s)==1);
+    CHECK(queued_measurements(s)==SCHED_MAX_QUEUED_MEASUREMENTS);
+    capture_spawn=0;captured_worker=NULL;
+    for(size_t i=0;i<s->task_count;i++)s->tasks[i]->th_live=0;
+    d2k_sched_free(s);d2k_catalog_free(&cat);
+}
+
+static d2k_sched *overflow_setup(d2k_catalog *cat,d2k_ev *last,int v6,int running,int count) {
+    d2k_sched *s=d2k_sched_new(cat,-1,0x2d);
+    d2k_sched_set_say(s,collect,NULL);
+    d2k_ev e={.kind=D2K_EV_SHAPE,.transport=17,.family=v6?6:4,
+              .client_side=D2K_CLIENT_SIDE_LOW,
+              .low_port=52827,.high_port=3001,.shape_len=131,.shape={1}};
+    inet_pton(v6?AF_INET6:AF_INET,v6?"2001:db8::8":"100.64.0.2",e.low_ip);
+    inet_pton(v6?AF_INET6:AF_INET,v6?"2001:db8:1::2":"192.0.2.8",e.high_ip);
+    rows[0]=0;captured_worker=NULL;capture_spawn=1;
+    d2k_sched_event_time(s,1000);
+    if(running) {
+        d2k_sched_event(s,&e);d2k_sched_tick(s,1000);
+        CHECK(captured_worker && measurements_in_flight(s)==1);
+    } else {
+        s->measure_start_seen=1;s->last_measure_start_ms=1000;
+    }
+    captured_worker=NULL;
+    d2k_sched_event_time(s,1100);
+    for(int i=0;i<count;i++) {
+        e.low_port++;
+        d2k_sched_event(s,&e);
+        CHECK(udp_ask_drain(s)==1);
+    }
+    *last=e;
+    return s;
+}
+
+static void overflow_free(d2k_sched *s,d2k_catalog *cat) {
+    capture_spawn=0;captured_worker=NULL;
+    for(size_t i=0;i<s->task_count;i++)s->tasks[i]->th_live=0;
+    d2k_sched_free(s);d2k_catalog_free(cat);
+}
+
+static void overflow_event(d2k_sched *s,d2k_ev e,int now,int answer) {
+    if(answer) {
+        e.kind=D2K_EV_EXCHANGE;e.num=48;e.planned=D2K_LINK_PLANNED_NO;
+    }
+    d2k_sched_event_time(s,now);
+    d2k_sched_event(s,&e);
+    d2k_sched_tick(s,now);
+    CHECK(queued_measurements(s)<=SCHED_MAX_QUEUED_MEASUREMENTS);
+    int deferred=0;
+    for(size_t i=0;i<s->task_count;i++)deferred+=s->tasks[i]->deferred;
+    CHECK(deferred<=1);
+}
+
+static int overflow_ct(const d2k_ct_tuple *tuple,d2k_ct_info *info) {
+    *info=(d2k_ct_info){.counters_known=1,.orig_bytes=1064};
+    if(!memcmp(tuple,&game_tuple,sizeof game_tuple)) {
+        info->reply_pkts=1;info->reply_bytes=659;
+    }
+    return 0;
+}
+
+static void check_overflow_launch(const d2k_ev *e) {
+    CHECK(captured_worker && ev_matches_flow(e,&captured_worker->t->trigger_flow) &&
+          captured_worker->trig_len==e->shape_len &&
+          !memcmp(captured_worker->trig,e->shape,e->shape_len));
+}
+
+/* Two additional snapshots must survive together until either client
+   answers. Vary only the client port, client IP or server port. */
+static void overflow_pair(void) {
+    for(int v6=0;v6<2;v6++)
+    for(int running=0;running<2;running++)
+    for(int n=14;n<=16;n++)
+    for(int change=0;change<3;change++)
+    for(int ct=0;ct<2;ct++)
+    for(int answered=0;answered<2;answered++) {
+        d2k_catalog cat={0};
+        d2k_ev a;
+        d2k_sched *s=overflow_setup(&cat,&a,v6,running,n);
+        d2k_ev b=a;b.low_port=52927;b.high_port=3002;b.shape[130]=42;
+        d2k_ev c=b;c.shape[130]=43;
+        if(!change)c.low_port++;
+        else if(change==1)c.low_ip[v6?15:3]++;
+        else c.high_port++;
+        overflow_event(s,b,1100,0);
+        overflow_event(s,c,1150,0);
+        CHECK(udp_replay_for_flow(s,&b) && udp_replay_for_flow(s,&c));
+        d2k_ev *reply=answered?&c:&b,*silent=answered?&b:&c;
+        if(ct) {
+            flow_tuple_from_ev(reply,&game_tuple);
+            d2k_sched_set_ct_query(s,overflow_ct);
+            d2k_sched_tick(s,1175);
+        } else overflow_event(s,*reply,1175,1);
+        CHECK(!captured_worker && d2k_sched_queue_wait_ms(s,1175)==75);
+        d2k_sched_tick(s,1250);
+        if(!running) {
+            CHECK(captured_worker && captured_worker->t->port==3001);
+            captured_worker=NULL;
+            d2k_sched_tick(s,1500);
+        }
+        check_overflow_launch(silent);
+        overflow_free(s,&cat);
+    }
+}
+
+/* Preserve both clients of B under pressure from A. A late response to
+   either client must leave the exact bytes of the other one available. */
+static void overflow_independent_clients(void) {
+    enum { MORE_A, THIRD, PRIORITY_TLS };
+    for (int mode=MORE_A; mode<=PRIORITY_TLS; ++mode)
+    for (int v6=0; v6<2; ++v6)
+    for (int full=0; full<2; ++full)
+    for (int ct=0; ct<2; ++ct)
+    for (int second=0; second<2; ++second) {
+        if (mode==PRIORITY_TLS && !preflight_family_enabled(4)) continue;
+        d2k_catalog cat={0};
+        d2k_ev a;
+        d2k_sched *s=overflow_setup(&cat,&a,v6,1,15);
+        d2k_ev b=a; b.low_port=52927; b.high_port=3002; b.shape[130]=42;
+        d2k_ev c=b; c.low_port++; c.shape[130]=43;
+        overflow_event(s,b,1100,0);
+        overflow_event(s,c,1150,0);
+        while (full && s->task_count<SCHED_MAX_TASKS) {
+            task *old=test_task_at(s,s->task_count);
+            old->state=T_RESTING; old->rest_until_ms=600000;
+        }
+        if (mode==PRIORITY_TLS) {
+            d2k_ev h={.kind=D2K_EV_HELLO,.transport=6,.family=4,.low_port=443,
+                .high_port=52929,.client_side=D2K_CLIENT_SIDE_HIGH,
+                .client_shape=D2K_SHAPE_MODERN,.planned=D2K_LINK_PLANNED_NO};
+            strcpy(h.name,"tls.example");
+            inet_pton(AF_INET,"192.0.2.22",h.low_ip);
+            inet_pton(AF_INET,"192.168.1.3",h.high_ip);
+            d2k_sched_event_time(s,1154); d2k_sched_event(s,&h);
+            h.kind=D2K_EV_SUSPECT; h.code=D2K_SUSPECT_SILENT; h.name[0]=0;
+            overflow_event(s,h,1154,0);
+            task *tls=task_of(s,"tls.example",6,4);
+            CHECK(tls && tls->queued_response_priority && queued_pick(s)==tls);
+            if (tls) task_done(s,tls);
+        } else {
+            d2k_ev next=a; next.low_port+=20;
+            if (mode==THIRD) next.high_port=3003;
+            overflow_event(s,next,1154,0);
+            if (mode==THIRD) CHECK(udp_replay_for_flow(s,&next));
+        }
+        CHECK(udp_replay_for_flow(s,&b) && udp_replay_for_flow(s,&c));
+        const d2k_ev *reply=second?&c:&b,*silent=second?&b:&c;
+        if (ct) {
+            flow_tuple_from_ev(reply,&game_tuple);
+            d2k_sched_set_ct_query(s,overflow_ct);
+            d2k_sched_tick(s,1175);
+        } else overflow_event(s,*reply,1175,1);
+        int launches=0;
+        for (int now=1250;now<=1750;now+=250) {
+            captured_worker=NULL;
+            d2k_sched_tick(s,now);
+            if (!captured_worker) continue;
+            if (captured_worker->t->port==3003) {
+                task *other=captured_worker->t;
+                other->th_live=0; task_done(s,other);
+                continue;
+            }
+            check_overflow_launch(silent);
+            launches++;
+        }
+        CHECK(launches==1 && !s->confirms && !cat.n_boxes);
+        overflow_free(s,&cat);
+    }
+}
+
+static void overflow_targets(void) {
+    enum { BOTH, REVERSE, HOT, FREED, TLS, POOL, WATCH };
+    for(int mode=BOTH;mode<=WATCH;mode++)
+    for(int protocol=0;protocol<=(mode>=HOT && mode<=TLS?3:0);protocol++) {
+        if(mode==TLS && !preflight_family_enabled(4))continue;
+        d2k_catalog cat={0};
+        d2k_ev a;
+        d2k_sched *s=overflow_setup(&cat,&a,0,1,mode<=REVERSE || mode==WATCH?16:15);
+        d2k_ev b=a;b.low_port=52927;b.high_port=mode==REVERSE?3003:3002;b.shape[130]=42;
+        d2k_ev c=b;c.low_port++;c.high_port=mode==REVERSE?3002:3003;c.shape[130]=43;
+        if(mode==POOL || mode==WATCH) {
+            int rests=mode==POOL?48:45;
+            while(rests--) {
+                task *t=test_task_at(s,s->task_count);
+                t->state=T_RESTING;t->rest_until_ms=600000;
+            }
+        }
+        /* Seed the independent queue entry for TCP, QUIC or STUN.
+           Only the generic replay case dispatches an actual worker. */
+        task *independent=NULL;
+        if(protocol) {
+            independent=test_task_at(s,s->task_count);
+            independent->state=T_QUEUED;
+            independent->queued_event=s->event_sequence+1;
+            independent->family=4;independent->transport=protocol==1?6:17;
+            independent->stun_target=protocol==3;
+            independent->port=independent->stun_target?3478:443;
+            strcpy(independent->name,"other.example");
+        } else overflow_event(s,b,1100,0);
+        if(mode==WATCH) {
+            task *watch=test_task_at(s,s->task_count);
+            watch->state=T_WATCHING;strcpy(watch->name,"keep.example");
+            CHECK(s->task_count==SCHED_MAX_TASKS);
+            a.low_port++;
+            overflow_event(s,a,1150,0);
+            CHECK(watch->state==T_WATCHING && !strcmp(watch->name,"keep.example"));
+        } else if(mode==TLS) {
+            d2k_ev h={.kind=D2K_EV_HELLO,.transport=6,.family=4,.low_port=443,
+                .high_port=52929,.client_side=D2K_CLIENT_SIDE_HIGH,
+                .client_shape=D2K_SHAPE_MODERN,.planned=D2K_LINK_PLANNED_NO};
+            strcpy(h.name,"tls.example");
+            inet_pton(AF_INET,"192.0.2.22",h.low_ip);
+            inet_pton(AF_INET,"192.168.1.3",h.high_ip);
+            d2k_sched_event_time(s,1150);d2k_sched_event(s,&h);
+            h.kind=D2K_EV_SUSPECT;h.code=D2K_SUSPECT_SILENT;h.name[0]=0;
+            overflow_event(s,h,1150,0);
+            task *tls=task_of(s,"tls.example",6,4);
+            CHECK(tls && tls->queued_response_priority && queued_pick(s)==tls);
+            CHECK(independent ? independent->state==T_QUEUED : udp_replay_for_flow(s,&b)!=NULL);
+            overflow_free(s,&cat);
+            continue;
+        } else if(mode!=POOL) {
+            overflow_event(s,c,1150,0);
+            if(mode==HOT || mode==FREED) {
+                if(mode==FREED)overflow_event(s,a,1153,1);
+                overflow_event(s,c,1160,0);
+                CHECK(queued_measurements(s)==16);
+                overflow_event(s,c,1175,1);
+            }
+        }
+        CHECK(d2k_sched_queue_wait_ms(s,1175)==75);
+        if(independent) {
+            CHECK(independent->state==T_QUEUED && queued_pick(s)==independent);
+            overflow_free(s,&cat);
+            continue;
+        }
+        d2k_sched_tick(s,1250);
+        check_overflow_launch(&b);
+        if(mode<=REVERSE && captured_worker) {
+            task *first=captured_worker->t;
+            first->th_live=0;task_done(s,first);captured_worker=NULL;
+            d2k_sched_tick(s,1500);
+            check_overflow_launch(&c);
+        }
+        overflow_free(s,&cat);
+    }
+}
+
+/* #111. One independent endpoint competes with an extra flow to a
+   server already represented by the entire queue. */
+static void udp_overflow_order(void) {
+    for(int v6=0;v6<2;v6++)
+    for(int running=0;running<2;running++)
+    for(int other_first=0;other_first<2;other_first++) {
+        d2k_catalog cat={0};
+        d2k_ev e;
+        d2k_sched *s=overflow_setup(&cat,&e,v6,running,SCHED_MAX_QUEUED_MEASUREMENTS);
+        d2k_ev other=e;other.high_port++;other.shape[130]=42;
+        e.low_port++;
+        d2k_sched_event(s,other_first?&other:&e);d2k_sched_tick(s,1100);
+        if(!other_first) {
+            d2k_sched_event_time(s,1125);
+            d2k_sched_event(s,&e);d2k_sched_tick(s,1125);
+            CHECK(deferred_pick(s) && deferred_pick(s)->hot_count==2);
+        }
+        d2k_sched_event_time(s,1150);
+        d2k_sched_event(s,other_first?&e:&other);d2k_sched_tick(s,1150);
+        CHECK(!captured_worker && queued_measurements(s)==SCHED_MAX_QUEUED_MEASUREMENTS);
+        CHECK(deferred_pick(s) && ev_matches_flow(&other,&deferred_pick(s)->trigger_flow));
+        CHECK(d2k_sched_queue_wait_ms(s,1150)==100);
+        d2k_sched_tick(s,1250);
+        if(!running) {
+            CHECK(captured_worker && captured_worker->t->port==3001);
+            captured_worker=NULL;
+            d2k_sched_tick(s,1500);
+        }
+        CHECK(captured_worker && ev_matches_flow(&other,&captured_worker->t->trigger_flow) &&
+              captured_worker->trig_len==131 && captured_worker->trig[130]==42);
+        CHECK(!deferred_pick(s) && measurements_in_flight(s)==2);
+        overflow_free(s,&cat);
+    }
+}
+
+/* Exercise the shared overflow policy without launching network workers.
+   The independent task arrives first, last, or already heads the queue. */
+static void mixed_udp_overflow(void) {
+    for(int protocol=0;protocol<3;protocol++)
+    for(int order=0;order<3;order++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        d2k_sched_event_time(s,1100);
+        s->measure_start_seen=1;s->last_measure_start_ms=1000;
+        task *other=test_task_at(s,0);
+        other->family=4;other->transport=protocol==0?6:17;
+        other->stun_target=protocol==2;other->port=other->stun_target?3478:443;
+        strcpy(other->name,"other.example");
+        if(order==2)other->state=T_QUEUED;
+        size_t last=SCHED_MAX_QUEUED_MEASUREMENTS+(order!=2);
+        for(size_t i=1;i<=last;i++) {
+            task *t=test_task_at(s,i);
+            t->family=4;t->transport=17;t->udp_snapshot_tuple.proto=17;
+            t->udp_snapshot_tuple.sport_be[1]=(uint8_t)i;
+            strcpy(t->name,"udp/[192.0.2.8]:3001");
+            if(i<last)t->state=T_QUEUED;
+        }
+        task *extra=test_task_at(s,last);
+        if(order==0)CHECK(defer_suspicion(s,other));
+        extra->hot_count=2;
+        CHECK(defer_suspicion(s,extra));
+        if(order==1)CHECK(defer_suspicion(s,other));
+        CHECK(queued_measurements(s)==SCHED_MAX_QUEUED_MEASUREMENTS);
+        if(order==2) {
+            CHECK(queued_pick(s)==other);
+            CHECK(!queued_release(s,1100));
+            CHECK(other->state==T_QUEUED && deferred_pick(s)==extra);
+        } else CHECK(deferred_pick(s)==other && extra->state==T_FREE);
         d2k_sched_free(s);d2k_catalog_free(&cat);
     }
 }
@@ -5299,6 +5831,15 @@ int main(void) {
     queued_udp_endpoints();
     pending_udp_answer();
     pending_udp_pair();
+    same_server_udp_flows();
+    deferred_udp_flows();
+    udp_endpoint_admission();
+    busy_udp_endpoint();
+    udp_overflow_order();
+    overflow_pair();
+    overflow_targets();
+    overflow_independent_clients();
+    mixed_udp_overflow();
     game_flow_report();
     unknown_udp_endpoint();
     plan_news_scope();

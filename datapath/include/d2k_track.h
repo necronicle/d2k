@@ -411,7 +411,8 @@ struct d2k_flow {
        уже отдана контроллеру как вход вопроса. Один раз на поток: иначе
        каждый следующий пакет переписывал бы снимок, и вопрос уходил бы
        не тем байтом, который клиент спросил первым. */
-    int      raw_shape_done;
+    uint8_t  raw_shape_done;
+    uint8_t  raw_reply_told;   /* First direct payload, separate from protocol proofs. */
     int      appdata_told;     /* и о прикладных данных тоже */
     int      saw_rev_rst;      /* сброс пришёл с обратной стороны */
     int      suspected;        /* подозрение уже отмечено — не дублировать */

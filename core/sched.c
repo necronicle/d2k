@@ -2276,7 +2276,6 @@ struct d2k_sched {
     struct {
         d2k_flowkey flow;
         uint8_t client_side;
-        uint64_t waiting_for;
         int64_t seen_ms;
         size_t len;
         uint8_t bytes[SCHED_TRIG_MAX];
@@ -6839,20 +6838,7 @@ static void challenge_release(d2k_sched *s, task *t) {
         say(s,"по %s не удалось снять временный план: %s",t->name,err);
 }
 
-/* One queued search per endpoint. Keep other sockets' existing snapshots
-   in their own slots until we know whether that search really starts.
-   Never merge the payload and the counters of two different clients. */
-static void udp_snapshot_release(d2k_sched *s,const task *t,int recheck) {
-    if(!t->report_id || !t->udp_snapshot_tuple.proto)return;
-    for(size_t k=0;k<4;k++) {
-        if(s->udp_ask[k].waiting_for!=t->report_id)continue;
-        s->udp_ask[k].waiting_for=0;
-        if(!recheck)s->udp_ask[k].len=0;
-    }
-}
-
 static void task_reset(d2k_sched *s, task *t) {
-    udp_snapshot_release(s,t,0);
     challenge_release(s,t);
     raw_synth_trial_forget(s, t);
     gate_retire(s,t);
@@ -13365,11 +13351,71 @@ static int can_measure_silent_tls(const task *t) {
             t->trigger_shape==D2K_LINK_SHAPE_ECH_TCP);
 }
 
+/* #111. Keep each unanswered flow cancellable, but let only one replay
+   measure the endpoint (the udp/[address]:port key used by cooldowns). */
+static unsigned udp_endpoint_peers(const d2k_sched *s, const task *skip, const char *name,
+                                   uint8_t family, int include_queued) {
+    unsigned count=0;
+    for (size_t i=0; i<s->task_count; i++) {
+        const task *other=s->tasks[i];
+        if (other == skip || other->udp_snapshot_tuple.proto != 17 ||
+            (!meas_state(other->state) && !(include_queued && other->state == T_QUEUED)) ||
+            other->family != family || strcmp(other->name,name)) continue;
+        if (!include_queued) return 1; /* Only testing whether a worker is busy. */
+        count++;
+    }
+    return count;
+}
+
+static unsigned udp_replay_peers(const d2k_sched *s, const task *t, int include_queued) {
+    if (t->udp_snapshot_tuple.proto != 17) return 0;
+    return udp_endpoint_peers(s,t,t->name,t->family,include_queued);
+}
+
+static int udp_replay_busy(const d2k_sched *s, const task *t) {
+    return udp_replay_peers(s,t,0) != 0;
+}
+
+/* Only on overflow. Take an unstarted replay from the most represented
+   endpoint, breaking ties by queue rank. Two clients waiting on B are
+   independently cancellable even if A already occupies fifteen slots.
+   A deferred task can free a task slot but cannot free a queue slot. */
+static task *spare_udp_replay(d2k_sched *s, unsigned minimum, int allow_deferred) {
+    task *victim=NULL;
+    unsigned most=minimum;
+    for (size_t i=0; i<s->task_count; i++) {
+        task *t=s->tasks[i];
+        if (t->state!=T_QUEUED && !(allow_deferred && t->deferred)) continue;
+        unsigned peers=udp_replay_peers(s,t,1);
+        if (peers>most || (peers==most && victim && queued_before(victim,t))) {
+            most=peers;
+            victim=t;
+        }
+    }
+    return victim;
+}
+
+static void release_udp_replay(d2k_sched *s, task *victim) {
+    search_report(s, victim, s->now_ms, "queue-replaced", "none",
+                  "место отдано другой цели, замер этого адреса и порта уже есть");
+    task_reset(s, victim);
+}
+
+static void promote_deferred(task *t) {
+    t->deferred = 0;
+    t->rest_until_ms = 0;
+    t->state = T_QUEUED;
+}
+
 static int make_response_queue_room(d2k_sched *s, task *incoming) {
     /* The symptom admits a measurement. Only the measurement can authorize
        a response program. Preserve the resource cap and work already done. */
     if (!preflight_family_enabled(incoming->family) || !can_measure_silent_tls(incoming)) return 0;
-    task *victim=NULL;
+    task *victim=spare_udp_replay(s,0,0);
+    if (victim) {
+        release_udp_replay(s, victim);
+        return 1;
+    }
     for (size_t i=0;i<s->task_count;i++) {
         task *waiting=s->tasks[i];
         if (waiting==incoming || waiting->state!=T_QUEUED ||
@@ -13410,7 +13456,8 @@ static int defer_suspicion(d2k_sched *s, task *t) {
     t->queued_ms = s->clock_seen ? s->now_ms : 0;
     task *cur = deferred_pick(s);
     if (cur && !strcmp(cur->name, t->name) && cur->transport == t->transport &&
-        cur->family == t->family) {
+        cur->family == t->family &&
+        !memcmp(&cur->udp_snapshot_tuple, &t->udp_snapshot_tuple, sizeof t->udp_snapshot_tuple)) {
         cur->hot_event = s->event_sequence;
         cur->hot_count++;
         say(s, "по %s очередь была заполнена: та же примета уже ждёт места "
@@ -13419,6 +13466,27 @@ static int defer_suspicion(d2k_sched *s, task *t) {
                       "та же примета уже ждёт свободного места в очереди замеров");
         task_reset(s, t);
         return 1;
+    }
+    /* Both clients stay eligible when another endpoint has more
+       redundant snapshots. Otherwise protect the less represented one. */
+    if (cur) {
+        unsigned incoming=udp_replay_peers(s,t,1);
+        unsigned current=udp_replay_peers(s,cur,1);
+        unsigned most=incoming>current ? incoming : current;
+        int full=queued_measurements(s)>=SCHED_MAX_QUEUED_MEASUREMENTS;
+        task *victim=full ? spare_udp_replay(s,most,0) : NULL;
+        if (!full || victim) {
+            if (victim) release_udp_replay(s,victim);
+            promote_deferred(cur);
+            cur=NULL;
+        } else if (incoming!=current) {
+            if (incoming>current) {
+                release_udp_replay(s,t);
+                return 1;
+            }
+            release_udp_replay(s,cur);
+            cur=NULL;
+        }
     }
     if (cur && t->hot_count > cur->hot_count) {
         /* МЕСТО ДЕРЖИТ ТОТ, О КОМ ПОВОДОВ БОЛЬШЕ, а при равенстве — более
@@ -13458,6 +13526,23 @@ static int defer_suspicion(d2k_sched *s, task *t) {
     return 1;
 }
 
+/* #109. The server endpoint still owns the cooldown, but only the original
+   flow can supply the datagram or cancel its pending replay. */
+static task *udp_replay_for_flow(d2k_sched *s, const d2k_ev *ev) {
+    for (size_t i = 0; i < s->task_count; i++) {
+        task *t = s->tasks[i];
+        if (t->state != T_FREE && t->udp_snapshot_tuple.proto == 17 && ev_matches_flow(ev, &t->trigger_flow))
+            return t;
+    }
+    return NULL;
+}
+
+static void udp_replay_cancel(d2k_sched *s,task *t) {
+    search_report(s,t,s->now_ms,"inconclusive","none",
+                  "UDP: сервер уже ответил клиенту, повтор не нужен, подключение приложения не проверено");
+    task_done(s,t);
+}
+
 static int dispatch_measurement(d2k_sched *s, task *t, int64_t now_ms) {
     int rc = launch_task(s, t);
     /* A local snapshot request has not started any network worker. */
@@ -13489,7 +13574,7 @@ static int launch_or_queue(d2k_sched *s, task *t) {
        not turn a traffic burst into a burst of SYN/Initial. */
     int start_gap = s->clock_seen && s->measure_start_seen &&
                     s->now_ms - s->last_measure_start_ms < measure_start_gap_ms(s);
-    if (active >= s->meas_limit || start_gap) {
+    if (active >= s->meas_limit || start_gap || udp_replay_busy(s, t)) {
         if (queued_measurements(s) >= SCHED_MAX_QUEUED_MEASUREMENTS &&
             !make_response_queue_room(s,t)) {
             if (defer_suspicion(s, t)) return 0;
@@ -14969,7 +15054,7 @@ static int on_suspect_input(d2k_sched *s, const d2k_ev *ev, const char *found,
         say(s, "по %s имя в жёстком исключении — замер не завожу", name);
         return 0;
     }
-    task *t = task_of(s, name, ev->transport, ev->family);
+    task *t = udp_slot >= 0 ? udp_replay_for_flow(s, ev) : task_of(s, name, ev->transport, ev->family);
     /* #75/#86. A fresh data retransmission admitted by cooldown_blocks
        supersedes a weak close with an inconclusive probe. Keep active
        and deferred work, actual challenge backoff and measured cuts. */
@@ -15093,9 +15178,6 @@ static int on_suspect_input(d2k_sched *s, const d2k_ev *ev, const char *found,
     }
     if (t) {
         if(ev->code==D2K_SUSPECT_TCP_STALL)rx_watch_during_probe(s,t,ev);
-        if (snapshot && udp_slot>=0 && (t->state==T_QUEUED || t->deferred) &&
-            t->udp_snapshot_tuple.proto && !ev_matches_flow(ev,&t->trigger_flow))
-            s->udp_ask[udp_slot].waiting_for=t->report_id;
         if (t->state == T_QUEUED) {
             /* Задача 29: цель снова подозревается, пока ждёт — её очередь
                поднимается (queued_pick), место и возраст в очереди те же. */
@@ -15239,6 +15321,14 @@ static int on_suspect_input(d2k_sched *s, const d2k_ev *ev, const char *found,
         t = NULL;
     }
     t = task_free_slot(s);
+    if (!t) {
+        /* Allocation precedes queue admission. Never sacrifice a watcher
+           for another snapshot of an already represented endpoint. */
+        unsigned peers=udp_slot>=0 ? udp_endpoint_peers(s,NULL,name,ev->family,1) : 0;
+        t=spare_udp_replay(s,peers,1);
+        if (t) release_udp_replay(s,t);
+        else if (peers) return 0;
+    }
     if (!t) {
         t = task_watching_slot(s);
         if (t) { task_done(s, t); }
@@ -18131,6 +18221,21 @@ static void recovery_sample(d2k_sched *s,flow_watch *w,int64_t now_ms) {
 
 static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
     flowwatch_direct_exchange(s, ev);
+    if(ev->transport==17 && ev->code==D2K_UDP_PROOF_NONE && ev->num &&
+       ev->planned==D2K_LINK_PLANNED_NO && !ev->execution_id) {
+        /* A direct reply may beat the next tick, including on routers
+           without conntrack accounting. Never interrupt a running worker. */
+        for(size_t k=0;k<4;k++) {
+            if(!s->udp_ask[k].len || !ev_matches_flow(ev,&s->udp_ask[k].flow))continue;
+            char ip[INET6_ADDRSTRLEN];uint16_t port;
+            server_of(ev,ip,sizeof ip,&port);
+            say(s,"по %s:%u (UDP) сервер уже ответил клиенту, датаграмму не повторяю",
+                ip,(unsigned)port);
+            s->udp_ask[k].len=0;
+        }
+        task *t = udp_replay_for_flow(s, ev);
+        if (t && (t->state == T_QUEUED || t->deferred)) udp_replay_cancel(s, t);
+    }
     int raw_path_proven = ev->code == D2K_RAW_PROOF_ECHO ||
                           ev->code == D2K_RAW_PROOF_PROGRESS;
     int raw_synth_proven = raw_path_proven || ev->code == D2K_RAW_PROOF_REPLY;
@@ -19372,16 +19477,26 @@ static task *queued_pick(d2k_sched *s) {
     task *best = NULL;
     for (size_t i = 0; i < s->task_count; i++) {
         task *t = s->tasks[i];
-        if (t->state != T_QUEUED) continue;
+        if (t->state != T_QUEUED || udp_replay_busy(s, t)) continue;
         if (recovery && !family_recovery_eligible(s, t)) continue;
         if (!best || queued_before(t, best)) best = t;
     }
     return best;
 }
 
+/* If only siblings of running replays remain, wait for the worker wakeup
+   instead of polling an otherwise free slot with a zero timeout. */
+static int admission_pending(const d2k_sched *s) {
+    for (size_t i = 0; i < s->task_count; i++) {
+        const task *t = s->tasks[i];
+        if (t->quic_parked || ((t->state == T_QUEUED || t->deferred) && !udp_replay_busy(s, t)))
+            return 1;
+    }
+    return 0;
+}
+
 static int admission_wait_ms(d2k_sched *s, int64_t now_ms) {
-    if (!s || (!queued_measurements(s) && !deferred_pick(s)) ||
-        measurements_in_flight(s) >= s->meas_limit) return -1;
+    if (!s || measurements_in_flight(s) >= s->meas_limit || !admission_pending(s)) return -1;
     if (!s->measure_start_seen) return 0;
     int gap=measure_start_gap_ms(s);
     if (now_ms <= s->last_measure_start_ms) return gap;
@@ -19428,6 +19543,17 @@ static int udp_snapshot_answered(d2k_sched *s,const d2k_ct_tuple *tuple,int64_t 
 
 static int queued_release(d2k_sched *s, int64_t now_ms) {
     if (!queued_measurements(s) && !deferred_pick(s)) return 0;
+    /* A replay can finish later in this tick than its queued siblings.
+       Retire stale snapshots before ranking, including the deferred slot. */
+    for (size_t i = 0; i < s->task_count; i++) {
+        task *q = s->tasks[i];
+        if (q->udp_snapshot_tuple.proto == 17 && (q->state == T_QUEUED || q->deferred) &&
+            cooldown_blocks(s, q->name, 17, q->family, q->trigger_code, NULL, NULL)) {
+            search_report(s, q, now_ms, "cancelled", "none",
+                          "UDP: после замера этого адреса и порта действует пауза, повтор снят");
+            task_done(s, q);
+        }
+    }
     size_t active = measurements_in_flight(s);
     /* Once work has actually waited in the queue, pace its release even if
        a long-running measurement still occupies a slot. A fresh event may
@@ -19437,7 +19563,12 @@ static int queued_release(d2k_sched *s, int64_t now_ms) {
     int start_gap = s->measure_start_seen &&
                     now_ms - s->last_measure_start_ms < measure_start_gap_ms(s);
     if (active >= s->meas_limit) return 0;
-    task *t = queued_pick(s);
+    task *t;
+pick_next:
+    t = queued_pick(s);
+    /* A full queue can consist entirely of replays for busy endpoints.
+       With no task to replace, keep the deferred slot until it can start. */
+    if (!t && start_gap) return 0;
     /* ЖДУЩАЯ ПРИМЕТА — ВПЕРЁД ТОЛЬКО ПО ПОВТОРЯЕМОСТИ, а не по свежести:
        очередь и так держит часы, и отдавать её слот каждому сбросу значило
        бы мерить страницу в обратном порядке. Отложенная получает место, если
@@ -19445,9 +19576,13 @@ static int queued_release(d2k_sched *s, int64_t now_ms) {
        ждущих по задаче 29) или если ждать больше нечего. Класс проверки
        молчания после приветствия (queued_response_priority) главнее обоих. */
     task *def = deferred_pick(s);
-    if (def && (!t || (def->hot_count >= 2 &&
+    /* A repeated sibling must not evict an independent queued target
+       while its endpoint is still waiting for its first launch. */
+    if (def && !udp_replay_peers(s, def, t != NULL) && (!t || (def->hot_count >= 2 &&
                        def->queued_response_priority >= t->queued_response_priority))) {
-        if (t) {
+        if (t && queued_measurements(s) >= SCHED_MAX_QUEUED_MEASUREMENTS) {
+            task *extra = spare_udp_replay(s,0,0);
+            if (extra) t = extra;
             say(s, "по %s место в очереди замеров уступило отложенной примете %s",
                 t->name, def->name);
             search_report(s, t, now_ms, "queue-replaced", "none",
@@ -19455,9 +19590,7 @@ static int queued_release(d2k_sched *s, int64_t now_ms) {
                           "замер не начинался");
             task_reset(s, t);
         }
-        def->deferred = 0;
-        def->rest_until_ms = 0;
-        def->state = T_QUEUED;
+        promote_deferred(def);
         t = def;
     }
     if (!t || start_gap) return 0;
@@ -19473,9 +19606,8 @@ static int queued_release(d2k_sched *s, int64_t now_ms) {
         udp_snapshot_answered(s,&t->udp_snapshot_tuple,t->udp_snapshot_ms)) {
         search_report(s,t,now_ms,"inconclusive","none",
                       "пока снимок ждал в очереди, сервер ответил на том же UDP-потоке");
-        udp_snapshot_release(s,t,1);
         task_reset(s,t);
-        return 1;
+        goto pick_next;
     }
     long long waited_s = (long long)((now_ms - t->queued_ms + 500) / 1000);
     if (t->hot_count) {
@@ -19485,7 +19617,6 @@ static int queued_release(d2k_sched *s, int64_t now_ms) {
         say(s, "по %s ожидание в очереди замеров: %lld с; запускаю поиск",
             t->name, waited_s);
     }
-    udp_snapshot_release(s,t,0);
     (void)dispatch_measurement(s, t, now_ms);
     return 1;
 }
@@ -19841,7 +19972,7 @@ static int synthesis_resume(d2k_sched *s,task *t)
 static int udp_ask_drain(d2k_sched *s) {
     int started = 0;
     for (int k = 0; k < 4; k++) {
-        if (!s->udp_ask[k].len || s->udp_ask[k].waiting_for) continue;
+        if (!s->udp_ask[k].len) continue;
         const d2k_flowkey *flow=&s->udp_ask[k].flow;
         d2k_ev su={.kind=D2K_EV_SUSPECT,.transport=17,.code=D2K_SUSPECT_SILENT,
                    .family=flow->family,.client_side=s->udp_ask[k].client_side,
@@ -19855,7 +19986,7 @@ static int udp_ask_drain(d2k_sched *s) {
             continue;
         }
         on_suspect_input(s,&su,NULL,1,&tuple);
-        if(!s->udp_ask[k].waiting_for)s->udp_ask[k].len=0;
+        s->udp_ask[k].len=0;
         started++;
     }
     return started;
