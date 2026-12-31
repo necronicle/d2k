@@ -223,6 +223,20 @@ static void stall_machine(void) {
         if (a == D2K_QSTALL_ONEWAY) oneway = 1;
     }
     CHECK(!stalled && !oneway && pings >= 2);
+    /* Three RTOs without application data. A prompt ACK must not trigger
+       a new PING on the next poll, or count as response progress. */
+    CHECK(pings == 3);
+    d2k_qstall_init(&st, 50, 0, 1000, 5000);
+    CHECK(d2k_qstall_step(&st, 1000, 1000, 5000, 0, 0) == D2K_QSTALL_PROBE);
+    d2k_qstall_sent(&st, 1);
+    CHECK(d2k_qstall_step(&st, 1010, 1000, 5040, 1, 1) == D2K_QSTALL_GOING);
+    CHECK(d2k_qstall_step(&st, 1020, 1000, 5040, 1, 1) == D2K_QSTALL_GOING);
+    CHECK(!st.last_prog_ms && !st.unanswered);
+    CHECK(d2k_qstall_step(&st, 2000, 1000, 5040, 1, 1) == D2K_QSTALL_PROBE);
+    d2k_qstall_sent(&st, 2);
+    CHECK(d2k_qstall_step(&st, 3000, 1000, 5040, 1, 1) == D2K_QSTALL_PROBE);
+    d2k_qstall_sent(&st, 3);
+    CHECK(d2k_qstall_step(&st, 4000, 1000, 5040, 1, 1) == D2K_QSTALL_STALLED);
     /* Один потерянный пакет: секунда без роста ответа, PING, сервер
        подтверждает — поток идёт. */
     d2k_qstall_init(&st, 50, 0, 1000, 5000);

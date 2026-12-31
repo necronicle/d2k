@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -134,7 +134,83 @@ static size_t ee_build(uint8_t *out, size_t cap, const uint8_t *tp, size_t tp_le
     return o + 2;
 }
 
+/* RFC 9001 §6. Independent peer, two successive changes of both traffic
+   secrets. Header protection and packet numbers span the changes. */
+static void peer_update(uint32_t version, uint8_t secret[32], d2k_qw_keys *k) {
+    uint8_t next[32], hp[16];
+    memcpy(hp, k->hp, sizeof hp);
+    assert(!d2k_hkdf_expand_label(secret, version == D2K_QW_V2 ? "quicv2 ku" : "quic ku",
+                                  next, sizeof next));
+    memcpy(secret, next, sizeof next);
+    assert(!d2k_qw_keys_from_secret(version, next, k));
+    memcpy(k->hp, hp, sizeof hp);
+}
+
+static int phase_packet(d2k_qc *c, int s, const d2k_qw_keys *key, unsigned bit,
+                        uint64_t pn, uint8_t limit, int damaged) {
+    uint8_t hdr[9] = {(uint8_t)(0x40 | (bit << 2))};
+    memcpy(hdr + 1, c->scid, 8);
+    uint8_t frame[] = {FR_MAX_STREAMS_BIDI, limit}, buf[128];
+    size_t n = d2k_qw_seal(key, 0, hdr, sizeof hdr, pn, 2, frame, sizeof frame, buf, sizeof buf);
+    assert(n > 0);
+    if (damaged) buf[n-1] ^= 1;
+    assert(send(s, buf, n, 0) == (ssize_t)n);
+    char err[120];
+    return recv_dgram(c, 200, err, sizeof err);
+}
+
+static int phase_ack(d2k_qc *c, int s, const d2k_qw_keys *key, unsigned phase, uint64_t seq) {
+    client_pump(c);
+    struct pollfd ready = {.fd=s, .events=POLLIN};
+    if (poll(&ready, 1, 200) != 1) return 0;
+    uint8_t pkt[256], plain[256], mask[16];
+    ssize_t n = recv(s, pkt, sizeof pkt, MSG_DONTWAIT);
+    d2k_qw_hdr hdr;
+    uint64_t pn;
+    size_t len;
+    if (n <= 0 || d2k_qw_hdr_parse(pkt, (size_t)n, 8, &hdr) ||
+        d2k_qw_open(key, &hdr, pkt, 0, plain, &len, &pn)) return 0;
+    d2k_aes128_ecb(key->hp, pkt + hdr.pn_offset + 4, mask);
+    return ((pkt[0] ^ mask[0]) & 4u) == phase * 4 && pn == seq && len && plain[0] == FR_ACK;
+}
+
+static void key_phases(uint32_t version) {
+    struct sockaddr_in sa, ca;
+    int s = mk_sink(&sa);
+    d2k_qc *c = mk_client(&sa);
+    socklen_t cl = sizeof ca;
+    assert(!getsockname(c->fd, (struct sockaddr *)&ca, &cl));
+    assert(!connect(s, (struct sockaddr *)&ca, cl));
+    c->version = version;
+    c->handshake_done = 1;
+    uint8_t tx[32] = {1}, rx[32] = {2};
+    level *app = &c->lv[D2K_QW_LEVEL_APP];
+    assert(!app_keys_start(c, tx, rx));
+    d2k_qw_keys client = app->tx, server = app->rx, old = server;
+    CHECK(phase_packet(c, s, &server, 0, 1, 1, 0) == 1 && phase_ack(c, s, &client, 0, 0),
+          "QUIC: first packet and ACK");
+    peer_update(version, rx, &server);
+    peer_update(version, tx, &client);
+    CHECK(phase_packet(c, s, &server, 1, 3, 9, 1) == 0 && app->largest_rx == 1 &&
+          !app->ack_due && c->peer_streams[0] == 1, "QUIC: ignore damaged packet");
+    CHECK(phase_packet(c, s, &server, 1, 3, 3, 0) == 1 && c->peer_streams[0] == 3 &&
+          phase_ack(c, s, &client, 1, 1), "QUIC: first update before ACK");
+    CHECK(phase_packet(c, s, &old, 0, 2, 2, 0) == 1 && app->largest_rx == 3 &&
+          phase_ack(c, s, &client, 1, 2), "QUIC: delayed packet cannot roll back send keys");
+    c->update.discard_ms = now_ms();
+    CHECK(phase_packet(c, s, &old, 0, 0, 8, 0) == 0 && !c->update.rx.previous.have &&
+          !app->ack_due && c->peer_streams[0] == 3, "QUIC: expired receive keys discarded");
+    peer_update(version, rx, &server);
+    peer_update(version, tx, &client);
+    CHECK(phase_packet(c, s, &server, 0, 4, 4, 0) == 1 && c->peer_streams[0] == 4 &&
+          phase_ack(c, s, &client, 0, 3), "QUIC: second update, phase bit back to zero");
+    d2k_qc_close(c);
+    close(s);
+}
+
 int main(void) {
+    key_phases(D2K_QW_V1);
+    key_phases(D2K_QW_V2);
     char err[200];
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     assert(s >= 0);

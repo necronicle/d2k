@@ -1265,7 +1265,6 @@ static int http80_step(d2k_nfq *q, d2k_raw *raw, d2k_ctl *ctl, uint32_t id,
     d2k_http80_packet(http80, p, n, t, kstamp, route_gate, raw ? out : NULL, raw ? sizeof out : 0,
                       rst, sizeof rst, &r);
     *observation=r;
-    if (r.response == D2K_HTTP80_CUT) { http80_cut(ctl, &r); }
     /* Событие — после исхода замены (ревью N1): признак «307 ушёл» в нём
        верный, и контроллер не повторяет SET_HTTPS зря. */
     if (r.injection && (r.action != D2K_HTTP80_REPLACE || !raw)) { d2k_ctlsrv_http80_event(ctl, &r); }
@@ -2729,6 +2728,8 @@ int main(int argc, char **argv) {
         if (due && due < wake) { wake = due; }
         due = d2k_udp_hold_next_ns(udp_holding);
         if (due && due < wake) { wake = due; }
+        due = d2k_session_quic_next_ns(sess);
+        if (due && due < wake) { wake = due; }
         due = d2k_session_preflight_next_ns(sess);
         if (due && due < wake) { wake = due; }
         due = d2k_hold_next(holding);
@@ -3604,11 +3605,12 @@ int main(int argc, char **argv) {
                         /* A late known portal is a suspicion even before any
                            plan exists. Complete responses still need their
                            execution identity to become plan evidence. */
-                        if(http_observation.response &&
+                        if (http_observation.response == D2K_HTTP80_CUT) {
+                            http80_cut(ctl, &http_observation);
+                        } else if(http_observation.response &&
                            (http_observation.execution_id || http_observation.response == 3 ||
                             http_observation.response == D2K_HTTP80_RESET_BEFORE_RESPONSE ||
-                            http_observation.response == D2K_HTTP80_RETRY_BEFORE_RESPONSE) &&
-                           http_observation.response!=D2K_HTTP80_CUT) /* обрыв уже сообщён */
+                            http_observation.response == D2K_HTTP80_RETRY_BEFORE_RESPONSE))
                             d2k_ctlsrv_http80_event(ctl,&http_observation);
                     }
                     /* One live-request result after the actual raw sends and
@@ -3734,6 +3736,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "d2kd: preflight timer raw send failed\n");
         }
 
+        d2k_session_quic_tick(sess, t);
         if (t >= next_expire) {
             for (int i = 0; i < 2; i++) {
                 if (!fw_repair_enabled[i] || access(fw_repair_path[i], F_OK) != 0) continue;

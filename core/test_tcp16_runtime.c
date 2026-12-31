@@ -8,9 +8,25 @@
 /* An isolated network controller. No outside DNS, connections or files.
  * Loopback sockets supply getsockname() only. The exact execution event and
  * the transfer evidence are fed independently, including delayed events. */
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+#define _DARWIN_C_SOURCE
+#include <unistd.h>
+#include <errno.h>
+#undef _DEFAULT_SOURCE
+
+/* The router's MIPS libc can return the read descriptor on success. */
+static int wake_mode;
+static int wake_pipe(int fd[2]) {
+    if(wake_mode<0){errno=EMFILE;return -1;}
+    int rc=pipe(fd);
+    return rc<0 || !wake_mode ? rc : fd[0];
+}
+#define pipe wake_pipe
 #define getaddrinfo offline_no_dns
 #include "tcp16_net.c"
 #undef getaddrinfo
+#undef pipe
 #include <assert.h>
 #include <poll.h>
 
@@ -177,12 +193,83 @@ static void retry_progress(n16_service *n,n16_lane *l) {
     *l->proof=record;
 }
 
+/* Two missing forms become due together after a modern result. Do not
+ * consume two simultaneous connections to the very same control. */
+static void parallel_controls(void) {
+    const int64_t now=time(NULL);
+    t16_history *h=calloc(1,sizeof *h);
+    n16_service *n=calloc(1,sizeof *n);
+    assert(h && n && !pthread_cond_init(&n->cond,NULL));
+    n->history=h;
+    t16_lines(h,12345,0);
+    n16_reline(n,0,now);
+    for(unsigned k=1;k<=D2K_TCP16_COUNT;k++)n->lanes[0][0][k].enabled=0;
+    unsigned slot=t16_net_for_asn(9009);
+    n16_lane *a=&n->lanes[0][1][slot],*b=&n->lanes[0][2][slot];
+    n16_begin(a,now);
+    n16_begin(b,now);
+    n16_worker *first=n->workers,*next=first+1;
+    n16_dispatch(n,first,now);
+    assert(first->state==ASSIGNED && first->job.lane==a && first->job.target.host[0]);
+    n16_dispatch(n,next,now);
+    assert(next->state==IDLE && !b->busy && b->cursor==-1 && !b->hit_history);
+    assert(!b->done && b->due==now && !b->proof->measured && !n->commands);
+    /* An independent network and another control on the same AS still run. */
+    n16_lane *other=&n->lanes[0][0][t16_net_for_asn(213230)];
+    n16_begin(other,now);
+    first->state=RUNNING;
+    n16_dispatch(n,next,now);
+    assert(next->state==ASSIGNED && next->job.lane==other);
+    n16_lane *different=&n->lanes[0][0][slot];
+    n16_begin(different,now);
+    /* An expired cut was still aimed at the busy control. Once its lease
+       expires, the next point is independent and must run immediately. */
+    n16_target independent;
+    different->cursor=a->cursor;
+    assert(n16_next_point(n,different,&independent,now) && independent.control);
+    different->proof->control=independent.control;
+    different->cut=calloc(1,sizeof *different->cut);
+    assert(different->cut);
+    different->cut->time=now-T16_RETRY;
+    different->cut->target=first->job.target;
+    n16_dispatch(n,first+2,now);
+    assert(first[2].state==ASSIGNED && first[2].job.lane==different &&
+           !different->cut && first[2].job.target.control==independent.control &&
+           first[2].job.target.control!=first->job.target.control);
+    /* Completion releases the waiting form immediately, without a retry
+     * timer and without transferring a verdict across forms. */
+    first->result.reading.code=N16_PASS;
+    n16_accept(n,first,now);
+    first->state=IDLE;
+    n16_dispatch(n,first+3,now);
+    assert(first[3].state==ASSIGNED && first[3].job.lane==b &&
+           first[3].job.target.control==first->job.target.control);
+    assert(!b->passed && !b->proof->measured && !n->commands);
+    /* A late success from the old line cannot own the replacement. */
+    t16_lines(h,98765,0);
+    n16_reline(n,0,now);
+    for(unsigned k=1;k<=D2K_TCP16_COUNT;k++)n->lanes[0][0][k].enabled=0;
+    n16_begin(b,now);
+    n16_dispatch(n,first,now);
+    assert(first->state==ASSIGNED && first->job.lane==b);
+    first[3].result.reading.code=N16_PASS;
+    n16_accept(n,first+3,now);
+    assert(b->busy && !b->passed && !b->done);
+    pthread_cond_destroy(&n->cond);
+    free(n);free(h);
+}
+
 int main(void) {
+    parallel_controls();
     char dir[]="/tmp/d2k-n16-XXXXXX",cat[512],file[600];
     assert(mkdtemp(dir));snprintf(cat,sizeof cat,"%s/catalog.json",dir);
     t16_history *h=calloc(1,sizeof *h);
     assert(h && !n16_start(h,777,1,1,1500,cat,0));
+    wake_mode=-1;
+    assert(!n16_start(h,777,1,2,1500,cat,0));
+    wake_mode=1;
     n16_service *n=n16_start(h,777,1,2,1500,cat,0);
+    wake_mode=0;
     assert(n);
     n16_lane *l=start_line(n,h);
     assert(l->enabled && !l->busy && !l->done && !sent_n && !h->count);

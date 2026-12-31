@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -80,6 +80,14 @@ typedef struct {
     uint8_t hp[16];
     int     have;   /* 0 — ключей этого уровня ещё нет */
 } d2k_qw_keys;
+
+/* RFC 9001 §6. The previous and next receive keys share a phase bit.
+   Packet numbers distinguish delayed packets from another update. */
+typedef struct {
+    d2k_qw_keys previous, next;
+    uint64_t first_pn;
+    unsigned bit;
+} d2k_qw_phase;
 
 /* Разобранный заголовок пакета. Один тип на длинный и короткий: вызывающий
  * различает их по полю long_hdr, а не по тому, какую функцию он позвал. */
@@ -187,6 +195,9 @@ int d2k_qw_initial_secret(uint32_t version, const uint8_t *dcid, size_t dcid_len
 int d2k_qw_keys_from_secret(uint32_t version, const uint8_t secret[32],
                             d2k_qw_keys *out);
 
+/* Advance one 1-RTT traffic secret, retaining its header protection key. */
+int d2k_qw_update_keys(uint32_t version, uint8_t secret[32], d2k_qw_keys *keys);
+
 /* --- защита пакета ------------------------------------------------------ */
 
 /* Собирает защищённый пакет ЦЕЛИКОМ: шифрует payload, считает тег, наводит
@@ -214,6 +225,13 @@ size_t d2k_qw_seal(const d2k_qw_keys *k, int long_hdr,
 int d2k_qw_open(const d2k_qw_keys *k, const d2k_qw_hdr *h,
                 const uint8_t *p, uint64_t largest_pn,
                 uint8_t *plain, size_t *plain_len, uint64_t *pn_out);
+
+/* As above with optional short-header receive keys. On success, step is
+   -1, 0 or 1 for the previous, current or next authenticated key phase. */
+int d2k_qw_open_phase(const d2k_qw_keys *k, const d2k_qw_hdr *h,
+                      const uint8_t *p, uint64_t largest_pn,
+                      uint8_t *plain, size_t *plain_len, uint64_t *pn_out,
+                      const d2k_qw_phase *phase, int *step);
 
 /* --- Retry -------------------------------------------------------------- */
 

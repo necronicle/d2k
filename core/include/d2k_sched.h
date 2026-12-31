@@ -525,10 +525,18 @@ void d2k_sched_set_measure_mark(d2k_sched *s, uint32_t mark);
 #include "d2k_ctq.h"
 typedef int (*d2k_sched_flow_ct_fn)(const d2k_ct_tuple *t, d2k_ct_info *out);
 void d2k_sched_set_ct_query(d2k_sched *s, d2k_sched_flow_ct_fn fn);
+/* A cached UDP reply is usable only if sampled after the socket was seen. */
+typedef int (*d2k_udp_snapshot_fn)(const d2k_ct_tuple *, int64_t since_ms, d2k_ct_info *);
+void d2k_sched_set_udp_snapshot_query(d2k_sched *, d2k_udp_snapshot_fn);
 
-/* 03.12.2026: при смене порта клиента ищем ответ сервера по всем потокам.
-   1 — есть принятые пакеты, 0 — ответа не обнаружено. */
-typedef int (*d2k_voice_reply_fn)(const uint8_t ip[16], int family, uint16_t port_be, int proto);
+/* Transport evidence for the latest applied voice request. Start a new
+   baseline on a port change. Discovery and STUN have their own proofs. */
+typedef struct {
+    int64_t sampled_ms;
+    uint64_t tx_pkts, rx_pkts, tx_bytes, rx_bytes;
+    uint8_t known, moving;
+} d2k_voice_progress;
+typedef int (*d2k_voice_reply_fn)(const d2k_ct_tuple *tuple, d2k_voice_progress *progress);
 void d2k_sched_set_voice_reply_query(d2k_sched *s, d2k_voice_reply_fn fn);
 
 /* Этап 38: соседние потоки к тому же адресу, порту и транспорту сервера,
@@ -578,7 +586,7 @@ int d2k_sched_wake_fd(const d2k_sched *s);
  * (controller.go, sayf), и это единственное, чем её работа наблюдаема снаружи.
  * Строка приходит УЖЕ СОБРАННОЙ и живёт только на время вызова. */
 /* The event loop may enqueue a new lookup here. Borrowed strings, no I/O.
- * Only a measured named IPv4 TCP address failure reaches this hook. */
+ * Only a measured named IPv4 or IPv6 TCP address failure reaches this hook. */
 typedef void (*d2k_sched_address_fn)(void *,const char *name,const char *ip,uint16_t port);
 void d2k_sched_on_address_failure(d2k_sched *,d2k_sched_address_fn,void *);
 typedef void (*d2k_sched_say_fn)(void *ctx, const char *line);

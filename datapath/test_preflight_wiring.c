@@ -11,6 +11,7 @@
 #include <string.h>
 #include <arpa/inet.h>
 #include "d2k_session.h"
+#include "test_nat_stub.h"
 #include "d2k_preflight.h"
 #include "d2k_preflight_path.h"
 #include "d2k_plantlv.h"
@@ -704,4 +705,7 @@ static void test_combined_client_lease_and_retry(void) {
         d2k_session_free(s);
     }
 }
-int main(void){test_provider_ip_preflight();test_combined_abort_releases_without_admission();test_combined_client_lease_and_retry();test_composed_outgoing_needs_own_handover();test_unscoped_trial_leaves_syn_alone();test_owned_flow_stays_on_its_path();test_lease_syn_requires_exact_context();test_permanent_preflight_does_not_guess_syn_context();test_plan19_delayed_handover_wiring();test_cleanup_token_retry();test_tick_send_failure_releases_syn();test_cleanup_marks_reach_sender();test_failed_reset_does_not_duplicate_released_syn();test_preflight_not_payload_program();test_reset_failure_still_releases_original();test_shutdown_returns_owned_syn();test_send_failure_returns_original();test_daemon_ownership_adapter();test_events_emitted();test_session_syn_path();test_syn_matches_endpoint_plan();test_preflight_switch_off();test_original_syn_owned_and_resent();test_server_probe_packets_dropped();test_timer_drives_tick();printf("wiring: %d failures\n",fails);return !!fails;}
+int main(void){
+    /* Synthetic packets never create host conntrack entries. */
+    D2K_TEST_NAT_NO_TABLE();
+    test_provider_ip_preflight();test_combined_abort_releases_without_admission();test_combined_client_lease_and_retry();test_composed_outgoing_needs_own_handover();test_unscoped_trial_leaves_syn_alone();test_owned_flow_stays_on_its_path();test_lease_syn_requires_exact_context();test_permanent_preflight_does_not_guess_syn_context();test_plan19_delayed_handover_wiring();test_cleanup_token_retry();test_tick_send_failure_releases_syn();test_cleanup_marks_reach_sender();test_failed_reset_does_not_duplicate_released_syn();test_preflight_not_payload_program();test_reset_failure_still_releases_original();test_shutdown_returns_owned_syn();test_send_failure_returns_original();test_daemon_ownership_adapter();test_events_emitted();test_session_syn_path();test_syn_matches_endpoint_plan();test_preflight_switch_off();test_original_syn_owned_and_resent();test_server_probe_packets_dropped();test_timer_drives_tick();printf("wiring: %d failures\n",fails);return !!fails;}

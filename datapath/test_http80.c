@@ -797,7 +797,7 @@ static void test_request_stream(void) {
  * просто замолкает. Наблюдатель это видел и молчал: исход был только у
  * запроса под планом, а таймера не было вовсе. Обрыв — ответ с заявленной
  * длиной встал раньше конца: ни байты сервера, ни ACK клиента не двигаются
- * дольше max(3·RTT, 2 с), либо клиент закрыл соединение, не дождавшись.
+ * дольше max(3·RTT, 2 с), в том числе если в конце паузы клиент закрылся.
  * ACK клиента — второй свидетель: под PPE Keenetic тело ответа после ~30
  * пакетов идёт мимо очереди, а пакеты клиента к :80 видны всегда. */
 static d2k_http80_res cut_seen;
@@ -847,11 +847,13 @@ static void test_response_cut(void) {
             last += 10000 * MS; seq = a;
         }
         if (mode == 2) {
+            n = pkt(&f, 1, F_ACK, ack, seq, NULL, b);
+            PKT(h, b, n, last + 1950 * MS, &r);
             n = pkt(&f, 1, F_ACK | F_FIN, ack, seq, NULL, b);
-            PKT(h, b, n, last + 500 * MS, &r);
+            PKT(h, b, n, last + 4100 * MS, &r);
             CHECK(r.response == 4 && strcmp(r.host, "media5.cdnbase.com") == 0 &&
                   strcmp(r.request_path, "/media/theme/fast.5.css") == 0 && r.body_bytes == 22u * 1440u,
-                  "client close mid-body is a cut with Host, path and received body");
+                  "close after a measured stall reports Host, path and received body");
             d2k_http80_sweep(h, last + 5000 * MS, cut_cb, NULL);
             CHECK(cut_count == 0, "a cut told on close is not told again by the sweep");
             d2k_http80_free(h);
@@ -875,6 +877,60 @@ static void test_response_cut(void) {
     }
 }
 
+/* A FIN only closes the client's write side. The final response can still
+ * arrive, either in flight or after the server has acknowledged that FIN. */
+static void test_http_close_direction(void) {
+    enum { HALF, IN_FLIGHT, CANCEL, RESET, UNDELIVERED, GAP, HALF_STALL, CANCEL_EARLY };
+    for (int mode = HALF; mode <= CANCEL_EARLY; mode++) {
+        d2k_http80 *h = d2k_http80_new();
+        flow f = flow4((uint16_t)(53200 + mode));
+        uint64_t t = 20000 * MS;
+        open_flow(h, &f, t, GET);
+        uint32_t ack = CISN + 1 + (uint32_t)strlen(GET), seq = SISN + 1;
+        const char *first = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab";
+        size_t n;
+        if (mode != CANCEL_EARLY) {
+            n = pkt(&f, 0, F_ACK | F_PSH, seq, ack, first, b);
+            PKT(h, b, n, t + 197 * MS, &r);
+            seq += (uint32_t)strlen(first);
+            n = pkt(&f, 1, F_ACK, ack, seq, NULL, b);
+            PKT(h, b, n, t + 198 * MS, &r);
+            CHECK(!r.response, "partial response in progress");
+        }
+        if (mode == HALF || mode == IN_FLIGHT || mode == HALF_STALL) {
+            n = pkt(&f, 1, F_ACK | F_FIN, ack, seq, NULL, b);
+            PKT(h, b, n, t + 199 * MS, &r);
+            CHECK(!r.response, "half-close is not a cut");
+            PKT(h, b, n, t + 200 * MS, &r);
+            CHECK(!r.response, "duplicate FIN is not a second close");
+            if (mode != HALF_STALL) {
+                n = pkt(&f, 0, F_ACK | F_PSH, seq, ack + (mode == HALF), "cd", b);
+                PKT(h, b, n, t + 201 * MS, &r);
+                CHECK(r.response == 1 && r.body_bytes == 4, "body completes after client FIN");
+            }
+        } else if (mode == CANCEL || mode == CANCEL_EARLY) {
+            n = pkt(&f, 1, F_ACK | F_RST, ack, seq, NULL, b);
+            PKT(h, b, n, t + 199 * MS, &r);
+            CHECK(!r.response, "client cancellation must not launch a search");
+            n = pkt(&f, 0, F_ACK | F_RST, seq, ack, NULL, b);
+            PKT(h, b, n, t + 201 * MS, &r);
+            CHECK(!r.response, "a reset after client cancellation is not independent evidence");
+        } else {
+            n = pkt(&f, 0, F_ACK | F_RST, seq + (mode == GAP), ack, NULL, b);
+            PKT(h, b, n, t + 199 * MS, &r);
+            d2k_http80_delivered(h, b, n, mode != UNDELIVERED, &r);
+            CHECK(r.response == (mode == RESET ? D2K_HTTP80_CUT : 2),
+                  "only an in-order delivered server reset ends the acknowledged partial body");
+            CHECK(r.body_bytes == 2 && !strcmp(r.request_path, "/forum/index.php"),
+                  "keep exact resource and size at reset");
+        }
+        cut_count = 0;
+        d2k_http80_sweep(h, t + 4000 * MS, cut_cb, NULL);
+        CHECK(cut_count == (mode == HALF_STALL), "only a real stall remains pending after close");
+        d2k_http80_free(h);
+    }
+}
+
 static void test_reset_before_http_response(void) {
     d2k_http80 *h = d2k_http80_new();
     flow f = flow4(53100);
@@ -889,6 +945,31 @@ static void test_reset_before_http_response(void) {
     d2k_http80_delivered(h, b, n, 0, &r);
     CHECK(r.response == 2, "a reset not delivered to the client is not network evidence");
     d2k_http80_free(h);
+}
+
+static void test_http_reproducible_get(void) {
+    const char *headers[] = {
+        "coOkie: local\r\n\r\n", "AUTHORIZATION: fixture\r\n\r\n",
+        "Proxy-Authorization: fixture\r\n\r\n", "Content-Length: 1\r\n\r\nx",
+        "Content-Length: 0\r\n\r\n", "X-Other: Cookie\r\n\r\n"
+    };
+    for (size_t i = 0; i < sizeof headers/sizeof headers[0]; i++) {
+        d2k_http80 *h = d2k_http80_new();
+        flow f = flow4((uint16_t)(53800 + i));
+        uint64_t t = 31000 * MS;
+        char first[128] = "GET /resource HTTP/1.1\r\nHost: test.example\r\n";
+        strncat(first, headers[i], 3);
+        open_flow(h, &f, t, first);
+        uint32_t seq = CISN + 1 + (uint32_t)strlen(first);
+        size_t n = pkt(&f, 1, F_ACK | F_PSH, seq, SISN + 1, headers[i] + 3, b);
+        PKT(h, b, n, t + 110 * MS, &r);
+        n = pkt(&f, 0, F_ACK | F_RST, SISN + 1, seq + (uint32_t)strlen(headers[i] + 3), NULL, b);
+        PKT(h, b, n, t + 200 * MS, &r);
+        CHECK(r.response == D2K_HTTP80_RESET_BEFORE_RESPONSE, "reset remains observable");
+        CHECK(!strcmp(r.request_path, i < 4 ? "" : "/resource"),
+              "only a plain bodyless GET can supply the reproduction path");
+        d2k_http80_free(h);
+    }
 }
 
 static void test_retry_before_http_response(void) {
@@ -914,6 +995,7 @@ int main(void) {
     test_excluded_http(0);
     test_excluded_http(1);
     test_reset_before_http_response();
+    test_http_reproducible_get();
     test_retry_before_http_response();
     test_field_injection(0);
     test_field_injection(1);
@@ -938,6 +1020,7 @@ int main(void) {
     test_segmented_headers();
     test_request_stream();
     test_response_cut();
+    test_http_close_direction();
     if (fails) {
         printf("test_http80: провалов %d\n", fails);
         return 1;

@@ -880,7 +880,7 @@ san-loop: hello_profiles.inc tcp1620_whitelist.inc ../datapath/ctlprobe ../datap
 		if [ "$$t" = test_dns_capture ]; then srcs="dns_capture.c"; fi; \
 		if [ "$$t" = test_dns_cache ]; then srcs="dns_cache.c dns_message.c"; fi; \
 		if [ "$$t" = test_dns_refresh ]; then srcs="dns_refresh.c dns_cache.c dns_message.c"; fi; \
-		if [ "$$t" = test_dns_runtime ]; then srcs="dns_runtime.c dns_transport.c dns_refresh.c dns_cache.c dns_message.c"; fi; \
+		if [ "$$t" = test_dns_runtime ]; then srcs="dns_runtime.c dns_refresh.c dns_cache.c dns_message.c"; fi; \
 		if [ "$$t" = test_shadow_daemon ]; then srcs="shadow_queue.c"; fi; \
 		$(CC) $(SANFLAGS) -I../model/include -I../detect/include -o /tmp/d2k-core-san-$$t $$t.c $$srcs -lpthread ; \
 		/tmp/d2k-core-san-$$t; \
@@ -2067,7 +2067,7 @@ TESTS += test_dns_runtime
 test-dns-runtime: test_dns_runtime
 	./test_dns_runtime
 test_dns_runtime: test_dns_runtime.c $(DNS_PILOT_SRC) dns_message.c $(DNS_PILOT_HDR) dns_question_wire.inc
-	$(CC) $(CFLAGS) -o $@ test_dns_runtime.c $(DNS_PILOT_SRC) dns_message.c
+	$(CC) $(CFLAGS) -o $@ test_dns_runtime.c $(filter-out dns_transport.c,$(DNS_PILOT_SRC)) dns_message.c
 check: test-dns-runtime
 
 TESTS += test_provider_ips

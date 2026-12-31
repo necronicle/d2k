@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.0 AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -275,6 +275,9 @@ void d2k_session_set_udp_reverse_hook(d2k_session *s, int installed);
    бюджете» выключены. */
 typedef int (*d2k_ct_query_fn)(void *ctx, const d2k_ct_tuple *t, d2k_ct_info *out);
 void d2k_session_set_ct_query(d2k_session *s, d2k_ct_query_fn fn, void *ctx);
+/* Short passive observation of unplanned QUIC starts. No idle timer. */
+uint64_t d2k_session_quic_next_ns(const d2k_session *s);
+void d2k_session_quic_tick(d2k_session *s, uint64_t now_ns);
 /* УЖЕ СУЩЕСТВУЮЩИЙ ПОТОК (этап 13): запись из таблицы conntrack на старте
  * службы — прямой кортеж (клиент → сервер) и счётчики на момент приёма.
  * Приветствия у такого потока не было: ни имени, ни формы, ни плана; поток

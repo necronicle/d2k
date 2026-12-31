@@ -147,6 +147,24 @@ typedef union {
     d2k_reply_binding reply;
 } d2k_flow_protocol_storage;
 
+/* Forwarders can account for accelerated traffic in batches. Keep the
+ * ordinary sweep's totals separate from the subsecond observations. */
+typedef struct {
+    uint32_t tx, rx, sent, received, prev_ms;
+    uint32_t lo[4], hi[4];
+    uint16_t reply_pair, client_pair, sent_step[4], split_bytes;
+    uint8_t client_pairs[4], groups, steps, solo_count, last_solo_step, split, done;
+} d2k_quic_batches;
+
+/* One direct QUIC startup. The sample times are milliseconds from the
+ * Initial. Keep both bounds because the exact arrival times are unknown. */
+typedef struct {
+    uint64_t next_ns;
+    uint32_t tx, rx, tx_bytes, rx_bytes;
+    uint32_t prev_ms, a_lo, a_hi, b_lo, b_hi, flight_bytes;
+    uint8_t flights, flight_pkts, answered, warm, split, extended;
+} d2k_quic_tail;
+
 struct d2k_flow {
     /* Exact five-byte TCP coordinate map; armed only after NFQUEUE confirms
      * the first rewritten ClientHello and kept until connection retirement. */
@@ -273,7 +291,12 @@ struct d2k_flow {
     uint16_t raw_reply_len;
     uint32_t raw_reply_seq;
     uint64_t raw_reply_seen; /* conservative filter of pre-continuation replies */
-    d2k_sha256_ctx raw_echo_hash;
+    /* A TCP echo is assembled across segments. UDP verifies a whole
+       datagram directly and never initializes the TCP hash context. */
+    union {
+        d2k_sha256_ctx tcp_echo;
+        d2k_quic_batches quic_batches;
+    } progress;
     uint32_t raw_echo_seq, raw_echo_last_seq;
     uint16_t raw_echo_len, raw_echo_last_len;
     uint8_t raw_echo_disabled, raw_echo_last_digest[32];
@@ -434,7 +457,11 @@ struct d2k_flow {
     uint8_t http_conn;
     uint32_t http_next;
     uint8_t http_headers;
-    d2k_http_request_stream http_request;
+    /* A 5-tuple has one transport throughout its lifetime. */
+    union {
+        d2k_http_request_stream http;
+        d2k_quic_tail quic;
+    } observation;
     uint32_t pending_fin_seq;
     uint8_t pending_fin;
     /* Когда пришёл первый FIN с этим концом: запись после него живёт окно
@@ -589,6 +616,11 @@ size_t d2k_track_remove_if(d2k_table *t, int (*gone)(void *ctx, const d2k_flow *
    дожидаясь забвения потока: ждать 120 секунд ради вывода «ответа не было»
    значит держать человека перед пустой страницей всё это время. */
 void d2k_track_walk(d2k_table *t, void (*fn)(void *ctx, d2k_flow *f), void *ctx);
+/* Schedule a flow owned by t. Mark follows the slot during a cluster shift.
+ * Callback returns the next absolute deadline, or 0 to clear this mark.
+ * As for walk, the callback must not insert or delete entries. */
+void d2k_track_schedule(d2k_table *t, d2k_flow *f);
+uint64_t d2k_track_run_scheduled(d2k_table *t, uint64_t (*fn)(void *, d2k_flow *), void *ctx);
 
 size_t d2k_track_count(const d2k_table *t);
 size_t d2k_track_capacity(const d2k_table *t);

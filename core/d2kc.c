@@ -867,34 +867,84 @@ static int offline_self_check(void) {
 
 static int g_ct_fd = -1;
 static uint32_t g_ct_seq;
-static int ct_query_any_reply(const uint8_t ip[16], int family, uint16_t port_be, int proto) {
-    d2k_ct_tuple server = {0};
-    server.family = family;
-    server.proto = proto;
-    memcpy(server.dst, ip, sizeof server.dst);
-    memcpy(server.dport_be, &port_be, sizeof port_be);
+
+/* Hold ct_lock. Unlike a volume estimate, evidence for one socket cannot
+   choose the largest counters among two zones or use a reverse tuple. */
+static int ct_original_locked(const d2k_ct_tuple *tuple,d2k_ct_info *sample) {
+    const ct_proc_row *match=NULL;
+    unsigned link=ct_current->heads[ct_bucket(tuple)];
+    while(link) {
+        unsigned side=(link-1)%2;
+        const ct_entry *entry=&ct_current->entries[(link-1)/2];
+        link=entry->next[side];
+        if(side || !ct_tuple_equal(&entry->row.side[0],tuple))continue;
+        if(match)return 0;
+        match=&entry->row;
+    }
+    if(match)ct_row_info(match,0,sample);
+    return match!=NULL;
+}
+
+/* A packet for another client or port, or a reply already present before
+   APPLIED, says nothing about this trial. Use the existing snapshot index.
+   Two consecutive intervals distinguish sustained traffic from a single
+   exchange. This remains transport evidence, not proof of audible media. */
+static int ct_voice_progress(const d2k_ct_tuple *tuple, d2k_voice_progress *p) {
+    if (tuple->proto != 17 || (tuple->family != 4 && tuple->family != 6)) return 0;
+    d2k_ct_info sample = {0};
+    int64_t stamp = 0;
     int found = 0;
     pthread_mutex_lock(&ct_lock);
-    if (ct_snapshot_fresh()) {
-        for (size_t i = 0; i < ct_current->count; i++) {
-            const ct_proc_row *row = &ct_current->entries[i].row;
-            if (row->pkts[1] && ct_server_equal(&row->side[0], &server)) {
-                found = 1;
-                break;
-            }
-        }
+    if (!ct_snapshot_fresh()) {
+        p->known = p->moving = 0;
+    } else if (ct_current->started_ms > p->sampled_ms) {
+        stamp = ct_current->started_ms;
+        found=ct_original_locked(tuple,&sample);
     }
     pthread_mutex_unlock(&ct_lock);
-    return found;
+    if (!stamp) return 0;
+    /* The voice class uses Opus over RTP. One packet covers at most
+       120 ms (RFC 7587 §4.2). Count whole intervals only, since each
+       snapshot can fall between packets. Sparse control traffic or DTX
+       cannot establish continuous media. This is transport evidence. */
+    const uint64_t opus_ms = 120;
+    const int64_t elapsed = stamp - p->sampled_ms;
+    const uint64_t min_packets = (uint64_t)elapsed / opus_ms;
+    /* Exclude intervals averaging at most IP + UDP + fixed RTP headers. */
+    uint64_t headers = (tuple->family == 6 ? 48 : 28) + 12;
+    int moving = found && p->known && elapsed <= CT_MAX_AGE_MS &&
+        sample.orig_pkts > p->tx_pkts && sample.reply_pkts > p->rx_pkts &&
+        sample.orig_pkts - p->tx_pkts >= min_packets &&
+        sample.reply_pkts - p->rx_pkts >= min_packets &&
+        sample.orig_bytes > p->tx_bytes && sample.reply_bytes > p->rx_bytes &&
+        (sample.orig_bytes - p->tx_bytes - 1) / headers >= sample.orig_pkts - p->tx_pkts &&
+        (sample.reply_bytes - p->rx_bytes - 1) / headers >= sample.reply_pkts - p->rx_pkts;
+    int sustained = moving && p->moving;
+    *p = (d2k_voice_progress){.sampled_ms=stamp, .known=found, .moving=moving,
+        .tx_pkts=sample.orig_pkts, .rx_pkts=sample.reply_pkts,
+        .tx_bytes=sample.orig_bytes, .rx_bytes=sample.reply_bytes};
+    return sustained;
+}
+
+static int ct_query_kernel(const d2k_ct_tuple *t,d2k_ct_info *out) {
+    if(g_ct_fd<0)return -1;
+    if(++g_ct_seq==0)g_ct_seq=1;
+    return d2k_ct_query_info_fd(g_ct_fd,g_ct_seq,t,out);
+}
+
+static int ct_query_udp_snapshot(const d2k_ct_tuple *t,int64_t since,d2k_ct_info *out) {
+    int rc=ct_query_kernel(t,out);
+    if(rc>=0)return rc;
+    /* A previous scan may contain a reply for the old owner of the port. */
+    pthread_mutex_lock(&ct_lock);
+    int found=ct_snapshot_fresh() && ct_current->started_ms>since && ct_original_locked(t,out);
+    pthread_mutex_unlock(&ct_lock);
+    return found?0:-1;
 }
 
 static int ct_query_live(const d2k_ct_tuple *t, d2k_ct_info *out) {
-    int rc = -1;
-    if (g_ct_fd >= 0) {
-        if (++g_ct_seq == 0) g_ct_seq = 1;
-        rc = d2k_ct_query_info_fd(g_ct_fd, g_ct_seq, t, out);
-        if (rc == 0 && out->counters_known) return 0;
-    }
+    int rc=ct_query_kernel(t,out);
+    if (rc == 0 && out->counters_known) return 0;
     if (rc != 0 && rc != 2) memset(out, 0, sizeof *out);
     if (ct_snapshot_lookup(t, out)) return 0;
     /* 2 — запись есть, счётчиков нет (учёт conntrack выключен): это «данных
@@ -1171,7 +1221,8 @@ int main(int argc, char **argv) {
         fprintf(stderr,"d2kc: DNS configuration snapshot rejected; previous registry retained\n");
     }
     d2k_sched_set_ct_query(s, ct_query_live);
-    d2k_sched_set_voice_reply_query(s, ct_query_any_reply);
+    d2k_sched_set_udp_snapshot_query(s,ct_query_udp_snapshot);
+    d2k_sched_set_voice_reply_query(s, ct_voice_progress);
     g_ct_fd = d2k_ct_open();
     if (g_ct_fd >= 0 && d2k_ct_probe_fd(g_ct_fd, ++g_ct_seq, 200) == 1) {
         d2k_sched_set_ct_peers(s, ct_peers_live);

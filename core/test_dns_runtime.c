@@ -157,7 +157,34 @@ static FILE *jpeg_open(const char *cmd, const char *mode) {
 #undef popen
 #undef pclose
 
+/* Keep both real pipe ends, including the MIPS positive success result. */
+static int capture_mode,capture_fds[2];
+static int capture_pipe(int fd[2]) {
+    if(capture_mode<0){errno=EMFILE;return -1;}
+    int rc=pipe(fd);
+    if(rc<0)return rc;
+    memcpy(capture_fds,fd,sizeof capture_fds);
+    return capture_mode ? fd[0] : rc;
+}
+#define pipe capture_pipe
+#include "dns_transport.c"
+#undef pipe
+
+static void test_capture(void) {
+    char *args[]={"/bin/echo","dns",NULL},buf[8];
+    capture_mode=-1;
+    T(!capture(args,buf,sizeof buf));
+    for(capture_mode=0;capture_mode<=1;capture_mode++){
+        memset(buf,0,sizeof buf);
+        T(capture(args,buf,sizeof buf)==4 && !memcmp(buf,"dns\n",4));
+        for(int i=0;i<2;i++)
+            T(fcntl(capture_fds[i],F_GETFD)<0 && errno==EBADF);
+    }
+    capture_mode=0;
+}
+
 int main(void) {
+    test_capture();
     T(d2k_thumbnail_jpeg_tls("2001:4860:4830:600::","1.3",5));
     T(strstr(jpeg_cmd," -6 ") && strstr(jpeg_cmd,"'i.ytimg.com:443:[2001:4860:4830:600::]'"));
     T(!d2k_thumbnail_jpeg_tls("::1","1.3",5));

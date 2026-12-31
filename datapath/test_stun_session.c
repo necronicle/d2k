@@ -358,11 +358,16 @@ static void discord_edge_ports(void) {
     /* ICE may start before the TLS hint. Retry the previously unnamed
        64140 flow with a fresh transaction after the SNI becomes available. */
     {
+        d2k_nat_fn saved_nat=d2k_nat_hook;
+        d2k_nat_hook=confirmed_tuple;
+        confirmed_calls=0;
         size_t before=d2k_session_hellos(s);
         req[8]++; /* first byte of the STUN transaction ID */
         size_t n=udp_packet(pkt,0,64140,req,sizeof req);
         d2k_result r;
         d2k_session_packet(s,pkt,n,90100000000ull,outbuf,sizeof outbuf,&r);
+        d2k_nat_hook=saved_nat;
+        CHECK(confirmed_calls==1,"late media hint requires the original conntrack tuple");
         CHECK(r.applied && d2k_session_hellos(s)==before+1,
               "existing STUN flow missed the late Discord media hint");
     }

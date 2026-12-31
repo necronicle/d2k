@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -208,13 +208,29 @@ static void client_confirmation(int family,int mode){
     if(mode==1)e.trial_id[0]^=1;
     if(mode==3)e.code=0;
     if(mode==7)e.high_port++;
-    d2k_sched_event(s,&e);d2k_sched_tick(s,101);
+    if(mode!=14)d2k_sched_event(s,&e);
+    d2k_sched_tick(s,101);
     CHECK(!c.revision && t->state==T_STUN_CLIENT,"even typed early reply waits for exact execution completion");
     e.kind=mode==5?D2K_EV_REFUSED:D2K_EV_APPLIED;
     if(mode==4)e.execution_binding.generation++;
     if(mode==6)e.execution_id++;
-    d2k_sched_event(s,&e);d2k_sched_tick(s,102);
-    if(mode==0 || mode>=8) {
+    int64_t now=102;
+    if(mode==10)d2k_sched_event_time(s,now=t->stun_until_ms);
+    d2k_sched_event(s,&e);
+    if(mode==12)now=t->stun_until_ms+1; /* Timely pair, tick delayed. */
+    if(mode==13) {
+        d2k_ev previous=e;
+        previous.execution_id--;
+        d2k_sched_event(s,&previous);
+    }
+    if(mode==14) {
+        d2k_sched_event_time(s,now=t->stun_until_ms+1);
+        e.kind=D2K_EV_EXCHANGE;
+        d2k_sched_event(s,&e);
+    }
+    d2k_sched_tick(s,now);
+    int paired=mode==0 || mode==12 || mode==13;
+    if(paired || mode==8 || mode==9 || mode==11) {
         CHECK(t->state==T_VOICE_INSTALL && !c.revision,
               "client protocol success waits for permanent installation ACK");
         d2k_ev installed={0};installed.kind=D2K_EV_ACK;
@@ -225,12 +241,14 @@ static void client_confirmation(int family,int mode){
         installed.execution_binding.kind=D2K_BIND_ADDR;
         installed.execution_binding.temporary=0;
         if(mode==9)installed.trial_id[0]^=1;
-        d2k_sched_event(s,&installed);d2k_sched_tick(s,103);
+        if(mode==11)d2k_sched_event_time(s,now=t->stun_until_ms+1);
+        d2k_sched_event(s,&installed);d2k_sched_tick(s,now+1);
     }
-    CHECK((t->state==T_WATCHING)==(mode==0),"only matching client reply, DONE, binding and install ACK confirm solution");
-    if(mode!=0){
+    CHECK((t->state==T_WATCHING)==paired,"only matching timely reply, DONE, binding and install ACK confirm solution");
+    if(!paired){
         CHECK(!c.revision,"foreign, generic, refused or incomplete evidence cannot update catalog");
-        d2k_sched_tick(s,100+D2K_ADDR_PROBE_LEASE_MAX_MS);
+        if(now<100+D2K_ADDR_PROBE_LEASE_MAX_MS)
+            d2k_sched_tick(s,100+D2K_ADDR_PROBE_LEASE_MAX_MS);
         CHECK(t->state==T_FREE,"unconfirmed client experiment expires");
     }
     d2k_sched_free(s);d2k_catalog_free(&c);close(sv[0]);close(sv[1]);
@@ -243,7 +261,7 @@ int main(void){
     for(int family=4;family<=6;family+=2)for(int mode=0;mode<21;mode++)experiment(family,mode);
     for(int mode=0;mode<3;mode++)measured_followup(mode);
     for(int family=4;family<=6;family+=2)
-        for(int mode=0;mode<10;mode++)client_confirmation(family,mode);
+        for(int mode=0;mode<15;mode++)client_confirmation(family,mode);
     d2k_sched_stun_run_hook=saved_run;
     d2k_mark_hook=saved;
     if(fails)return 1;

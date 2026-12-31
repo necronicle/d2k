@@ -542,7 +542,7 @@ static inline d2k_quic_arm_data_verdict d2k_quic_arm_data_judge_limited(
 typedef struct {
     int64_t rto_ms;
     int64_t last_prog_ms; /* когда последний раз выросли РАЗНЫЕ байты ответа */
-    int64_t probe_ms;     /* когда ушёл PING, на который ждём ответ; 0 — нет */
+    int64_t probe_ms;     /* последняя попытка PING с начала паузы, 0 — не было */
     uint64_t prog_seen;
     uint64_t wire_seen;
     uint64_t wire_at_probe; /* входящие байты на момент первого PING без ответа */
@@ -600,14 +600,17 @@ static inline int d2k_qstall_step(d2k_qstall *st, int64_t now_ms, uint64_t prog_
     }
     /* Подтверждение нашего пакета — и только оно — закрывает вопрос. */
     if (st->probe_pn_set && have_ack && acked_pn >= st->probe_pn) {
-        st->probe_ms = 0;
+        /* Сохраняем время отправки. Быстрый ACK не должен запускать
+           новый PING на каждом опросе до следующего RTO. */
         st->probe_pn_set = 0;
         st->unanswered = 0;
         return D2K_QSTALL_GOING;
     }
     if (now_ms - st->probe_ms < st->rto_ms) return D2K_QSTALL_GOING;
     if (!st->probe_pn_set) {
-        /* PING не ушёл: спрашиваем снова, но неотвеченным это не считаем. */
+        /* Предыдущий PING подтверждён или не ушёл. Начинаем отсчёт
+           входящих байтов заново, если нет неотвеченной попытки. */
+        if (!st->unanswered) st->wire_at_probe = st->wire_seen;
         st->probe_ms = now_ms;
         return D2K_QSTALL_PROBE;
     }

@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 #define _POSIX_C_SOURCE 200809L
@@ -28,7 +28,7 @@ static int64_t millis(void) {
 /* Only the dedicated worker may block. No shell or inherited curl config. */
 static size_t capture(char *const argv[],char *data,size_t cap) {
     int f[2];
-    if(pipe(f))return 0;
+    if(pipe(f)<0)return 0;
     pid_t child=fork();
     if(!child){
         close(f[0]);
