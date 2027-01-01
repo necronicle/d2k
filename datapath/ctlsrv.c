@@ -625,6 +625,11 @@ void d2k_ctlsrv_command(void *vctx, uint16_t type, const uint8_t *b, size_t len)
         }
         if(cx->now_ns>UINT64_MAX-(uint64_t)lease_ms*1000000) {ack(cx,type,0,D2K_ACK_BAD_ARGS);return;}
         d2k_plan *plan=NULL;char err[200];size_t off=D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN+name_len+16;
+        if(measured && scope.shape==D2K_PLAN_SHAPE_LEGACY) {
+            if(len-off<=2){ack(cx,type,0,D2K_ACK_BAD_ARGS);return;}
+            scope.legacy_record_len=((uint16_t)b[off]<<8)|b[off+1];
+            off+=2;
+        }
         if(d2k_plan_load(b+off,len-off,&plan,err,sizeof err)) {ack(cx,type,0,D2K_ACK_BAD_PLAN);return;}
         if(measured && plan->preflight) {
             d2k_plan_free(plan);ack(cx,type,0,D2K_ACK_BAD_PLAN);return;

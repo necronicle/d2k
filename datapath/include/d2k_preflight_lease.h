@@ -18,6 +18,7 @@ typedef struct {
     uint16_t server_port;
     uint32_t path;
     char name[256];
+    uint16_t legacy_record_len; /* SET_RX_TRIAL only, not part of the deletion key */
 } d2k_pf_scope;
 
 /* TLS download trials reuse the scope encoding only. No SYN changes. */

@@ -4158,6 +4158,8 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
             memcpy(scope.client,ip.src.bytes,ip.family==6?16:4);
             memcpy(scope.server,ip.dst.bytes,ip.family==6?16:4);
             memcpy(scope.name,pkt+payload_off+tls.sni_off,tls.sni_len);
+            if(seen_shape==D2K_PLAN_SHAPE_LEGACY && tls.have_record_end && tls.record_end<=D2K_CAPTURE_BYTES)
+                scope.legacy_record_len=(uint16_t)tls.record_end;
             use=d2k_rx_trial_find(s->plans,&scope,sport_be,fl->flow_epoch,fl->incarnation,now_ns);
             if(use)fl->rx_client_goal=d2k_rx_trial_goal(s->plans,use);
         }

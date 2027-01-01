@@ -105,6 +105,9 @@ static int early_lease_frame(int fd, const d2k_pf_scope *scope, int cmd, uint8_t
         memcmp(buf+44,&scope->server_port,2) || memcmp(buf+52,scope->name,strlen(scope->name))) return 0;
     if (cmd == D2K_CMD_DEL_PREFLIGHT_LEASE)
         return n==(ssize_t)(off+16) && !memcmp(buf+off,token,16);
+    if(cmd==D2K_CMD_SET_RX_TRIAL && scope->shape==D2K_SHAPE_LEGACY &&
+       (n<(ssize_t)(off+22) || buf[off+16]*256+buf[off+17]!=scope->legacy_record_len ||
+        memcmp(buf+off+18,"D2KP",4)))return 0;
     memcpy(token,buf+off,16);
     return n>(ssize_t)(off+16) && memcmp(token,(uint8_t[16]){0},16) &&
            (((uint32_t)buf[46]<<24)|((uint32_t)buf[47]<<16)|(buf[48]<<8)|buf[49])==SCHED_BLIND_CLIENT_WAIT_MS;
@@ -3379,15 +3382,16 @@ static void plan_news_scope(void) {
 
 /* #75: same small refusal before and after an applied, known plan.
  * No observation from a real browser yet. */
+static int queue_no_counters(const d2k_ct_tuple *,d2k_ct_info *);
 static void short_cdn_reply(void) {
     enum { SHORT_403, SHORT_404, UNKNOWN_PLAN, NON_CLIENT, PARTIAL_BODY,
            MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503,
            LEGACY_FIN, LEGACY_STALL, LEGACY_VERSION, LEGACY_SHAPE, LEGACY_SNAPSHOT,
-           LEGACY_NAME, LEGACY_STATUS, LEGACY_IP, LEGACY_PATH, LEGACY_NO_ACK, LEGACY_TIMEOUT, XBOX_403, CDN_MOVE,
+           LEGACY_NAME, LEGACY_STATUS, LEGACY_IP, LEGACY_PATH, LEGACY_NO_ACK, LEGACY_MOVE, LEGACY_TIMEOUT, XBOX_403, CDN_MOVE,
            RX_UNFIT, RX_UNFIT_LAST, CASES };
     for (int mode=0; mode<CASES; ++mode) {
         const int legacy=mode>=LEGACY_FIN && mode<=LEGACY_TIMEOUT;
-        const int measured=mode==LEGACY_FIN || mode==LEGACY_STALL || mode==LEGACY_TIMEOUT;
+        const int measured=mode==LEGACY_FIN || mode==LEGACY_STALL || mode==LEGACY_MOVE || mode==LEGACY_TIMEOUT;
         const int challenge=mode==SHORT_403 || mode==LATE_503 || mode==TIMEOUT_503;
         const int delayed=mode==LATE_404 || mode==LATE_503 || mode==TIMEOUT_503;
         int fd[2]; if (socketpair(AF_UNIX,SOCK_STREAM,0,fd)) { CHECK(0); return; }
@@ -3494,6 +3498,44 @@ static void short_cdn_reply(void) {
             memcpy(ack.trial_id,t->challenge_token,16);
             d2k_sched_event(s,&ack);
             CHECK(t->challenge_binding.generation==8);
+            if(mode==LEGACY_MOVE) {
+                d2k_pf_scope sent={0};
+                uint8_t token[16]={0};
+                CHECK(rx_client_scope(t,&sent));
+                sent.legacy_record_len=(uint16_t)t->trig_len;
+                CHECK(early_lease_frame(fd[1],&sent,D2K_CMD_SET_RX_TRIAL,token));
+                CHECK(!memcmp(token,t->challenge_token,16));
+                d2k_sched_set_ct_query(s,queue_no_counters);
+                d2k_ev move={.kind=D2K_EV_HELLO,.family=4,.transport=6,.low_port=58187,.high_port=443,
+                    .client_side=D2K_CLIENT_SIDE_LOW,.client_shape=D2K_SHAPE_LEGACY,
+                    .planned=D2K_LINK_PLANNED_NO,.flow_incarnation=8,.flow_epoch={42}};
+                strcpy(move.name,t->name);
+                inet_pton(AF_INET,"192.0.2.9",move.high_ip);
+                memcpy(move.low_ip,t->trigger_flow.a_ip,16);
+                flowwatch_add(s,&move,move.name,0);
+                flow_watch *w=flowwatch_find_ev(s,&move,NULL);
+                CHECK(w!=NULL);
+                if(w) {
+                    w->orig_bytes=8903;w->reply_bytes=12127;w->sil_steps=4;w->had_reply=1;
+                    move.kind=D2K_EV_SUSPECT;move.code=D2K_SUSPECT_FIN_RETRY;
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    w->reply_bytes=14*1024;
+                    move.flow_incarnation++;
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    move.flow_incarnation--;
+                    CHECK(rx_endpoint_change(s,t,&move));
+                    captured_worker=NULL;capture_spawn=1;
+                    on_suspect_as(s,&move,move.name,0);
+                    capture_spawn=0;
+                    t=task_of(s,move.name,6,4);
+                    CHECK(t && t->rx_endpoint_changed && !t->rx_client_wait && !t->rx_client_goal &&
+                          !strcmp(t->ip,"192.0.2.9") && t->flow_cut_kb==14 && !s->confirms);
+                    if(t && captured_worker)t->th_live=0;
+                    captured_worker=NULL;
+                }
+                d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+                continue;
+            }
             if(mode==CDN_MOVE) {
                 d2k_ev move={.kind=D2K_EV_SUSPECT,.family=4,.transport=6,.low_port=58187,.high_port=443,
                              .client_side=D2K_CLIENT_SIDE_LOW,.client_shape=D2K_SHAPE_MODERN,

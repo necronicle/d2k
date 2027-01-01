@@ -97,6 +97,7 @@ typedef struct {
  * не наложение структуры на чужую память (см. d2k_track.h про то, где такое
  * наложение запрещено и почему). */
 #include "d2k_preflight_lease.h"
+#include "d2k_capture.h"
 #include <arpa/inet.h>
 typedef struct rx_entry {
     struct rx_entry *next;
@@ -418,7 +419,8 @@ int d2k_rx_trial_set_goal(d2k_plantab *t,const d2k_pf_scope *s,uint64_t now,uint
        (s->family!=4 && s->family!=6) || !memcmp(s->client,zero,s->family==4?4:16) ||
        !memcmp(s->server,zero,s->family==4?4:16) ||
        (s->shape!=D2K_PLAN_SHAPE_MODERN && s->shape!=D2K_PLAN_SHAPE_ECH_TCP &&
-        !(goal && s->shape==D2K_PLAN_SHAPE_LEGACY)) ||
+        !(goal && s->shape==D2K_PLAN_SHAPE_LEGACY && s->legacy_record_len &&
+          s->legacy_record_len<=D2K_CAPTURE_BYTES)) ||
        !memchr(s->name,0,sizeof s->name) ||
        !area_name_valid((const uint8_t *)s->name,strlen(s->name)))goto bad;
     for(rx_entry **slot=&t->rx;*slot;) {
@@ -480,7 +482,9 @@ const d2k_plan *d2k_rx_trial_find(d2k_plantab *t,const d2k_pf_scope *s,uint16_t 
     for(rx_entry **slot=&t->rx;*slot;) {
         rx_entry *e=*slot;
         if(e->until<=now){rx_remove(t,slot);continue;}
-        if(rx_same(&e->scope,s) && rx_flow_matches(e,sport,epoch,incarnation) &&
+        if(rx_same(&e->scope,s) &&
+           (s->shape!=D2K_PLAN_SHAPE_LEGACY || e->scope.legacy_record_len==s->legacy_record_len) &&
+           rx_flow_matches(e,sport,epoch,incarnation) &&
            !area_bypassed(t,(const uint8_t *)s->name,strlen(s->name),s->shape,s->family) &&
            !area_bypassed(t,(const uint8_t *)s->name,strlen(s->name),D2K_PLAN_SHAPE_MODERN,s->family)) {
             if(!e->sport) {

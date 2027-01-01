@@ -719,6 +719,7 @@ static void rx_progress_shape(int legacy) {
         CHECK(!d2k_plan_load(client_plan,sizeof client_plan,&p,err,sizeof err),"rx test plan");
         d2k_pf_scope scope={.family=4,.client={192,168,1,67},.server={1,2,3,4},
             .name="hetzner.com",.server_port=htons16(443),.shape=legacy?D2K_PLAN_SHAPE_LEGACY:D2K_PLAN_SHAPE_MODERN};
+        if(legacy)scope.legacy_record_len=(uint16_t)hl;
         if(legacy && mode==3) {
             CHECK(d2k_rx_trial_set(d2k_session_plans(s),&scope,0,1000,
                   (uint8_t[16]){86},p)<0,"legacy client trial requires a byte goal");
@@ -730,6 +731,18 @@ static void rx_progress_shape(int legacy) {
         const uint16_t port=47786;
         uint32_t base=mode==1 ? UINT32_MAX-10000u : 5000;
         d2k_result r;
+        if(legacy && mode==0) {
+            /* A longer sibling ClientHello must not claim this trial. */
+            uint8_t sibling[512]={0};
+            memcpy(sibling,hello,hl);
+            memcpy(sibling+hl,(uint8_t[]){0,21,0,166},4);
+            wr16(sibling+at,(uint16_t)(hl+170-at-2));
+            wr16(sibling+7,(uint16_t)(hl+170-9));
+            wr16(sibling+3,(uint16_t)(hl+170-5));
+            size_t other=cut_seq(pkt,build_pkt(pkt,port-1,0x18,sibling,hl+170),1000,base);
+            d2k_session_packet(s,pkt,other,1,buf,sizeof buf,&r);
+            CHECK(!r.applied && !r.trial_id[0],"longer Legacy hello leaves trial available");
+        }
         size_t n=cut_seq(pkt,build_pkt(pkt,port,2,NULL,0),999,0);
         d2k_session_packet(s,pkt,n,1,buf,sizeof buf,&r);
         n=cut_seq(pkt,build_rev_pkt(pkt,port,0x12,NULL,0),base-1u,1000);

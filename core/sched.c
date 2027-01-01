@@ -12272,8 +12272,12 @@ static int rx_client_trial(d2k_sched *s,task *t,int64_t now_ms) {
            t->ver.status!=404 || t->ver.cloudflare_challenge || t->vol.rx_challenge ||
            t->vol.rx_alert || t->ech_replay ||
            !t->trig_own || !t->trig_snapped || probe_shape(t)!=D2K_SHAPE_LEGACY ||
+           !t->trig_len || t->trig_len>D2K_CAPTURE_BYTES ||
            t->flow_cut_kb>INT32_MAX/2048 || !trigger_scope(t,&scope))return 0;
         trial_retire(s,t);
+        scope.legacy_record_len=(uint16_t)t->trig_len;
+        say(s,"по %s проба TLS 1.2 только для ClientHello %u байт на %s",
+            t->name,(unsigned)scope.legacy_record_len,t->ip);
         return rx_client_arm(s,t,now_ms,scope,(uint32_t)t->flow_cut_kb*2048u);
     }
     if(!rx_client_scope(t,&scope))return 0;
@@ -14960,7 +14964,7 @@ static int rx_endpoint_change(d2k_sched *s,const task *t,const d2k_ev *ev) {
     if(!t || t->state!=T_CLIENT_WAIT || !t->rx_client_wait || t->rx_client_applied ||
        t->rx_endpoint_changed || s->now_ms>=t->blind_until_ms ||
        !d2k_binding_known(&t->challenge_binding) || ev->transport!=6 ||
-       ev->code!=D2K_SUSPECT_TCP_STALL || !ev->num || ev->planned!=D2K_LINK_PLANNED_NO ||
+       ev->planned!=D2K_LINK_PLANNED_NO ||
        ev->client_shape!=t->trigger_shape || ev->family!=t->family ||
        (ev->client_side!=D2K_CLIENT_SIDE_LOW && ev->client_side!=D2K_CLIENT_SIDE_HIGH) ||
        binding_for(s,t->name,6,t->family))return 0;
@@ -14968,10 +14972,21 @@ static int rx_endpoint_change(d2k_sched *s,const task *t,const d2k_ev *ev) {
     if(!rx_client_scope(t,&scope))return 0;
     int low=server_is_low(ev);
     size_t len=t->family==4?4:16;
-    return (low?ev->low_port:ev->high_port)==t->port &&
-           !memcmp(low?ev->high_ip:ev->low_ip,scope.client,len) &&
-           memcmp(low?ev->low_ip:ev->high_ip,scope.server,len) &&
-           tcp_stall_in_name_band(s,t->name,ev);
+    if((low?ev->low_port:ev->high_port)!=t->port ||
+       memcmp(low?ev->high_ip:ev->low_ip,scope.client,len) ||
+       !memcmp(low?ev->low_ip:ev->high_ip,scope.server,len))return 0;
+    if(ev->code==D2K_SUSPECT_TCP_STALL)
+        return ev->num && tcp_stall_in_name_band(s,t->name,ev);
+    /* #108. A repeated FIN on a different IP can justify a new probe,
+       never copying the old trial or its byte count to that address. */
+    if(ev->code!=D2K_SUSPECT_FIN_RETRY || t->trigger_shape!=D2K_SHAPE_LEGACY ||
+       !t->rx_client_goal || ev->execution_id || !ev->flow_incarnation ||
+       !d2k_rm_nonzero(ev->flow_epoch,16))return 0;
+    const flow_watch *w=flowwatch_find_ev(s,ev,NULL);
+    return w && !w->passive && !w->execution_id && !strcmp(w->target,t->name) &&
+           w->client_side==ev->client_side && w->flow_incarnation==ev->flow_incarnation &&
+           !memcmp(w->flow_epoch,ev->flow_epoch,16) &&
+           d2k_flow_cut_kb(w->reply_bytes,w->orig_bytes,w->sil_steps,w->had_reply,1)>0;
 }
 
 static int rx_stall_sample(const flow_watch *fw,const char *name,const d2k_ev *ev,
@@ -15442,11 +15457,17 @@ static int on_suspect_input(d2k_sched *s, const d2k_ev *ev, const char *found,
     int blocked=cooldown_blocks(s,name,ev->transport,ev->family,ev->code,ev,&cooldown_left_ms);
     int public_slot = blocked ? fresh_h3_slot(s,name,ev) : -1;
     if (public_slot>=0) blocked=0;
-    if (ev->transport==6 && ev->code==D2K_SUSPECT_TCP_STALL) {
+    if (ev->transport==6 && (ev->code==D2K_SUSPECT_TCP_STALL || ev->code==D2K_SUSPECT_FIN_RETRY)) {
         task *waiting=task_of(s,name,ev->transport,ev->family);
         int move=0;
         if(rx_endpoint_change(s,waiting,ev)) {
-            if(blocked) {
+            if(ev->code==D2K_SUSPECT_FIN_RETRY) {
+                int close_kb=0;
+                target_cooldown *previous=cooldown_find(s,name,ev->transport,ev->family);
+                move=(!blocked || (previous && previous->late_rst_only &&
+                      !previous->challenge && !previous->denied)) &&
+                     flowwatch_cut_kb(s,ev,NULL,&close_kb)>0;
+            } else if(blocked) {
                 target_cooldown *previous=cooldown_find(s,name,ev->transport,ev->family);
                 move=previous && previous->late_rst_only && !previous->challenge;
             } else if(waiting->rx_client_goal && s->ct_query) {
