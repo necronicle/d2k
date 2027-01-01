@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -123,18 +123,23 @@ static int policy_list(const d2k_panel_config *cfg,int client,policy_item *items
     if(openwrt)return policy_openwrt_parse(text,items,count);
     return policy_parse(text,items,count);
 }
-static int policy_key(const char *line,size_t n,size_t *offset) {
+enum policy_field { POLICY_OTHER, POLICY_SELECTED, POLICY_EXCLUDE, POLICY_MANUAL_MARK };
+static enum policy_field policy_key(const char *line,size_t n,size_t *offset) {
     size_t i=0;while(i<n&&(line[i]==' '||line[i]=='\t'))i++;
     if(n-i>6&&!memcmp(line+i,"export",6)&&(line[i+6]==' '||line[i+6]=='\t')){i+=6;while(i<n&&(line[i]==' '||line[i]=='\t'))i++;}
     static const char key[]="KEENETIC_POLICY";
-    if(n-i<sizeof key-1||memcmp(line+i,key,sizeof key-1))return 0;
+    if(n-i<sizeof key-1||memcmp(line+i,key,sizeof key-1))return POLICY_OTHER;
     i+=sizeof key-1;
-    static const char suffix[]="_EXCLUDE";
-    int mode=n-i>=sizeof suffix-1&&!memcmp(line+i,suffix,sizeof suffix-1);
-    if(mode)i+=sizeof suffix-1;
+    static const char mode[]="_EXCLUDE",mark[]="_MARK";
+    enum policy_field field=POLICY_SELECTED;
+    if(n-i>=sizeof mode-1&&!memcmp(line+i,mode,sizeof mode-1)){
+        i+=sizeof mode-1;field=POLICY_EXCLUDE;
+    }else if(n-i>=sizeof mark-1&&!memcmp(line+i,mark,sizeof mark-1)){
+        i+=sizeof mark-1;field=POLICY_MANUAL_MARK;
+    }
     while(i<n&&(line[i]==' '||line[i]=='\t'))i++;
-    if(i==n||line[i]!='=')return 0;
-    *offset=i+1;return mode?2:1;
+    if(i==n||line[i]!='=')return POLICY_OTHER;
+    *offset=i+1;return field;
 }
 /* Editing is supported only for physical, literal assignment lines. Reject
  * shell control syntax before interpreting any key, including keys inside
@@ -180,11 +185,12 @@ static int policy_config_read(const char *path,char *out,size_t cap,int *exclude
     struct stat st;char *raw=policy_config_load(path,&st);if(!raw)return -1;
     out[0]=0;int excluded=0,rc=0;char *save=NULL;
     for(char *line=strtok_r(raw,"\n",&save);line;line=strtok_r(NULL,"\n",&save)){
-        size_t off;int key=policy_key(line,strlen(line),&off);if(!key)continue;
+        size_t off;enum policy_field key=policy_key(line,strlen(line),&off);
+        if(key==POLICY_OTHER||key==POLICY_MANUAL_MARK)continue;
         char *v=policy_trim(line+off),*tail=NULL;
         if(*v=='\''||*v=='"'){char quote=*v++;tail=strchr(v,quote);if(!tail||(tail[1]&&tail[1]!=' '&&tail[1]!='\t'&&tail[1]!='\r')){rc=-1;break;}*tail++=0;tail=policy_trim(tail);if(*tail&&*tail!='#'){rc=-1;break;}}
         else {tail=strchr(v,'#');if(tail&&(tail==v||tail[-1]==' '||tail[-1]=='\t'))*tail=0;v=policy_trim(v);}
-        if(key==2){
+        if(key==POLICY_EXCLUDE){
             if(*v&&strcmp(v,"0")&&strcmp(v,"1")){rc=-1;break;}
             excluded=*v=='1';continue;
         }
@@ -205,9 +211,11 @@ static int policy_config_save(const char *path,const char *id,int exclude) {
     if(fchmod(fd,st.st_mode&0777))ok=0;
     if(ok&&exclude&&fprintf(f,"KEENETIC_POLICY_EXCLUDE=1\n")<0)ok=0;
     for(char *p=raw;ok&&*p;){char *end=strchr(p,'\n');size_t len=end?(size_t)(end-p)+1:strlen(p),off;
-        int key=policy_key(p,len,&off);
-        if(key==1){if(!found&&(fwrite(p,1,off,f)!=off||fprintf(f,"'%s'\n",id)<0))ok=0;found=1;}
-        else if(!key&&fwrite(p,1,len,f)!=len)ok=0;
+        /* An explicit panel selection replaces the old mode and manual mark.
+           S99d2k will resolve the selected ID on the next engine start. */
+        enum policy_field key=policy_key(p,len,&off);
+        if(key==POLICY_SELECTED){if(!found&&(fwrite(p,1,off,f)!=off||fprintf(f,"'%s'\n",id)<0))ok=0;found=1;}
+        else if(key==POLICY_OTHER&&fwrite(p,1,len,f)!=len)ok=0;
         p+=len;
     }
     if(ok&&!found){size_t len=strlen(raw);if(len&&raw[len-1]!='\n'&&fputc('\n',f)==EOF)ok=0;if(fprintf(f,"KEENETIC_POLICY='%s'\n",id)<0)ok=0;}

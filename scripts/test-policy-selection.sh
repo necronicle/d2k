@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 
 # shellcheck disable=SC1091,SC2329,SC2034 # dynamic shell fixtures or runtime config
@@ -41,6 +41,16 @@ KEENETIC_POLICY_EXCLUDE=0
 printf '%s\n' 'policy selection: exact ID wins; unique description retained; ambiguous description is refused'
 
 touch "$OPENWRT_RELEASE"
+# BusyBox test may compare integers as signed 32-bit even on ARM64.
+[ "$(openwrt_mark_number 65536)" = 10000 ]
+[ "$(openwrt_mark_number 2147483648)" = 80000000 ]
+[ "$(openwrt_mark_number 4294967295)" = ffffffff ]
+for value in 4294967296 4294967300 9999999999 10000000000 0x100000000; do
+    if openwrt_mark_number "$value" >/dev/null; then
+        echo "out-of-range OpenWrt mark accepted: $value" >&2
+        exit 1
+    fi
+done
 # Exercise the native MARK reader with the same field accessors used by UCI.
 config_get_bool() { enabled=1; }
 config_get() {

@@ -138,6 +138,57 @@ s99() {
 }
 rules() { FW_STATE="$TMP/fw" "$TMP/bin/$1" -t "$2" -S 2>/dev/null; }
 
+# Exercise startup up to the actual daemon arguments. A missing policy must
+# not abort the restart, even with optional packet watches explicitly on.
+policy_start='
+    RUN=$RUN/policy; DIR=$RUN; LOG=$RUN; SOCK=$RUN/policy.sock; DP_PID=$RUN/policy.pid
+    MODE=apply; DPBIN=/bin/sh; BIN=/bin/sh; FW_BACKEND=iptables
+    OPENWRT_RELEASE=$RUN/no-openwrt; KEENETIC_POLICY=Policy7
+    TCP_WATCH=1; LATE_WATCH=1; D2K_PREFLIGHT=1
+    ndmc() {
+        case "$POLICY_FIXTURE" in
+            removed) return 0 ;;
+            transient) if [ ! -e "$RUN/read-$KEENETIC_POLICY_EXCLUDE" ]; then
+                : > "$RUN/read-$KEENETIC_POLICY_EXCLUDE"; return 1
+            fi ;;
+        esac
+        printf "%s\n" "policy, name = Policy7:" "  mark: aa"
+    }
+    say() { :; }; running() { return 1; }; start_log_maintenance() { :; }
+    engine_stop() { :; }; load_modules() { :; }; preflight_ipv6_available() { return 1; }
+    spawn_daemon() {
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --only-mark|--except-mark) echo "$1 $2" ;;
+                --preflight|--watch-release-bit|--late-watch-mark) echo "$1" ;;
+            esac
+            shift
+        done
+        exit 0
+    }
+    start_engine'
+for exclude in 0 1; do
+    for fixture in removed transient; do
+        keys=$(S99_SNIPPET="$policy_start" s99 KEENETIC_POLICY_EXCLUDE="$exclude" POLICY_FIXTURE="$fixture") ||
+            fail "unavailable policy blocked startup ($fixture, exclude=$exclude)"
+        [ "$keys" = "--only-mark none" ] || fail "unsafe unavailable policy: $keys"
+    done
+    keys=$(S99_SNIPPET="$policy_start" s99 KEENETIC_POLICY_EXCLUDE="$exclude" POLICY_FIXTURE=present) ||
+        fail "available policy blocked startup"
+    opt=--only-mark
+    [ "$exclude" = 0 ] || opt=--except-mark
+    printf '%s\n' "$keys" | grep -qxF -- "$opt 0xaa/0xffffffff" || fail "policy not restored: $keys"
+done
+ok "missing Keenetic policy: start without clients, restore selection at next start"
+
+# The panel can outlive several engine restarts and edits to the config.
+S99_SNIPPET='
+    export KEENETIC_POLICY=Policy7 KEENETIC_POLICY_MARK=aa KEENETIC_POLICY_EXCLUDE=1
+    PANELBIN=/bin/sh; start_log_maintenance() { :; }
+    spawn_daemon() { sh -c "test -z \"\$KEENETIC_POLICY\$KEENETIC_POLICY_MARK\$KEENETIC_POLICY_EXCLUDE\""; }
+    start_panel && [ "$KEENETIC_POLICY_MARK" = aa ]' s99 ||
+    fail "panel carries an exported policy into future service restarts"
+
 # The field sample must distinguish a failed listing from missing rules.
 check_sample() (
     family=$1 expected=$2 prefix=$3; shift 3

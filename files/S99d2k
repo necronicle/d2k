@@ -697,7 +697,7 @@ watch_validate() {
     done
     if [ -n "${KEENETIC_POLICY:-}" ]; then
         wp=$(policy_mark "$KEENETIC_POLICY")
-        if [ -z "$wp" ] && [ -f "$OPENWRT_RELEASE" ]; then
+        if [ -z "$wp" ]; then
             TCP_WATCH=0; LATE_WATCH=0
             return 0
         fi
@@ -1057,7 +1057,7 @@ preflight_validate() {
     done
     if [ -n "${KEENETIC_POLICY:-}" ]; then
         pm=$(policy_mark "$KEENETIC_POLICY")
-        if [ -z "$pm" ] && [ -f "$OPENWRT_RELEASE" ]; then
+        if [ -z "$pm" ]; then
             D2K_PREFLIGHT=0
             return 0 # missing selector: policy_args restricts all client traffic
         fi
@@ -2580,7 +2580,14 @@ openwrt_mark_number() {
         0x*) word=${1#0x}; case "$word" in ''|*[!a-fA-F0-9]*) return 1 ;; esac
              [ "${#word}" -le 8 ] || return 1 ;;
         0|[1-9]*) case "$1" in *[!0-9]*) return 1 ;; esac
-             [ "${#1}" -le 10 ] && [ "$1" -le 4294967295 ] || return 1 ;;
+             [ "${#1}" -le 10 ] || return 1
+             # Some BusyBox builds truncate test operands to signed 32 bits.
+             # Compare ten-digit marks with UINT32_MAX in two pieces.
+             if [ "${#1}" -eq 10 ]; then
+                 word=${1%?}
+                 [ "$word" -lt 429496729 ] ||
+                     { [ "$word" -eq 429496729 ] && [ "${1#"$word"}" -le 5 ]; } || return 1
+             fi ;;
         *) return 1 ;;
     esac
     printf '%x' "$1"
@@ -2637,6 +2644,10 @@ openwrt_selector() {
     openwrt_policies | awk -F '\t' -v id="$1" '$1==id {print $3}'
 }
 policy_mark() {
+    if [ "${start_policy_pinned:-0}" = 1 ]; then
+        printf '%s\n' "$start_policy_mark"
+        return
+    fi
     # ISSUE #63: KeeneticOS 5.01 — ndmc из окружения Entware не инициализируется
     # ("system failed [0xcffd0062]", "Cli::Main: failed to initialize"), и метка
     # политики этим путём не добывается. Тогда метку задают вручную в
@@ -2754,6 +2765,7 @@ spawn_daemon() (
     exec 3>&- 4>&- 5>&-
     if [ "${D2K_CACHE_START:-}" = 1 ] && [ "${MODE:-}" = apply ] &&
        [ -x "$RELEASE/d2k-dns-cache.sh" ] && command -v ndmc >/dev/null &&
+       { [ "${start_policy_pinned:-0}" != 1 ] || [ -n "$start_policy_mark" ]; } &&
        { [ -z "${KEENETIC_POLICY:-}" ] || [ "${KEENETIC_POLICY_EXCLUDE:-0}" = 1 ]; }; then
         if [ "${FW_BACKEND:-}" = iptables ] && [ -x /opt/sbin/iptables ] && module_present xt_time; then
             export D2K_SYN_RETRY=1
@@ -2894,6 +2906,13 @@ retry_start() {
 }
 
 start_engine() {
+    # One Keenetic lookup per start. All checks and the daemon must agree,
+    # even if ndmc recovers between validation and launch.
+    local start_policy_pinned=0 start_policy_mark=
+    if [ -n "${KEENETIC_POLICY:-}" ] && [ ! -f "$OPENWRT_RELEASE" ]; then
+        start_policy_mark=$(policy_mark "$KEENETIC_POLICY") || start_policy_mark=
+        start_policy_pinned=1
+    fi
     preflight_validate || return 1
     if [ "${preflight_policy_conflict:-0}" = 1 ]; then
         say "предварительная проба отключена: метка политики Keenetic пересекается со служебными битами"
@@ -3256,9 +3275,11 @@ recover() {
     start_engine
 }
 
-start_panel() {
+start_panel() (
     # Панель — отдельный процесс и не принадлежит жизненному циклу datapath:
     # команды engine-stop/engine-start оставляют её доступной для управления.
+    # При перезапуске из панели служба должна читать новый выбор из config.
+    unset KEENETIC_POLICY KEENETIC_POLICY_MARK KEENETIC_POLICY_EXCLUDE
     if [ -x "$PANELBIN" ]; then
         prepare_runtime
         start_log_maintenance
@@ -3271,7 +3292,7 @@ start_panel() {
             "$@" --log "$LOG/panel.log" \
             || { say "панель не запустилась — обход это не затрагивает"; return 1; }
     fi
-}
+)
 
 # Временные копии каталога синтеза (.application-XXXXXX) снимаются при
 # создании (см. core/d2kc.c), но после прежних версий они оставались в

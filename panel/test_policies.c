@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -20,6 +20,13 @@ static int mips_pipe(int fds[2]) {
 #undef pipe
 #include <assert.h>
 static void put(const char *p,const char *s){FILE*f=fopen(p,"w");assert(f);assert(fputs(s,f)>=0);assert(!fclose(f));}
+static void expect_config(const char *path,const char *expected){
+ char buf[1024];
+ FILE *f=fopen(path,"r");assert(f);
+ size_t n=fread(buf,1,sizeof buf,f);
+ assert(feof(f)&&!ferror(f));assert(!fclose(f));
+ assert(n==strlen(expected)&&!memcmp(buf,expected,n));
+}
 static void request(d2k_panel_config *cfg,const char *method,const char *headers,int code,const char *expected){
  int sv[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,sv));char req[1024];
  snprintf(req,sizeof req,"%s /api/policies HTTP/1.1\r\nHost: localhost\r\n%s\r\n",method,headers);
@@ -91,6 +98,26 @@ int main(void){
  assert(!policy_config_read(path,selected,sizeof selected,NULL)&&!selected[0]);
  request(&cfg,"GET","",200,"\"apply_state\":\"done\"");
  request(&cfg,"GET","",200,"\"exclude\":false");
+ /* A manual fallback belongs to the old policy. Reading the panel and a
+    rejected request must preserve it. An explicit new selection replaces it. */
+ const char *manual="KEENETIC_POLICY_MARK=00ab\nKEENETIC_POLICY='Policy7'\n"
+                    "  export KEENETIC_POLICY_MARK='0x00ab'\n"
+                    "# KEENETIC_POLICY_MARK=keep\nKEENETIC_POLICY_MARK_OTHER=keep\n";
+ const char *headers[]={"D2Ktest","!D2Ktest",""};
+ for(size_t i=0;i<3;i++){
+    put(path,manual);
+    request(&cfg,"GET","",200,"\"selected_id\":\"Policy7\"");
+    request(&cfg,"POST","Origin: http://localhost\r\nX-D2K-Policy: Missing\r\n",409,"false");
+    expect_config(path,manual);
+    char hdr[128],expected[256];
+    snprintf(hdr,sizeof hdr,"Origin: http://localhost\r\nX-D2K-Policy: %s\r\n",headers[i]);
+    request(&cfg,"POST",hdr,202,"running");
+    while(action_pid){struct timespec t={.tv_nsec=10000000};nanosleep(&t,NULL);d2k_panel_control_tick();}
+    snprintf(expected,sizeof expected,"%sKEENETIC_POLICY='%s'\n"
+             "# KEENETIC_POLICY_MARK=keep\nKEENETIC_POLICY_MARK_OTHER=keep\n",
+             i==1?"KEENETIC_POLICY_EXCLUDE=1\n":"",i==2?"":"D2Ktest");
+    expect_config(path,expected);
+ }
  put(ndmc,"#!/bin/sh\nexit 1\n");request(&cfg,"POST","Origin: http://localhost\r\nX-D2K-Policy: D2Ktest\r\n",503,"false");
  assert(!policy_config_read(path,selected,sizeof selected,NULL)&&!selected[0]);
  assert(!setenv("PATH",saved,1));unlink(ndmc);unlink(service);
