@@ -1060,6 +1060,35 @@ int main(void) {
         d2k_qc_close(c);
         close(server);
     }
+    /* The first HTTP/3 response may stop before the budget loop. Include
+       the last received ACK/progress even if the deadline just expired. */
+    {
+        int server=-1;
+        struct sockaddr_in to;
+        d2k_qc *c=real_h3_conn(&server,&to);
+        d2k_ver_result r={.status=200,.name_ok=1,.body_bytes=61913};
+        d2k_qstall stall;
+        quic_recv_ctx rc={.c=c,.stall=&stall};
+        int64_t now=verify_now_ms();
+        d2k_qstall_init(&stall,20,now-4000,0,0);
+        assert(!quic_first_stall(&rc,&r,0)); /* no PING on the wire */
+        stall.probe_ms=now-2100;
+        d2k_qstall_sent(&stall,7);
+        assert(!quic_first_stall(&rc,&r,0)); /* only one unanswered */
+        stall.probe_ms=now-1050;
+        d2k_qstall_sent(&stall,8);
+        d2k_qstall second=stall;
+        assert(!quic_first_stall(&rc,&r,1));
+        r.status=403;assert(!quic_first_stall(&rc,&r,0));r.status=200;
+        r.name_ok=0;assert(!quic_first_stall(&rc,&r,0));r.name_ok=1;
+        assert(quic_first_stall(&rc,&r,0));
+        c->rx_wire_bytes=1234;stall=second;
+        assert(quic_first_stall(&rc,&r,0)); /* new wire bytes, no new stream data */
+        stall=second;c->lv[D2K_QW_LEVEL_APP].have_acked=1;
+        c->lv[D2K_QW_LEVEL_APP].largest_acked=8;
+        assert(!quic_first_stall(&rc,&r,0));
+        d2k_qc_close(c);close(server);
+    }
     /* A full fetch must read beyond 32 KiB. FIN with a missing range and
        a large response without FIN must never become complete. */
     for (int mode = 0; mode < 4; mode++) {

@@ -1178,6 +1178,7 @@ typedef struct {
     char       quic_data_plan[40];
     int        quic_data_active;
     int        bound_replay_only; /* current snapshot already proved only handshake */
+    uint8_t    bound_first_stall; /* incomplete first H3 stream, never a partial candidate */
     /* ЧАСТИЧНЫЙ ОБХОД (поле 04.10 12:24, updates.discord.com): кандидат с
        доказанным применением снял блок рукопожатия и ответил, но поток
        оборвался бюджетом посреди повторов. Не провал: поиск идёт дальше за
@@ -15976,6 +15977,7 @@ static void remeasure_snapped(d2k_sched *s, task *t, const uint8_t *bytes, size_
     t->quic_data_slot = 0;
     t->quic_data_active = 0;
     t->bound_replay_only = 0;
+    t->bound_first_stall = 0;
     t->n_arm_refuted = 0;
     memset(t->arm_refuted, 0, sizeof t->arm_refuted);
     memset(&t->measured_props, 0, sizeof t->measured_props);
@@ -17801,24 +17803,60 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
    прошедшей и непроверенной), а повторный поиск — не раньше отдыха задачи:
    следующее подозрение под этим планом проверит его первым, и проходящий
    бюджет план его заменит. 1 — подтверждено, задача уже в T_WATCHING. */
-static int bound_h3_cut_with_tcp(const d2k_sched *s, const task *t) {
-    const d2k_ver_result *v = &t->partial_ver;
-    if (!t->partial_valid || t->transport != 17 || t->port != 443 || t->by_addr ||
+static int bound_h3_pair(const d2k_sched *s, const task *t) {
+    if (t->transport != 17 || t->port != 443 || t->by_addr ||
         t->trigger_code != D2K_SUSPECT_QUIC_STALL || t->trigger_planned != D2K_LINK_PLANNED_YES ||
-        !t->bound_plan_id[0] || v->level != D2K_VER_APPLICATION || v->replay_proof ||
-        v->local_refusal || v->local_limit || v->budget != D2K_BUDGET_CUT ||
-        !v->budget_packets || v->status != 200 || v->cloudflare_challenge) return 0;
-    char id[40]; uint8_t wire[D2K_PLAN_ID_LEN];
-    plan_ident(t->partial_text, id, sizeof id, wire);
-    if (strcmp(id, t->bound_plan_id)) return 0;
+        !t->bound_plan_id[0]) return 0;
     const d2k_cat_binding *udp = bound_binding(s, t->name, 17, t->family, D2K_LINK_SHAPE_QUIC);
-    if (!udp || strcmp(id, udp->plan_id) || udp->budget != D2K_CAT_BUDGET_CUT) return 0;
+    if (!udp || strcmp(t->bound_plan_id, udp->plan_id) || udp->budget != D2K_CAT_BUDGET_CUT) return 0;
     const d2k_cat_binding *tcp = bound_binding(s, t->name, 6, t->family, D2K_SHAPE_MODERN);
     return tcp && tcp->level >= 3 && tcp->budget == D2K_CAT_BUDGET_PASSED;
 }
 
+static int bound_h3_cut_with_tcp(const d2k_sched *s, const task *t) {
+    const d2k_ver_result *v = &t->partial_ver;
+    if (!t->partial_valid || v->level != D2K_VER_APPLICATION || v->replay_proof ||
+        v->local_refusal || v->local_limit || v->budget != D2K_BUDGET_CUT ||
+        !v->budget_packets || v->status != 200 || v->cloudflare_challenge) return 0;
+    char id[40]; uint8_t wire[D2K_PLAN_ID_LEN];
+    plan_ident(t->partial_text, id, sizeof id, wire);
+    return !strcmp(id, t->bound_plan_id) && bound_h3_pair(s,t);
+}
+
+/* A first-stream timeout alone cannot disqualify an installed plan.
+   Require the client execution, the exact probe receipt and transport
+   evidence on a plan already known to be partial. Keep looking for a
+   complete alternative before activating the existing timed fallback. */
+static int bound_h3_first_stall(const d2k_sched *s,const task *t) {
+    const d2k_ver_result *v=&t->ver;
+    const d2k_binding_context *b=&t->trigger_binding;
+    if (!v->quic_body_stalled || v->level!=D2K_VER_HANDSHAKE || v->status!=200 ||
+        !v->body_bytes || v->body_complete || v->name_ok!=1 || v->cloudflare_challenge ||
+        v->local_refusal || v->local_limit || v->peer_auth_failed || v->unsupported ||
+        v->replay_proof || v->handshake_proof || t->quic_ech || encrypted_dns_task(t) ||
+        !t->trial_installed || !t->verify_ack_seen || !v->local_port || t->exec_nak ||
+        t->unsent_code || t->ver_dropped0!=s->dropped_seen || !t->next_plan ||
+        t->next_plan>t->n_plans || !d2k_rm_nonzero(t->trial_ack_id,D2K_TRIAL_ID_LEN) ||
+        !d2k_binding_known(b) || b->kind!=D2K_BIND_NAME || b->temporary ||
+        b->family!=t->family || b->shape!=D2K_LINK_SHAPE_QUIC ||
+        t->trial_shape!=D2K_LINK_SHAPE_QUIC || strcmp(t->trigger_executed_plan,t->bound_plan_id))
+        return 0;
+    char id[40]; uint8_t wire[D2K_PLAN_ID_LEN];
+    plan_ident(t->plans[t->next_plan-1],id,sizeof id,wire);
+    return !strcmp(id,t->bound_plan_id) && bound_h3_pair(s,t);
+}
+
 static int partial_finish(d2k_sched *s, task *t, int64_t now_ms) {
-    if (encrypted_dns_task(t) || !t->partial_valid) return 0;
+    if (encrypted_dns_task(t)) return 0;
+    if (!t->partial_valid) {
+        if (!t->bound_first_stall || t->next_plan<t->n_plans ||
+            strcmp(t->bound_plan_id,t->trigger_executed_plan) || !bound_h3_pair(s,t)) return 0;
+        say(s,"по %s под %s у клиента остановился QUIC, у зонда оборвался первый ответ HTTP/3, "
+              "замены нет, у TCP бюджет пройден",t->name,t->bound_plan_id);
+        t->stall_cut=1;
+        task_fail(s,t,now_ms);
+        return 1;
+    }
     /* Восстановить тот же оборванный план после подтверждения отказа
        собственным зондом означало бы повторить сбой на время cooldown. */
     if (bound_h3_cut_with_tcp(s, t)) {
@@ -22247,6 +22285,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                        стартует сразу: на живой линии зонд успевает уйти
                        раньше, чем датапат прочитал команду, и идёт голым. */
                     int touched = verify_flow_applied(t);
+                    if (touched && bound_h3_first_stall(s,t)) t->bound_first_stall=1;
                     /* A late client close and two headerless GETs to the
                        default root describe different observations. In #566
                        the first RST came before a cutoff could be measured.

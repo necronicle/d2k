@@ -5171,7 +5171,7 @@ static void queue_wakeup_and_address_report(void) {
     d2k_sched_free(s);d2k_catalog_free(&cat);
 }
 
-static void bound_h3_stall(void) {
+static void bound_h3_stall(int first) {
     int fd[2];
     if (socketpair(AF_UNIX,SOCK_STREAM,0,fd)) { CHECK(0); return; }
     d2k_cat_plan *plans=calloc(2,sizeof *plans);
@@ -5194,6 +5194,46 @@ static void bound_h3_stall(void) {
         b[i].shape=i?D2K_LINK_SHAPE_QUIC:D2K_SHAPE_MODERN;
         b[i].transport=i?17:6;
         b[i].budget=i?D2K_CAT_BUDGET_CUT:D2K_CAT_BUDGET_PASSED;
+    }
+    if(first) {
+        /* Searches 553/620. The first stream stopped before FIN, so no
+           second request or partial candidate ever existed. */
+        strcpy(t->ip,"2001:db8::99");
+        t->trigger_shape=D2K_LINK_SHAPE_QUIC;
+        t->trigger_binding=(d2k_binding_context){.kind=D2K_BIND_NAME,.family=6,
+            .generation=11,.epoch={7},.shape=D2K_LINK_SHAPE_QUIC};
+        strcpy(t->trigger_executed_plan,plans[1].id);
+        t->state=T_VERIFY;t->job=JOB_VERIFY;t->res_ready=t->trial_installed=1;
+        t->next_plan=t->n_plans=1;
+        d2k_sched_set_say(s,collect,NULL);
+        strcpy(t->plans[0],plans[1].text);
+        memcpy(t->ver_plan_id,wire,sizeof wire);
+        t->trial_ack_id[0]=1;t->verify_ack_seen=1;t->trial_shape=D2K_LINK_SHAPE_QUIC;
+        t->ver=(d2k_ver_result){.level=D2K_VER_HANDSHAKE,.fd=-1,.status=200,.name_ok=1,
+            .family=6,.local_port=57751,.body_bytes=61912,.quic_body_stalled=1};
+        inet_pton(AF_INET6,"2001:db8::1",t->ver.local_addr);
+        t->ver_seen=1;
+        t->ver_early[0]=(d2k_flowkey){.family=6,.transport=17,.a_port=57751,.b_port=443};
+        memcpy(t->ver_early[0].a_ip,t->ver.local_addr,16);
+        inet_pton(AF_INET6,t->ip,t->ver_early[0].b_ip);
+        if(first==2)t->ver.quic_body_stalled=0;
+        if(first==3)t->ver_early[0].a_port++;
+        if(first==4)t->ver.status=403;
+        if(first==5)t->ver.local_limit=1;
+        if(first==6)t->trigger_executed_plan[5]^=1;
+        if(first==7)b[0].family=4;
+        if(first==8)b[1].budget=D2K_CAT_BUDGET_PASSED;
+        if(first==9)t->ver.cloudflare_challenge=1;
+        if(first==10)s->dropped_seen++;
+        if(first==11)b[0].recheck_since=1;
+        if(first==12)strcpy(b[1].plan_id,"new-plan");
+        d2k_sched_tick(s,950);
+        CHECK(!s->confirms && !strstr(rows,"outcome=probe-confirmed"));
+        if(first==1)CHECK(strstr(rows,"outcome=failed"));
+        CHECK(quic_deny_active(s,"summary.example",6)==(first==1));
+        CHECK(!quic_deny_active(s,"summary.example",4) && !s->confirms);
+        CHECK((b[1].recheck_since!=0)==(first==1));
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);return;
     }
     t->partial_valid=1;
     strcpy(t->partial_box,cat.boxes->id);
@@ -6273,7 +6313,7 @@ int main(void) {
     quic_incomplete_summary();
     split_forms();
     late_quic_plan();
-    bound_h3_stall();
+    for(int first=0;first<=12;first++)bound_h3_stall(first);
     {
         d2k_ev e={.transport=17,.family=4,.low_port=50004,.high_port=40200};
         inet_pton(AF_INET,"192.0.2.1",e.low_ip);

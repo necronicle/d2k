@@ -2587,11 +2587,21 @@ static long qb_recv(void *ctx, uint8_t *buf, size_t cap, char *err, size_t errca
     quic_recv_ctx rc = { .c = q->c, .stall = g_verify_quic_full_wait_ms ? &q->stall : NULL };
     return quic_recv_chunk(&rc, buf, cap, err, errcap);
 }
+static int quic_transfer_stalled(d2k_qc *c, d2k_qstall *stall) {
+    /* Include the ACK or progress seen by the last recv before the deadline. */
+    int state = quic_transfer_state(c, stall);
+    return state == D2K_QSTALL_STALLED || state == D2K_QSTALL_ONEWAY;
+}
 static int qb_stalled(void *ctx) {
     quic_budget_ctx *q = ctx;
-    /* Include the ACK or progress seen by the last recv before the deadline. */
-    int state = quic_transfer_state(q->c, &q->stall);
-    return state == D2K_QSTALL_STALLED || state == D2K_QSTALL_ONEWAY;
+    return quic_transfer_stalled(q->c, &q->stall);
+}
+/* The first stream can stall before budget_quic ever starts. Keep its
+   incomplete transfer separate from an application-level partial plan. */
+static int quic_first_stall(quic_recv_ctx *rc, const d2k_ver_result *r, int closed) {
+    return rc->stall && !closed && r->status==200 && r->name_ok==1 &&
+           !r->body_complete && r->body_bytes && !r->cloudflare_challenge &&
+           quic_transfer_stalled(rc->c,rc->stall);
 }
 static void qb_progress(void *ctx, uint64_t *bytes, int *complete) {
     d2k_qc_app_progress(((quic_budget_ctx *)ctx)->c, bytes, complete);
@@ -2799,10 +2809,12 @@ static d2k_ver_result verify_quic_response(int full_response, int use_fd, const 
                 budget_quic(&qio, response_wait_ms, g_verify_budget, &r);
             }
         } else if (full_response) {
+            r.quic_body_stalled = quic_first_stall(&rctx, &r, closed);
             snprintf(r.reason, sizeof r.reason,
                      "HTTP/3 статус %d, принято %llu байт, полный ответ не получен%s%.60s",
                      r.status, (unsigned long long)bytes,
-                     closed ? ": " : "", closed ? err : "");
+                     closed || r.quic_body_stalled ? ": " : "",
+                     closed ? err : r.quic_body_stalled ? "нет подтверждения PING" : "");
         } else {
             if (g_verify_quic_read_all) {
                 snprintf(r.reason, sizeof r.reason,

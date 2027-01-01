@@ -105,6 +105,7 @@ typedef struct {
     uint64_t body_bytes;    /* прочитанное тело HTTP, без chunk framing */
     uint64_t body_expected; /* Content-Length либо измеренное число chunk-байт */
     int      body_complete; /* тело полностью прочитано по HTTP framing */
+    int      quic_body_stalled; /* first H3 response stalled with unacknowledged PINGs */
     int      body_has_length; /* получен однозначный Content-Length */
     int      body_chunked;   /* применён Transfer-Encoding: chunked */
     int      body_framing_valid; /* разбор framing однозначен, даже если тело оборвалось */
