@@ -5027,8 +5027,14 @@ static int reuse_probe_budget;
 static d2k_ver_result reuse_probe(int fd,const char *ip,uint16_t port,
     uint8_t transport,const char *name,int deadline,size_t wire,uint8_t shape) {
     (void)generic_worker_probe(fd,ip,port,transport,name,deadline,wire,shape);
-    return (d2k_ver_result){.fd=-1,.level=D2K_VER_APPLICATION,.body_complete=1,
-                            .status=200,.budget=reuse_probe_budget};
+    d2k_ver_result r={.fd=-1,.level=D2K_VER_APPLICATION,.body_complete=1,
+                      .status=200,.budget=reuse_probe_budget};
+    if(reuse_probe_budget==D2K_BUDGET_NOT_APPLICABLE) {
+        /* A byte cut at 120 or 140 would retain half a Cyrillic letter. */
+        r.budget_note[0]='1';
+        for(size_t i=1;i<151;i+=2) memcpy(r.budget_note+i,"я",2);
+    }
+    return r;
 }
 
 /* A new HTTPS connection is only asked for the extra response on a
@@ -5086,6 +5092,11 @@ static void late_https_reuse_scope(void) {
         CHECK(generic_worker_calls==1);
         CHECK(!!q->ver.unsupported==(mode==D2K_BUDGET_NOT_APPLICABLE || mode==D2K_BUDGET_NOT_CHECKED));
         CHECK(q->ver.budget==reuse_probe_budget);
+        if(mode==D2K_BUDGET_NOT_APPLICABLE) {
+            const char *note=strstr(q->ver.reason,"1я");
+            CHECK(note && strlen(note)%2==1 && strlen(note)<strlen(q->ver.budget_note));
+        }
+        if(mode==D2K_BUDGET_NOT_CHECKED) CHECK(strstr(q->ver.reason,"нет результата")!=NULL);
         d2k_sched_free(s);d2k_catalog_free(&cat);
     }
     d2k_sched_ver_hook=saved;

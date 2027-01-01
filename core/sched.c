@@ -5641,8 +5641,14 @@ static void *worker_run(void *vp) {
             /* A closed connection or missing counters cannot certify a
                replacement merely because the first page came through. */
             vr.unsupported=1;
-            snprintf(vr.reason,sizeof vr.reason,"повтор после исходящего порога не измерен: %.140s",
-                     vr.budget_note[0] ? vr.budget_note : "нет результата");
+            static const char prefix[]="повтор после исходящего порога не измерен: ";
+            const char *note=vr.budget_note[0] ? vr.budget_note : "нет результата";
+            size_t n=strlen(note);
+            if (n>sizeof vr.reason-sizeof prefix) {
+                n=sizeof vr.reason-sizeof prefix;
+                while (n && ((unsigned char)note[n]&0xc0)==0x80) n--;
+            }
+            snprintf(vr.reason,sizeof vr.reason,"%s%.*s",prefix,(int)n,note);
         }
         if(encrypted_dns_task(t) && vr.level==D2K_VER_APPLICATION &&
            vr.budget!=D2K_BUDGET_PASSED && vr.budget!=D2K_BUDGET_CUT) {
