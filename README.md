@@ -717,7 +717,7 @@ D2K вырос из «Поиска по домену» проекта z2k и р�
 > **Роман Борисович** · **zelenewruan** · **Den** · **WanTBeeR** · **Kurdt_Kobain** · **Сергей**<br>
 > **За нашу Советскую Родину** · **здесь был Серж** · **Jora** · **Bart555** · **RuGvid** · **Добродеятель**<br>
 > **Werter1** · **Джин Тоник** · **Phenomenon** · **Татарин**<br>
-> **Евгений** · **pro100AP** · **@Evgennijjj** · **ShielD**<br>
+> **Евгений** · **pro100AP** · **@Evgennijjj** · **ShielD** · **Evgen LITOVCHENKO**<br>
 
 ## Лицензия
 
