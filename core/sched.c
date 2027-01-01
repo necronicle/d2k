@@ -5221,7 +5221,7 @@ static int quic_snap_is_multi(const uint8_t *trig, size_t trig_len) {
 
 static int quic_data_response(const d2k_ver_result *v) {
     return v->level == D2K_VER_APPLICATION && v->body_complete &&
-           d2k_quic_transfer_status(v->status) && !v->cloudflare_challenge &&
+           v->status >= 200 && v->status < 400 && !v->cloudflare_challenge &&
            !v->local_refusal && !v->local_limit && !v->peer_auth_failed;
 }
 

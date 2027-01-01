@@ -268,11 +268,6 @@ void d2k_verify_quic_form_set(const d2k_quic_form *form);
 void d2k_verify_quic_read_all_set(int on);
 /* Require a full HTTP/3 response and set its deadline independently of TLS. */
 void d2k_verify_quic_full_response_set(int wait_ms);
-/* GET / can return 404 on a working content server. Only a complete
-   response with transport progress can prove a transfer. */
-static inline int d2k_quic_transfer_status(int status) {
-    return (status >= 200 && status < 400) || status == 404;
-}
 unsigned d2k_verify_budget_get(void);
 
 /* Пакеты TCP с данными обеих сторон на сокете: TCP_INFO data_segs_in +

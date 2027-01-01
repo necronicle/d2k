@@ -19928,55 +19928,6 @@ own_first_test:
             d2k_sched_quic_base_hook = NULL;
             d2k_sched_quic_seeded_hook = NULL;
         }
-        /* (m) ПОЛНЫЙ ОТВЕТ HTTP/3 404 — ОТВЕТ СЕРВЕРА. GET / на плече
-           googlevideo штатно отвечает 404 с полным телом; прежде
-           quic_data_response считал статус >= 400 отказом, планировщик
-           понижал уровень до рукопожатия («зонд не дошёл до приложения») и
-           выбрасывал рабочий план. Тот же ответ с прошедшим бюджетом обязан
-           подтвердить план. */
-        {
-            d2k_catalog c = {0};
-            char pid[40];
-            own_box(&c, "box-quic-404", pid, 84, 3, "q-first.own", 17, D2K_LINK_SHAPE_QUIC, 4,
-                    1790000000, 0);
-            d2k_sched_quic_base_hook = stub_quic_base;
-            d2k_sched_quic_seeded_hook = stub_quic_seeded;
-            quic_stall_fixture = 1; quic_complete_fixture = 1;
-            quic_answer = D2K_V_INCONCLUSIVE; base_blocked_answer = 0;
-            ver_answer = D2K_VER_APPLICATION;
-            ver_budget_n = 1; ver_budget_seq[0] = D2K_BUDGET_PASSED; ver_budget_status = 404;
-            uint16_t saved_port = g_server_port;
-            g_server_port = 443; /* check_transfer: порт цели 443 + QUIC_STALL + planned=YES */
-            d2k_sched *s = d2k_sched_new(&c, sv[0], 0x2d);
-            saidbuf[0] = '\0';
-            d2k_sched_set_say(s, collect_say, NULL);
-            quic_base_calls = quic_seeded_calls = quic_calls = base_calls = ver_calls = 0;
-            const char *name = "q-404.own";
-            uint16_t port = 42197;
-            ver_answer_port = port;
-            forget_sent();
-            d2k_ev h = ev_hello(17, port, name); d2k_sched_event(s, &h);
-            d2k_ev su = ev_suspect(17, port);
-            su.code = D2K_SUSPECT_QUIC_STALL;
-            su.planned = D2K_LINK_PLANNED_YES;
-            d2k_sched_event(s, &su);
-            settle(s);
-            d2k_ev ap = ev_applied(17, port); d2k_sched_event(s, &ap);
-            spin(s, 40);
-            const d2k_cat_binding *bd = binding_of(&c, name, 17);
-            CHECK(ver_calls >= 1 && ver_last_transport == 17,
-                  "QUIC 404: свой план испытан не QUIC-зондом");
-            CHECK(bd && !strcmp(bd->plan_id, pid),
-                  "QUIC 404: полный ответ 404 с прошедшим бюджетом не подтвердил план");
-            if (fails) fprintf(stderr, "%s\n", saidbuf);
-            d2k_sched_free(s); d2k_catalog_free(&c);
-            d2k_sched_quic_base_hook = NULL;
-            d2k_sched_quic_seeded_hook = NULL;
-            g_server_port = saved_port;
-            ver_budget_n = 0; ver_budget_status = 200;
-            quic_stall_fixture = quic_complete_fixture = 0;
-            quic_answer = D2K_V_OPAQUE;
-        }
         quic_stall_fixture = quic_complete_fixture = 0;
         quic_answer = D2K_V_OPAQUE;
 
