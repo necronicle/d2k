@@ -505,8 +505,12 @@ exec /bin/sh "${updater}" "$@"
       wait(1200);
       assert.equal(read(stale), 'legacy health', 'legacy installer is still active');
       fs.rmSync(legacyLock, { recursive: true });
-      for (let i = 0; i < 20 && fs.existsSync(stale); i++) wait(100);
+      // The cleanup child unlinks health.after before it releases both locks.
+      // The next command must still succeed on its first attempt.
+      const cleanupBusy = () => fs.readdirSync(work).some(name => /^lock(?:\.\d+)?$/.test(name));
+      for (let i = 0; i < 20 && (fs.existsSync(stale) || cleanupBusy()); i++) wait(100);
       assert(!fs.existsSync(stale), 'scheduler must clean legacy staging on the next tick');
+      assert(!cleanupBusy(), 'scheduler cleanup must release its claim before auto off');
       assert.equal(read(retained), 'needed rollback');
       assert.equal(read(nightPath), 'yesterday');
       assert.equal(read(path.join(work, 'latest.json')), trustedLatest);
