@@ -78,5 +78,17 @@ int main(void) {
     d2k_ctlsrv_command(&cx,D2K_CMD_KEEP_RX_TRIAL,command,n);
     if(d2k_rx_trial_find(tab,&scope,124,epoch,2,114)!=measured ||
        d2k_rx_trial_find(tab,&scope,125,epoch,3,256000000))FAIL();
+    /* #108. Legacy leases require a byte goal and an exact shape. */
+    command[33]=D2K_PLAN_SHAPE_LEGACY;
+    command[42]=1;
+    bad=cx.bad_cmds;
+    d2k_ctlsrv_command(&cx,D2K_CMD_SET_PREFLIGHT_LEASE,command,n+sizeof tls);
+    if(cx.bad_cmds!=bad+1)FAIL();
+    command[36]=128;
+    d2k_ctlsrv_command(&cx,D2K_CMD_SET_RX_TRIAL,command,n+sizeof tls);
+    if(cx.bad_cmds!=bad+1 || d2k_rx_trial_find(tab,&scope,123,epoch,1,120))FAIL();
+    scope.shape=D2K_PLAN_SHAPE_LEGACY;
+    measured=d2k_rx_trial_find(tab,&scope,123,epoch,1,120);
+    if(!measured || d2k_rx_trial_goal(tab,measured)!=32768)FAIL();
     d2k_session_free(cx.sess);puts("preflight lease control: all checks passed");return 0;
 }

@@ -4151,7 +4151,8 @@ static int session_packet(d2k_session *s, const uint8_t *pkt, size_t len,
                                      controller_probe ? sport_be : 0, dport_be);
         if(!use && fl && !controller_probe && tls.have_sni && tls.sni_len && tls.sni_len<=253 &&
            (seen_shape==D2K_PLAN_SHAPE_ECH_TCP ||
-            (seen_shape==D2K_PLAN_SHAPE_MODERN && !tls.exts_truncated)) &&
+            ((seen_shape==D2K_PLAN_SHAPE_MODERN || seen_shape==D2K_PLAN_SHAPE_LEGACY) &&
+             !tls.exts_truncated)) &&
            !memchr(pkt+payload_off+tls.sni_off,0,tls.sni_len)) {
             d2k_pf_scope scope={.family=ip.family,.shape=seen_shape,.server_port=dport_be};
             memcpy(scope.client,ip.src.bytes,ip.family==6?16:4);

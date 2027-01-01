@@ -690,7 +690,7 @@ static const d2k_jrn_entry *last_exchange(const d2k_session *s) {
     return NULL;
 }
 
-static void test_rx_client_progress(void) {
+static void rx_progress_shape(int legacy) {
     uint8_t hello[512],pkt[1700],buf[8192];
     size_t hl=build_hello(hello);
     const uint8_t versions[]={0,43,0,3,2,3,4};
@@ -702,12 +702,15 @@ static void test_rx_client_progress(void) {
     at+=1+hello[at];
     at+=2+((size_t)hello[at]<<8|hello[at+1]);
     at+=1+hello[at];
-    memcpy(hello+hl,versions,sizeof versions);
-    hl+=sizeof versions;
+    if(!legacy) {
+        memcpy(hello+hl,versions,sizeof versions);
+        hl+=sizeof versions;
+    }
     wr16(hello+at,(uint16_t)(hl-at-2));
     wr16(hello+7,(uint16_t)(hl-9));
     wr16(hello+3,(uint16_t)(hl-5));
-    const uint8_t sh[47]={22,3,3,0,42,2,0,0,38,3,3,[44]=0x13,[45]=1};
+    uint8_t sh[47]={22,3,3,0,42,2,0,0,38,3,3,[44]=0x13,[45]=1};
+    if(legacy){sh[44]=0xc0;sh[45]=0x2f;}
     const uint8_t rec[1400]={23,3,3,5,115};
     const uint8_t req[37]={23,3,3,0,32};
     for(int mode=0;mode<7;mode++) {
@@ -715,7 +718,13 @@ static void test_rx_client_progress(void) {
         d2k_plan *p=NULL;char err[160];
         CHECK(!d2k_plan_load(client_plan,sizeof client_plan,&p,err,sizeof err),"rx test plan");
         d2k_pf_scope scope={.family=4,.client={192,168,1,67},.server={1,2,3,4},
-            .name="hetzner.com",.server_port=htons16(443),.shape=D2K_PLAN_SHAPE_MODERN};
+            .name="hetzner.com",.server_port=htons16(443),.shape=legacy?D2K_PLAN_SHAPE_LEGACY:D2K_PLAN_SHAPE_MODERN};
+        if(legacy && mode==3) {
+            CHECK(d2k_rx_trial_set(d2k_session_plans(s),&scope,0,1000,
+                  (uint8_t[16]){86},p)<0,"legacy client trial requires a byte goal");
+            d2k_session_free(s);
+            continue;
+        }
         CHECK(!d2k_rx_trial_set_goal(d2k_session_plans(s),&scope,0,1000,
                 (uint8_t[16]){86},p,mode==3 ? 0 : 45056),"rx measured client setup");
         const uint16_t port=47786;
@@ -784,6 +793,11 @@ static void test_rx_client_progress(void) {
         CHECK(reports==(mode<2),"one report after acknowledged progress, also across sequence wrap");
         d2k_session_free(s);
     }
+}
+
+static void test_rx_client_progress(void) {
+    rx_progress_shape(0);
+    rx_progress_shape(1);
 }
 
 static void test_exchange_carries_execution(void) {

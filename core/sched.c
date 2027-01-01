@@ -6980,7 +6980,8 @@ static int trigger_scope(const task *t,d2k_pf_scope *scope) {
 
 static int rx_client_scope(const task *t,d2k_pf_scope *scope) {
     return t->transport==6 &&
-           (t->trigger_shape==D2K_SHAPE_MODERN || t->trigger_shape==D2K_LINK_SHAPE_ECH_TCP) &&
+           (t->trigger_shape==D2K_SHAPE_MODERN || t->trigger_shape==D2K_LINK_SHAPE_ECH_TCP ||
+            (t->trigger_shape==D2K_SHAPE_LEGACY && t->rx_client_wait && t->rx_client_goal)) &&
            trigger_scope(t,scope);
 }
 
@@ -12246,19 +12247,36 @@ static int rx_client_arm(d2k_sched *s,task *t,int64_t now_ms,d2k_pf_scope scope,
  * trial on EXCHANGE, even when the client receives a full TLS record. */
 static int rx_client_trial(d2k_sched *s,task *t,int64_t now_ms) {
     d2k_pf_scope scope;
+    int legacy=t->trigger_shape==D2K_SHAPE_LEGACY;
     if(!s->cat || t->transport!=6 || t->by_addr || t->ech_offer || encrypted_dns_task(t) ||
        !t->vol.rx_cut || !t->vol.rx_from_client || !t->vol.rx_short || t->vol.rx_direct_complete ||
        t->flow_cut_kb<D2K_VOL_MIN_KB || !is_late_volume_suspicion(t->trigger_code) ||
        t->trigger_planned!=D2K_LINK_PLANNED_NO || t->vol.rx_short_status!=t->ver.status ||
-       !t->trial_installed || t->trial_shape!=D2K_SHAPE_MODERN || t->unsent_code || t->exec_nak ||
+       !t->trial_installed || t->unsent_code || t->exec_nak ||
+       t->trial_shape!=(legacy?D2K_SHAPE_LEGACY:D2K_SHAPE_MODERN) ||
        !t->next_plan || t->next_plan>t->n_known || t->next_plan>t->n_plans ||
        !t->ver.local_port || t->ver.unsupported || t->ver.peer_auth_failed || t->ver.name_ok!=1 ||
-       t->ver.negotiated_tls!=0x0304 || !t->ver.body_complete ||
+       t->ver.negotiated_tls!=(legacy?0x0303:0x0304) || !t->ver.body_complete ||
        t->ver.body_bytes>=(uint64_t)D2K_VOL_MIN_KB*1024 ||
        t->ver.http_outcome==D2K_HTTP_BLOCKED || t->ver.http_outcome==D2K_HTTP_LEGAL_DENIAL ||
        t->ver.status<400 || t->ver.status>599 ||
        !(t->state==T_VERIFY_WAIT ? t->ver_ok : verify_flow_applied(t)) ||
-       binding_for(s,t->name,6,t->family) || !rx_client_scope(t,&scope))return 0;
+       binding_for(s,t->name,6,t->family))return 0;
+
+    /* #108. Matching short 404s at / say nothing about the encrypted
+       resource. Only try the already observed plan on the original
+       client's exact TLS 1.2 endpoint, with a measured ACK byte goal. */
+    if(legacy) {
+        if(t->port!=443 || !t->vol_done || !t->vol_tls12 || t->vol_port!=t->port ||
+           strcmp(t->vol_ip,t->ip) || t->vol_path[0] || t->measure_path[0] || t->measure_contract ||
+           t->ver.status!=404 || t->ver.cloudflare_challenge || t->vol.rx_challenge ||
+           t->vol.rx_alert || t->ech_replay ||
+           !t->trig_own || !t->trig_snapped || probe_shape(t)!=D2K_SHAPE_LEGACY ||
+           t->flow_cut_kb>INT32_MAX/2048 || !trigger_scope(t,&scope))return 0;
+        trial_retire(s,t);
+        return rx_client_arm(s,t,now_ms,scope,(uint32_t)t->flow_cut_kb*2048u);
+    }
+    if(!rx_client_scope(t,&scope))return 0;
 
     return rx_client_arm(s,t,now_ms,scope,0);
 }

@@ -417,7 +417,8 @@ int d2k_rx_trial_set_goal(d2k_plantab *t,const d2k_pf_scope *s,uint64_t now,uint
        !id || !memcmp(id,zero,16) || until<=now || s->path || !s->server_port || goal>INT32_MAX ||
        (s->family!=4 && s->family!=6) || !memcmp(s->client,zero,s->family==4?4:16) ||
        !memcmp(s->server,zero,s->family==4?4:16) ||
-       (s->shape!=D2K_PLAN_SHAPE_MODERN && s->shape!=D2K_PLAN_SHAPE_ECH_TCP) ||
+       (s->shape!=D2K_PLAN_SHAPE_MODERN && s->shape!=D2K_PLAN_SHAPE_ECH_TCP &&
+        !(goal && s->shape==D2K_PLAN_SHAPE_LEGACY)) ||
        !memchr(s->name,0,sizeof s->name) ||
        !area_name_valid((const uint8_t *)s->name,strlen(s->name)))goto bad;
     for(rx_entry **slot=&t->rx;*slot;) {

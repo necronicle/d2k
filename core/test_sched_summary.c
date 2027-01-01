@@ -3381,9 +3381,13 @@ static void plan_news_scope(void) {
  * No observation from a real browser yet. */
 static void short_cdn_reply(void) {
     enum { SHORT_403, SHORT_404, UNKNOWN_PLAN, NON_CLIENT, PARTIAL_BODY,
-           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503, XBOX_403, CDN_MOVE,
+           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503,
+           LEGACY_FIN, LEGACY_STALL, LEGACY_VERSION, LEGACY_SHAPE, LEGACY_SNAPSHOT,
+           LEGACY_NAME, LEGACY_STATUS, LEGACY_IP, LEGACY_PATH, LEGACY_NO_ACK, LEGACY_TIMEOUT, XBOX_403, CDN_MOVE,
            RX_UNFIT, RX_UNFIT_LAST, CASES };
     for (int mode=0; mode<CASES; ++mode) {
+        const int legacy=mode>=LEGACY_FIN && mode<=LEGACY_TIMEOUT;
+        const int measured=mode==LEGACY_FIN || mode==LEGACY_STALL || mode==LEGACY_TIMEOUT;
         const int challenge=mode==SHORT_403 || mode==LATE_503 || mode==TIMEOUT_503;
         const int delayed=mode==LATE_404 || mode==LATE_503 || mode==TIMEOUT_503;
         int fd[2]; if (socketpair(AF_UNIX,SOCK_STREAM,0,fd)) { CHECK(0); return; }
@@ -3436,6 +3440,23 @@ static void short_cdn_reply(void) {
                                                      t->plans[i],sizeof t->plans[i]));
             }
         }
+        /* #108. The game gateway returns nine bytes at / even when
+           the original TLS 1.2 transfer stopped at 16 or 18 KiB. */
+        if(legacy) {
+            t->trigger_shape=t->trial_shape=D2K_SHAPE_LEGACY;
+            t->vol_done=t->vol_tls12=1;t->vol_port=t->port;
+            strcpy(t->vol_ip,mode==LEGACY_IP?"192.0.2.9":t->ip);
+            if(mode==LEGACY_PATH)strcpy(t->vol_path,"/other");
+            if(mode==LEGACY_NO_ACK){t->ver_seen=0;t->receipt_due_ms=899;}
+            t->trigger_code=mode==LEGACY_FIN?D2K_SUSPECT_FIN_RETRY:D2K_SUSPECT_TCP_STALL;
+            t->vol.rx_at_kb=t->flow_cut_kb=mode==LEGACY_FIN?18:16;
+            t->trig_own=mode!=LEGACY_SNAPSHOT;t->trig_snapped=1;
+            CHECK(!d2k_hello_from_profile(D2K_SHAPE_LEGACY,t->name,t->trig,sizeof t->trig,&t->trig_len));
+            t->ver.negotiated_tls=mode==LEGACY_VERSION?0x0304:0x0303;
+            if(mode==LEGACY_SHAPE)t->trial_shape=D2K_SHAPE_MODERN;
+            if(mode==LEGACY_NAME)t->ver.name_ok=0;
+            if(mode==LEGACY_STATUS)t->vol.rx_short_status=t->ver.status=403;
+        }
         if(mode==PLANNED_TRIGGER)t->trigger_planned=D2K_LINK_PLANNED_YES;
         if(mode==MISSING_RECEIPT || mode==LATE_404)t->receipt_due_ms=899;
         if(delayed) {
@@ -3460,12 +3481,16 @@ static void short_cdn_reply(void) {
             if(mode==LATE_404)CHECK(t->ver_ok);
             d2k_sched_tick(s,901);
         }
-        CHECK((t->state==T_CLIENT_WAIT)==(mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 || mode==LATE_503 || mode>=XBOX_403));
+        CHECK((t->state==T_CLIENT_WAIT)==(measured || mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 || mode==LATE_503 || mode>=XBOX_403));
         if(t->state==T_CLIENT_WAIT) {
             CHECK(t->rx_client_wait && !t->challenge_wait);
             d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_PREFLIGHT_LEASE,.num=256};
             ack.execution_binding=(d2k_binding_context){.kind=D2K_BIND_NAME,.family=4,
                 .shape=t->trigger_shape,.generation=8,.temporary=1,.epoch={1}};
+            if(measured) {
+                CHECK(!t->trial_installed && t->rx_client_goal==(mode==LEGACY_FIN?36864u:32768u));
+                ack.code=D2K_CMD_SET_RX_TRIAL;
+            }
             memcpy(ack.trial_id,t->challenge_token,16);
             d2k_sched_event(s,&ack);
             CHECK(t->challenge_binding.generation==8);
@@ -3573,11 +3598,23 @@ static void short_cdn_reply(void) {
             ev.kind=D2K_EV_EXCHANGE;
             on_exchange(s,&ev);
             CHECK(t->state==T_CLIENT_WAIT && !s->confirms);
-            if(mode) {
+            if(measured && mode!=LEGACY_TIMEOUT) {
+                ev.code=D2K_TCP_RX_PROGRESS;ev.flow_epoch[0]=1;ev.flow_incarnation=17;
+                ev.server_hello=1;ev.num=t->rx_client_goal-1;
+                d2k_sched_event(s,&ev);
+                CHECK(!t->rx_client_bytes);
+                ev.num++;
+                d2k_sched_event(s,&ev);
+                CHECK(t->rx_client_bytes==ev.num && !s->confirms && !cat.n_boxes);
+                ack.code=D2K_CMD_KEEP_RX_TRIAL;
+                d2k_sched_event(s,&ack);
+                CHECK(t->state==T_FREE && strstr(rows,"outcome=client-progress"));
+            } else if(mode && mode!=LEGACY_TIMEOUT) {
                 ack.num=0;
                 d2k_sched_event(s,&ack);
             } else d2k_sched_tick(s,t->blind_until_ms+1);
-            CHECK(t->state==T_FREE && strstr(rows,"outcome=inconclusive"));
+            if(!measured || mode==LEGACY_TIMEOUT)
+                CHECK(t->state==T_FREE && strstr(rows,"outcome=inconclusive"));
         }
         CHECK(!cat.n_boxes && !s->confirms);
         d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
