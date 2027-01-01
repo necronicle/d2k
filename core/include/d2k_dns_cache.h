@@ -18,11 +18,18 @@ d2k_dns_cache *d2k_dns_cache_new(void);
 void d2k_dns_cache_free(d2k_dns_cache *);
 void d2k_dns_cache_clear(d2k_dns_cache *);
 size_t d2k_dns_cache_bytes(void);
+/* 4 or 16 for an eligible plain question, zero for native-only queries. */
+unsigned d2k_dns_cache_question(const uint8_t *query,size_t len);
+int d2k_dns_question_name(const uint8_t *query,size_t len,char name[254]);
+size_t d2k_dns_selected_reply(const uint8_t *,size_t,uint8_t *,size_t,
+                              const uint8_t *,unsigned,uint32_t);
 int d2k_dns_cache_public_v4(const uint8_t ip[4]);
 /* A prior two-way CNAME link may identify the HTTPS name to recheck.
  * Never returns addresses or extends a lease. */
 int d2k_dns_cache_owner_hint(d2k_dns_cache *,const char *terminal,
                              const uint8_t failed[4],char original[254]);
+/* A resolver preference only. Never returns an address or renews a lease. */
+uint8_t d2k_dns_cache_source(d2k_dns_cache *,const char *name,const uint8_t failed[4]);
 int d2k_dns_cache_store(d2k_dns_cache *, const char *name,
                         const uint8_t *ipv4, size_t count, uint32_t ttl, uint64_t now);
 /* Zero means leave the original DNS path untouched, including on malformed input.
@@ -30,7 +37,7 @@ int d2k_dns_cache_store(d2k_dns_cache *, const char *name,
 size_t d2k_dns_cache_reply(d2k_dns_cache *, const uint8_t *query, size_t len,
                            uint8_t *out, size_t cap, uint64_t now);
 typedef struct {
-    uint8_t ip[16], width, renewal;
+    uint8_t ip[16], width, renewal, source;
     uint16_t port;
 } d2k_dns_origin;
 int d2k_dns_public(const uint8_t *,unsigned);

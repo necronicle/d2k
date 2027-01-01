@@ -217,6 +217,50 @@ done:
     free(pending);free(rr);return status;
 }
 
+/* Preserve the native reply, including the question, flags and compression.
+ * Validate the entire layout before touching any TTL. The caller has
+ * already matched the question and checked the full alias chain. */
+static int plain_address(uint8_t *b,size_t n,const uint8_t *peer,unsigned w,int no_cache) {
+    if(!b || !peer || n<12 || n>UINT16_MAX || !(b[2]&0x80) || (b[2]&0x7a) ||
+       (b[3]&0x7f) || dns16(b+4)!=1 || dns16(b+8) || dns16(b+10)>1)return 0;
+    unsigned qtype=w==16?28:1;
+    size_t p=12,len=0,ttl[64];
+    uint8_t name[255],owner[255];
+    unsigned count=dns16(b+6);
+    if(!count || count>64 || dns_name(b,n,&p,name,&len) || n-p<4 ||
+       dns16(b+p)!=qtype || dns16(b+p+2)!=1)return 0;
+    p+=4;
+    for(unsigned i=0;i<count;i++){
+        size_t olen;
+        if(dns_name(b,n,&p,owner,&olen) || !same_name(name,len,owner,olen) ||
+           n-p<10 || dns16(b+p+2)!=1)return 0;
+        unsigned type=dns16(b+p),rdlen=dns16(b+p+8);
+        ttl[i]=p+4;
+        p+=10;
+        if(rdlen>n-p)return 0;
+        if(i+1==count){
+            if(type!=qtype || rdlen!=w || memcmp(b+p,peer,w))return 0;
+            p+=w;
+        }else{
+            size_t end=p+rdlen;
+            if(type!=5 || dns_name(b,n,&p,name,&len) || p!=end)return 0;
+        }
+    }
+    if(dns16(b+10)){
+        if(n-p!=11 || b[p] || dns16(b+p+1)!=41 || dns32(b+p+5) || dns16(b+p+9))return 0;
+        p+=11;
+    }
+    if(p!=n)return 0;
+    if(no_cache)for(unsigned i=0;i<count;i++)memset(b+ttl[i],0,4);
+    return 1;
+}
+int d2k_dns_plain_v4(uint8_t *b,size_t n,const uint8_t peer[4],int no_cache) {
+    return plain_address(b,n,peer,4,no_cache);
+}
+int d2k_dns_plain_v6(uint8_t *b,size_t n,const uint8_t peer[16]) {
+    return plain_address(b,n,peer,16,0);
+}
+
 /* RFC 7871: match family, source length and prefix, never the scope alone.
  * The caller separately validates the question, transaction and answer set. */
 int d2k_dns_ecs_matches(const uint8_t *b,size_t n,const uint8_t prefix[3]) {

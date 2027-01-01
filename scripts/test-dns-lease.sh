@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 # Local mock only. No arguments. No router or real firewall changes.
 set -eu
@@ -58,3 +58,56 @@ MOCK
 printf '25\n0\n26\n0\n' | sh "$helper" br0 192.168.1.1 default 50123
 [ "$(grep -c 'iptables -t nat -D PREROUTING' "$LOG")" = 4 ]
 echo 'shared DNS lease OK'
+# Simulate a firewall reload between renewals. A temporary check/list
+# error must not duplicate a surviving rule. A renewal can repair one
+# missing rule, or a complete loss, without a new controller.
+cat > "$tmp/ipset" <<'MOCK'
+#!/bin/sh
+echo "ipset $*" >> "$LOG"
+if [ "$1 $2" = 'add d2k_dns_50123' ];then
+    echo "$5" > "$LOG.ttl"
+    case "$5" in
+        27) rm "$LOG.ip6tables.udp" ;;
+        26) rm "$LOG.iptables.tcp" "$LOG.iptables.udp" ;;
+    esac
+fi
+MOCK
+cat > "$tmp/iptables" <<'MOCK'
+#!/bin/sh
+set -eu
+tool=${0##*/}
+echo "$tool $*" >> "$LOG"
+ttl=$(cat "$LOG.ttl" 2>/dev/null || echo 0)
+case "$3" in
+    -S)
+        [ "$ttl" != 25 ] || exit 1
+        echo '-P PREROUTING ACCEPT'
+        for p in udp tcp;do
+            f=$LOG.$tool.$p
+            if [ -f "$f" ];then cat "$f";fi
+        done
+        exit 0 ;;
+esac
+case " $* " in
+    *' -p tcp '*) proto=tcp ;;
+    *' -p udp '*) proto=udp ;;
+    *) exit 2 ;;
+esac
+f=$LOG.$tool.$proto
+case "$3" in
+    -C) [ "$ttl" != 24 ] && [ "$ttl" != 25 ] && [ -f "$f" ] ;;
+    -I) [ ! -f "$f" ] || { echo 'duplicate' >> "$LOG";exit 1; }
+        shift 3;echo "-A $*" > "$f" ;;
+    -D) rm "$f" ;;
+    *) exit 2 ;;
+esac
+MOCK
+cp "$tmp/iptables" "$tmp/ip6tables"
+: > "$LOG"
+printf '27\n26\n25\n24\n23\n22\n0\n' | D2K_DNS_PILOT_LAN6=fe80::1 sh "$helper" br0 192.168.1.1 default 50123
+[ "$(grep -c '^iptables -t nat -I PREROUTING' "$LOG")" = 4 ]
+[ "$(grep -c '^ip6tables -t nat -I PREROUTING' "$LOG")" = 3 ]
+[ "$(grep -c '^ip6tables -t nat -I PREROUTING .* -p tcp ' "$LOG")" = 1 ]
+[ "$(grep -c '^ip6\{0,1\}tables -t nat -D PREROUTING' "$LOG")" = 4 ]
+! grep -q duplicate "$LOG"
+echo 'DNS renewal repairs partial and full reloads without duplicates OK'

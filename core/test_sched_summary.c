@@ -5225,11 +5225,16 @@ static void idle_dns_evidence(void) {
     int calls=0;
     d2k_sched_on_address_failure(s,count_dns_failure,&calls);
     const uint8_t addr[16]={127,0,0,1},other[16]={127,0,0,2};
+    CHECK(!d2k_sched_dns_unreachable(s,t->name,addr,4,164900));
     CHECK(!d2k_sched_dns_retry(s,t->name,addr,4,164900));
     dead_step(s,t);
     dead_address *d=dead_find(s,t->name,6,4,t->ip);
     CHECK(calls==1 && d);
     int64_t until=d->until_ms;
+    CHECK(d2k_sched_dns_unreachable(s,t->name,addr,4,30899));
+    CHECK(!d2k_sched_dns_unreachable(s,"other.example",addr,4,164900));
+    CHECK(!d2k_sched_dns_unreachable(s,t->name,other,4,164900));
+    CHECK(!d2k_sched_dns_unreachable(s,t->name,addr,16,164900));
     CHECK(!d2k_sched_dns_retry(s,t->name,addr,4,30899));
     CHECK(!d2k_sched_dns_retry(s,"other.example",addr,4,164900));
     CHECK(!d2k_sched_dns_retry(s,t->name,other,4,164900));
@@ -5237,8 +5242,11 @@ static void idle_dns_evidence(void) {
     CHECK(!d2k_sched_dns_retry(s,t->name,addr,6,164900));
     CHECK(d2k_sched_dns_retry(s,t->name,addr,4,164900));
     CHECK(!d2k_sched_dns_retry(s,t->name,addr,4,164901));
+    CHECK(d2k_sched_dns_unreachable(s,t->name,addr,4,164901));
+    CHECK(!d2k_sched_dns_unreachable(s,t->name,addr,4,until));
     CHECK(!d2k_sched_dns_retry(s,t->name,addr,4,until));
     d->dns_retry_ms=0;
+    CHECK(!d2k_sched_dns_unreachable(s,t->name,addr,4,until-1));
     CHECK(!d2k_sched_dns_retry(s,t->name,addr,4,until-1));
     CHECK(d->until_ms==until && d->streak==1 && calls==2);
     d2k_sched_free(s);d2k_catalog_free(&cat);

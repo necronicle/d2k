@@ -58,6 +58,7 @@
 #include "d2k_sched.h"
 #ifdef D2K_DNS_PILOT
 #include "d2k_dns_runtime.h"
+#include "tcp16.h"
 #include "d2k_journal.h"
 #define DNS_EXTRA_FDS D2K_DNS_FDS
 #else
@@ -1474,6 +1475,7 @@ int main(int argc, char **argv) {
 #endif
 #ifdef D2K_DNS_PILOT
     d2k_dns_runtime *dns_pilot=NULL;
+    const t16_history *dns_lines=NULL;
     int64_t lease_retry=0;
     const char *lease_script=getenv("D2K_DNS_PILOT_LEASE");
     if(pilot_fd>=0) {
@@ -1508,8 +1510,11 @@ int main(int argc, char **argv) {
             if(bridge && migration && !d2k_dns_runtime_migrate(dns_pilot,migration))
                 fprintf(stderr,"d2kc: DNS migration unavailable, retry on start\n");
             d2k_sched_on_address_failure(s,d2k_dns_pending_failed,d2k_dns_runtime_queue(dns_pilot));
-            d2k_dns_runtime_on_retry(dns_pilot,d2k_sched_dns_retry,s);
+            d2k_dns_runtime_on_retry(dns_pilot,d2k_sched_dns_retry,d2k_sched_dns_unreachable,s);
             if(watching)dns_observed.runtime=dns_pilot;
+            if(watching && lease_script && getenv("D2K_DNS_PILOT_POLICY") &&
+               !strcmp(getenv("D2K_DNS_PILOT_POLICY"),"default"))
+                dns_lines=d2k_sched_tcp16_history(s);
             fprintf(stderr,"d2kc: DNS cache %s:%u\n",lan,(unsigned)d2k_dns_runtime_port(dns_pilot));
         }
         close(pilot_fd);
@@ -1521,6 +1526,9 @@ int main(int argc, char **argv) {
     ct_worker_start();
     while (!stop_asked) {
         int64_t dns_now=now_ms();
+#ifdef D2K_DNS_PILOT
+        if(dns_lines)d2k_dns_runtime_network(dns_pilot,dns_lines->line,catpath);
+#endif
         d2k_sched_event_time(s,dns_now);
 #ifdef D2K_TRUSTED_DOH
         d2k_dns_capture_drain_full(dns_capture,dns_now,observe_dns_question,observe_dns_answer,&dns_observed);

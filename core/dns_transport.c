@@ -62,7 +62,7 @@ typedef struct {
     uint32_t mark;
     uint8_t tried[D2K_DNS_CHOICES][16];
     size_t count;
-    int regional;
+    int regional,tcp_address;
 } limits;
 /* 5222 is not HTTPS. A TCP handshake permits a short DNS trial only. */
 static int trial_connect(const uint8_t *ip,unsigned w) {
@@ -198,7 +198,16 @@ static int direct(const char *name,const uint8_t *ip,uint32_t *ms,void *ctx) {
     memcpy(l->tried[l->count++],ip,l->width);
     char addr[INET6_ADDRSTRLEN];
     if(!inet_ntop(l->width==16?AF_INET6:AF_INET,ip,addr,sizeof addr))return 0;
-    if(l->port==5222){
+    if(l->tcp_address && !l->regional){
+        /* SmartDNS tcp:443 semantics, for the original owner's authenticated
+         * ECS result only. No TLS bytes, borrowed name or QUIC verdict. */
+        if(!l->mark || l->port!=443 || !d2k_dns_instagram(name))return 0;
+        struct d2k_flow_open_options opts={.address=addr,.port=443,.transport=6,.mark=l->mark,
+            .timeout_ms=2500,.guard_interval_ms=2500,.allowed=head_active,.guard_context=&l->end};
+        struct d2k_flow_open_result flow;
+        if(d2k_flow_open_numeric(&opts,&flow)!=D2K_FLOW_OPEN_OK)return 0;
+        close(flow.fd);
+    } else if(l->port==5222){
         if(!trial_connect(ip,l->width))return 0;
     } else if(!strcmp(name,"i.ytimg.com")){
         for(int version=2;version<=3;version++){
@@ -217,8 +226,8 @@ static int direct(const char *name,const uint8_t *ip,uint32_t *ms,void *ctx) {
 }
 
 static size_t query_pin(const uint8_t *query,size_t len,char *pin,uint8_t *answer,size_t cap) {
-    /* Encode the controller's exact DNS question, including the fixed
-     * ECS option. Bootstrap by IP so resolution cannot loop through us. */
+    /* Only a locally constructed ECS option. Bootstrap by IP so resolution
+     * cannot loop through us. */
     char encoded[4*((D2K_DNS_ECS_MAX+2)/3)+1],url[sizeof encoded+64];
     d2k_dns_base64url(query,len,encoded);
     snprintf(url,sizeof url,"https://dns.google/dns-query?dns=%s",encoded);
@@ -234,20 +243,52 @@ static void lookup(const d2k_dns_lookup *req,const d2k_meta_ranges *ranges,d2k_d
     uint8_t answer[sizeof res->wire+1],original[sizeof res->wire],q[D2K_DNS_ECS_MAX];
     size_t original_len=0,qn=0;
     d2k_dns_refresh job;
+    if(!d2k_dns_worker_start(req,&job))return;
+    lim.tcp_address=req->meta && req->port==443 && d2k_dns_instagram(job.name);
+    /* A client's repeated SYNs can be the only signal for a pinned address.
+     * Check just that endpoint. A local error, cancellation or a failed
+     * route gives no verdict about the server. No DNS or TLS is needed. */
+    if(req->check_selected){
+        char addr[INET6_ADDRSTRLEN];
+        if(!mark || req->port!=443 ||
+           !inet_ntop(req->width==4?AF_INET:AF_INET6,req->failed,addr,sizeof addr))return;
+        struct d2k_flow_open_options opts={.address=addr,.port=443,.transport=6,.mark=mark,
+            .timeout_ms=2500,.guard_interval_ms=2500,.allowed=head_active,.guard_context=&lim.end};
+        struct d2k_flow_open_result flow={0};
+        enum d2k_flow_open_status status=d2k_flow_open_numeric(&opts,&flow);
+        if(status==D2K_FLOW_OPEN_OK)close(flow.fd);
+        else if(status==D2K_FLOW_OPEN_TIMEOUT ||
+                (status==D2K_FLOW_OPEN_NETWORK && flow.error==ECONNREFUSED))res->selected_failed=1;
+        return;
+    }
     int regional=mark && req->meta && req->width==4 && req->port==443 &&
-        !req->protected_service && d2k_dns_worker_start(req,&job) && d2k_dns_region_service(job.name);
-    for(size_t i=0;i<sizeof pins/sizeof *pins;i++){
+        !req->protected_service && d2k_dns_region_service(job.name);
+    int diverse=mark && d2k_dns_ecs_prefix(&job,1);
+    if(req->source && !diverse)return;
+    unsigned sources=diverse?D2K_DNS_ECS_SOURCES:2;
+    unsigned unavailable=0;
+    d2k_dns_lookup candidate=*req;
+    for(unsigned i=0;i<sources;i++){
         if(i && head_time_left(lim.end)<=3000)return;
-        size_t n=query_pin(req->query,req->len,pins[i],answer,sizeof answer);
-        if(!n)continue;
-        if(d2k_dns_worker_answer(req,answer,n,ranges,direct,&lim,res))return;
+        /* Try the previous success first, then the other sources in order.
+         * Every answer must echo the prefix of this particular attempt. */
+        unsigned source=!i?req->source:(i<=req->source?i-1:i);
+        unsigned pin=source%2;
+        if(unavailable & (1u<<pin))continue;
+        if(diverse){
+            candidate.source=(uint8_t)source;
+            memcpy(candidate.query+req->len-3,d2k_dns_ecs_prefix(&job,source),3);
+        }
+        size_t n=query_pin(candidate.query,req->len,pins[pin],answer,sizeof answer);
+        /* A different prefix cannot fix an unreachable DoH transport. */
+        if(!n){unavailable|=1u<<pin;continue;}
+        if(d2k_dns_worker_answer(&candidate,answer,n,ranges,direct,&lim,res))return;
         if(regional && !original_len && !res->len){
             qn=d2k_dns_region_start(&job,answer,n,ranges,q,sizeof q);
             if(qn){memcpy(original,answer,n);original_len=n;}
         }
-        /* The two existing resolvers can return different, valid ECS
-         * answers for the same Meta hostname. A failed HTTPS check leaves
-         * no usable address. Keep the original deadline and tried set,
+        /* The resolvers can return different valid ECS answers for
+         * the same Meta hostname. Keep the original deadline and tried set,
          * never combine records or proof from different DNS responses. */
         if(res->len && (!req->meta || req->port!=443 || !mark ||
            lim.count==D2K_DNS_CHOICES || head_time_left(lim.end)<=3000))return;

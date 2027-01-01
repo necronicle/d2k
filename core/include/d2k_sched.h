@@ -598,6 +598,7 @@ int d2k_sched_wake_fd(const d2k_sched *s);
 typedef void (*d2k_sched_address_fn)(void *,const char *name,const char *ip,uint16_t port);
 void d2k_sched_on_address_failure(d2k_sched *,d2k_sched_address_fn,void *);
 int d2k_sched_dns_retry(void *,const char *,const uint8_t *,unsigned width,int64_t now_ms);
+int d2k_sched_dns_unreachable(void *,const char *,const uint8_t *,unsigned width,int64_t now_ms);
 typedef void (*d2k_sched_say_fn)(void *ctx, const char *line);
 void d2k_sched_set_say(d2k_sched *s, d2k_sched_say_fn fn, void *ctx);
 

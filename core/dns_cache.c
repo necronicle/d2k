@@ -179,13 +179,9 @@ int d2k_dns_store_answer(d2k_dns_cache *c,const char *name,const uint8_t *ips,
     return 1;
 }
 
-static int due(entry *,uint64_t,char [254],d2k_dns_origin *);
-size_t d2k_dns_cache_lookup(d2k_dns_cache *c,const uint8_t *q,size_t len,
-                           uint8_t *out,size_t cap,uint64_t now,char name[254],d2k_dns_origin *failed,
-                           d2k_dns_origin *expired) {
-    if(expired)expired->width=0;
-    static const uint8_t opt[]={0,0,41,2,0,0,0,0,0,0,0};
-    if(!c || !q || !out || len<17 || len>MAX_Q+sizeof opt || q[2]!=1 ||
+static const uint8_t opt[]={0,0,41,2,0,0,0,0,0,0,0};
+unsigned d2k_dns_cache_question(const uint8_t *q,size_t len) {
+    if(!q || len<17 || len>MAX_Q+sizeof opt || q[2]!=1 ||
        (q[3]&~0x20) || q[4] || q[5]!=1 || q[6] || q[7] || q[8] || q[9] ||
        q[10] || q[11]>1) return 0;
     size_t extra=q[11]?sizeof opt:0;
@@ -196,7 +192,6 @@ size_t d2k_dns_cache_lookup(d2k_dns_cache *c,const uint8_t *q,size_t len,
     unsigned w=q[end-3]==28?16:4;
     if(q[end-4] || (q[end-3]!=1 && w!=16) || q[end-2] || q[end-1]!=1)return 0;
     size_t n=end-16;
-    uint8_t key[MAX_WIRE];
     for(size_t p=0;;) {
         if(p>=n) return 0;
         unsigned l=q[12+p++];
@@ -204,6 +199,59 @@ size_t d2k_dns_cache_lookup(d2k_dns_cache *c,const uint8_t *q,size_t len,
         if(l>63 || l>n-p) return 0;
         p+=l;
     }
+    return w;
+}
+
+int d2k_dns_question_name(const uint8_t *q,size_t n,char name[254]) {
+    size_t p=12,k=0;
+    while(p<n && q[p]) {
+        unsigned l=q[p++];
+        if(l>63 || l>n-p || k+l+(k!=0)>253) return 0;
+        if(k) name[k++]='.';
+        for(unsigned i=0;i<l;i++) {
+            unsigned c=q[p++];
+            if(!c || c=='.') return 0;
+            name[k++]=(char)(c>='A' && c<='Z'?c+'a'-'A':c);
+        }
+    }
+    name[k]=0;
+    return k && p<n && n-p>=5;
+}
+
+static size_t render(const uint8_t *q,size_t end,size_t extra,unsigned w,const uint8_t *ips,
+                     unsigned count,uint32_t ttl,uint8_t *out) {
+    memcpy(out,q,end);
+    out[2]=0x81; out[3]=0x80; out[7]=count;
+    for(unsigned i=0;i<count;i++) {
+        const uint8_t rr[]={0xc0,12,0,w==16?28:1,0,1,(uint8_t)(ttl>>24),(uint8_t)(ttl>>16),
+                            (uint8_t)(ttl>>8),(uint8_t)ttl,0,w};
+        memcpy(out+end,rr,sizeof rr);
+        memcpy(out+end+sizeof rr,ips+w*i,w);
+        end+=12+w;
+    }
+    if(extra) memcpy(out+end,opt,extra);
+    return end+extra;
+}
+
+/* A local address selection has its own short client TTL. Never replay the
+ * old DNS message, its authority data or an expired CNAME chain. */
+size_t d2k_dns_selected_reply(const uint8_t *q,size_t len,uint8_t *out,size_t cap,
+                              const uint8_t *ip,unsigned w,uint32_t ttl) {
+    if(!out || !ip || !ttl || (w!=4 && w!=16) || d2k_dns_cache_question(q,len)!=w ||
+       cap<len+12+w)return 0;
+    size_t extra=q[11]?sizeof opt:0;
+    return render(q,len-extra,extra,w,ip,1,ttl,out);
+}
+
+static int due(entry *,uint64_t,char [254],d2k_dns_origin *);
+size_t d2k_dns_cache_lookup(d2k_dns_cache *c,const uint8_t *q,size_t len,
+                           uint8_t *out,size_t cap,uint64_t now,char name[254],d2k_dns_origin *failed,
+                           d2k_dns_origin *expired) {
+    if(expired)expired->width=0;
+    unsigned w=d2k_dns_cache_question(q,len);
+    if(!c || !out || !w)return 0;
+    size_t extra=q[11]?sizeof opt:0,end=len-extra,n=end-16;
+    uint8_t key[MAX_WIRE];
     memcpy(key,q+12,n);
     lower(key,n);
     entry *e=slot(c,key,n,w,expired?0:now,0);
@@ -225,17 +273,7 @@ size_t d2k_dns_cache_lookup(d2k_dns_cache *c,const uint8_t *q,size_t len,
     }
     e->used=++c->tick;
     uint32_t ttl=(uint32_t)(e->expires-now);
-    memcpy(out,q,end);
-    out[2]=0x81; out[3]=0x80; out[7]=e->count;
-    for(unsigned i=0;i<e->count;i++) {
-        const uint8_t rr[]={0xc0,12,0,w==16?28:1,0,1,(uint8_t)(ttl>>24),(uint8_t)(ttl>>16),
-                            (uint8_t)(ttl>>8),(uint8_t)ttl,0,w};
-        memcpy(out+end,rr,sizeof rr);
-        memcpy(out+end+sizeof rr,e->ip+w*i,w);
-        end+=12+w;
-    }
-    if(extra) memcpy(out+end,opt,extra);
-    return end+extra;
+    return render(q,end,extra,w,e->ip,e->count,ttl,out);
 }
 
 void d2k_dns_cache_clear(d2k_dns_cache *c) {
@@ -256,14 +294,25 @@ static int entry_name(const entry *e,char name[254]) {
     return k!=0;
 }
 
+static entry *hint_entry(d2k_dns_cache *c,const char *name) {
+    if(!c || !name)return NULL;
+    uint8_t q[MAX_Q];
+    size_t len=d2k_dns_question(name,1,0,q,sizeof q);
+    if(!len)return NULL;
+    lower(q+12,len-16);
+    return slot(c,q+12,len-16,4,0,0);
+}
+
+uint8_t d2k_dns_cache_source(d2k_dns_cache *c,const char *name,const uint8_t failed[4]) {
+    const entry *e=hint_entry(c,name);
+    return failed && e && e->count && e->origin.port==443 && !memcmp(e->origin.ip,failed,4)
+        ?e->origin.source:0;
+}
+
 int d2k_dns_cache_owner_hint(d2k_dns_cache *c,const char *terminal,
                              const uint8_t failed[4],char original[254]) {
-    if(!c || !terminal || !failed || !original)return 0;
-    uint8_t q[MAX_Q];
-    size_t len=d2k_dns_question(terminal,1,0,q,sizeof q);
-    if(!len)return 0;
-    lower(q+12,len-16);
-    entry *key=slot(c,q+12,len-16,4,0,0);
+    if(!failed || !original)return 0;
+    entry *key=hint_entry(c,terminal);
     if(!key || key->count || !key->peer)return 0;
     entry *e=&c->slots[key->peer-1];
     if(!e->count || e->peer!=key-c->slots+1 || e->origin.width!=4 ||

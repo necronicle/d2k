@@ -1119,7 +1119,7 @@ TARGET_FLAGS ?=
 ARCH ?= arm64
 DNS_PILOT_SRC = dns_runtime.c dns_transport.c dns_refresh.c dns_cache.c
 thumbnail_dns.o: include/d2k_thumbnail_jpeg.h
-DNS_PILOT_HDR = include/d2k_thumbnail_jpeg.h include/d2k_dns_runtime.h include/d2k_dns_refresh.h include/d2k_dns_cache.h include/d2k_dns_message.h ../runtime/d2k_meta_names.h
+DNS_PILOT_HDR = include/d2k_thumbnail_jpeg.h include/d2k_dns_runtime.h include/d2k_dns_refresh.h include/d2k_dns_cache.h include/d2k_dns_message.h dns_selection.h ../runtime/d2k_meta_names.h
 D2KC_MAIN ?= d2kc.c
 OPENSSL_CFLAGS ?= $(shell pkg-config --cflags openssl 2>/dev/null)
 OPENSSL_LIBS ?= $(shell pkg-config --libs openssl 2>/dev/null || printf '%s' '-lssl -lcrypto')
@@ -2058,7 +2058,7 @@ TESTS += test_dns_refresh
 .PHONY: test-dns-refresh
 test-dns-refresh: test_dns_refresh
 	./test_dns_refresh
-test_dns_refresh: ../runtime/d2k_meta_names.h ../files/meta-ranges.txt test_dns_refresh.c dns_refresh.c dns_cache.c dns_message.c dns_question_wire.inc include/d2k_dns_refresh.h include/d2k_dns_cache.h include/d2k_dns_message.h
+test_dns_refresh: ../runtime/d2k_meta_names.h ../files/meta-ranges.txt test_dns_refresh.c dns_refresh.c dns_selection.h dns_cache.c dns_message.c dns_question_wire.inc include/d2k_dns_refresh.h include/d2k_dns_cache.h include/d2k_dns_message.h
 	$(CC) $(CFLAGS) -o $@ test_dns_refresh.c dns_refresh.c dns_cache.c dns_message.c
 check: test-dns-refresh
 

@@ -3665,12 +3665,22 @@ static int retry_failed_address(d2k_sched *s,dead_address *d,int64_t now) {
     return 1;
 }
 
-int d2k_sched_dns_retry(void *ctx,const char *name,const uint8_t *ip,unsigned w,int64_t now) {
-    d2k_sched *s=ctx;
-    if(!s || !name || !ip || (w!=4 && w!=16) || doh_find(s,name))return 0;
+static dead_address *dns_failed_peer(d2k_sched *s,const char *name,const uint8_t *ip,unsigned w) {
+    if(!s || !s->address_failed || !name || !ip || (w!=4 && w!=16) || doh_find(s,name))return NULL;
     char addr[INET6_ADDRSTRLEN];
-    if(!inet_ntop(w==4?AF_INET:AF_INET6,ip,addr,sizeof addr))return 0;
-    return retry_failed_address(s,dead_find(s,name,6,w==4?4:6,addr),now);
+    if(!inet_ntop(w==4?AF_INET:AF_INET6,ip,addr,sizeof addr))return NULL;
+    return dead_find(s,name,6,w==4?4:6,addr);
+}
+
+/* Read-only, including during the retry cooldown. A recovered endpoint
+ * loses dns_retry_ms even if its backoff slot still exists. */
+int d2k_sched_dns_unreachable(void *ctx,const char *name,const uint8_t *ip,unsigned w,int64_t now) {
+    const dead_address *d=dns_failed_peer(ctx,name,ip,w);
+    return d && d->dns_retry_ms && now<d->until_ms;
+}
+
+int d2k_sched_dns_retry(void *ctx,const char *name,const uint8_t *ip,unsigned w,int64_t now) {
+    return retry_failed_address(ctx,dns_failed_peer(ctx,name,ip,w),now);
 }
 
 static int newer_target_binding(const d2k_catalog *cat, const d2k_cat_binding *bd);

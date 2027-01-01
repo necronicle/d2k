@@ -34,6 +34,10 @@ enum d2k_dns_address_status d2k_dns_answer_addresses(const uint8_t *,size_t,
  * for direct addresses, non-host labels, negative answers and errors. */
 enum d2k_dns_address_status d2k_dns_answer_addresses_owner(const uint8_t *,size_t,
     const uint8_t *,size_t,struct d2k_dns_address *,size_t,size_t *,size_t,char owner[254]);
+/* After a matching sole A has been validated. Only a plain, unsigned
+ * CNAME chain ending in that exact address may have its TTLs shortened. */
+int d2k_dns_plain_v4(uint8_t *,size_t,const uint8_t peer[4],int no_cache);
+int d2k_dns_plain_v6(uint8_t *,size_t,const uint8_t peer[16]);
 /* out has at least4*((length+2)/3)+1 bytes. */
 size_t d2k_dns_base64url(const uint8_t *,size_t,char *);
 #endif

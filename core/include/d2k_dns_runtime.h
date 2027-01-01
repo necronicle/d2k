@@ -26,9 +26,14 @@ uint16_t d2k_dns_runtime_port(const d2k_dns_runtime *);
 d2k_dns_pending *d2k_dns_runtime_queue(d2k_dns_runtime *);
 /* Owner may request a fresh check for an exact failed HTTPS endpoint. */
 typedef int (*d2k_dns_retry_fn)(void *,const char *,const uint8_t *,unsigned,int64_t);
-void d2k_dns_runtime_on_retry(d2k_dns_runtime *,d2k_dns_retry_fn,void *);
+/* The second callback only reads current 443 evidence. It never retries. */
+void d2k_dns_runtime_on_retry(d2k_dns_runtime *,d2k_dns_retry_fn retry,
+                              d2k_dns_retry_fn unreachable,void *);
 void d2k_dns_runtime_native(d2k_dns_runtime *,const d2k_dns_answer *,int64_t now_ms);
 void d2k_dns_runtime_reset(d2k_dns_runtime *);
+/* Reuse the scheduler's route identities. On a change drop in-flight work
+ * and restore matching local choices before accepting more questions. */
+void d2k_dns_runtime_network(d2k_dns_runtime *,const uint64_t line[2],const char *catalog);
 void d2k_dns_runtime_client(d2k_dns_runtime *,const char *name,const uint8_t *client,
                             const uint8_t *server,unsigned family,uint16_t port,int64_t now_ms);
 void d2k_dns_runtime_prepare(d2k_dns_runtime *,struct pollfd *,int64_t now_ms,int *wait);
@@ -38,13 +43,14 @@ void d2k_dns_runtime_dispatch(d2k_dns_runtime *,const struct pollfd *,int64_t no
 typedef struct {
     uint64_t generation;
     uint16_t len;
-    uint8_t meta,width,protected_service;
+    uint8_t meta,width,protected_service,source,check_selected;
     uint16_t port;
     uint8_t failed[16],query[D2K_DNS_ECS_MAX];
 } d2k_dns_lookup;
 typedef struct {
     uint64_t generation;
     uint16_t len,count,original_len; /* Nonzero splits two intact replies. */
+    uint8_t source,selected_failed;
     uint8_t wire[1232];
     struct { uint8_t ip[16]; uint32_t elapsed_ms,lifetime; } verified[D2K_DNS_CHOICES];
 } d2k_dns_result;

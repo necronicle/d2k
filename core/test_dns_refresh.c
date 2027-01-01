@@ -81,12 +81,14 @@ static void cname_lease(const char *target,int same_zone) {
 
 static void cname_replacement(void) {
     const char *host="www.instagram.com",*alias="edge.c10r.instagram.com";
-    const d2k_dns_origin origin={.ip={157,240,224,60},.width=4,.port=443};
+    const d2k_dns_origin origin={.ip={157,240,224,60},.width=4,.port=443,.source=3};
     const uint8_t ip[]={57,144,34,192},other[]={57,144,34,193};
     uint8_t q[512],out[512];
     size_t n=d2k_dns_question(alias,1,1,q,sizeof q);
     d2k_dns_cache *c=d2k_dns_cache_new();
     CHECK(c && n && d2k_dns_store_answer(c,host,ip,1,60,1,&origin,alias));
+    CHECK(d2k_dns_cache_source(c,host,origin.ip)==3);
+    CHECK(!d2k_dns_cache_source(c,alias,origin.ip) && !d2k_dns_cache_source(c,host,other));
     CHECK(d2k_dns_cache_reply(c,q,n,out,sizeof out,2)==n+16);
     CHECK(d2k_dns_store(c,host,other,1,60,3,&origin));
     CHECK(!d2k_dns_cache_reply(c,q,n,out,sizeof out,4));
@@ -95,11 +97,13 @@ static void cname_replacement(void) {
     CHECK(d2k_dns_store_answer(c,host,ip,1,60,7,&origin,alias));
     CHECK(d2k_dns_cache_reply(c,q,n,out,sizeof out,8)==n+16 && !memcmp(out+n+12,other,4));
     d2k_dns_cache_clear(c);
+    CHECK(!d2k_dns_cache_source(c,host,origin.ip));
     /* Four other names in the original's bucket force slot reuse. */
     CHECK(d2k_dns_store_answer(c,host,ip,1,60,9,&origin,alias));
     const char *const occupied[]={"f47.instagram.com","f116.instagram.com",
                                  "f163.instagram.com","f220.instagram.com"};
     for(size_t i=0;i<4;i++)CHECK(d2k_dns_cache_store(c,occupied[i],other,1,60,10));
+    CHECK(!d2k_dns_cache_source(c,host,origin.ip));
     CHECK(!d2k_dns_cache_reply(c,q,n,out,sizeof out,11));
     d2k_dns_cache_free(c);
 }

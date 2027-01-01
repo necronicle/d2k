@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Necronicle
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
 # D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
-# MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+# MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
 # See LICENSE and THIRD_PARTY_NOTICES.md.
 # Pilot: d2k-dns-lease.sh BRIDGE ROUTER POLICY PORT
 # POLICY is default, all, only:0xHEX or except:0xHEX. An unresolved policy disables the pilot.
@@ -57,6 +57,24 @@ rule() {
         xt ip6tables -t nat "$op" PREROUTING "$@" -m set --match-set "$set6" dst -j DNAT --to-destination "[$ip6]:$port"
     fi
 }
+repair() {
+    # A router firewall reload can drop just one family while leaving
+    # the timed sets alive. Treat a failed check as inconclusive until
+    # a complete listing confirms that this set/protocol pair is absent.
+    if rule -C "$1" "$2" 2>/dev/null; then return 0; else status=$?; fi
+    [ "$status" = 1 ] || return 0
+    listing=$(xt "$3" -t nat -S PREROUTING 2>/dev/null) || return 0
+    case "$listing" in '-P PREROUTING '*) ;; *) return 0 ;; esac
+    while IFS= read -r entry; do
+        case " $entry " in
+            *" --match-set $4 dst "*)
+                case " $entry " in *" -p $1 "*) return 0 ;; esac ;;
+        esac
+    done <<RULES
+$listing
+RULES
+    rule -I "$1" "$2" 2>/dev/null || :
+}
 remove_set() {
     # A failed delete can leave the set referenced even after a flush.
     # Reconcile only our exact two rules before giving up the name.
@@ -109,6 +127,11 @@ while read -r ttl; do
         rule -I udp
         rule -I tcp
         installed=1
+    else
+        for proto in udp tcp; do
+            repair "$proto" "$localip" iptables "$setname"
+            if [ -n "$ip6" ]; then repair "$proto" "$ip6" ip6tables "$set6"; fi
+        done
     fi
     if [ -n "$ip6" ]; then ipset add "$set6" "$ip6" timeout "$ttl" -exist; fi
     ipset add "$setname" "$localip" timeout "$ttl" -exist

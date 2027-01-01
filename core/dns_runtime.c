@@ -27,7 +27,7 @@ extern char **environ;
 
 /* Isolated loopback pilot. One framed request per TCP connection. */
 enum { LIMIT=4096, DEADLINE=4000 };
-enum phase { READ_QUERY, SEND_UPSTREAM, READ_UPSTREAM, WAIT_VERIFIED, SEND_CLIENT };
+enum phase { READ_QUERY, SEND_UPSTREAM, READ_UPSTREAM, READ_COMPANION, WAIT_VERIFIED, SEND_CLIENT };
 typedef struct {
     int client,upstream;
     enum phase phase;
@@ -46,15 +46,16 @@ struct d2k_dns_runtime {
     FILE *remaining;
     uint32_t local,mask,ingress;
     struct in6_addr local6;
-    int ready;
+    int ready,renewing,gate_changed;
     uint8_t protected[2048];
+    uint64_t line[2];
     int64_t started,deadline,lease_until,notified;
     d2k_dns_refresh job;
     d2k_meta_ranges ranges;
     uint16_t port;
     struct sockaddr_in native;
     d2k_dns_pending *pending;
-    d2k_dns_retry_fn retry;
+    d2k_dns_retry_fn retry,unreachable;
     void *retry_ctx;
     transfer slots[D2K_DNS_CLIENTS];
 };
@@ -79,10 +80,28 @@ static void release(transfer *c) {
 }
 void d2k_dns_runtime_reset(d2k_dns_runtime *r) {
     if(!r) return;
+    if(d2k_dns_pending_selected(r->pending))r->gate_changed=1;
     for(unsigned i=0;i<D2K_DNS_CLIENTS;i++) release(&r->slots[i]);
     r->deadline=0;
     r->lease_until=0;
+    memset(r->line,0,sizeof r->line);
     d2k_dns_pending_reset(r->pending);
+}
+
+static int reserved(const void *,const char *);
+void d2k_dns_runtime_network(d2k_dns_runtime *r,const uint64_t line[2],const char *catalog) {
+    if(!r || !line || !r->ready || r->migration ||
+       !memcmp(r->line,line,sizeof r->line))return;
+    /* Losing the worker prevents a new selection, never withdrawal of
+     * an old network's answer. Leave its on-disk choice intact. */
+    if(r->worker<0){
+        if(r->line[0] || r->line[1])d2k_dns_runtime_reset(r);
+        return;
+    }
+    d2k_dns_runtime_reset(r);
+    memcpy(r->line,line,sizeof r->line);
+    d2k_dns_pending_network(r->pending,line,catalog,&r->ranges,reserved,r);
+    if(d2k_dns_pending_selected(r->pending))r->gate_changed=1;
 }
 void d2k_dns_runtime_close(d2k_dns_runtime *r) {
     if(!r) return;
@@ -105,8 +124,9 @@ void d2k_dns_runtime_close(d2k_dns_runtime *r) {
 }
 uint16_t d2k_dns_runtime_port(const d2k_dns_runtime *r) { return r?r->port:0; }
 d2k_dns_pending *d2k_dns_runtime_queue(d2k_dns_runtime *r) { return r?r->pending:NULL; }
-void d2k_dns_runtime_on_retry(d2k_dns_runtime *r,d2k_dns_retry_fn fn,void *ctx) {
-    if(r){r->retry=fn;r->retry_ctx=ctx;}
+void d2k_dns_runtime_on_retry(d2k_dns_runtime *r,d2k_dns_retry_fn fn,
+                              d2k_dns_retry_fn unreachable,void *ctx) {
+    if(r){r->retry=fn;r->unreachable=unreachable;r->retry_ctx=ctx;}
 }
 
 static d2k_dns_runtime *open_at(uint16_t port,uint16_t native_port,uint32_t local,
@@ -285,7 +305,8 @@ static void migration_poll(d2k_dns_runtime *r) {
     fclose(f);
     fprintf(stderr,"d2kc: DNS migration %s\n",ok?"complete":"incomplete, retry on start");
 }
-static int reserved(const d2k_dns_runtime *r,const char *name) {
+static int reserved(const void *ctx,const char *name) {
+    const d2k_dns_runtime *r=ctx;
     uint32_t h=name_hash(name,strlen(name));
     return !r->ready || ((r->protected[(h>>3)&2047] & (1u<<(h&7))) &&
                         (r->protected[(h>>19)&2047] & (1u<<((h>>16)&7))));
@@ -310,11 +331,24 @@ void d2k_dns_runtime_client(d2k_dns_runtime *r,const char *name,const uint8_t *c
        !strcasecmp(name,r->job.name))return;
     d2k_dns_pending_client(r->pending,name,server,width,(uint64_t)now/1000);
 }
+/* A stub may keep the CNAME and ask only for its terminal A. The old
+ * bidirectional link identifies an HTTPS name for this exact failed IP.
+ * It supplies neither a new address nor proof that the failure persists. */
+static const char *failed_name(d2k_dns_runtime *r,const char *name,const uint8_t ip[4],
+                               int64_t now,char owner[254]) {
+    if(!r->unreachable || !d2k_dns_instagram(name) || reserved(r,name))return NULL;
+    if(r->unreachable(r->retry_ctx,name,ip,4,now))return name;
+    if(d2k_dns_pending_owner(r->pending,name,ip,owner) && d2k_dns_instagram(owner) &&
+       !reserved(r,owner) && r->unreachable(r->retry_ctx,owner,ip,4,now))return owner;
+    return NULL;
+}
+
 /* No lease means no redirection. Observe the native Home response, without
  * changing it or starting a timer. An expired lease is only a hint: the
  * scheduler must still hold proof for the exact hostname and address. */
 void d2k_dns_runtime_native(d2k_dns_runtime *r,const d2k_dns_answer *a,int64_t now) {
     if(!r || !r->retry || !a || r->worker<0 || r->migration || now<0 || r->lease_until>now ||
+       d2k_dns_pending_selected(r->pending) ||
        a->ingress!=r->ingress || a->count!=1 || !a->ttl || (a->type!=1 && a->type!=28) ||
        reserved(r,a->question))return;
     if(a->family==4){
@@ -330,31 +364,25 @@ void d2k_dns_runtime_native(d2k_dns_runtime *r,const d2k_dns_answer *a,int64_t n
     uint8_t q[D2K_DNS_ECS_MAX],unused[512];
     size_t n=d2k_dns_question(a->question,a->type,0,q,sizeof q);
     d2k_dns_origin prior={0};
-    if(!n || d2k_dns_pending_lookup(r->pending,q,n,unused,sizeof unused,(uint64_t)now/1000,&prior) ||
-       !prior.width)return;
+    if(!n || d2k_dns_pending_lookup(r->pending,q,n,unused,sizeof unused,(uint64_t)now/1000,&prior))return;
+    char owner[254];
+    const char *target=a->question;
+    if(!prior.width){
+        /* A terminal key has no lease of its own. Keep unrelated cold
+         * answers out of the scheduler and leave this transaction alone. */
+        if(a->type!=1 || !r->unreachable ||
+           !d2k_dns_pending_owner(r->pending,a->question,a->addresses[0],owner) ||
+           !d2k_dns_instagram(owner) || reserved(r,owner) ||
+           !r->unreachable(r->retry_ctx,owner,a->addresses[0],4,now))return;
+        target=owner;
+    }
     d2k_dns_refresh key;
-    if(!d2k_dns_begin(1,&key,a->question,a->addresses[0],prior.width,443,1,0,q,sizeof q))return;
+    if(!d2k_dns_begin(1,&key,target,a->addresses[0],a->type==1?4:16,443,1,0,q,sizeof q))return;
     if(!d2k_dns_pending_generation(r->pending,key.name,key.failed,key.width))
         (void)r->retry(r->retry_ctx,key.name,key.failed,key.width,now);
 }
 
 /* Only used on uncompressed queries produced by the owner or cache hits. */
-static int question_name(const uint8_t *q,size_t n,char name[254]) {
-    size_t p=12,k=0;
-    while(p<n && q[p]) {
-        unsigned l=q[p++];
-        if(l>63 || l>n-p || k+l+(k!=0)>253) return 0;
-        if(k) name[k++]='.';
-        for(unsigned i=0;i<l;i++) {
-            unsigned c=q[p++];
-            if(!c || c=='.') return 0;
-            name[k++]=(char)c;
-        }
-    }
-    name[k]=0;
-    return k && p<n && n-p>=5;
-}
-
 static int route(d2k_dns_runtime *r,transfer *c,int64_t now) {
     uint8_t answer[512];
     size_t n=c->size-2;
@@ -363,14 +391,17 @@ static int route(d2k_dns_runtime *r,transfer *c,int64_t now) {
                                       (uint64_t)now/1000,&c->prior);
     char name[254];
     if(hit &&
-       question_name(c->wire+2,n,name) && !reserved(r,name)) {
+       d2k_dns_question_name(c->wire+2,n,name) && !reserved(r,name)) {
         memcpy(c->wire+2,answer,hit);
         c->wire[0]=(uint8_t)(hit>>8);c->wire[1]=(uint8_t)hit;c->size=hit+2;
         return deliver(r,c);
     }
     c->query_len=0;
-    if(c->prior.width && r->retry && r->worker>=0 && !r->migration &&
-       r->lease_until>now && n<=sizeof c->query) {
+    if(!hit && r->retry && r->worker>=0 && !r->migration &&
+       (r->lease_until>now || d2k_dns_pending_selected(r->pending)) &&
+       n<=sizeof c->query && (c->prior.width || (r->unreachable &&
+       d2k_dns_question_name(c->wire+2,n,name) && d2k_dns_instagram(name) &&
+       d2k_dns_cache_question(c->wire+2,n)))) {
         memcpy(c->query,c->wire+2,n);
         c->query_len=(uint16_t)n;
     }
@@ -383,30 +414,134 @@ static int route(d2k_dns_runtime *r,transfer *c,int64_t now) {
     return 1;
 }
 
-/* A prior lease permits checking the question. Only current evidence for
- * the sole address in this exact native reply permits a fresh lookup. */
+/* Retry throttling is independent of failure evidence. Recheck at delivery
+ * so a recovery or a policy change while waiting preserves the native TTL. */
+static void native_ttl(d2k_dns_runtime *r,transfer *c,int64_t now) {
+    char name[254],owner[254];
+    if(c->prior.width==4 && d2k_dns_cache_question(c->query,c->query_len)==4 &&
+       d2k_dns_question_name(c->query,c->query_len,name) &&
+       failed_name(r,name,c->prior.ip,now,owner))
+        (void)d2k_dns_plain_v4(c->wire+2,c->size-2,c->prior.ip,1);
+}
+
+static int reply_verified(d2k_dns_runtime *r,transfer *c,int64_t now,const char *target) {
+    char name[254],owner[254];
+    if(!d2k_dns_question_name(c->query,c->query_len,name) || reserved(r,name))return 0;
+    /* If the alias disappeared or moved, this job cannot answer it. */
+    if(strcmp(name,target) && (c->prior.width!=4 ||
+       !d2k_dns_pending_owner(r->pending,name,c->prior.ip,owner) || strcmp(owner,target)))return 0;
+    size_t n=d2k_dns_pending_reply(r->pending,c->query,c->query_len,c->wire+2,LIMIT,(uint64_t)now/1000);
+    if(!n)return 0;
+    c->wire[0]=(uint8_t)(n>>8);c->wire[1]=(uint8_t)n;c->size=n+2;
+    return 1;
+}
+
+/* A saved A and an unselected native AAAA can coexist. SmartDNS-style
+ * domain preference, scoped to the current selection and this question.
+ * No NXDOMAIN, negative cache or changes to the IPv6 interface. */
+static int prefer_selected_v4(d2k_dns_runtime *r,transfer *c,int discover) {
+    char name[254],terminal[254]={0};
+    if(!d2k_dns_question_name(c->query,c->query_len,name) || reserved(r,name))return 0;
+    uint8_t q[D2K_DNS_ECS_MAX];
+    uint16_t id=(uint16_t)(c->id[0]<<8|c->id[1]);
+    size_t len=d2k_dns_question(name,28,id,q,sizeof q),count=0;
+    struct d2k_dns_address rr;
+    if(!len || d2k_dns_answer_addresses_owner(q,len,c->wire+2,c->size-2,&rr,1,&count,64,terminal)
+       !=D2K_DNS_ADDRESS_OK || count!=1 || !rr.ttl || memcmp(rr.address,"\x2a\x03\x28\x80",4) ||
+       (!*terminal && c->wire[9]!=1) ||
+       (*terminal && (reserved(r,terminal) || !d2k_dns_instagram(terminal))) ||
+       !d2k_dns_plain_v6(c->wire+2,c->size-2,rr.address))return 0;
+    if(!d2k_dns_pending_prefer4(r->pending,name,terminal)){
+        /* A stub may issue AAAA first and wait before asking for A. Keep
+         * its native AAAA untouched and ask the local resolver ourselves. */
+        if(!discover || !d2k_dns_pending_need4(r->pending,name))return 0;
+        unsigned i=0;
+        while(i<D2K_DNS_CLIENTS && r->slots[i].expires)i++;
+        if(i==D2K_DNS_CLIENTS)return 0;
+        q[len-3]=1;
+        int fd=setup(socket(AF_INET,SOCK_DGRAM,0));
+        if(fd<0)return 0;
+        if(connect(fd,(struct sockaddr *)&r->native,sizeof r->native) ||
+           send(fd,q,len,MSG_NOSIGNAL)!=(ssize_t)len){close(fd);return 0;}
+        close(c->upstream);c->upstream=fd;
+        c->phase=READ_COMPANION;
+        return 1;
+    }
+    size_t n=c->query_len;
+    memcpy(c->wire+2,c->query,n);
+    c->wire[4]=0x81;c->wire[5]=0x80;
+    c->wire[0]=(uint8_t)(n>>8);c->wire[1]=(uint8_t)n;c->size=n+2;
+    return 0;
+}
+
+static int companion(d2k_dns_runtime *r,transfer *c) {
+    uint8_t answer[LIMIT+1],q[D2K_DNS_ECS_MAX];
+    ssize_t n=recv(c->upstream,answer,sizeof answer,0);
+    if(n<0 && again())return 1;
+    char name[254];
+    if(n<12 || n>LIMIT || r->worker<0 || r->migration ||
+       !d2k_dns_question_name(c->query,c->query_len,name) || reserved(r,name))return deliver(r,c);
+    if(!d2k_dns_pending_need4(r->pending,name)){
+        (void)prefer_selected_v4(r,c,0);
+        return deliver(r,c);
+    }
+    uint16_t id=(uint16_t)(c->id[0]<<8|c->id[1]);
+    size_t len=d2k_dns_question(name,1,id,q,sizeof q),count=0;
+    struct d2k_dns_address rr;
+    if(!len || d2k_dns_answer_addresses(q,len,answer,(size_t)n,&rr,1,&count,64)!=D2K_DNS_ADDRESS_OK ||
+       count!=1 || !rr.ttl || !d2k_dns_plain_v4(answer,(size_t)n,rr.address,0))return deliver(r,c);
+    uint64_t gen=d2k_dns_pending_discover(r->pending,name,rr.address,&r->ranges);
+    if(!gen)return deliver(r,c);
+    c->prior.width=4;
+    memcpy(c->prior.ip,rr.address,4);
+    close(c->upstream);c->upstream=-1;
+    c->generation=gen;c->phase=WAIT_VERIFIED;
+    return 1;
+}
+
+/* Only an exact, single native address can initiate selection. */
 static int wait_for_check(d2k_dns_runtime *r,transfer *c,int64_t now) {
     if(!c->query_len || !r->retry || r->worker<0 || r->migration)return 0;
     char name[254];
-    if(!question_name(c->query,c->query_len,name) || reserved(r,name))return 0;
+    if(!d2k_dns_question_name(c->query,c->query_len,name) || reserved(r,name))return 0;
     uint8_t q[D2K_DNS_ECS_MAX];
-    unsigned w=c->prior.width;
+    unsigned w=d2k_dns_cache_question(c->query,c->query_len);
+    if(!w || (c->prior.width && c->prior.width!=w))return 0;
+    if(w==16 && !c->prior.width)return prefer_selected_v4(r,c,1);
     uint16_t id=(uint16_t)(c->id[0]<<8|c->id[1]);
-    d2k_dns_refresh key;
-    if(!d2k_dns_begin(1,&key,name,c->prior.ip,w,443,1,id,q,sizeof q))return 0;
-    size_t len=d2k_dns_question(key.name,w==16?28:1,id,q,sizeof q),count=0;
+    size_t len=d2k_dns_question(name,w==16?28:1,id,q,sizeof q),count=0;
     struct d2k_dns_address rr;
     if(!len || d2k_dns_answer_addresses(q,len,c->wire+2,c->size-2,&rr,1,&count,64)
-       !=D2K_DNS_ADDRESS_OK || count!=1 || !rr.ttl || !d2k_dns_public(rr.address,w))return 0;
-    uint64_t gen=d2k_dns_pending_generation(r->pending,key.name,rr.address,w);
-    if(!gen && r->retry(r->retry_ctx,key.name,rr.address,w,now))
-        gen=d2k_dns_pending_generation(r->pending,key.name,rr.address,w);
-    if(!gen)return 0;
+       !=D2K_DNS_ADDRESS_OK || count!=1 || !rr.ttl)return 0;
+    d2k_dns_refresh key;
+    if(!d2k_dns_begin(1,&key,name,rr.address,w,443,1,id,q,sizeof q))return 0;
+    char owner[254];
+    const char *failed=NULL;
+    uint64_t gen=0;
+    if(w==4 && r->unreachable && d2k_dns_instagram(key.name)){
+        if(!d2k_dns_plain_v4(c->wire+2,c->size-2,rr.address,0))return 0;
+        failed=failed_name(r,key.name,rr.address,now,owner);
+        if(!c->prior.width && !failed){
+            if(now<c->expires && reply_verified(r,c,now,key.name))return 0;
+            gen=d2k_dns_pending_discover(r->pending,key.name,rr.address,&r->ranges);
+            if(!gen)return 0;
+        }
+    }else if(!c->prior.width)return 0;
+    /* The resolver can rotate to a different address between two leases. */
+    c->prior.width=(uint8_t)w;
+    memcpy(c->prior.ip,rr.address,w);
+    /* A worker may have committed while the native response was in flight. */
+    if(failed && now<c->expires && reply_verified(r,c,now,failed))return 0;
+    const char *target=failed?failed:key.name;
+    if(!gen)gen=d2k_dns_pending_generation(r->pending,target,rr.address,w);
+    if(!gen && r->retry(r->retry_ctx,target,rr.address,w,now))
+        gen=d2k_dns_pending_generation(r->pending,target,rr.address,w);
+    if(!gen){native_ttl(r,c,now);return 0;}
     /* Do not consume the final slot with a waiter. All clients share the
      * same worker and each keeps its own original transaction and deadline. */
     unsigned free_slots=0;
     for(unsigned i=0;i<D2K_DNS_CLIENTS;i++)free_slots+=!r->slots[i].expires;
-    if(!free_slots)return 0;
+    if(!free_slots){native_ttl(r,c,now);return 0;}
     close(c->upstream);c->upstream=-1;
     c->generation=gen;
     c->phase=WAIT_VERIFIED;
@@ -461,15 +596,14 @@ int d2k_dns_runtime_attach(d2k_dns_runtime *r,int fd,const char *ranges) {
 }
 
 unsigned d2k_dns_runtime_lease(const d2k_dns_runtime *r,int64_t now) {
+    if(r && now>=0 && d2k_dns_pending_selected(r->pending))return 30;
     return r && now>=0 && r->lease_until>now?(unsigned)((r->lease_until-now)/1000):0;
 }
 static void answer_waiter(d2k_dns_runtime *r,transfer *c,int64_t now,int committed) {
-    if(committed && now<c->expires && !reserved(r,r->job.name)) {
-        size_t n=d2k_dns_pending_reply(r->pending,c->query,c->query_len,c->wire+2,LIMIT,(uint64_t)now/1000);
-        if(n){
-            c->wire[0]=(uint8_t)(n>>8);c->wire[1]=(uint8_t)n;c->size=n+2;
-        }
-    }
+    if(c->prior.width==4 && d2k_dns_cache_question(c->query,c->query_len)==16){
+        if(committed && now<c->expires)(void)prefer_selected_v4(r,c,0);
+    }else if(!committed || now>=c->expires || reserved(r,r->job.name) || !reply_verified(r,c,now,r->job.name))
+        native_ttl(r,c,now);
     if(!deliver(r,c) || (now>=c->expires && !advance(r,c,now)))release(c);
 }
 static void finish(d2k_dns_runtime *r,int64_t now) {
@@ -482,13 +616,32 @@ static void finish(d2k_dns_runtime *r,int64_t now) {
     r->deadline=0;
     for(unsigned i=0;i<D2K_DNS_CLIENTS;i++){
         transfer *c=&r->slots[i];
-        if(c->expires && c->phase==WAIT_VERIFIED && c->generation==generation)
+        if(!c->expires || c->phase!=WAIT_VERIFIED)continue;
+        if(c->generation==generation){
             answer_waiter(r,c,now,committed);
+            continue;
+        }
+        /* Another failed IP for this exact question may have queued its
+         * own job. That job will be skipped after a durable selection.
+         * Answer from the new local record, never from the other packet. */
+        char name[254];
+        if(committed && !r->job.committed_until && c->expires>now &&
+           c->prior.width==r->job.width && d2k_dns_question_name(c->query,c->query_len,name) &&
+           !strcmp(name,r->job.name))answer_waiter(r,c,now,1);
     }
 }
 
 static void submit(d2k_dns_runtime *r,int64_t now) {
     if(r->worker<0 || r->deadline) return;
+    /* Reconsider only live waiters when the worker is actually available. */
+    const transfer *first=NULL;
+    for(unsigned i=0;i<D2K_DNS_CLIENTS;i++){
+        const transfer *c=&r->slots[i];
+        if(c->expires<=now || c->phase!=WAIT_VERIFIED)continue;
+        if(!first || c->expires<first->expires ||
+           (c->expires==first->expires && c->generation<first->generation))first=c;
+    }
+    if(first)d2k_dns_pending_prefer(r->pending,first->generation);
     d2k_dns_lookup request={0};
     /* Local correlation only. Network transports own their transaction ID. */
     size_t n=d2k_dns_pending_take(r->pending,(uint16_t)now,&r->job,request.query,sizeof request.query);
@@ -497,10 +650,12 @@ static void submit(d2k_dns_runtime *r,int64_t now) {
     request.generation=r->job.generation;
     request.len=(uint16_t)n;
     request.meta=r->job.meta;
+    request.check_selected=r->job.check_selected;
+    request.source=r->job.source;
     request.width=r->job.width;
     request.port=r->job.port;
     const char *service=d2k_dns_region_service(r->job.name);
-    request.protected_service=service && reserved(r,service);
+    request.protected_service=service && (r->job.discovery || reserved(r,service));
     memcpy(request.failed,r->job.failed,r->job.width);
     if(send(r->worker,&request,sizeof request,MSG_NOSIGNAL)!=sizeof request) {
         finish(r,now);
@@ -512,9 +667,11 @@ static void submit(d2k_dns_runtime *r,int64_t now) {
 
 static int worker_evidence(d2k_dns_runtime *r,const d2k_dns_result *result,uint64_t start) {
     d2k_dns_refresh *j=&r->job;
+    if(!d2k_dns_ecs_prefix(j,result->source))return 0;
+    j->source=result->source;
     if(result->original_len){
         const char *service=d2k_dns_region_service(j->name);
-        return service && !reserved(r,service) &&
+        return service && !j->discovery && !reserved(r,service) &&
             d2k_dns_region_answer(j,j->generation,result->wire,result->len,result->original_len,start,&r->ranges);
     }
     return j->meta?d2k_dns_meta_answer(j,j->generation,result->wire,result->len,start,&r->ranges):
@@ -528,6 +685,15 @@ static void complete(d2k_dns_runtime *r,int64_t now) {
     if(recvmsg(r->worker,&msg,0)!=sizeof result || (msg.msg_flags&MSG_TRUNC) ||
        !r->deadline || result.generation!=r->job.generation) return;
     uint64_t gen=r->job.generation, start=(uint64_t)r->started/1000;
+    if(r->job.check_selected){
+        char addr[INET6_ADDRSTRLEN];
+        int failed=now>=r->started && now<r->deadline && result.selected_failed==1 &&
+            !result.count && !result.len && !reserved(r,r->job.name) &&
+            inet_ntop(r->job.width==4?AF_INET:AF_INET6,r->job.failed,addr,sizeof addr);
+        finish(r,now);
+        if(failed)d2k_dns_pending_failed(r->pending,r->job.name,addr,443);
+        return;
+    }
     if(result.count<=D2K_DNS_CHOICES && result.len<=sizeof result.wire &&
        now<r->deadline && now>=r->started && worker_evidence(r,&result,start)) {
         /* A static pin bypasses this cache. Do not let its queries renew
@@ -543,6 +709,9 @@ static void complete(d2k_dns_runtime *r,int64_t now) {
 }
 
 void d2k_dns_runtime_prepare(d2k_dns_runtime *r,struct pollfd *f,int64_t now,int *wait) {
+    /* Restoring a selection changes the gate before poll, without any
+     * listener event. Run the post-poll helper once even on an idle LAN. */
+    if(r->gate_changed){*wait=0;r->gate_changed=0;}
     if(r->migration>0) {
         migration_poll(r);
         if(*wait<0 || *wait>250)*wait=250;
@@ -561,11 +730,15 @@ void d2k_dns_runtime_prepare(d2k_dns_runtime *r,struct pollfd *f,int64_t now,int
     int available=0;
     for(unsigned i=0;i<D2K_DNS_CLIENTS;i++) {
         transfer *c=&r->slots[i];
-        if(c->expires && now>=c->expires && c->phase==WAIT_VERIFIED)answer_waiter(r,c,now,0);
+        if(c->expires && now>=c->expires && (c->phase==WAIT_VERIFIED || c->phase==READ_COMPANION))
+            answer_waiter(r,c,now,0);
         if(c->expires && now>=c->expires)release(c);
         if(!c->expires) { available++; f[i+2]=(struct pollfd){.fd=-1}; continue; }
         if(*wait<0 || c->expires-now<*wait) *wait=(int)(c->expires-now);
         if(c->phase==WAIT_VERIFIED){f[i+2]=(struct pollfd){.fd=-1};continue;}
+        if(c->phase==READ_COMPANION){
+            f[i+2]=(struct pollfd){.fd=c->upstream,.events=POLLIN};continue;
+        }
         int up=c->phase==SEND_UPSTREAM || c->phase==READ_UPSTREAM;
         f[2+i]=(struct pollfd){.fd=up?c->upstream:c->client,
             .events=(c->phase==READ_QUERY || c->phase==READ_UPSTREAM)?POLLIN:POLLOUT};
@@ -591,6 +764,11 @@ void d2k_dns_runtime_dispatch(d2k_dns_runtime *r,const struct pollfd *f,int64_t 
             continue;
         }
         short ready=f[i+2].revents;
+        if(c->phase==READ_COMPANION){
+            if(now>=c->expires || (ready&(POLLERR|POLLNVAL|POLLHUP)))answer_waiter(r,c,now,0);
+            else if((ready&POLLIN) && !companion(r,c))release(c);
+            continue;
+        }
         if(now>=c->expires || (ready && ((ready&(POLLERR|POLLNVAL)) || !advance(r,c,now))))
             release(c);
     }
@@ -625,11 +803,16 @@ void d2k_dns_runtime_dispatch(d2k_dns_runtime *r,const struct pollfd *f,int64_t 
  * Rebuild the original question before allowing any direct HTTPS check. */
 int d2k_dns_worker_start(const d2k_dns_lookup *req,d2k_dns_refresh *j) {
     char name[254];uint8_t q[D2K_DNS_ECS_MAX];
-    if(!req || !j || req->len>sizeof req->query || !question_name(req->query,req->len,name))return 0;
+    if(!req || !j || req->len>sizeof req->query || !d2k_dns_question_name(req->query,req->len,name))return 0;
     uint16_t id=(uint16_t)((req->query[0]<<8)|req->query[1]);
     size_t n=d2k_dns_begin(req->meta,j,name,req->failed,req->width,req->port,
                            req->generation,id,q,sizeof q);
-    return n && n==req->len && !memcmp(q,req->query,n);
+    if(!n || n!=req->len)return 0;
+    const uint8_t *prefix=d2k_dns_ecs_prefix(j,req->source);
+    if(!prefix)return 0;
+    j->source=req->source;
+    memcpy(q+n-3,prefix,3);
+    return !memcmp(q,req->query,n);
 }
 int d2k_dns_worker_verify(const d2k_dns_refresh *j,d2k_dns_verify verify,void *ctx,d2k_dns_result *out) {
     if(!j || !out || !verify || !j->generation || j->generation!=out->generation ||
@@ -655,6 +838,7 @@ int d2k_dns_worker_answer(const d2k_dns_lookup *req,const uint8_t *wire,size_t l
     if(!wire || !verify || len>sizeof out->wire || !d2k_dns_worker_start(req,&j)) return 0;
     if(!(req->meta?d2k_dns_meta_answer(&j,j.generation,wire,len,0,ranges)
                   :d2k_dns_refresh_answer(&j,j.generation,wire,len,0))) return 0;
+    out->source=j.source;
     memcpy(out->wire,wire,len);
     out->len=(uint16_t)len;
     return d2k_dns_worker_verify(&j,verify,ctx,out);
@@ -667,15 +851,19 @@ int d2k_dns_runtime_notify(d2k_dns_runtime *r,int fd,int64_t now) {
     int64_t expiry=ttl?r->lease_until:0;
     /* The helper accepts at most 30 s. Keep its crash timeout short even
      * for a longer DNS TTL and renew before the temporary rule expires. */
-    if(ttl>30){
-        if(r->notified>now && r->notified<=now+15000)return 1;
+    int renew=ttl>30 || d2k_dns_pending_selected(r->pending);
+    if(renew){
+        /* A short lease's timestamp is the actual expiry. It cannot
+         * substitute for a periodic wakeup with 15 s left in reserve. */
+        if(r->renewing && r->notified>now && r->notified<=now+15000)return 1;
         ttl=30;
         expiry=now+15000;
-    }else if(expiry==r->notified)return 1;
+    }else if(!r->renewing && expiry==r->notified)return 1;
     char msg[32];
     int n=snprintf(msg,sizeof msg,"%u\n",ttl);
     if(n<=0 || write(fd,msg,(size_t)n)!=n)return 0;
     r->notified=expiry;
+    r->renewing=renew;
     return 1;
 }
 
@@ -685,7 +873,7 @@ int d2k_dns_runtime_gate(d2k_dns_runtime *r,const char *script,const char *bridg
                          const char *local,const char *policy,int64_t now) {
     if(!r || !r->mask || !script || !bridge || !local || !policy)return 0;
     if(r->helper>0 && waitpid(r->helper,NULL,WNOHANG)==r->helper){
-        close(r->notify_fd);r->notify_fd=-1;r->helper=0;r->notified=0;
+        close(r->notify_fd);r->notify_fd=-1;r->helper=0;r->notified=0;r->renewing=0;
         return 0;
     }
     if(!r->helper){
