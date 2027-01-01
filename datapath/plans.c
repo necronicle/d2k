@@ -780,7 +780,7 @@ static entry *find_addr(d2k_plantab *t, const uint8_t *addr, uint8_t family) {
    категория запоминается ПЕРВОЙ подходящей записью по индексу — ровно то,
    что вернул бы соответствующий отдельный поиск, — и порядок предпочтения
    решает вызывающий, как раньше. */
-typedef struct { entry *shaped, *modern, *grandfather, *any; } name_hits;
+typedef struct { entry *shaped, *modern, *grandfather, *any, *quic_early; } name_hits;
 typedef struct { entry *shaped, *modern, *grandfather, *any; } addr_hits;
 
 static void scan_name(d2k_plantab *t, const uint8_t *name, size_t len,
@@ -793,6 +793,10 @@ static void scan_name(d2k_plantab *t, const uint8_t *name, size_t len,
         /* Запись HTTP — не знание о TLS этого имени: «имя знаем, формы нет»
            из-за неё заслонило бы приветствию адресный план. */
         if (e->shape == D2K_PLAN_SHAPE_HTTP) continue;
+        if (e->shape == D2K_PLAN_SHAPE_QUIC_EARLY) {
+            h->quic_early = e;
+            continue;
+        }
         if (!h->any) h->any = e;
         if (!h->shaped && e->shape == seen_shape) h->shaped = e;
         if (!h->modern && e->shape == D2K_PLAN_SHAPE_MODERN) h->modern = e;
@@ -912,6 +916,8 @@ int d2k_plantab_set_name_family(d2k_plantab *t, const uint8_t *name, size_t len,
     }
     /* Форма HTTP и протокол http — только вместе (шаг 4 задачи 51). */
     if ((shape == D2K_PLAN_SHAPE_HTTP) != (d2k_plan_proto(p) == D2K_PLAN_PROTO_HTTP) ||
+        (shape == D2K_PLAN_SHAPE_QUIC_EARLY && (sport_be || d2k_plan_transport(p) == 6 ||
+          d2k_plan_quic_deny(p))) ||
         (shape == D2K_PLAN_SHAPE_HTTP && d2k_plan_transport(p) != 6)) {
         d2k_plan_free(p);
         return -2;
@@ -1746,6 +1752,8 @@ static const d2k_plan *find_target_endpoint_impl(d2k_plantab *t, const uint8_t *
     if (!t || (family != 4 && family != 6)) {
         return NULL;
     }
+    int early = seen_shape == D2K_PLAN_SHAPE_QUIC_EARLY;
+    if (early) seen_shape = D2K_PLAN_SHAPE_QUIC;
     /* Первый QUIC Initial может ещё не нести собранное имя: его CRYPTO
        fragments будут собраны позже, а первый пакет нельзя выпускать без
        уже назначенного verifier-плана. У пробной записи есть независимый
@@ -1815,6 +1823,12 @@ static const d2k_plan *find_target_endpoint_impl(d2k_plantab *t, const uint8_t *
         name_hits h;
         scan_name(t, name, len, seen_shape, family, &h);
         e = h.shaped;
+        /* Preserve existing generic bindings, including a temporary deny.
+           A client-specific observation is never a probe or an area rule. */
+        if (early && !sport_be && h.quic_early && (!e || !d2k_plan_quic_deny(e->plan))) {
+            h.quic_early->last_used_ns=now_ns;
+            return h.quic_early->plan;
+        }
         if (!e && seen_shape == D2K_PLAN_SHAPE_ECH_TCP && h.modern && !h.modern->plan->binding_exact_shape) e = h.modern;
         if (!e && shape_transport(seen_shape) == 6) e = h.grandfather;
         /* A measured exact IP/port/shape is stronger than inherited area

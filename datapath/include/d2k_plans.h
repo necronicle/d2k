@@ -287,6 +287,9 @@ void         d2k_plantab_clear_probes(d2k_plantab *t);
  * нумерации продолжает d2k_shape контроллера, у которого QUIC-формы нет: там
  * это значение не встречается и встречаться не может. */
 #define D2K_PLAN_SHAPE_QUIC   3
+/* Same value as D2K_LINK_SHAPE_QUIC_EARLY. Only a named client
+   with SNI in the first, incomplete Initial can use this binding. */
+#define D2K_PLAN_SHAPE_QUIC_EARLY 10
 /* ДЕДУШКИНО ПРАВО: форма не записывалась, применяем по совместимости.
  *
  * Отдельный токен, а не перегруженный ноль. Ноль значит «сказать нечего» и

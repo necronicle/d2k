@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -87,7 +87,7 @@ int main(void) {
         CHECK(methods==1 && bodies==1);
     }
     {
-        fake f={.no_end=1};watcher w={.stop=1};budget_io bio={packets,peer,&f};
+        fake f={.no_end=1};watcher w={.stop=1};budget_io bio={packets,peer,&f,NULL};
         d2k_ver_result r={0};char err[160]={0};
         request_doh_h2_observed(fake_read,fake_write,&f,"dns.example","/dns-query",5,&bio,0,&r,err,sizeof err,observe,&w);
         CHECK(!r.body_complete && !r.doh_replies && !w.last.dns_valid);
@@ -101,7 +101,7 @@ int main(void) {
         if(mode==2)w.refuse=1;
         if(mode==3)f.bad=2;
         if(mode==4)f.write_fail=1;
-        budget_io bio={packets,peer,&f};d2k_ver_result r={0};r.fd=-1;
+        budget_io bio={packets,peer,&f,NULL};d2k_ver_result r={0};r.fd=-1;
         char err[160]={0};
         request_doh_h2_observed(fake_read,fake_write,&f,"dns.example","/dns-query",5,&bio,0,&r,err,sizeof err,observe,&w);
         CHECK(w.calls==(mode==0?3u:mode==2?1u:2u));
@@ -119,7 +119,7 @@ int main(void) {
     }
     for(int mode=0;mode<6;mode++) {
         fake f={0};if(mode==1)f.cut=4;if(mode==2)f.bad=2;if(mode==3)f.control=1;if(mode==4)f.control=2;if(mode==5)f.hints=1;
-        budget_io bio={packets,peer,&f};d2k_ver_result r={0};r.fd=-1;r.level=D2K_VER_HANDSHAKE;
+        budget_io bio={packets,peer,&f,NULL};d2k_ver_result r={0};r.fd=-1;r.level=D2K_VER_HANDSHAKE;
         int64_t started=virtual_ms;char err[160]={0};request_doh_h2(fake_read,fake_write,&f,"dns.example","/dns-query",5,&bio,10,&r,err,sizeof err);
         if(mode==0||mode>=3)CHECK(r.level==D2K_VER_APPLICATION&&r.budget==D2K_BUDGET_PASSED&&f.requests==20 && virtual_ms-started>=30000);
         if(mode==1)CHECK(r.budget==D2K_BUDGET_CUT&&!r.dns_reply_rejected&&f.requests==5);
@@ -127,7 +127,7 @@ int main(void) {
     }
     for(int unavailable=0;unavailable<2;unavailable++) {
         fake f={0};f.cut=4;f.cut_progress=unavailable?-1:3;
-        budget_io bio={packets,peer,&f};d2k_ver_result r={0};r.fd=-1;
+        budget_io bio={packets,peer,&f,NULL};d2k_ver_result r={0};r.fd=-1;
         char err[160]={0};
         request_doh_h2(fake_read,fake_write,&f,"dns.example","/dns-query",5,&bio,10,&r,err,sizeof err);
         CHECK(r.budget==D2K_BUDGET_CUT && r.budget_requests==5);
@@ -137,21 +137,21 @@ int main(void) {
     }
     /* One response, packet budget already reached: still not durable. */
     for(unsigned budget=0;budget<=1;budget++) {
-        fake f={.cut=1};budget_io bio={packets,peer,&f};d2k_ver_result r={0};char err[160]={0};
+        fake f={.cut=1};budget_io bio={packets,peer,&f,NULL};d2k_ver_result r={0};char err[160]={0};
         request_doh_h2(fake_read,fake_write,&f,"dns.example","/dns-query",5,&bio,budget,&r,err,sizeof err);
         CHECK(r.doh_replies==1 && r.budget!=D2K_BUDGET_PASSED && f.requests==2);
         CHECK(r.level!=D2K_VER_APPLICATION);
     }
     /* Immediate replies must be paced to span the full verification window. */
     {
-        fake f={0};budget_io bio={packets,peer,&f};d2k_ver_result r={0};char err[160]={0};
+        fake f={0};budget_io bio={packets,peer,&f,NULL};d2k_ver_result r={0};char err[160]={0};
         int64_t started=virtual_ms;
         request_doh_h2(fake_read,fake_write,&f,"dns.example","/dns-query",5,&bio,0,&r,err,sizeof err);
         CHECK(r.doh_replies>=20 && r.budget==D2K_BUDGET_PASSED);
         CHECK(virtual_ms-started>=30000 && f.requests==20);
     }
     {
-        fake f={.goaway=1};budget_io bio={packets,peer,&f};
+        fake f={.goaway=1};budget_io bio={packets,peer,&f,NULL};
         d2k_ver_result r={0};char err[160]={0};
         request_doh_h2(fake_read,fake_write,&f,"dns.example","/dns-query",5,&bio,0,&r,err,sizeof err);
         CHECK(r.dns_session_ended && r.doh_replies==1);
@@ -162,7 +162,7 @@ int main(void) {
     for(int mode=0;mode<2;mode++) {
         fake f={.latency_ms=2000};
         if(mode)f.bad=20;else f.cut=19;
-        budget_io bio={packets,peer,&f};d2k_ver_result r={0};char err[160]={0};
+        budget_io bio={packets,peer,&f,NULL};d2k_ver_result r={0};char err[160]={0};
         int64_t started=virtual_ms;
         request_doh_h2(fake_read,fake_write,&f,"dns.example","/dns-query",3000,&bio,0,&r,err,sizeof err);
         CHECK(virtual_ms-started>=30000 && r.doh_replies==19);
@@ -170,7 +170,7 @@ int main(void) {
     }
     /* Packet counters are diagnostic; unavailable counts cannot replace DNS proof. */
     {
-        fake f={.counter_unavailable=1};budget_io bio={packets,peer,&f};
+        fake f={.counter_unavailable=1};budget_io bio={packets,peer,&f,NULL};
         d2k_ver_result r={0};char err[160]={0};int64_t started=virtual_ms;
         request_doh_h2(fake_read,fake_write,&f,"dns.example","/dns-query",5,&bio,10,&r,err,sizeof err);
         CHECK(r.doh_replies==20 && virtual_ms-started>=30000);

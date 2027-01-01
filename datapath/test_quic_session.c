@@ -687,6 +687,62 @@ static void test_quic_snapshot_waits_for_whole_hello(void) {
     d2k_session_free(s);
 }
 
+/* A complete ECH greeting can end beyond the per-flow prefix. A hole
+   beyond that prefix must still prevent a late name from being used. */
+static void test_quic_long_ech(void) {
+    static const uint8_t dcid[8] = {1,2,3,4,5,6,7,8};
+    static const char name[] = "summary.example";
+    uint8_t ch[2112], dg[3][1500], pkt[1600], buf[4096];
+    enum { EARLY, LAST, REVERSE, GAP };
+    for (int mode = EARLY; mode <= GAP; ++mode) {
+        size_t n = d2k_test_pq_ech_hello(ch, sizeof ch, name, sizeof ch, mode == EARLY);
+        CHECK(n == sizeof ch, "long ECH fixture");
+        if (n != sizeof ch) return;
+        const size_t cut = D2K_TEST_PQ_CUT, end = mode == GAP ? 2048 : n;
+        size_t len[3] = {
+            d2k_test_pq_dgram(dcid, 0, 0, ch, cut, dg[0], sizeof dg[0]),
+            d2k_test_pq_dgram(dcid, 1, cut, ch + cut, end - cut, dg[1], sizeof dg[1]), 0
+        };
+        if (mode == GAP)
+            len[2] = d2k_test_pq_dgram(dcid, 2, end+1, ch+end+1, n-end-1, dg[2], sizeof dg[2]);
+        d2k_session *s = d2k_session_new(64, 32);
+        CHECK(s && len[0] && len[1] && (mode != GAP || len[2]), "long ECH flight");
+        if (!s) return;
+        d2k_key key;
+        d2k_result r;
+        for (int j = 0; j < (mode == GAP ? 3 : 2); ++j) {
+            int i = mode == REVERSE ? 1-j : j;
+            size_t pl = build_udp_pkt(pkt, 50025, 443, dg[i], len[i]);
+            if (mode != EARLY)
+                CHECK(d2k_session_udp_hold_begin(s, pkt, pl, 1000+j, &key), "long ECH hold");
+            d2k_session_packet(s, pkt, pl, 1000+j, buf, sizeof buf, &r);
+            if (mode == EARLY) continue;
+            if (mode == GAP || j == 0) {
+                CHECK(r.udp_hold_wait && !r.udp_hold_ready, "incomplete late name released");
+                continue;
+            }
+            CHECK(r.udp_hold_ready, "whole late name missing");
+            if (!r.udp_hold_ready) continue;
+            d2k_session_udp_hold_replay(s, &key);
+            int head = mode == REVERSE;
+            pl = build_udp_pkt(pkt, 50025, 443, dg[head], len[head]);
+            d2k_session_packet(s, pkt, pl, 1010, buf, sizeof buf, &r);
+        }
+        size_t want = mode == GAP ? 0 : 1;
+        CHECK(d2k_session_hellos(s) == want && count_journal_kind(s, D2K_JRN_SHAPE) == want,
+              "long ECH name and snapshot must agree");
+        if (want) {
+            size_t sl = 0, got = 0;
+            const uint8_t *sh = d2k_session_shape_family(s, 17, 4, &sl);
+            d2k_qsnap snap;
+            CHECK(sh && !d2k_qsnap_parse(sh, sl, &snap) && snap.n == 2 &&
+                  !d2k_qsnap_client_hello(&snap, buf, sizeof buf, &got) &&
+                  got == n && !memcmp(buf, ch, n), "long ECH greeting changed");
+        }
+        d2k_session_free(s);
+    }
+}
+
 /* Чужое соединение, пришедшее между датаграммами полёта, в пачку не попадает:
  * склейка двух полётов дала бы приветствие, которого никто не слал. */
 static void test_quic_snapshot_skips_other_flow(void) {
@@ -1282,7 +1338,7 @@ static int test_pq_flight(const char *name, const uint8_t dcid[8],
  * хвост уходит сырым. Новый полёт того же потока (Retry/PTO, другой DCID)
  * снова удерживается и получает воздействие — даже за окном HELLO_WINDOW,
  * потому что это повторный Initial уже обслуженного потока, а не новый опыт. */
-static void test_quic_multi_reapply_retry(void) {
+static void test_quic_multi_reapply_retry(int early_name, int separate) {
     d2k_session *s = d2k_session_new(64, 32);
     d2k_plan *p = NULL;
     char err[160];
@@ -1292,18 +1348,28 @@ static void test_quic_multi_reapply_retry(void) {
           d2k_plantab_set_name(d2k_session_plans(s), (const uint8_t *)"example.com", 11, 1, p) == 0,
           "multi reapply plan fixture");
     if (!s || !p) { d2k_session_free(s); return; }
+    if (separate) {
+        uint8_t variant[sizeof plan_bytes];
+        memcpy(variant, plan_bytes, sizeof variant);
+        variant[18] = 0xab;
+        CHECK(!d2k_plan_load(variant, sizeof variant, &p, err, sizeof err) &&
+              !d2k_plantab_set_name_shaped(d2k_session_plans(s), (const uint8_t *)"example.com",
+                  11, 1, p, D2K_PLAN_SHAPE_QUIC_EARLY), "multi2: early binding installed");
+    }
     static const uint8_t dcid1[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
     static const uint8_t dcid2[8] = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28};
     uint8_t d1[1500], d2[1500], e1[1500], e2[1500];
     size_t l1 = 0, l2 = 0, m1 = 0, m2 = 0;
-    CHECK(test_pq_flight("example.com", dcid1, d1, &l1, d2, &l2) == 0 &&
+    CHECK((early_name ? d2k_test_pq_initials_sni_first("example.com", d1, &l1, d2, &l2)
+                      : test_pq_flight("example.com", dcid1, d1, &l1, d2, &l2)) == 0 &&
           test_pq_flight("example.com", dcid2, e1, &m1, e2, &m2) == 0,
           "multi flight built");
     d2k_key key;
     size_t n = build_udp_pkt(pkt, 51921, 443, d1, l1);
     CHECK(d2k_session_udp_hold_begin(s, pkt, n, 1000, &key) == 1, "multi2: hold began");
     d2k_session_packet(s, pkt, n, 1000, buf, sizeof buf, &r);
-    CHECK(r.udp_hold_wait && !r.applied, "multi2: head held until name");
+    CHECK(r.udp_hold_wait && !r.udp_hold_ready && !r.applied,
+          "multi2: a known name in the first Initial does not finish the flight");
     CHECK(!count_journal_kind(s, D2K_JRN_SHAPE), "multi2: partial flight published");
     n = build_udp_pkt(pkt, 51921, 443, d2, l2);
     CHECK(d2k_session_udp_hold_begin(s, pkt, n, 1050, NULL) == 1, "multi2: tail held");
@@ -1313,6 +1379,8 @@ static void test_quic_multi_reapply_retry(void) {
     n = build_udp_pkt(pkt, 51921, 443, d1, l1);
     d2k_session_packet(s, pkt, n, 1100, buf, sizeof buf, &r);
     CHECK(r.applied && r.n_out == 3, "multi2: first flight applied");
+    CHECK(r.n_out == 3 && buf[r.out[0].off+28] == (early_name && separate ? 0xab : 0xde),
+          "multi2: the first Initial must use its own name binding");
     /* No ARM_SHAPE yet. Another name may replace last_hello before a stall. */
     size_t flight_len=0;
     const uint8_t *flight=d2k_session_shape_event(s,&key,1100,&flight_len);
@@ -1349,6 +1417,7 @@ static void test_quic_multi_reapply_retry(void) {
           r.execution_id != first_exec,
           "multi2: Retry flight head gets measured effect again");
     if (r.n_out == 3) {
+        CHECK(buf[r.out[0].off+28] == 0xde, "multi2: new DCID with late SNI uses the ordinary binding");
         const uint8_t *o = buf + r.out[2].off;
         CHECK(r.out[2].len == n && !memcmp(o + 28, e1, m1),
               "multi2: replayed Retry head carries the new Initial bytes");
@@ -2255,6 +2324,50 @@ static d2k_session *stall_flow(uint16_t cport, int rev) {
         d2k_session_packet(s, pkt, n, 1 * S + 50000000ull + (uint64_t)i, buf, sizeof buf, &r);
     }
     return s;
+}
+
+static void test_stalled_snapshot(void) {
+    const uint64_t S=1000000000ull;
+    const uint16_t port=50430;
+    for (int replaced=0;replaced<=1;replaced++) {
+        d2k_session *s=d2k_session_new(64,64);
+        CHECK(s!=NULL,"public QUIC snapshot session");
+        if (!s) return;
+        d2k_session_set_ct_query(s,fake_ct_query,NULL);
+        uint8_t dg[2][1500],pkt[1600],buf[4096],short_pkt[40]={0x40};
+        size_t len[2];d2k_result r;
+        CHECK(!d2k_test_pq_alpn("summary.example","h3",1,dg[0],len,dg[1],len+1),
+              "public QUIC flight");
+        for(int peer=0;peer<=replaced;peer++)
+            for(int i=0;i<2;i++) {
+                size_t n=build_udp_pkt(pkt,port+peer,443,dg[i],len[i]);
+                d2k_session_packet(s,pkt,n,S+peer*2+i,buf,sizeof buf,&r);
+            }
+        for(int peer=0;peer<=replaced;peer++)
+            for(int i=0;i<8;i++) {
+                size_t n=build_udp_rev_pkt(pkt,port+peer,short_pkt,sizeof short_pkt);
+                d2k_session_packet(s,pkt,n,S+50000000+peer*8+i,buf,sizeof buf,&r);
+            }
+        ct_write(port,44,92,1);d2k_session_sweep(s,2*S);
+        CHECK(!d2k_session_suspects(s) && !count_journal_kind(s,D2K_JRN_SHAPE),
+              "direct QUIC unnecessarily published a snapshot");
+        ct_write(port,46,92,1);d2k_session_sweep(s,3*S);
+        ct_write(port,48,92,1);d2k_session_sweep(s,4*S);
+        CHECK(last_suspect_code(s)==D2K_SUSPECT_QUIC_STALL,"expected a public QUIC stall");
+        CHECK(count_journal_kind(s,D2K_JRN_SHAPE)==(size_t)!replaced,
+              "stalled QUIC must publish only its own surviving snapshot");
+        if(!replaced) {
+            size_t n=0;
+            const uint8_t *snap=d2k_session_shape_family(s,17,4,&n);
+            d2k_qsnap p;
+            CHECK(snap && !d2k_qsnap_parse(snap,n,&p) && p.n==2 &&
+                  p.len[0]==len[0] && p.len[1]==len[1] &&
+                  !memcmp(p.dg[0],dg[0],len[0]) && !memcmp(p.dg[1],dg[1],len[1]),
+                  "lost the actual Initial flight at stall");
+        }
+        d2k_session_free(s);
+    }
+    ct_write(0,0,0,0);
 }
 
 /* Два клиента за SNAT, каждый получил все три ответа HTTP/3. Для одного
@@ -3939,7 +4052,10 @@ enum tail_mode { TAIL_SHORT, TAIL_LARGE, TAIL_PACED, TAIL_RESUME, TAIL_IDLE,
                  TAIL_BATCH_TX_STEADY, TAIL_BATCH_NO_SHORT,
                  TAIL_BATCH_RESUME, TAIL_BATCH_GAP, TAIL_BATCH_RESET,
                  TAIL_BATCH_SIZE, TAIL_BATCH_ACK, TAIL_BATCH_PAIR,
-                 TAIL_BATCH_NO_BYTES, TAIL_BATCH_WIRE, TAIL_BATCH_IDLE };
+                 TAIL_BATCH_NO_BYTES, TAIL_BATCH_WIRE, TAIL_BATCH_IDLE,
+                 TAIL_THREES, TAIL_THREES_MERGED, TAIL_THREES_SIZE, TAIL_THREES_TX,
+                 TAIL_THREES_REPLY, TAIL_THREES_RESUME, TAIL_THREES_PACED,
+                 TAIL_THREES_GAP, TAIL_THREES_COUNT, TAIL_THREES_WIRE };
 struct tail_case {
     enum tail_mode mode;
     unsigned family, ms, queries;
@@ -3992,6 +4108,20 @@ static int batch_query(const struct tail_case *c, d2k_ct_info *ci) {
         {3644,106,548,11702,662608}, {5694,107,550,11754,665032},
         {6717,109,550,11850,665032}
     };
+    /* Two independent forwarded IPv6 connections. A public document
+       completed, a new stream timed out on the same socket. Times relative
+       to the first read. No IP, site identity or payload is needed. */
+    static const unsigned threes[][5]={
+        {0,31,83,7756,94147}, {1250,53,105,9237,113055}, {2490,57,108,9550,115557},
+        {3080,61,111,9863,118059}, {5440,62,114,9913,120561}, {6030,64,114,10125,120561},
+        {10120,66,117,10226,123063}, {12460,68,117,10438,123063}
+    };
+    static const unsigned merged[][5]={
+        {0,31,62,7741,68407}, {600,55,101,9102,109727}, {1210,63,107,9728,114723},
+        {2400,65,107,9940,114723}, {3590,69,110,10253,117221},
+        {5380,71,113,10354,119719}, {7780,73,113,10566,119719},
+        {11350,75,116,10667,122217}, {13670,77,116,10879,122217}
+    };
     enum tail_mode m=c->mode;
     unsigned ms=c->ms;
     const unsigned (*seq)[5]=m==TAIL_BATCH_TX?tx:rx;
@@ -4003,10 +4133,27 @@ static int batch_query(const struct tail_case *c, d2k_ct_info *ci) {
     if(m==TAIL_BATCH_LATE || m==TAIL_BATCH_LATE_PACED) {
         seq=late; count=sizeof late/sizeof late[0];
     }
+    if(m==TAIL_THREES)seq=threes;
+    if(m>=TAIL_THREES_MERGED) {seq=merged;count=sizeof merged/sizeof merged[0];}
     while(i+1<count && ms>=seq[i+1][0])i++;
     ci->counters_known=1;
     ci->orig_pkts=seq[i][1]; ci->reply_pkts=seq[i][2];
     ci->orig_bytes=seq[i][3]; ci->reply_bytes=seq[i][4];
+    if(m==TAIL_THREES_SIZE && i>=4)ci->reply_bytes++;
+    if(m==TAIL_THREES_TX && i>=6)ci->orig_bytes++;
+    if(m==TAIL_THREES_REPLY && i>=5)ci->orig_bytes++;
+    if(m==TAIL_THREES_GAP && ms>=3900 && ms<4900)return -1;
+    if(m==TAIL_THREES_COUNT && i>=5)ci->reply_pkts++;
+    if(m==TAIL_THREES_WIRE)ci->orig_bytes+=48*ci->orig_pkts;
+    if(m==TAIL_THREES_RESUME && ms>=6450) {
+        ci->orig_pkts+=12;ci->orig_bytes+=708;
+        ci->reply_pkts+=16;ci->reply_bytes+=17190;
+    }
+    if(m==TAIL_THREES_PACED && i>=2) {
+        unsigned n=1+(ms>=4210)+(ms>=7210)+(ms>=10210), k=n+(ms>=2400)+(ms>=5400)+(ms>=8400);
+        ci->orig_pkts=55+2*n+2*k;ci->orig_bytes=9102+101*n+212*k;
+        ci->reply_pkts=101+3*n;ci->reply_bytes=109727+2498*n;
+    }
     if(m==TAIL_BATCH_DENSE_SIZE && i>=4)ci->orig_bytes++;
     if(m==TAIL_BATCH_DENSE_RESUME && ms>=6100) {
         ci->orig_pkts+=11; ci->reply_pkts+=35;
@@ -4131,7 +4278,7 @@ static void test_quic_cold_tail(void) {
     const unsigned phases[]={100,460,850,300,200};
     for(unsigned af=4;af<=6;af+=2)
     for(unsigned phase=0;phase<sizeof phases/sizeof phases[0];phase++)
-    for(int mode=TAIL_SHORT;mode<=TAIL_BATCH_IDLE;mode++) {
+    for(int mode=TAIL_SHORT;mode<=TAIL_THREES_WIRE;mode++) {
         if(mode>=TAIL_BATCH && af!=6)continue;
         if(mode==TAIL_CROSS_RESET && phases[phase]!=300)continue;
         d2k_session *s=d2k_session_new(32,64);
@@ -4153,7 +4300,7 @@ static void test_quic_cold_tail(void) {
             CHECK(!out.n_out && !out.applied && out.verdict!=D2K_VERDICT_DROP,
                   "QUIC tail: direct traffic changed");
         }
-        unsigned end=mode>=TAIL_BATCH?13300:6200;
+        unsigned end=mode>=TAIL_THREES?15500:mode>=TAIL_BATCH?13300:6200;
         for(unsigned i=mode==TAIL_LATE_HEADER?250:90;i<=end;i++) {
             c.ms=i;
             uint64_t now=base+i*ms;
@@ -4163,7 +4310,8 @@ static void test_quic_cold_tail(void) {
                 d2k_session_quic_tick(s,now);
             if(i%1000==phases[phase])d2k_session_sweep(s,now);
             if(i<2493)CHECK(!d2k_session_suspects(s),"QUIC tail: early suspicion");
-            unsigned first_possible=mode==TAIL_BATCH_TRIPLE?6540:mode==TAIL_BATCH_LATE?10419:
+            unsigned first_possible=mode==TAIL_THREES?10120:mode==TAIL_THREES_MERGED?7780:
+                mode==TAIL_BATCH_TRIPLE?6540:mode==TAIL_BATCH_LATE?10419:
                 mode==TAIL_BATCH_SPLIT?6623:mode==TAIL_BATCH_MIXED?10781:
                 mode==TAIL_BATCH_DENSE?6717:7032;
             if(mode>=TAIL_BATCH && i+1==first_possible)
@@ -4171,8 +4319,13 @@ static void test_quic_cold_tail(void) {
         }
         if(mode==TAIL_SHORT || mode==TAIL_LARGE || mode==TAIL_EARLY ||
            mode==TAIL_TRIPLES || mode==TAIL_LEAD || mode==TAIL_LATE_HEADER ||
-           mode==TAIL_TIMER_SLIP || (mode>=TAIL_BATCH && mode<=TAIL_BATCH_LATE)) {
+           mode==TAIL_TIMER_SLIP || (mode>=TAIL_BATCH && mode<=TAIL_BATCH_LATE) ||
+           mode==TAIL_THREES || mode==TAIL_THREES_MERGED) {
+            if(mode>=TAIL_THREES && !d2k_session_suspects(s))
+                fprintf(stderr,"missed threes %d phase %u\n",mode-TAIL_THREES,phases[phase]);
             CHECK(d2k_session_suspects(s)==1 && last_suspect_code(s)==D2K_SUSPECT_QUIC_STALL,
+                  mode==TAIL_THREES?"missed forwarded QUIC 68/117":
+                  mode==TAIL_THREES_MERGED?"missed forwarded QUIC 77/116":
                   mode==TAIL_BATCH?"missed forwarded QUIC 104/221":
                   mode==TAIL_BATCH_TX?"missed forwarded QUIC 103/246":
                   mode==TAIL_BATCH_TRIPLE?"missed forwarded QUIC 88/215":
@@ -4243,6 +4396,7 @@ int main(void) {
     test_quic_post_handshake_stall();
     test_quic_replies_outside_queue();
     test_quic_forward_gap_after_progress();
+    test_stalled_snapshot();
     test_quic_long_stream();
     test_udp_raw_silence();
     test_foreign_udp_raw_snapshot();
@@ -4361,6 +4515,7 @@ int main(void) {
     test_quic_flow_storage();
     test_quic_snapshot_is_every_initial();
     test_quic_snapshot_waits_for_whole_hello();
+    test_quic_long_ech();
     test_quic_snapshot_skips_other_flow();
     test_quic_split_hold_handshake();
     test_quic_held_initial_replay_is_first_packet();
@@ -4368,7 +4523,10 @@ int main(void) {
     test_routed_client_gets_no_plan_udp();
     test_quic_retry_resets_assembly();
     test_quic_composed_reapply_retry();
-    test_quic_multi_reapply_retry();
+    test_quic_multi_reapply_retry(0,0);
+    test_quic_multi_reapply_retry(1,0);
+    test_quic_multi_reapply_retry(0,1);
+    test_quic_multi_reapply_retry(1,1);
     test_quic_original_after_fakes();
     test_quic_crypto_split_plan();
     test_quic_crypto_split_name_in_second();

@@ -970,7 +970,7 @@ static __thread unsigned g_verify_budget;
 static __thread int g_verify_tcp_reuse;
 static __thread unsigned g_tcp_pair_min;
 void d2k_verify_tcp_pair_set(unsigned bytes) { g_tcp_pair_min=bytes; }
-void d2k_verify_tcp_reuse_set(int active) { g_verify_tcp_reuse = active != 0; }
+void d2k_verify_tcp_reuse_set(int mode) { g_verify_tcp_reuse = mode; }
 void d2k_verify_budget_set(unsigned budget_packets) { g_verify_budget = budget_packets; }
 unsigned d2k_verify_budget_get(void) { return g_verify_budget; }
 
@@ -1005,7 +1005,7 @@ void d2k_verify_quic_form_set(const d2k_quic_form *f) {
    <linux/tcp.h> (смещения 152/156), а не заголовок библиотеки: у musl и
    glibc разных лет поля названы и доступны по-разному. Ответ короче 160
    байт — старое ядро, считать нечем. */
-long d2k_verify_tcp_data_packets(int fd) {
+static long tcp_data_counts(int fd, long *sent) {
 #ifdef __linux__
     uint8_t info[256];
     socklen_t len = sizeof info;
@@ -1015,12 +1015,20 @@ long d2k_verify_tcp_data_packets(int fd) {
     uint32_t in = 0, out = 0;
     memcpy(&in, info + 152, 4);
     memcpy(&out, info + 156, 4);
+    if (sent) {
+        /* data_segs_out includes retransmissions. They cannot advance
+           the request-side check. Use one TCP_INFO sample for both. */
+        uint32_t retrans;
+        memcpy(&retrans, info + 100, 4);
+        *sent = out > retrans ? (long)(out - retrans) : 0;
+    }
     return (long)in + (long)out;
 #else
-    (void)fd;
+    (void)fd; (void)sent;
     return -1;
 #endif
 }
+long d2k_verify_tcp_data_packets(int fd) { return tcp_data_counts(fd, NULL); }
 d2k_verify_packets_fn d2k_verify_packets_hook = d2k_verify_tcp_data_packets;
 
 /* Счёт пакетов и «сервер закрыл поток» — подменяемы ради теста без сокетов. */
@@ -1028,6 +1036,7 @@ typedef struct {
     long (*packets)(void *ctx);   /* пакеты с данными обеих сторон, <0 — не считается */
     int  (*peer_spoke)(void *ctx); /* после неудачи чтения: 1 — сервер закрыл/сбросил, 0 — молчит */
     void *ctx;
+    long (*directions)(void *ctx, long *sent); /* total and original outgoing segments */
 } budget_io;
 
 static void budget_say(d2k_ver_result *r, int outcome, const char *fmt, ...)
@@ -1074,21 +1083,42 @@ static void budget_tcp(read_fn rd, write_fn wr, void *sess, const budget_io *io,
        finishes. Check that the next GET still works after that point. */
     int reuse = g_verify_tcp_reuse && r->status >= 200 && r->status < 300 &&
                 (wr == page_h2_write || (req_len >= 4 && !memcmp(req, "GET ", 4)));
+    int tx = g_verify_tcp_reuse == D2K_REUSE_TX;
     r->budget_need = need;
     r->budget_requests = 1;
-    long last = -1;
+    if (tx && (!reuse || r->cloudflare_challenge)) {
+        budget_say(r,D2K_BUDGET_NOT_APPLICABLE,
+                   "продолжение GET не измерено, HTTP %d",r->status);
+        return;
+    }
+    long last = -1, last_sent = -1;
     char err[160];
     for (;;) {
-        long pk = io->packets(io->ctx);
-        if (pk < 0) {
+        long sent = -1;
+        long pk = tx ? (io->directions ? io->directions(io->ctx,&sent) : -1)
+                     : io->packets(io->ctx);
+        if (pk < 0 || (tx && (sent < 0 || sent > pk))) {
             r->budget_uncountable = 1;
             budget_say(r, D2K_BUDGET_NOT_APPLICABLE,
                        "пакеты потока не считаются (нет TCP_INFO data_segs) — бюджет не проверен");
             return;
         }
         r->budget_packets = (unsigned)pk;
-        if ((unsigned long)pk >= need &&
+        /* A large first response alone can cover the entire combined
+           threshold. After a client data retry require a complete reply
+           to a GET sent *after* the outbound boundary as well. */
+        if (tx && last_sent >= 0 && sent <= last_sent) {
+            budget_say(r,D2K_BUDGET_NOT_APPLICABLE,
+                       "нет роста исходящих сегментов (%ld), повтор не измерен",sent);
+            return;
+        }
+        if ((unsigned long)pk >= need && (!tx || last_sent >= (long)budget) &&
             (!reuse || (last >= 0 && (unsigned long)last >= need && pk > last))) {
+            if (tx) {
+                budget_say(r,D2K_BUDGET_PASSED,"полный ответ после %ld исходящих из %u, "
+                           "всего %ld сегментов, %u запросов",last_sent,budget,pk,r->budget_requests);
+                return;
+            }
             budget_say(r, D2K_BUDGET_PASSED, "поток перенёс %ld пакетов с данными из нужных %u "
                        "за %u запросов, сервер ответил на каждый", pk, need, r->budget_requests);
             return;
@@ -1103,6 +1133,7 @@ static void budget_tcp(read_fn rd, write_fn wr, void *sess, const budget_io *io,
             return;
         }
         last = pk;
+        last_sent = sent;
         eof_reader er = { rd, sess, 0, 0, 0 };
         err[0] = '\0';
         int64_t asked = verify_now_ms();
@@ -1191,6 +1222,7 @@ static int fd_peer_spoke(void *ctx) {
     return poll(&p, 1, 0) > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR));
 }
 static long fd_packets(void *ctx) { return d2k_verify_packets_hook(*(int *)ctx); }
+static long fd_directions(void *ctx,long *sent) { return tcp_data_counts(*(int *)ctx,sent); }
 
 /* Explicit diagnostic fetches may carry a signed origin-form request target.
  * Automatic stylesheet witnesses retain their separate restricted policy. */
@@ -1857,7 +1889,7 @@ static d2k_ver_result verify_probe13_internal(int use_fd, const char *ip, uint16
     r.ech_accepted = d2k_tls_ech_accepted(t);
     snprintf(r.reason, sizeof r.reason, "рукопожатие завершено, приложение молчит");
 
-    budget_io io = { fd_packets, fd_peer_spoke, &r.fd };
+    budget_io io = { fd_packets, fd_peer_spoke, &r.fd, fd_directions };
     r.negotiated_tls=d2k_tls_version(t);
     uint64_t wire_before=d2k_tls_rx_wire_bytes(t);
     const char *alpn=client_form ? d2k_tls_alpn(t) : "";
@@ -2144,7 +2176,7 @@ static d2k_ver_result verify_probe12_internal(int use_fd, const char *ip, uint16
     r.name_ok = d2k_tls12_peer_name(t);
     snprintf(r.reason, sizeof r.reason, "рукопожатие 1.2 завершено, приложение молчит");
 
-    budget_io io = { fd_packets, fd_peer_spoke, &r.fd };
+    budget_io io = { fd_packets, fd_peer_spoke, &r.fd, fd_directions };
     r.negotiated_tls=0x0303;
     uint64_t wire_before=d2k_tls12_rx_wire_bytes(t);
     if (doh) {
@@ -2977,7 +3009,7 @@ static d2k_ver_result verify_doh_io(const d2k_tls_io *transport,const d2k_tls_pr
     r.level=D2K_VER_HANDSHAKE;r.name_ok=d2k_tls_peer_name(tls);
     r.negotiated_tls=d2k_tls_version(tls);
     uint64_t before=d2k_tls_rx_wire_bytes(tls);
-    budget_io counter={packets?packets:uncounted_transport,NULL,ctx};
+    budget_io counter={packets?packets:uncounted_transport,NULL,ctx,NULL};
     doh_tls_observer watcher={tls,before,observer,observer_ctx};
     request_doh_h2_observed(read13,write13,tls,host,path,timeout,&counter,budget,&r,err,sizeof err,
         observer?observe_doh_tls:NULL,observer?&watcher:NULL);
@@ -3158,7 +3190,7 @@ d2k_ver_result d2k_verify_doh_question_on(int fd,const char *ip,uint16_t port,co
     r.doh_http_version=session.http_version;
     snprintf(r.reason,sizeof r.reason,"DoH TLS authenticated; DNS response pending");
     char err[160]={0};
-    budget_io counters={fd_packets,fd_peer_spoke,&r.fd};
+    budget_io counters={fd_packets,fd_peer_spoke,&r.fd,fd_directions};
     if (session.http_version==1)
         request_doh_h1_session(&session,authority,path,question,question_len,timeout,&r);
     else if (session.http_version==2)
@@ -3223,7 +3255,7 @@ static d2k_ver_result verify_authenticated_page_on(int fd,const char *ip,uint16_
         r.local_refusal=1;r.level=D2K_VER_TRANSPORT;
         snprintf(r.reason,sizeof r.reason,"invalid preflight HTTP authority");
     } else if(session.http_version==1) {
-        budget_io counters={fd_packets,fd_peer_spoke,&r.fd};
+        budget_io counters={fd_packets,fd_peer_spoke,&r.fd,fd_directions};
         request_page_budget(session.io.read,session.io.write,session.io.context,authority,0,"/",
             timeout,0,&counters,0,&r,err,sizeof err,0, 0);
     } else if(session.http_version==2) {

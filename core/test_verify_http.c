@@ -312,6 +312,18 @@ static long ka_read(void *ctx, uint8_t *buf, size_t cap, int wait, char *err, si
     return -1;
 }
 static long ka_packets(void *ctx) { return ((ka_srv *)ctx)->nocount ? -1 : ((ka_srv *)ctx)->pk; }
+static long ka_directions(void *ctx,long *sent) {
+    ka_srv *k=ctx;
+    *sent=5+5*k->answered;
+    return ka_packets(ctx);
+}
+static long ka_tx_stalled(void *ctx,long *sent) {
+    *sent=10;
+    return ka_packets(ctx);
+}
+static long ka_tx_lost(void *ctx,long *sent) {
+    return ((ka_srv *)ctx)->answered>1 ? -1 : ka_directions(ctx,sent);
+}
 static int ka_spoke(void *ctx) { return ((ka_srv *)ctx)->eof; }
 
 /* QUIC-аналог: запрос — одна датаграмма клиента, ответ — dg датаграмм
@@ -388,7 +400,7 @@ static int budget_checks(void) {
         static ka_srv k; memset(&k, 0, sizeof k);
         k.resp = r403; k.mss = 1400; k.pk = 6; /* рукопожатие: 6 пакетов с данными */
         k.cut_at = fake_first ? 0 : 25;
-        budget_io io = { ka_packets, ka_spoke, &k };
+        budget_io io = { ka_packets, ka_spoke, &k, NULL };
         d2k_ver_result r = {0}; char err[200] = "";
         r.level = D2K_VER_HANDSHAKE;
         request_page_budget(ka_read, ka_write, &k, "cdn.discordapp.com", 2, NULL,
@@ -411,7 +423,7 @@ static int budget_checks(void) {
         memset(r404 + o, 'n', 800); r404[o + 800] = 0;
         static ka_srv k; memset(&k, 0, sizeof k);
         k.resp = r404; k.mss = 1400; k.pk = 6; k.cut_at = cut ? 25 : 0;
-        budget_io io = { ka_packets, ka_spoke, &k };
+        budget_io io = { ka_packets, ka_spoke, &k, NULL };
         d2k_ver_result r = {0}; char err[200] = "";
         r.level = D2K_VER_HANDSHAKE;
         request_page_budget(ka_read, ka_write, &k, "gateway.discord.gg", 2, NULL,
@@ -441,7 +453,7 @@ static int budget_checks(void) {
         static ka_srv k; memset(&k, 0, sizeof k);
         k.resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
         k.mss = 1400; k.pk = 6;
-        budget_io io = { ka_packets, ka_spoke, &k };
+        budget_io io = { ka_packets, ka_spoke, &k, NULL };
         d2k_ver_result r = {0}; char err[200] = "";
         request_page_budget(ka_read, ka_write, &k, "example.com", 2, NULL,
                             60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0, 0);
@@ -455,7 +467,7 @@ static int budget_checks(void) {
         static ka_srv k; memset(&k, 0, sizeof k);
         k.resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
         k.mss = 1400; k.pk = 6; k.close_after = 3;
-        budget_io io = { ka_packets, ka_spoke, &k };
+        budget_io io = { ka_packets, ka_spoke, &k, NULL };
         d2k_ver_result r = {0}; char err[200] = "";
         request_page_budget(ka_read, ka_write, &k, "example.com", 2, NULL,
                             60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0, 0);
@@ -470,7 +482,7 @@ static int budget_checks(void) {
     {
         static ka_srv k; memset(&k, 0, sizeof k);
         k.resp = r403; k.mss = 1400; k.pk = 6;
-        budget_io io = { ka_packets, ka_spoke, &k };
+        budget_io io = { ka_packets, ka_spoke, &k, NULL };
         d2k_ver_result r = {0}; char err[200] = "";
         request_page_budget(ka_read, ka_write, &k, "example.com", 2, NULL,
                             60, 0, &io, 0, &r, err, sizeof err, 0, 0);
@@ -485,7 +497,7 @@ static int budget_checks(void) {
         memset(big + o, 'x', 70000); big[o + 70000] = 0;
         static ka_srv k; memset(&k, 0, sizeof k);
         k.resp = big; k.mss = 1400; k.pk = 6;
-        budget_io io = { ka_packets, ka_spoke, &k };
+        budget_io io = { ka_packets, ka_spoke, &k, NULL };
         d2k_ver_result r = {0}; char err[200] = "";
         request_page_budget(ka_read, ka_write, &k, "example.com", 0, NULL,
                             60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0, 0);
@@ -514,6 +526,32 @@ static int budget_checks(void) {
             if (r.budget != want || r.budget_requests != (mode == 3 ? 3u : 2u)) {
                 fprintf(stderr, "TCP reuse %d budget=%d req=%u pk=%u\n",
                         mode, r.budget, r.budget_requests, r.budget_packets);
+                fails++;
+            }
+        }
+        /* On the phone a fifth request got no response after 10,15,20,25
+         * outgoing segments. Inbound data already exceeds the combined
+         * threshold on the second response. Count both directions separately. */
+        for (int mode=0; mode<7; ++mode) {
+            memset(&k,0,sizeof k);
+            k.resp=big; k.mss=1400; k.pk=6;
+            if (mode==0) k.cut_at=6+4*52;
+            if (mode==2) k.close_after=3;
+            if (mode==3) k.next_resp=r403;
+            r=(d2k_ver_result){0};
+            io.directions=mode==4 ? ka_tx_stalled : mode==5 ? ka_tx_lost :
+                          mode==6 ? NULL : ka_directions;
+            d2k_verify_tcp_reuse_set(D2K_REUSE_TX);
+            request_page_budget(ka_read,ka_write,&k,"example.com",0,NULL,
+                                60,0,&io,D2K_BUDGET_FIELD_PACKETS,&r,err,sizeof err,0,0);
+            d2k_verify_tcp_reuse_set(0);
+            int want=mode==0 ? D2K_BUDGET_CUT : mode==1 ? D2K_BUDGET_PASSED :
+                D2K_BUDGET_NOT_APPLICABLE;
+            unsigned expected[]={5,5,4,2,2,2,1};
+            if (r.budget!=want || r.budget_requests!=expected[mode] ||
+                !!r.budget_uncountable!=(mode==5 || mode==6)) {
+                fprintf(stderr,"TCP TX reuse %d budget=%d req=%u pk=%u\n",
+                        mode,r.budget,r.budget_requests,r.budget_packets);
                 fails++;
             }
         }
@@ -547,7 +585,7 @@ static int budget_checks(void) {
         static ka_srv k; memset(&k, 0, sizeof k);
         k.resp = r403; k.mss = 1400; k.pk = 6;
         if (kind) k.bad_after = 2; else k.alert_after = 2;
-        budget_io io = { ka_packets, ka_spoke, &k };
+        budget_io io = { ka_packets, ka_spoke, &k, NULL };
         d2k_ver_result r = {0}; char err[200] = "";
         request_page_budget(ka_read, ka_write, &k, "example.com", 2, NULL,
                             60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0, 0);
@@ -561,7 +599,7 @@ static int budget_checks(void) {
     {
         static ka_srv k; memset(&k, 0, sizeof k);
         k.resp = r403; k.mss = 1400; k.pk = 6; k.nocount = 1;
-        budget_io io = { ka_packets, ka_spoke, &k };
+        budget_io io = { ka_packets, ka_spoke, &k, NULL };
         d2k_ver_result r = {0}; char err[200] = "";
         request_page_budget(ka_read, ka_write, &k, "example.com", 2, NULL,
                             60, 0, &io, D2K_BUDGET_FIELD_PACKETS, &r, err, sizeof err, 0, 0);

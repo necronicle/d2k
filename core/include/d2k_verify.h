@@ -250,7 +250,8 @@ void d2k_verify_proxy_post(int active);
 void d2k_verify_budget_set(unsigned budget_packets);
 /* For a stalled, previously planned HTTPS flow, finish a further GET
  * on this connection after the packet threshold. Scoped to one worker. */
-void d2k_verify_tcp_reuse_set(int active);
+enum { D2K_REUSE_OFF, D2K_REUSE_NEXT, D2K_REUSE_TX };
+void d2k_verify_tcp_reuse_set(int mode);
 enum { D2K_PAIR_NONE, D2K_PAIR_PASS, D2K_PAIR_SILENT, D2K_PAIR_UNKNOWN };
 void d2k_verify_tcp_pair_set(unsigned min_body_bytes);
 /* Thread-scoped, borrowed input. NULL clears it. Zero if unavailable,

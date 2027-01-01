@@ -1207,6 +1207,7 @@ typedef struct {
     uint8_t    trigger_planned;
     uint8_t    trigger_shape;
     uint8_t    flow_data_retry; /* matched data retransmission, possibly after admission */
+    uint8_t    tx_wait_at_close; /* request a stronger probe only, no evidence of a cut */
     /* A packet estimate is only a reason to observe. An exact-flow retry
        and unchanged reply counters are required before a client trial. */
     struct {
@@ -1623,6 +1624,7 @@ typedef struct {
     int split_unfit; /* решено главным потоком (quic_split_unfit) */
     int parallel_base;
     unsigned budget; /* бюджет потока испытания (JOB_VERIFY), 0 — без проверки */
+    int tcp_reuse; /* snapshot before a later client report can update the task */
     uint8_t ctrl[2048], trig[SCHED_TRIG_MAX];
 } worker_arg;
 
@@ -1736,6 +1738,7 @@ typedef struct {
     uint8_t    ech_grease; /* resolved for the measured input, not a new ECH verdict */
     uint8_t    late_rst_only; /* глушит только поздние RST/объёмные триггеры */
     uint8_t    quic_retryable; /* stalled handshake or silent address control */
+    uint8_t    quic_wait_h3;   /* retry only with a newly measurable public flight */
     uint8_t    quic_retried;
     uint8_t    quic_had_snapshot;
     union {
@@ -1891,7 +1894,7 @@ typedef struct {
     int        rx_tail_kb; /* quiet sample immediately before a temporary trial closes */
     int        had_reply, escalated;   /* escalated — эпизод тишины уже разобран */
     unsigned   sil_steps;
-    uint64_t   sil_orig;
+    uint64_t   sil_orig, sil_orig_bytes;
     int64_t    sil_ms;
     int64_t    obs_asked_ms;  /* ждём итог позднего наблюдения датапата */
     uint8_t    obs_token[D2K_TRIAL_ID_LEN];   /* токен этого наблюдения */
@@ -2195,7 +2198,8 @@ struct d2k_sched {
        заготовкой без ECH — она коробку проходит, и поиск кончался ложным
        «напрямую проходит». */
     struct { char name[256]; uint8_t bytes[SCHED_TRIG_MAX]; size_t len;
-             uint8_t family; uint8_t ech; int64_t observed_ms; quic_endpoint endpoint; } quic_named[16];
+             uint8_t family; uint8_t ech; int64_t observed_ms; quic_endpoint endpoint;
+             d2k_flowkey flow; } quic_named[16];
     size_t quic_named_next;
     int64_t receipt_wakeup_ms;
     /* ИМЕНА, ЧЕЙ КЛИЕНТ ШЛЁТ QUIC ClientHello ШИРЕ ДАТАГРАММЫ (финальное
@@ -3247,7 +3251,8 @@ static flow_watch *flowwatch_find_ev(d2k_sched *s, const d2k_ev *ev,
 
 /* КАНДИДАТ ПОЗДНЕЙ ТИШИНЫ (этап 49): TCP, сервер уже отвечал,
    SCHED_FLOWWATCH_STALL_STEPS шагов подряд от него ни одного пакета, клиент за
-   это время послал не меньше трёх, ядро говорит ESTABLISHED. Это только
+   это время послал не меньше трёх либо сработал ранний признак ниже,
+   ядро говорит ESTABLISHED. Это только
    кандидат: чистые ACK и обновления окна ответа не требуют, и что за пакеты
    шлёт клиент, решает наблюдение самого потока, а не счётчики. Голые ACK
    сервера — сервер жив на уровне TCP, это не тишина. После отрицательного
@@ -3260,9 +3265,19 @@ static int late_silence_due(const flow_watch *w, const d2k_ct_info *ci, int64_t 
     uint64_t from=w->obs_fails && w->rearm_orig>w->sil_orig?w->rearm_orig:w->sil_orig;
     int protocol=w->transport==6 ? ci->tcp_state_known && ci->tcp_state==D2K_CT_TCP_ESTABLISHED
                                 : w->transport==17 && raw_late_eligible(w);
-    return protocol && w->had_reply && !w->escalated && !w->obs_asked_ms &&
-           w->sil_steps>=SCHED_FLOWWATCH_STALL_STEPS && (!w->obs_fails || now_ms>=w->rearm_ms) &&
-           ci->orig_pkts>=from && ci->orig_pkts-from>=3;
+    if (!protocol || !w->had_reply || w->escalated || w->obs_asked_ms ||
+        w->sil_steps<SCHED_FLOWWATCH_STALL_STEPS ||
+        (w->obs_fails && now_ms<w->rearm_ms) || ci->orig_pkts<=from) return 0;
+    uint64_t n=ci->orig_pkts-from;
+    if (n>=3) return 1;
+    /* With exponential retransmission delays the third packet can arrive
+       too late to observe the same data twice. On a planned HTTPS stream
+       accept a hint exceeding even 60+60 header bytes per packet. This
+       only opens the observer. It cannot start a search or prove a retry. */
+    return w->transport==6 && !w->port && !w->passive && !w->tls_noname &&
+           w->execution_id && !w->binding.temporary && !w->obs_fails &&
+           (w->tuple.dport_be[0]<<8 | w->tuple.dport_be[1])==443 &&
+           ci->orig_bytes>=w->sil_orig_bytes && ci->orig_bytes-w->sil_orig_bytes>120u*n;
 }
 static int raw_late_observe(d2k_sched *s,flow_watch *w);
 
@@ -3443,7 +3458,10 @@ static void flowwatch_tick(d2k_sched *s, int64_t now_ms) {
                                      (w->family != 6 && drb > drp * 120u));
             if (counter_reply(w->transport,w->family,drb,drp)) w->had_reply = 1;
             if (drp == 0 && w->had_reply) {
-                if (!w->sil_steps) { w->sil_orig = w->orig_pkts; w->sil_ms = w->sampled_ms; }
+                if (!w->sil_steps) {
+                    w->sil_orig = w->orig_pkts; w->sil_orig_bytes = w->orig_bytes;
+                    w->sil_ms = w->sampled_ms;
+                }
                 w->sil_steps++;
             } else {
                 /* An ACK at teardown can fall just before this sample and
@@ -3716,7 +3734,7 @@ static int cooldown_blocks(d2k_sched *s, const char *name, uint8_t transport,
     target_cooldown *c = cooldown_find(s, name, transport, family);
     if (!c) { return 0; }
     if (s->now_ms >= c->until_ms) { return 0; }
-    if (event && c->quic_retryable && !c->quic_retried) {
+    if (event && c->quic_retryable && !c->quic_wait_h3 && !c->quic_retried) {
         char ip[INET6_ADDRSTRLEN] = "";
         uint16_t port = 0;
         server_of(event,ip,sizeof ip,&port);
@@ -3983,7 +4001,12 @@ static void cooldown_record(d2k_sched *s, const task *t, int kind) {
             t->res.marked && t->res.verdict == D2K_V_ADDRESS;
         if (!c->quic_retryable || s->now_ms >= c->until_ms)
             c->quic_retried = 0;
-        c->quic_retryable = t->transport == 17 && (t->arm.handshake_stall_seen || silent_path);
+        c->quic_wait_h3 = t->transport==17 && t->quic_ech && t->trig_snapped &&
+            t->trigger_code==D2K_SUSPECT_QUIC_STALL && t->trigger_planned==D2K_LINK_PLANNED_NO &&
+            t->port==443 && !t->by_addr && !encrypted_dns_task(t) && !t->deny_recheck &&
+            t->res.verdict==D2K_V_INCONCLUSIVE && t->arm.data_cut==1 && !t->arm.handshake_stall_seen;
+        c->quic_retryable = t->transport == 17 &&
+            (t->arm.handshake_stall_seen || silent_path || c->quic_wait_h3);
         if (c->quic_retryable) {
             c->quic_had_snapshot = t->trig_snapped;
             c->origin.quic_stalled_flow = t->trigger_flow;
@@ -4242,16 +4265,23 @@ static int hello_fits_client(const task *t, const uint8_t *b, size_t n) {
 
 /* ECH в приветствии пачки QUIC: собранный ClientHello оборачивается в
    заголовок записи TLS, чтобы его прочёл тот же разбор, что у TCP. */
-static int quic_pack_ech(const uint8_t *b, size_t n) {
-    d2k_qsnap pk;
+static size_t quic_pack_hello(const d2k_qsnap *pk, char *name, size_t cap, int *ech) {
     static __thread uint8_t rec[5 + SCHED_TRIG_MAX];
     size_t chl = 0;
-    if (!d2k_qsnap_is(b, n) || d2k_qsnap_parse(b, n, &pk) != 0 ||
-        d2k_qsnap_client_hello(&pk, rec + 5, sizeof rec - 5, &chl) != 0 ||
+    if (d2k_qsnap_client_hello(pk, rec + 5, sizeof rec - 5, &chl) != 0 ||
         chl == 0 || chl > 0xffff) return 0;
+    if (name && d2k_quic_hello_name(rec + 5, chl, name, cap) != 0) return 0;
     rec[0] = 0x16; rec[1] = 0x03; rec[2] = 0x01;
     rec[3] = (uint8_t)(chl >> 8); rec[4] = (uint8_t)chl;
-    return d2k_hello_ech_offer(rec, chl + 5, NULL) == 1;
+    *ech = d2k_hello_ech_offer(rec, chl + 5, NULL) == 1;
+    return chl;
+}
+
+static int quic_pack_ech(const uint8_t *b, size_t n) {
+    d2k_qsnap pk;
+    int ech = 0;
+    return d2k_qsnap_is(b, n) && d2k_qsnap_parse(b, n, &pk) == 0 &&
+           quic_pack_hello(&pk, NULL, 0, &ech) && ech;
 }
 
 static int quic_named_find(const d2k_sched *s, const char *name, uint8_t family,
@@ -5220,6 +5250,23 @@ static int quic_snap_is_multi(const uint8_t *trig, size_t trig_len) {
            d2k_qsnap_form(&q, &f) == 0 && f.n > 1;
 }
 
+/* Only the permanent name slot distinguishes an early SNI. Address and
+   encrypted-service keys are unchanged, as is the shape of a probe tied
+   to its own port. Never infer the variant from a synthetic greeting. */
+static uint8_t quic_name_shape(const task *t) {
+    d2k_qsnap flight;
+    if (t->trig_snapped && !t->by_addr && !t->quic_ech && !encrypted_dns_task(t) &&
+        d2k_qsnap_parse(t->trig,t->trig_len,&flight)==0 && flight.n>1 &&
+        d2k_quic_early_sni(flight.dg[0],flight.len[0],t->name))
+        return D2K_LINK_SHAPE_QUIC_EARLY;
+    return D2K_LINK_SHAPE_QUIC;
+}
+
+static uint8_t quic_executed_shape(const d2k_binding_context *b) {
+    return b->kind==D2K_BIND_NAME && !b->temporary && b->shape==D2K_LINK_SHAPE_QUIC_EARLY ?
+        D2K_LINK_SHAPE_QUIC_EARLY : D2K_LINK_SHAPE_QUIC;
+}
+
 static int quic_data_response(const d2k_ver_result *v) {
     return v->level == D2K_VER_APPLICATION && v->body_complete &&
            v->status >= 200 && v->status < 400 && !v->cloudflare_challenge &&
@@ -5233,11 +5280,26 @@ static int quic_measured_cut(const task *t) {
            t->arm.data_cut_seen && !encrypted_dns_task(t);
 }
 
+/* Apply the same application contract on first use and on recheck. A
+   successful replay is a prerequisite for the client flight, not evidence
+   that the connection will carry another request. */
+static int quic_transfer_check(const task *t) {
+    if (t->transport != 17 || t->by_addr || t->quic_ech || encrypted_dns_task(t)) return 0;
+    if (quic_measured_cut(t)) return 1;
+    if (t->port != 443 || (t->trigger_code != D2K_SUSPECT_QUIC_STALL &&
+                           t->trigger_code != D2K_SUSPECT_SILENT)) return 0;
+    return t->trigger_planned == D2K_LINK_PLANNED_YES ||
+        d2k_quic_offers_h3(t->trig,t->trig_len,t->name);
+}
+
 static int recheck_https_reuse(const task *t) {
-    return t->transport == 6 && t->port == 443 && !t->by_addr &&
-           !encrypted_dns_task(t) && !t->proxy_port && !t->ech_replay &&
-           t->trigger_planned == D2K_LINK_PLANNED_YES &&
-           is_late_volume_suspicion(t->trigger_code);
+    if (t->transport != 6 || t->port != 443 || t->by_addr ||
+        encrypted_dns_task(t) || t->proxy_port || t->ech_replay ||
+        t->trigger_planned != D2K_LINK_PLANNED_YES ||
+        !is_late_volume_suspicion(t->trigger_code)) return D2K_REUSE_OFF;
+    return ((t->trigger_code == D2K_SUSPECT_LATE_SILENCE && t->flow_data_retry) ||
+            (t->trigger_code == D2K_SUSPECT_RST_AFTER_APP && t->tx_wait_at_close))
+           ? D2K_REUSE_TX : D2K_REUSE_NEXT;
 }
 
 static void property_capacity_update(d2k_sched *s);
@@ -5271,6 +5333,7 @@ static void *worker_run(void *vp) {
     int a_split_unfit = a->split_unfit;
     int a_parallel_base = a->parallel_base;
     unsigned a_budget = a->budget;
+    int a_tcp_reuse = a->tcp_reuse;
     /* КОПИЯ ВХОДА — РАЗМЕРОМ С ВХОД. Вход QUIC — пачка датаграмм клиента до
        SCHED_TRIG_MAX байт (задача 66), и копия на 2048 переполняла стек
        потока на первой же пачке Chrome (2508 байт): поле 15.10.2026,
@@ -5447,7 +5510,7 @@ static void *worker_run(void *vp) {
         /* Проверка бюджета потока (задача 55) — поточная настройка зонда:
            подписи крючков зонда не меняются. Снимается сразу после. */
         d2k_verify_budget_set(a_budget);
-        d2k_verify_tcp_reuse_set(a_budget && recheck_https_reuse(t));
+        d2k_verify_tcp_reuse_set(a_tcp_reuse);
         int client_form=worker_https_form(t,trig);
         /* ФОРМА КЛИЕНТА ДЛЯ ЗОНДА QUIC (задача 66): когда вход замера — пачка
            снятых датаграмм, собственный полёт зонда идёт тем же числом
@@ -5463,11 +5526,7 @@ static void *worker_run(void *vp) {
         }
         /* Immediately after startup there may be no saved datagrams. The
            symptom that called for a transfer check is still the same. */
-        int check_transfer = t->transport == 17 && !t->quic_ech && !t->by_addr &&
-            (t->quic_data_active || quic_measured_cut(t) || (t->port == 443 &&
-             t->trigger_planned == D2K_LINK_PLANNED_YES &&
-             (t->trigger_code == D2K_SUSPECT_QUIC_STALL ||
-              t->trigger_code == D2K_SUSPECT_SILENT)));
+        int check_transfer = t->quic_data_active || quic_transfer_check(t);
         int require_full_quic = t->transport == 17 &&
             (t->arm.handshake_stall_seen || check_transfer);
         int quic_deadline = require_full_quic && t->arm.handshake_deadline_ms
@@ -5576,6 +5635,15 @@ static void *worker_run(void *vp) {
                                                (uint8_t)(t->transport == 17
                                                          ? D2K_SHAPE_UNKNOWN
                                                          : d2k_hello_shape(t->trig, t->trig_len)));
+        if (a_tcp_reuse==D2K_REUSE_TX && vr.level==D2K_VER_APPLICATION &&
+            !vr.unsupported && !vr.local_refusal && !vr.cloudflare_challenge &&
+            vr.budget!=D2K_BUDGET_PASSED && vr.budget!=D2K_BUDGET_CUT) {
+            /* A closed connection or missing counters cannot certify a
+               replacement merely because the first page came through. */
+            vr.unsupported=1;
+            snprintf(vr.reason,sizeof vr.reason,"повтор после исходящего порога не измерен: %.140s",
+                     vr.budget_note[0] ? vr.budget_note : "нет результата");
+        }
         if(encrypted_dns_task(t) && vr.level==D2K_VER_APPLICATION &&
            vr.budget!=D2K_BUDGET_PASSED && vr.budget!=D2K_BUDGET_CUT) {
             vr.level=D2K_VER_HANDSHAKE;
@@ -6365,6 +6433,7 @@ static int start_worker(d2k_sched *s, task *t, task_job job) {
         s->cpu_valid && s->mem_valid && s->ct_valid && !s->limiter && s->meas_limit>=3;
     a->budget = job == JOB_VERIFY || (job == JOB_CLASSIFY && t->transport == 17)
                 ? task_budget(s, t) : 0;
+    a->tcp_reuse = job == JOB_VERIFY && a->budget ? recheck_https_reuse(t) : D2K_REUSE_OFF;
     memcpy(a->trig, t->trig, t->trig_len);
     memcpy(a->ctrl, t->ctrl, t->ctrl_len);
     a->client_opts_known = t->client_opts_known;
@@ -8380,24 +8449,29 @@ static int budget_rank(uint8_t mark) {
 }
 static int binding_beats(const d2k_cat_binding *a, const d2k_cat_binding *b) {
     int pa = budget_rank(a->budget), pb = budget_rank(b->budget);
-    return pa != pb ? pa > pb : a->confirmed > b->confirmed;
+    if (pa != pb) return pa > pb;
+    if (a->confirmed != b->confirmed) return a->confirmed > b->confirmed;
+    /* Two address proofs may share a wall-clock second. Use only local
+       successes for this key, then a stable order for equivalent plans. */
+    if (b->transport != 17 || b->shape != D2K_LINK_SHAPE_QUIC || strcmp(b->kind,"addr"))
+        return 0;
+    if (a->successes != b->successes) return a->successes > b->successes;
+    return strcmp(a->plan_id,b->plan_id) < 0;
 }
 
 static const d2k_cat_plan *plan_by_id(const d2k_cat_box *b, const char *id);
 
-/* ПЛАН, ПОД КОТОРЫМ ШЁЛ ПОТОК ПОДОЗРЕНИЯ (задача 55, §2.3): привязка этого
-   ключа (имя, транспорт, семейство, форма), которую ставит проход каталога —
-   тот же выбор, что у d2k_sched_sync_step (binding_beats). Событие
-   подозрения идентификатора плана не несёт; датапат держит именно эту. */
-static const d2k_cat_binding *bound_binding(const d2k_sched *s, const char *name, uint8_t transport,
-                         uint8_t family, uint8_t shape) {
+/* Which plan catalog sync would install for the exact key. The plan that
+   actually ran on an older flow is recorded separately in the event. */
+static const d2k_cat_binding *bound_binding_key(const d2k_sched *s, const char *kind,
+                         const char *target, uint8_t transport, uint8_t family, uint8_t shape) {
     if (!s->cat) return 0;
     for (size_t bi = 0; bi < s->cat->n_boxes; bi++) {
         const d2k_cat_box *b = &s->cat->boxes[bi];
         for (size_t j = 0; j < b->n_binds; j++) {
             const d2k_cat_binding *bd = &b->binds[j];
             if (!bd->enabled || bd->recheck_since || (bd->level > 0 && bd->level < 3) ||
-                strcmp(bd->kind, "name") || strcmp(bd->target, name) ||
+                strcmp(bd->kind, kind) || bd->server_port || strcmp(bd->target, target) ||
                 (bd->transport ? bd->transport : 6) != transport ||
                 (bd->family ? bd->family : 4) != family || bd->shape != shape ||
                 (bd->transport == 17 && bd->verified_by == D2K_VERBY_CLIENT) ||
@@ -8410,12 +8484,22 @@ static const d2k_cat_binding *bound_binding(const d2k_sched *s, const char *name
     return 0;
 }
 
+static const d2k_cat_binding *bound_binding(const d2k_sched *s, const char *name, uint8_t transport,
+                         uint8_t family, uint8_t shape) {
+    return bound_binding_key(s, "name", name, transport, family, shape);
+}
+
 static int bound_plan_of(const d2k_sched *s, const char *name, uint8_t transport,
                          uint8_t family, uint8_t shape, char out_id[40]) {
     const d2k_cat_binding *bd = bound_binding(s, name, transport, family, shape);
     if (!bd) return 0;
     snprintf(out_id, 40, "%s", bd->plan_id);
     return 1;
+}
+
+/* The same target is used for catalog writes, rechecks and passive observation. */
+static int quic_ech_address(const task *t) {
+    return t->transport == 17 && t->quic_ech && !t->by_addr && t->ip[0];
 }
 
 static int bound_plan_here(const d2k_sched *s, const task *t, uint8_t shape,
@@ -8432,6 +8516,13 @@ static int bound_plan_here(const d2k_sched *s, const task *t, uint8_t shape,
             }
         }
         return 0;
+    }
+    if (quic_ech_address(t) && shape == D2K_LINK_SHAPE_QUIC &&
+        (!d2k_binding_known(&t->trigger_binding) || t->trigger_binding.kind == D2K_BIND_ADDR)) {
+        const d2k_cat_binding *bd = bound_binding_key(s, "addr", t->ip, 17, t->family, shape);
+        if (!bd) return 0;
+        snprintf(out_id, 40, "%s", bd->plan_id);
+        return 1;
     }
     return bound_plan_of(s, t->name, t->transport, t->family, shape, out_id);
 }
@@ -8497,7 +8588,7 @@ static healthy_proof *proof_covers(d2k_sched *s, const d2k_ev *ev, const char *n
     uint8_t bound_shape = p->shape == D2K_LINK_SHAPE_ECH_TCP ? (uint8_t)D2K_LINK_SHAPE_ECH_TCP :
                           p->shape == (uint8_t)D2K_SHAPE_LEGACY ? (uint8_t)D2K_SHAPE_LEGACY :
                           (uint8_t)SCHED_PROBE_SHAPE;
-    if (ev->transport == 17) bound_shape = (uint8_t)D2K_LINK_SHAPE_QUIC;
+    if (ev->transport == 17) bound_shape = quic_executed_shape(&p->binding);
     if (!bound_plan_of(s, name, ev->transport, family, bound_shape, now_bound) ||
         strcmp(now_bound, p->plan_id)) return NULL;
     return p;
@@ -8676,7 +8767,7 @@ static size_t own_first_plans(d2k_sched *s, task *t, int fill) {
         t->ip[0] && quic_snap_is_multi(t->trig,t->trig_len);
     /* Та же форма, что пойдёт в привязку (verify_confirm): QUIC — форма QUIC;
        старый TLS-клиент — старая форма, остальное — форма собственного зонда. */
-    uint8_t want = quic ? (uint8_t)D2K_LINK_SHAPE_QUIC :
+    uint8_t want = quic ? quic_name_shape(t) :
                    d2k_hello_shape(t->trig, t->trig_len) == D2K_SHAPE_LEGACY
                    ? (uint8_t)D2K_SHAPE_LEGACY : (uint8_t)SCHED_PROBE_SHAPE;
     /* НАСТОЯЩИЙ ECH БЕЗ СВИДЕТЕЛЯ (поле 04.10.2026). Привязка ляжет формой
@@ -8685,6 +8776,8 @@ static size_t own_first_plans(d2k_sched *s, task *t, int fill) {
        имён. Применимость докажет только повтор байтов клиента под планом. */
     int ech_replay = t->transport == 6 && t->ech_offer && t->ech_replay;
     uint8_t bound_shape = ech_replay ? (uint8_t)D2K_LINK_SHAPE_ECH_TCP : want;
+    if (quic && d2k_binding_known(&t->trigger_binding))
+        bound_shape = quic_executed_shape(&t->trigger_binding);
     const d2k_cat_plan *pick[SCHED_MAX_PLANS];
     const d2k_cat_box *owner[SCHED_MAX_PLANS];
     int64_t fresh[SCHED_MAX_PLANS];
@@ -8703,6 +8796,9 @@ static size_t own_first_plans(d2k_sched *s, task *t, int fill) {
        HTTP не пересекаются. */
     uint8_t cross = quic ? 0 : want == D2K_SHAPE_LEGACY ? (uint8_t)D2K_SHAPE_MODERN :
                     want == D2K_SHAPE_MODERN ? (uint8_t)D2K_SHAPE_LEGACY : 0;
+    /* Earlier catalogs have only the general slot. It remains a candidate
+       for an early SNI, with its own full verification before promotion. */
+    if (quic && want==D2K_LINK_SHAPE_QUIC_EARLY) cross=D2K_LINK_SHAPE_QUIC;
     /* Подозрение с потока ПОД планом: этот план не исключается вслепую, а
        испытывается ПЕРВЫМ с проверкой бюджета (задача 55, §2.3). Прошёл —
        подозрение было ложным; оборвался — дальше по порядку. */
@@ -8735,7 +8831,7 @@ static size_t own_first_plans(d2k_sched *s, task *t, int fill) {
                 if (strcmp(bd->plan_id, p->id) || !bd->enabled || bd->level < 3 ||
                     bd->recheck_since || (encrypted_dns_task(t) ? !dns_binding_matches_task(bd,t) :
                                          (!same_addr && strcmp(bd->kind, "name"))) ||
-                    (encrypted_dns_task(t) && newer_target_binding(s->cat,bd)) ||
+                    ((same_addr || encrypted_dns_task(t)) && newer_target_binding(s->cat,bd)) ||
                     (bd->transport ? bd->transport : 6) != t->transport ||
                     (bd->family ? bd->family : 4) != t->family ||
                     (ech_replay ? !((bd->shape == want && !bd->ech_origin[0]) ||
@@ -8811,7 +8907,7 @@ static size_t own_first_plans(d2k_sched *s, task *t, int fill) {
     /* If all finalists come from the other TLS version, use an exact
        application proof only to break a cold tie before rank_batch.
        No binding, counters or success claims cross TLS versions. */
-    if (n > 1 && tiers[0] == 1 && !first[0] && cross && !t->ech_offer &&
+    if (n > 1 && tiers[0] == 1 && !first[0] && !quic && cross && !t->ech_offer &&
         !encrypted_dns_task(t) && t->trigger_shape == want) {
         const d2k_cat_binding *hint = bound_binding(s,t->name,6,t->family,cross);
         if (hint && hint->level >= 3 && !hint->ech_origin[0] &&
@@ -8860,8 +8956,9 @@ static const d2k_cat_plan *plan_by_id(const d2k_cat_box *b, const char *id);
  * verify_confirm): QUIC — QUIC, ECH-предложение — ECH, приветствие TLS 1.2 —
  * LEGACY, иначе профиль зонда (TLS 1.3). */
 static uint8_t clear_measured_shape(const task *t) {
+    if (t->transport == 17 && (!t->asked_shape || t->asked_shape==D2K_LINK_SHAPE_QUIC))
+        return quic_name_shape(t);
     if (t->asked_shape) { return t->asked_shape; }
-    if (t->transport == 17) { return (uint8_t)D2K_LINK_SHAPE_QUIC; }
     if (t->ech_offer) { return (uint8_t)D2K_LINK_SHAPE_ECH_TCP; }
     return d2k_hello_shape(t->trig, t->trig_len) == D2K_SHAPE_LEGACY
                ? (uint8_t)D2K_SHAPE_LEGACY : (uint8_t)SCHED_PROBE_SHAPE;
@@ -10328,13 +10425,15 @@ static uint8_t addr_binding_shape(const d2k_cat_binding *bd) {
     }
 }
 
-/* Several measured boxes may retain the history of one target. SET_NAME
- * and SET_ENDPOINT replace exact context slots (including service port): catalog traversal
+/* Several measured boxes may retain the history of one target. SET_NAME,
+ * QUIC SET_ADDR and SET_ENDPOINT replace exact context slots: catalog traversal
  * order must not let a weaker confirmation overwrite the chosen one
  * (binding_beats: budget passed first, then newest). */
 static int newer_target_binding(const d2k_catalog *cat, const d2k_cat_binding *bd) {
     int service = !strcmp(bd->kind, "service");
-    if (strcmp(bd->kind, "name") != 0 && !service) return 0;
+    int quic_addr = bd->transport == 17 && bd->shape == D2K_LINK_SHAPE_QUIC &&
+                    !strcmp(bd->kind, "addr") && !bd->server_port;
+    if (strcmp(bd->kind, "name") != 0 && !service && !quic_addr) return 0;
     for (size_t bi = 0; bi < cat->n_boxes; bi++) {
         const d2k_cat_box *box = &cat->boxes[bi];
         for (size_t j = 0; j < box->n_binds; j++) {
@@ -11283,7 +11382,7 @@ static void select_resource_path(d2k_sched *s, task *t) {
     const d2k_cat_binding *best = NULL;
     /* QUIC bindings are stored with D2K_LINK_SHAPE_QUIC (verify_confirm);
        a QUIC Initial never parses as a TLS hello shape. */
-    uint8_t shape = t->transport == 17 ? (uint8_t)D2K_LINK_SHAPE_QUIC
+    uint8_t shape = t->transport == 17 ? quic_name_shape(t)
                                        : (uint8_t)d2k_hello_shape(t->trig, t->trig_len);
     for (size_t bi = 0; bi < s->cat->n_boxes; bi++)
         for (size_t j = 0; j < s->cat->boxes[bi].n_binds; j++) {
@@ -14865,6 +14964,24 @@ static int rx_stall_sample(const flow_watch *fw,const char *name,const d2k_ev *e
         ci->orig_pkts>=fw->orig_pkts && ci->orig_bytes>=fw->orig_bytes;
 }
 
+/* The OS can reset an already stalled connection before two copies of
+   the same segment reach the late observer. Only count activity sampled
+   before the RST. Keep this separate from actual data retry evidence. */
+static int tx_wait_at_close(const flow_watch *w,const char *name,const d2k_ev *ev,
+                            const d2k_ct_info *ci) {
+    return w && ev->transport==6 && ev->code==D2K_SUSPECT_RST_AFTER_APP &&
+        ev->planned==D2K_LINK_PLANNED_YES && ev->execution_id &&
+        w->execution_id==ev->execution_id && !w->binding.temporary &&
+        d2k_binding_equal(&w->binding,&ev->execution_binding) &&
+        !memcmp(w->plan_id,ev->plan_id,sizeof w->plan_id) && !strcmp(name,w->target) &&
+        (!ev->flow_incarnation || (w->flow_incarnation==ev->flow_incarnation &&
+             !memcmp(w->flow_epoch,ev->flow_epoch,sizeof w->flow_epoch))) &&
+        w->had_reply && w->sil_steps && w->reply_bytes>=D2K_VOL_MIN_KB*1024u &&
+        w->orig_pkts>=w->sil_orig && w->orig_pkts-w->sil_orig>=3 &&
+        ci->orig_pkts>=w->orig_pkts && ci->orig_bytes>=w->orig_bytes &&
+        ci->reply_pkts==w->reply_pkts && ci->reply_bytes==w->reply_bytes;
+}
+
 static int flowwatch_cut_kb(d2k_sched *s,const d2k_ev *ev,task *admit,int *close_kb) {
     const char *name=admit?admit->name:NULL;
     *close_kb=0;
@@ -14885,6 +15002,7 @@ static int flowwatch_cut_kb(d2k_sched *s,const d2k_ev *ev,task *admit,int *close
         d2k_ct_info ci;
         memset(&ci, 0, sizeof ci);
         if (s->ct_query(&tup, &ci) == 0 && ci.counters_known) {
+            if(admit)admit->tx_wait_at_close=tx_wait_at_close(fw,name,ev,&ci);
             if(admit && rx_stall_sample(fw,name,ev,&ci)) {
                 admit->boundary.slot=(uint8_t)(fw-s->flowwatch);
                 admit->boundary.packets=(uint8_t)ev->num;
@@ -15063,6 +15181,46 @@ static int rx_priority_retry(d2k_sched *s,task *old,flow_watch *w,const d2k_ct_i
 skip:
     task_reset(s,t);
     return 0;
+}
+
+/* A QUIC ECH watcher owns an address binding. A second address can
+   legitimately have no plan even though its public name is identical.
+   Legacy snapshots without a server cannot establish that distinction. */
+static int uncovered_quic_ech_slot(const d2k_sched *s, const task *t, const d2k_ev *ev) {
+    if (t->state != T_WATCHING || !quic_ech_address(t) ||
+        ev->planned != D2K_LINK_PLANNED_NO ||
+        ev->client_shape != D2K_LINK_SHAPE_QUIC ||
+        (ev->code != D2K_SUSPECT_SILENT && ev->code != D2K_SUSPECT_QUIC_STALL)) return -1;
+    char ip[INET6_ADDRSTRLEN];
+    uint16_t port;
+    server_of(ev, ip, sizeof ip, &port);
+    if (!port || !strcmp(t->ip, ip)) return -1;
+    int slot = quic_named_find(s, t->name, t->family, ip, port);
+    if (slot < 0 || !s->quic_named[slot].endpoint.port || !s->quic_named[slot].ech ||
+        bound_binding_key(s, "addr", ip, 17, t->family, D2K_LINK_SHAPE_QUIC)) return -1;
+    return slot;
+}
+
+/* An outer ECH flight gave no transfer verdict. A different client's
+   bare h3 snapshot can answer the question on its own, provided it
+   belongs to this exact new stall. No reclassification of ECH or
+   reuse of its proof. An unsolicited greeting alone never starts work. */
+static int fresh_h3_slot(d2k_sched *s, const char *name, const d2k_ev *ev) {
+    if (ev->transport!=17 || ev->code!=D2K_SUSPECT_QUIC_STALL ||
+        ev->client_shape!=D2K_LINK_SHAPE_QUIC || ev->planned!=D2K_LINK_PLANNED_NO) return -1;
+    target_cooldown *c=cooldown_find(s,name,17,ev->family);
+    if (!c || !c->quic_retryable || !c->quic_wait_h3 || c->quic_retried ||
+        !c->exhausted || c->challenge || ev_matches_flow(ev,&c->origin.quic_stalled_flow))
+        return -1;
+    char ip[INET6_ADDRSTRLEN]; uint16_t port;
+    server_of(ev,ip,sizeof ip,&port);
+    if (port!=443) return -1;
+    int slot=quic_named_find(s,name,ev->family,ip,port);
+    if (slot<0) return -1;
+    const __typeof__(s->quic_named[0]) *q=&s->quic_named[slot];
+    if (!q->endpoint.port || q->ech || q->observed_ms+SCHED_INCOMPLETE_BACKOFF_MS<=c->until_ms ||
+        !ev_matches_flow(ev,&q->flow) || !d2k_quic_offers_h3(q->bytes,q->len,name)) return -1;
+    return slot;
 }
 
 static int on_suspect_input(d2k_sched *s, const d2k_ev *ev, const char *found,
@@ -15258,6 +15416,8 @@ static int on_suspect_input(d2k_sched *s, const d2k_ev *ev, const char *found,
     }
     int endpoint_changed=0;
     int blocked=cooldown_blocks(s,name,ev->transport,ev->family,ev->code,ev,&cooldown_left_ms);
+    int public_slot = blocked ? fresh_h3_slot(s,name,ev) : -1;
+    if (public_slot>=0) blocked=0;
     if (ev->transport==6 && ev->code==D2K_SUSPECT_TCP_STALL) {
         task *waiting=task_of(s,name,ev->transport,ev->family);
         int move=0;
@@ -15497,11 +15657,20 @@ static int on_suspect_input(d2k_sched *s, const d2k_ev *ev, const char *found,
     if (t && t->state == T_RESTING && !t->deferred) {
         target_cooldown *rest = ev->transport == 17
             ? cooldown_find(s, name, ev->transport, ev->family) : NULL;
-        if (doh_find(s, name) ||
+        if (public_slot>=0 || doh_find(s, name) ||
             (rest && rest->quic_retryable && rest->quic_retried)) {
             task_reset(s, t);
             t = NULL;
         }
+    }
+    int ech_slot = t ? uncovered_quic_ech_slot(s, t, ev) : -1;
+    if (ech_slot >= 0) {
+        /* Retire only passive observation. Keep the first address installed
+           and let the standard admission path own the new signal. */
+        say(s, "по %s (QUIC, ECH) у другого адреса нет плана, проверяю отдельно, "
+               "привязку %s сохраняю", name, t->ip);
+        task_done(s, t);
+        t = NULL;
     }
     if (t) {
         /* Поиск уже идёт — но примета всё равно наша: отпечаток растёт по мере
@@ -15641,6 +15810,19 @@ static int on_suspect_input(d2k_sched *s, const d2k_ev *ev, const char *found,
     }
     proof_drop(s, t->name, t->transport, t->family);
     server_of(ev, t->ip, sizeof t->ip, &t->port);
+    int input_slot = public_slot>=0 ? public_slot : ech_slot;
+    if (input_slot >= 0) {
+        /* Freeze the admitted input. A later connection can replace both
+           the endpoint cache and a task's uncommitted snapshot. */
+        t->trig_len = s->quic_named[input_slot].len;
+        memcpy(t->trig, s->quic_named[input_slot].bytes, t->trig_len);
+        t->trig_snapped = 1;
+        if (public_slot>=0) {
+            target_cooldown *rest=cooldown_find(s,name,17,t->family);
+            if (rest) rest->quic_retried=1;
+            say(s,"по %s новый поток HTTP/3 допускает проверку передачи после неопределённого замера ECH",name);
+        }
+    }
     t->udp_snapshot_tuple=snapshot?*snapshot:(d2k_ct_tuple){0};
     t->udp_snapshot_ms=snapshot && udp_slot>=0?s->udp_ask[udp_slot].seen_ms:0;
     if (udp_slot>=0) {
@@ -16108,13 +16290,14 @@ static void on_shape(d2k_sched *s, const d2k_ev *ev) {
         if (d2k_qsnap_is(ev->shape, ev->shape_len)) {
             d2k_qsnap pack;
             if (d2k_qsnap_parse(ev->shape, ev->shape_len, &pack) != 0) { return; }
-            if (d2k_qsnap_sni(&pack, name, sizeof name) != 0) {
+            int ech = 0;
+            size_t chl = quic_pack_hello(&pack, name, sizeof name, &ech);
+            if (!chl) {
                 say(s, "снимок QUIC (%zu датаграмм, %zu байт) не складывается в целое "
                        "приветствие — обрывок ClientHello; цель мерится собственным "
                        "Initial (PROFILE)", pack.n, ev->shape_len);
                 return;
             }
-            int ech = quic_pack_ech(ev->shape, ev->shape_len);
             uint8_t fam = ev->family ? ev->family : 4;
             /* Целая многодатаграммная пачка клиента: ClientHello шире
                датаграммы. Если середину видимого SNI можно вырезать в одной
@@ -16137,14 +16320,17 @@ static void on_shape(d2k_sched *s, const d2k_ev *ev) {
                каждой повторной пачке того же имени журнал молчит минуту. */
             if (slot == nslot || s->quic_named[slot].observed_ms + 60000 < s->now_ms ||
                 (ech && admitted))
-                say(s, "по %s снят снимок QUIC: %zu датаграмм, %zu байт%s — мерю снятыми "
-                       "байтами клиента", name, pack.n, ev->shape_len, ech ? ", с ECH" : "");
+                say(s, "по %s снят снимок QUIC: %zu датаграмм, %zu байт%s, ClientHello %zu Б, "
+                       "сервер %s порт %u — мерю снятыми байтами клиента",
+                       name, pack.n, ev->shape_len, ech ? ", с ECH" : "", chl,
+                       endpoint.port ? endpoint.ip : "?", (unsigned)endpoint.port);
             if (slot == nslot) slot = s->quic_named_next++ % nslot;
             if (ech && admitted) {
                 /* Прежний «напрямую проходит» по этому имени мерился без ECH —
                    заготовкой. Он не говорит ничего о полёте клиента; отсрочку
                    снимаем один раз на допуск пачки, не на каждый повтор. */
-                if (cooldown_find(s, name, 17, fam)) {
+                target_cooldown *rest=cooldown_find(s,name,17,fam);
+                if (rest && !rest->challenge && !(rest->quic_retryable && rest->quic_wait_h3)) {
                     cooldown_clear(s, name, 17, fam);
                     say(s, "по %s клиент шлёт QUIC с ECH — прежний «напрямую проходит» "
                            "мерился без ECH; отсрочку снимаю, мерю пачкой клиента", name);
@@ -16154,6 +16340,10 @@ static void on_shape(d2k_sched *s, const d2k_ev *ev) {
             memcpy(s->quic_named[slot].bytes, ev->shape, ev->shape_len);
             s->quic_named[slot].len = ev->shape_len;
             s->quic_named[slot].endpoint = endpoint;
+            d2k_flowkey *flow=&s->quic_named[slot].flow;
+            flow->family=fam; flow->transport=17;
+            flow->a_port=ev->low_port; flow->b_port=ev->high_port;
+            memcpy(flow->a_ip,ev->low_ip,16); memcpy(flow->b_ip,ev->high_ip,16);
             s->quic_named[slot].family = fam;
             s->quic_named[slot].ech = (uint8_t)ech;
             s->quic_named[slot].observed_ms = s->now_ms;
@@ -16465,7 +16655,7 @@ static uint8_t record_input(const task *t) {
 }
 
 static uint8_t record_shape(const task *t) {
-    if (t->transport == 17) return (uint8_t)D2K_LINK_SHAPE_QUIC;
+    if (t->transport == 17) return quic_name_shape(t);
     if (t->ech_offer) return D2K_LINK_SHAPE_ECH_TCP;
     d2k_shape cs = d2k_hello_shape(t->trig, t->trig_len);
     return (uint8_t)(cs == D2K_SHAPE_LEGACY ? D2K_SHAPE_LEGACY : SCHED_PROBE_SHAPE);
@@ -17168,12 +17358,13 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
     /* A different address can update the name binding while the stalled
        client flow is still using the old plan. Keep the event identity. */
     int planned_quic = t->transport == 17 && t->trigger_planned == D2K_LINK_PLANNED_YES;
-    int planned_stall = planned_quic && t->trigger_code == D2K_SUSPECT_QUIC_STALL;
-    int check_h3 = (quic_measured_cut(t) ||
-        (planned_quic && (planned_stall || t->trigger_code == D2K_SUSPECT_SILENT))) &&
-        !t->by_addr && !t->quic_ech && t->trig_snapped &&
-        quic_snap_is_multi(t->trig, t->trig_len) && !t->quic_data_active &&
-        t->ver.replay_proof && t->ver.level == D2K_VER_HANDSHAKE;
+    int check_h3 = t->ver.replay_proof && t->ver.level == D2K_VER_HANDSHAKE &&
+        t->trig_snapped && !t->quic_data_active && quic_snap_is_multi(t->trig, t->trig_len) &&
+        quic_transfer_check(t);
+    /* A single reply followed by lost Initial retransmissions is reported
+       as SILENT. The very same flow and binding checks apply to its replay. */
+    int planned_stall = planned_quic && (t->trigger_code == D2K_SUSPECT_QUIC_STALL ||
+        (check_h3 && t->trigger_code == D2K_SUSPECT_SILENT));
     /* The current plan needs the same transfer check as a replacement.
        A stale event or a replay without an execution receipt cannot
        identify the plan that actually carried the stalled connection. */
@@ -17201,7 +17392,7 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
         t->own_first == 2 && t->bound_plan_id[0] && !strcmp(t->bound_plan_id, plan_id) &&
         t->ver.budget != D2K_BUDGET_PASSED) {
         t->bound_replay_only = t->transport==17 && t->trig_snapped &&
-            t->trigger_code==D2K_SUSPECT_QUIC_STALL && t->ver.replay_proof &&
+            (t->trigger_code==D2K_SUSPECT_QUIC_STALL || planned_stall) && t->ver.replay_proof &&
             t->ver.level==D2K_VER_HANDSHAKE;
         /* ПЛАН, ПОД КОТОРЫМ ШЁЛ ПОТОК ПОДОЗРЕНИЯ, снимает подозрение ТОЛЬКО
            пройденным бюджетом (ревью I-2). «Не применимо» — не измерение:
@@ -17354,7 +17545,7 @@ static void verify_confirm(d2k_sched *s, task *t, int64_t now_ms) {
        различает: привязываем к нему, и каждый адрес получает СВОЙ измеренный
        план. Поиск по-прежнему идёт по имени — меняется только то, чем
        помечено доказательство. */
-    int quic_ech_bind = t->transport == 17 && t->quic_ech && !t->by_addr && t->ip[0];
+    int quic_ech_bind = quic_ech_address(t);
     if (quic_ech_bind) {
         /* Старая привязка этого имени ушла бы вперёд адресной (имя ищется
            первым, plans.c) и закрыла бы её собой. */
@@ -17807,7 +17998,8 @@ static int bound_h3_pair(const d2k_sched *s, const task *t) {
     if (t->transport != 17 || t->port != 443 || t->by_addr ||
         t->trigger_code != D2K_SUSPECT_QUIC_STALL || t->trigger_planned != D2K_LINK_PLANNED_YES ||
         !t->bound_plan_id[0]) return 0;
-    const d2k_cat_binding *udp = bound_binding(s, t->name, 17, t->family, D2K_LINK_SHAPE_QUIC);
+    const d2k_cat_binding *udp = bound_binding(s,t->name,17,t->family,
+                                              quic_executed_shape(&t->trigger_binding));
     if (!udp || strcmp(t->bound_plan_id, udp->plan_id) || udp->budget != D2K_CAT_BUDGET_CUT) return 0;
     const d2k_cat_binding *tcp = bound_binding(s, t->name, 6, t->family, D2K_SHAPE_MODERN);
     return tcp && tcp->level >= 3 && tcp->budget == D2K_CAT_BUDGET_PASSED;
@@ -17838,7 +18030,7 @@ static int bound_h3_first_stall(const d2k_sched *s,const task *t) {
         t->unsent_code || t->ver_dropped0!=s->dropped_seen || !t->next_plan ||
         t->next_plan>t->n_plans || !d2k_rm_nonzero(t->trial_ack_id,D2K_TRIAL_ID_LEN) ||
         !d2k_binding_known(b) || b->kind!=D2K_BIND_NAME || b->temporary ||
-        b->family!=t->family || b->shape!=D2K_LINK_SHAPE_QUIC ||
+        b->family!=t->family || b->shape!=quic_executed_shape(b) ||
         t->trial_shape!=D2K_LINK_SHAPE_QUIC || strcmp(t->trigger_executed_plan,t->bound_plan_id))
         return 0;
     char id[40]; uint8_t wire[D2K_PLAN_ID_LEN];
@@ -21762,7 +21954,7 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                     search_report(s, t, now_ms, "probe-direct", "direct",
                                   "прямой замер показал чистый путь: обходить нечего");
                     if (t->vol.rx_direct_complete) {
-                        uint8_t shape = t->transport == 17 ? D2K_LINK_SHAPE_QUIC :
+                        uint8_t shape = t->transport == 17 ? quic_name_shape(t) :
                             t->ech_offer ? D2K_LINK_SHAPE_ECH_TCP :
                             d2k_hello_shape(t->trig, t->trig_len) == D2K_SHAPE_LEGACY ?
                             D2K_SHAPE_LEGACY : SCHED_PROBE_SHAPE;

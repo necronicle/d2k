@@ -149,6 +149,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
@@ -164,6 +165,7 @@
 #include "d2k_verify.h" /* D2K_VERIFY_HEADER_LIMIT */
 #include "d2k_ip6frag_send.h"
 #include "d2k_quic_arms.h"
+#include "d2k_hello.h"
 #include "d2k_ipfrag.h"
 #include "d2k_tls13core.h"
 #include "d2k_quicconn.h"
@@ -1754,6 +1756,7 @@ static void qp_snap_probe(const d2k_quic_arm_question *q, uint16_t port,
         fds[i].fd = qp_open_fresh(family, (struct sockaddr *)&addr, alen, 0, mark, &marked);
         if (fds[i].fd < 0 || !marked || qp_cancelled() ||
             qp_snap_send_pack(fds[i].fd, q, pack, len, mark)) goto done;
+        out->snap_sent++;
         a->deadline = qp_now_ms() + wait_ms;
     }
     while (pending && !qp_cancelled()) {
@@ -1809,6 +1812,7 @@ static void qp_snap_probe(const d2k_quic_arm_question *q, uint16_t port,
 done:
     for (int i = 0; i < D2K_QUIC_REPEATS; i++)
         if (fds[i].fd >= 0) close(fds[i].fd);
+    out->snap_pass = (unsigned)pass;
     if (pending || qp_cancelled()) {
         out->verdict = D2K_QAD_NOT_RUN;
         snprintf(out->reason, sizeof out->reason, "серия повторов снимка %s",
@@ -1831,9 +1835,10 @@ static d2k_quic_arm_data quic_arm_data(const d2k_quic_arm_question *q, const cha
     snprintf(d.reason, sizeof d.reason, "этап данных не начат");
     if (!q || q->control || !q->addr || !sni || !sni[0]) return d;
     if (q->snap && q->snap_len && q->form && q->form->n > 1) {
-        snprintf(d.note, sizeof d.note,
-                 "снимок клиента %u × %u байт, приманка перед каждым Initial",
-                 q->form->n, q->form->dgram_len);
+        snprintf(d.note, sizeof d.note, "снимок клиента %u × %u байт, %s",
+                 q->form->n, q->form->dgram_len,
+                 (q->blob && q->blob_len) || q->udplen || q->split || q->frag ?
+                    "план на первой датаграмме" : "прямой повтор");
         qp_snap_probe(q, port, wait_ms ? wait_ms : D2K_QUIC_RTT_WAIT_FLOOR_MS,
                       mark, &d);
         return d;
@@ -2738,6 +2743,32 @@ static int qp_interrupted(qp_budget *budget, d2k_vres *r) {
     return 0;
 }
 
+int d2k_quic_offers_h3(const uint8_t *bytes, size_t len, const char *name) {
+    if (!bytes || !len || len > D2K_SHAPE_MAX || !name || !*name) return 0;
+    uint8_t *rec = malloc(5 + len);
+    if (!rec) return 0;
+    d2k_qsnap flight;
+    size_t n = 0, used = 0;
+    char sni[256];
+    uint8_t protocols[256];
+    int h3 = 0;
+    if (d2k_qsnap_is(bytes, len)) {
+        if (d2k_qsnap_parse(bytes, len, &flight) ||
+            d2k_qsnap_client_hello(&flight, rec + 5, len, &n)) goto done;
+    } else if (d2k_quic_client_hello(bytes, len, rec + 5, len, &n)) goto done;
+    if (!n || d2k_quic_hello_name(rec + 5, n, sni, sizeof sni) || strcasecmp(name, sni))
+        goto done;
+    rec[0]=0x16; rec[1]=3; rec[2]=1; rec[3]=(uint8_t)(n>>8); rec[4]=(uint8_t)n;
+    if (d2k_hello_ech_offer(rec, 5+n, NULL) == 1 ||
+        d2k_hello_alpn(rec, 5+n, protocols, sizeof protocols, &used) != 1) goto done;
+    for (size_t i=0; i<used; i+=1+protocols[i]) {
+        if (protocols[i]==2 && !memcmp(protocols+i+1,"h3",2)) { h3=1; break; }
+    }
+done:
+    free(rec);
+    return h3;
+}
+
 /* base_only — только базовый вопрос (шаги 0 и 1: контроль живости и прямой
    зонд), задача 32; seed — исход этих двух шагов, уже снятый этим же входом:
    прогон берёт его вместо повторного опроса. */
@@ -2782,6 +2813,13 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
         arm->budget_pk = arm_budget;
         arm->prefer_known_handshake = prefer_known_handshake;
     }
+
+    /* On a blocked cold start an Initial can prove reachability only.
+       Keep the client's flight shape. HTTP/3 needs our own request streams. */
+    const int transfer = !base_only && data_cut == 1 && arm_budget && !handshake_replay_only &&
+        port == 443 && d2k_quic_offers_h3(trigger.bytes, trigger.len, sni);
+    const int name_in_first = transfer && trig_snap_ptr &&
+        d2k_quic_early_sni(trig_snap.dg[0],trig_snap.len[0],sni);
 
     /* ОДИН guard на весь класс "структурно непригодный вход" — было разведено
        на FLAKY и INCONCLUSIVE (находка 9 ревью, круг 2): эталон относит
@@ -3159,7 +3197,10 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                                 .can_ask=arm_budget_left, .limit_user=&start, .spent=arm_budget_spent,
                                 .path=arm_path[0]?arm_path:NULL, .no_split=arm_split_unfit,
                                 .need_complete=!snapshot_check, .measured_only=multi_form ? 0 : 1,
-                                .form=dq.form, .snap=dq.snap, .snap_len=dq.snap_len,
+                                .budget_pk=transfer ? arm_budget : 0,
+                                .name_in_first=name_in_first,
+                                .form=dq.form, .snap=transfer ? trig_snap_ptr : dq.snap,
+                                .snap_len=transfer && trig_snap_ptr ? trigger.len : dq.snap_len,
                                 .profile_blob=profile_blob, .profile_copies=profile_copies};
                             *arm = d2k_quic_strategy_measure(&context, port, trigger, control,
                                                              dyn_wait, mark);
@@ -3315,7 +3356,9 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                             .path=arm_path[0]?arm_path:NULL,
                             .no_split=arm_split_unfit,
                             .need_complete=1, .budget_pk=dq.budget_pk,
-                            .form=dq.form, .snap=dq.snap, .snap_len=dq.snap_len};
+                            .name_in_first=name_in_first,
+                            .form=dq.form, .snap=transfer ? trig_snap_ptr : dq.snap,
+                            .snap_len=transfer && trig_snap_ptr ? trigger.len : dq.snap_len};
                         arm->data_cut_seen = 1;
                         if (data_cut == 2) {
                             /* Перепроверка перед снятием запрета QUIC: нужен
@@ -3396,7 +3439,10 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                                 .path=arm_path[0]?arm_path:NULL,
                                 .no_split=arm_split_unfit,
                                 .form=trig_has_form?&trig_form:NULL,
-                                .snap=trig_snap_ptr, .snap_len=trig_snap_ptr?trigger.len:0};
+                                .need_complete=transfer, .budget_pk=transfer ? arm_budget : 0,
+                                .name_in_first=name_in_first,
+                                .snap=trig_snap_ptr,
+                                .snap_len=trig_snap_ptr ? trigger.len : 0};
                             if (budget_left(&start)) {
                                 /* Задача 40: сначала вопросы стратегии
                                    (остаточное разрешение, разрез CRYPTO),
@@ -3425,7 +3471,10 @@ static d2k_vres classify_run(const char *ip, uint16_t port, const char *sni,
                         const d2k_quic_arm_step *last = arm && arm->original && arm->n_trace &&
                             arm->kind!=D2K_QA_NOT_FOUND && arm->kind!=D2K_QA_FLAKY
                             ? &arm->trace[arm->n_trace-1] : NULL;
-                        int ready = last && last->answered == D2K_QUIC_REPEATS && !last->not_measured;
+                        /* A complete transfer also needs the client flight
+                           to pass on all three fresh ports before verify. */
+                        int ready = last && !last->not_measured &&
+                            last->answered == D2K_QUIC_REPEATS;
                         if (ready && last->data == D2K_QAD_SERVER_HELLO)
                             reason_append(&r,"; повтор снимка дал ServerHello, передача HTTP/3 не измерена");
                         else if (ready && last->data == D2K_QAD_PASS) reason_append(&r,"; кандидат прошёл этап данных — дальнейшие вопросы не нужны");

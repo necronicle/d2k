@@ -3833,6 +3833,91 @@ static int client_at_close(const d2k_ct_tuple *tuple,d2k_ct_info *info) {
     return 0;
 }
 
+/* On Android the old watch opened at +24s, between two identical
+   78-byte transmissions (+19s and +38s). A zero-byte ACK followed
+   at +48s. There must be a live observer before the first of the pair. */
+static void planned_late_watch(void) {
+    enum { DATA, ACK, IDLE, DIRECT, OTHER_PORT, REPLY, TEMPORARY, NO_STATE };
+    for(int mode=DATA;mode<=NO_STATE;mode++) for(int phase=0;phase<5;phase++) {
+        int fd[2];
+        if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)){CHECK(0);return;}
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+        d2k_sched_set_ct_query(s,client_at_close);
+        s->now_ms=1000;s->clock_seen=1;
+        d2k_ev e={.transport=6,.family=6,.low_port=mode==OTHER_PORT?853:443,
+            .high_port=56785,.client_side=D2K_CLIENT_SIDE_HIGH,.kind=D2K_EV_APPLIED,
+            .execution_id=mode==DIRECT?0:7};
+        e.execution_binding.temporary=mode==TEMPORARY;
+        inet_pton(AF_INET6,"2001:db8::2",e.low_ip);
+        inet_pton(AF_INET6,"2001:db8::3",e.high_ip);
+        flowwatch_add(s,&e,"example.org",0);
+        flow_watch *w=flowwatch_find_ev(s,&e,NULL);
+        close_counters=(d2k_ct_info){.orig_pkts=90,.orig_bytes=8400,.reply_pkts=127,
+            .reply_bytes=150253,.counters_known=1,.tcp_state_known=mode!=NO_STATE,
+            .tcp_state=D2K_CT_TCP_ESTABLISHED};
+        for(int i=0;i<3;i++) {
+            s->now_ms=1000+phase*1000+i*5000;
+            if(i && mode!=IDLE && (i==2 || phase<4)) {
+                close_counters.orig_pkts++;
+                close_counters.orig_bytes+=mode==ACK?72:150;
+            }
+            if(i==2 && mode==REPLY) {
+                close_counters.reply_pkts++;
+                close_counters.reply_bytes+=72;
+            }
+            flowwatch_tick(s,s->now_ms);
+            CHECK(w && !!w->obs_asked_ms==(i==2 && mode==DATA));
+            CHECK(!task_of(s,"example.org",6,6));
+        }
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+    }
+}
+
+/* macOS times out with a local RST before the observer sees two
+   copies. This can strengthen the next verification on that flow, but
+   can never manufacture a retransmission or disqualify a candidate. */
+static void planned_close_verify(void) {
+    enum { SAME, IDLE, RESUMED, RESET, NEW_FLOW, OTHER_PLAN, OTHER_EXECUTION, OLD_BINDING,
+           TEMPORARY, DIRECT, NO_GAP, UNKNOWN, NO_REPLY };
+    for(int mode=SAME;mode<=NO_REPLY;mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        d2k_sched_set_ct_query(s,client_at_close);
+        task *t=fixture(s);
+        t->transport=6;t->port=443;t->family=6;
+        t->trigger_code=D2K_SUSPECT_RST_AFTER_APP;
+        t->trigger_planned=mode==DIRECT ? D2K_LINK_PLANNED_NO : D2K_LINK_PLANNED_YES;
+        d2k_ev e={.transport=6,.family=6,.low_port=443,.high_port=55176,
+            .client_side=D2K_CLIENT_SIDE_HIGH,.kind=D2K_EV_APPLIED,.execution_id=8,
+            .plan_id={1},.flow_incarnation=11,.flow_epoch={1},.planned=t->trigger_planned};
+        e.execution_binding=(d2k_binding_context){.kind=D2K_BIND_NAME,.family=6,
+            .shape=D2K_LINK_SHAPE_ECH_TCP,.epoch={1},.generation=41};
+        e.execution_binding.temporary=mode==TEMPORARY;
+        inet_pton(AF_INET6,"2001:db8::3",e.low_ip);
+        inet_pton(AF_INET6,"2001:db8::8",e.high_ip);
+        flowwatch_add(s,&e,t->name,0);
+        flow_watch *w=flowwatch_find_ev(s,&e,NULL);
+        CHECK(w!=NULL);
+        w->reply_bytes=150325;w->reply_pkts=141;w->had_reply=mode!=NO_REPLY;
+        w->orig_bytes=9690;w->orig_pkts=136;w->sil_steps=mode==NO_GAP?0:1;
+        w->sil_orig=mode==IDLE?136:132;
+        close_counters=(d2k_ct_info){.orig_pkts=137,.orig_bytes=9750,.reply_pkts=141,
+            .reply_bytes=150325,.counters_known=mode!=UNKNOWN};
+        if(mode==RESUMED){close_counters.reply_pkts++;close_counters.reply_bytes+=1200;}
+        if(mode==RESET)close_counters.orig_pkts=12;
+        if(mode==NEW_FLOW)e.flow_incarnation++;
+        if(mode==OTHER_PLAN)e.plan_id[0]++;
+        if(mode==OTHER_EXECUTION)e.execution_id++;
+        if(mode==OLD_BINDING)e.execution_binding.generation++;
+        e.kind=D2K_EV_SUSPECT;e.code=t->trigger_code;
+        (void)flowwatch_cut_kb(s,&e,t,&t->rx_close_kb);
+        CHECK((recheck_https_reuse(t)==D2K_REUSE_TX)==(mode==SAME));
+        CHECK(!t->flow_data_retry);
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
 /* A probe and even one bound response still say nothing about the
    transfer on a fresh connection from the client that triggered it. */
 static void client_recovery_clock(void) {
@@ -4721,6 +4806,101 @@ static d2k_ver_result stall_h3_probe(int fd,const char *ip,uint16_t port,
         .body_complete=stall_h3_complete,.budget=D2K_BUDGET_PASSED};
 }
 
+/* A cold browser flight was accepted after ServerHello alone. The client
+   finished stream 0 but stream 4 never got headers on the same connection. */
+static void cold_h3_reuse(void) {
+    enum { SECOND_STALL, COMPLETE, CHALLENGE, NO_RECEIPT, OTHER_ALPN, OUTER_ECH, EARLY, LAST };
+    for(int mode=0;mode<LAST;mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        d2k_sched_set_say(s,collect,NULL);
+        uint8_t a[1500],b[1500];size_t n[2]={0};const uint8_t *d[2]={a,b};
+        CHECK(!d2k_test_pq_alpn(t->name,mode==OTHER_ALPN?"custom-h3":"h3",mode==EARLY,a,n,b,n+1));
+        t->trig_len=d2k_qsnap_pack(d,n,2,t->trig,sizeof t->trig);
+        CHECK(quic_snap_is_multi(t->trig,t->trig_len));
+        t->transport=17;t->trigger_shape=D2K_LINK_SHAPE_QUIC;
+        t->trigger_code=D2K_SUSPECT_SILENT;t->trigger_planned=D2K_LINK_PLANNED_NO;
+        t->trig_snapped=1;t->quic_ech=mode==OUTER_ECH;
+        t->state=T_VERIFY;t->own_first=2;
+        t->trial_installed=t->ver_ok=t->next_plan=t->n_plans=1;
+        strcpy(t->plans[0],"probe-at-start");
+        t->ver.replay_proof=1;t->ver.level=D2K_VER_HANDSHAKE;
+        verify_confirm(s,t,1000);
+        if(mode==OTHER_ALPN || mode==OUTER_ECH) {
+            CHECK(!t->quic_data_slot && cat.n_boxes);
+        } else {
+            CHECK(!cat.n_boxes && !t->report_closed && t->state==T_PLANNING);
+            CHECK(t->quic_data_slot==1 && !t->trial_installed && !t->next_plan);
+            if(t->quic_data_slot) {
+                t->next_plan=1;quic_data_begin(t,t->plans[0]);
+                CHECK(t->quic_data_active);
+                t->state=T_VERIFY;t->trial_installed=1;t->ver_ok=mode!=NO_RECEIPT;
+                t->ver=(d2k_ver_result){.fd=-1,.level=D2K_VER_APPLICATION,.status=200,
+                    .body_complete=1,.cloudflare_challenge=mode==CHALLENGE,.budget_requests=2,
+                    .budget=mode==SECOND_STALL?D2K_BUDGET_CUT:D2K_BUDGET_PASSED};
+                verify_confirm(s,t,2000);
+                CHECK((cat.n_boxes>0)==(mode==COMPLETE || mode==EARLY));
+                if ((mode==COMPLETE || mode==EARLY) && cat.n_boxes) {
+                    uint8_t shape=mode==EARLY ? D2K_LINK_SHAPE_QUIC_EARLY : D2K_LINK_SHAPE_QUIC;
+                    CHECK(cat.boxes[0].n_binds==1 && cat.boxes[0].binds[0].shape==shape);
+                    CHECK(probe_shape(t)==D2K_LINK_SHAPE_QUIC);
+                }
+            }
+        }
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
+/* Both variants of one origin survive a save, reload and independent
+   CLEAR decision, regardless of which client connected last. */
+static void h3_name_roundtrip(void) {
+    const char *host="summary.example";
+    const uint8_t shape[]={D2K_LINK_SHAPE_QUIC,D2K_LINK_SHAPE_QUIC_EARLY};
+    const char *plans[]={"d2k-plan 1 1\nproto udp quic\ndelay 10000\n",
+                         "d2k-plan 1 1\nproto udp quic\ndelay 15000\n"};
+    for(int reverse=0;reverse<2;reverse++) {
+        d2k_catalog cat={0};
+        for(int i=0;i<2;i++) {
+            int early=i^reverse;
+            char id[40];uint8_t wire[D2K_PLAN_ID_LEN];
+            plan_ident(plans[early],id,sizeof id,wire);
+            CHECK(!bind_confirmed(&cat,"box-quic",id,plans[early],"quic",host,"name",17,4,
+                shape[early],0,D2K_VERBY_PROBE,D2K_INPUT_CLIENT,1000+i,NULL,NULL,NULL));
+        }
+        CHECK(cat.n_boxes==1 && cat.boxes[0].n_binds==2);
+        char file[]="/tmp/d2k-quic-slots-XXXXXX",err[192]={0};
+        int fd=mkstemp(file);
+        CHECK(fd>=0);
+        if(fd<0){d2k_catalog_free(&cat);return;}
+        close(fd);
+        CHECK(!d2k_catalog_save(&cat,file,err,sizeof err));
+        d2k_catalog_free(&cat);
+        memset(&cat,0,sizeof cat);
+        CHECK(!d2k_catalog_load(file,&cat,err,sizeof err));
+        CHECK(!unlink(file));
+        CHECK(cat.n_boxes==1 && cat.boxes[0].n_binds==2);
+        if(cat.n_boxes==1 && cat.boxes[0].n_binds==2)for (int early=0;early<2;early++) {
+            d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+            task *t=fixture(s);
+            uint8_t a[1500],b[1500];size_t n[2]={0};const uint8_t *parts[]={a,b};
+            CHECK(!d2k_test_pq_alpn(host,"h3",early,a,n,b,n+1));
+            t->transport=17;t->trig_snapped=1;t->trigger_shape=D2K_LINK_SHAPE_QUIC;
+            t->trig_len=d2k_qsnap_pack(parts,n,2,t->trig,sizeof t->trig);
+            CHECK(own_first_plans(s,t,1)==(size_t)(1+early));
+            CHECK(!strcmp(t->plans[0],plans[early]));
+            uint8_t measured=clear_measured_shape(t);
+            CHECK(measured==shape[early]);
+            for(int i=0;i<2;i++) {
+                const d2k_cat_binding *bd=&cat.boxes[0].binds[i];
+                CHECK(clear_binding_matches(bd,t,measured)==(bd->shape==shape[early]));
+            }
+            d2k_sched_free(s);
+        }
+        d2k_catalog_free(&cat);
+    }
+}
+
 static void stalled_multi_case(int mode) {
     d2k_catalog cat={0};
     d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
@@ -4734,16 +4914,21 @@ static void stalled_multi_case(int mode) {
     t->trigger_code=D2K_SUSPECT_QUIC_STALL;t->trigger_planned=D2K_LINK_PLANNED_YES;
     t->trig_snapped=1;t->state=T_VERIFY;t->own_first=2;
     t->trial_installed=t->ver_ok=t->next_plan=t->n_plans=1;
-    if(mode==8 || mode==9) t->trigger_code=D2K_SUSPECT_SILENT;
+    if(mode==8 || mode==9 || mode>=12) t->trigger_code=D2K_SUSPECT_SILENT;
     if(mode==9) t->trigger_planned=D2K_LINK_PLANNED_NO;
     strcpy(t->plans[0],"probe-after-stall");
     strcpy(t->bound_plan_id,"plan-01234567");
     char id[40];plan_ident(t->plans[0],id,sizeof id,t->ver_plan_id);
     strcpy(t->trigger_executed_plan,mode ? "plan-76543210" : id);
-    if(mode==10) {
+    /* A single response to a flight of Initials followed by silence is
+       SILENT. It can still be the installed plan. A missing execution
+       receipt or a replaced binding must not get the same privilege. */
+    if(mode==10 || mode==12 || mode==13) {
         strcpy(t->trigger_executed_plan,id);
         strcpy(t->bound_plan_id,id);
     }
+    if(mode==13)t->trigger_executed_plan[0]=0;
+    if(mode==14)strcpy(t->trigger_executed_plan,id);
     if(mode==11) {
         /* An unplanned client stalled. Both direct H3 checks reproduced
            the cut before we selected a known plan for the first time. */
@@ -4760,8 +4945,10 @@ static void stalled_multi_case(int mode) {
         d2k_sched_free(s);d2k_catalog_free(&cat);return;
     }
     CHECK(!cat.n_boxes && !t->report_closed && t->state==T_PLANNING);
-    CHECK(!t->trial_installed && t->next_plan==(mode ? 0u : 1u));
-    if(mode && t->next_plan==0) {
+    int recheck=mode!=0 && mode!=13 && mode!=14;
+    CHECK(!t->trial_installed && t->next_plan==(recheck ? 0u : 1u));
+    if(!recheck)CHECK(!t->quic_data_slot);
+    if(recheck && t->next_plan==0) {
         CHECK(!t->ver_ok && !t->ver_seen && t->quic_data_slot==1);
         t->next_plan=1;
         quic_data_begin(t,mode==2 ? "other-plan" : t->plans[0]);
@@ -4783,7 +4970,7 @@ static void stalled_multi_case(int mode) {
             t->ver_ok=mode!=4;
             if(mode==5)t->ver.budget=D2K_BUDGET_NOT_CHECKED;
             verify_confirm(s,t,2000);
-            if(mode==1 || mode==8 || mode==10 || mode==11) {
+            if(mode==1 || mode==8 || mode==10 || mode==11 || mode==12) {
                 CHECK(cat.n_boxes && strstr(rows,"outcome=probe-confirmed"));
             } else {
                 CHECK(!cat.n_boxes && !t->report_closed && t->state==T_PLANNING);
@@ -4836,6 +5023,14 @@ static void stalled_profile(enum h3_start start) {
     d2k_sched_ver_hook=saved;
 }
 
+static int reuse_probe_budget;
+static d2k_ver_result reuse_probe(int fd,const char *ip,uint16_t port,
+    uint8_t transport,const char *name,int deadline,size_t wire,uint8_t shape) {
+    (void)generic_worker_probe(fd,ip,port,transport,name,deadline,wire,shape);
+    return (d2k_ver_result){.fd=-1,.level=D2K_VER_APPLICATION,.body_complete=1,
+                            .status=200,.budget=reuse_probe_budget};
+}
+
 /* A new HTTPS connection is only asked for the extra response on a
    previously planned flow that failed late. DNS has its own contract. */
 static void late_https_reuse_scope(void) {
@@ -4857,6 +5052,16 @@ static void late_https_reuse_scope(void) {
     CHECK(!recheck_https_reuse(t));
     t->ech_replay=0;strcpy(t->ech_origin,"witness.example");
     CHECK(recheck_https_reuse(t));
+    t->trigger_code=D2K_SUSPECT_LATE_SILENCE;
+    CHECK(recheck_https_reuse(t)==D2K_REUSE_NEXT);
+    t->flow_data_retry=1;
+    CHECK(recheck_https_reuse(t)==D2K_REUSE_TX);
+    t->trigger_planned=D2K_LINK_PLANNED_NO;
+    CHECK(!recheck_https_reuse(t));
+    t->trigger_planned=D2K_LINK_PLANNED_YES;
+    t->trigger_code=D2K_SUSPECT_RST_AFTER_APP;
+    CHECK(recheck_https_reuse(t)==D2K_REUSE_NEXT);
+    t->trigger_code=D2K_SUSPECT_LATE_SILENCE;
     t->ech_offer=0;t->ech_origin[0]=0;
     t->dns_dot=1;
     CHECK(!recheck_https_reuse(t));
@@ -4865,6 +5070,25 @@ static void late_https_reuse_scope(void) {
     t->by_addr=0;t->transport=17;
     CHECK(!recheck_https_reuse(t));
     free(t);
+    d2k_sched_ver_fn saved=d2k_sched_ver_hook;
+    d2k_sched_ver_hook=reuse_probe;
+    for(int mode=0;mode<5;mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *q=fixture(s);
+        q->transport=6;q->state=T_VERIFY;q->job=JOB_VERIFY;q->trial_installed=1;
+        worker_arg *arg=calloc(1,sizeof *arg);
+        arg->s=s;arg->t=q;arg->use_fd=-1;arg->budget=25;
+        arg->tcp_reuse=mode==4 ? D2K_REUSE_NEXT : D2K_REUSE_TX;
+        reuse_probe_budget=mode==4 ? D2K_BUDGET_NOT_APPLICABLE : mode;
+        generic_worker_calls=0;
+        worker_run(arg);free(arg);
+        CHECK(generic_worker_calls==1);
+        CHECK(!!q->ver.unsupported==(mode==D2K_BUDGET_NOT_APPLICABLE || mode==D2K_BUDGET_NOT_CHECKED));
+        CHECK(q->ver.budget==reuse_probe_budget);
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+    d2k_sched_ver_hook=saved;
 }
 
 static void repeated_quic_case(int mode) {
@@ -5009,6 +5233,225 @@ static void quic_delayed_stall(void) {
     CHECK(t->trig_snapped && t->trig_len==len && !memcmp(t->trig,saved,len));
     d2k_sched_free(s);
     d2k_catalog_free(&cat);
+}
+
+/* Catalog order must not change which plan reaches a QUIC address. */
+static void quic_address_history(void) {
+    for (int reverse=0;reverse<2;reverse++) {
+        int fd[2];
+        if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)){CHECK(0);return;}
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+        task *t=fixture(s);
+        t->transport=17;t->family=6;t->quic_ech=1;t->trig_snapped=1;
+        t->trigger_shape=D2K_LINK_SHAPE_QUIC;
+        t->trigger_planned=D2K_LINK_PLANNED_YES;
+        strcpy(t->ip,"2001:db8::1");
+        uint8_t first[1500],second[1500];size_t sizes[2]={0};
+        const uint8_t *parts[]={first,second};
+        CHECK(!d2k_test_pq_initials(t->name,first,sizes,second,sizes+1));
+        t->trig_len=d2k_qsnap_pack(parts,sizes,2,t->trig,sizeof t->trig);
+        for(int i=0;i<2;i++) {
+            int recent=i^reverse;
+            const char *id=recent?"newer":"older";
+            char plan[160];
+            snprintf(plan,sizeof plan,"d2k-plan 1 6\nid 00000000000000000000000000000000\n"
+                     "proto udp quic\ndelay %d\n",recent?15000:10000);
+            CHECK(!bind_confirmed(&cat,id,id,plan,"quic",t->ip,"addr",17,6,
+                D2K_LINK_SHAPE_QUIC,0,D2K_VERBY_REPLAY_HANDSHAKE,D2K_INPUT_CLIENT,
+                recent?42:1,NULL,NULL,NULL));
+        }
+        CHECK(cat.n_boxes==2);
+        for(int mode=0;mode<4;mode++) {
+            d2k_cat_binding *newer=cat.boxes[1-reverse].binds;
+            newer->recheck_since=mode==1;
+            newer->budget=mode==2?D2K_CAT_BUDGET_CUT:D2K_CAT_BUDGET_UNCHECKED;
+            if(mode==3) {
+                /* The persisted wall clock has only second precision. */
+                newer->confirmed=1;
+                cat.boxes[reverse].binds[0].successes=2;
+            }
+            const char *id=mode?"older":"newer";
+            const d2k_cat_binding *bd=bound_binding_key(s,"addr",t->ip,17,6,D2K_LINK_SHAPE_QUIC);
+            CHECK(bd && !strcmp(bd->plan_id,id));
+            CHECK(!d2k_sched_sync(s));
+            (void)d2k_sched_sync_step(s);
+            CHECK(s->sync_sent==1 && !s->sync_skipped);
+            CHECK(own_first_plans(s,t,0)==1);
+            CHECK(!strcmp(t->bound_plan_id,id));
+        }
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+    }
+}
+
+/* A two-datagram test greeting with an opaque ECH extension. */
+static size_t summary_ech_flight(const char *name, uint8_t *out, size_t cap, size_t total) {
+    uint8_t ch[2150],a[1500],b[1500],dcid[8]={1,2,3,4,5,6,7,8};
+    size_t n=d2k_test_pq_ech_hello(ch,sizeof ch,name,total,0);
+    if(n<=D2K_TEST_PQ_CUT)return 0;
+    const uint8_t *dg[]={a,b};
+    size_t sizes[]={d2k_test_pq_dgram(dcid,0,0,ch,D2K_TEST_PQ_CUT,a,sizeof a),
+        d2k_test_pq_dgram(dcid,1,D2K_TEST_PQ_CUT,ch+D2K_TEST_PQ_CUT,n-D2K_TEST_PQ_CUT,b,sizeof b)};
+    return d2k_qsnap_pack(dg,sizes,2,out,cap);
+}
+
+/* Exercise the real queue and worker without making a network request.
+   Keep the result inconclusive. Only the measured input is under test. */
+static d2k_vres summary_quic_input(const char *ip, uint16_t port, const char *name,
+        d2k_hello trigger, d2k_hello control, uint32_t mark, d2k_quic_arm *arm) {
+    (void)control;(void)mark;
+    int matched=(!strcmp(ip,"2001:db8::2") || !strcmp(ip,"192.0.2.2")) &&
+        (port==443 || port==8443) && !strcmp(name,"summary.example") &&
+        arm && arm->handshake_replay_only && quic_pack_ech(trigger.bytes,trigger.len);
+    return (d2k_vres){.verdict=D2K_V_OPAQUE,.probes=matched};
+}
+
+/* A confirmed ECH address and a different, uncovered address can have
+   the same public name. Reproduce the phone's second connection. */
+/* A public h3 client failed on the same service shortly after another
+   client's outer ECH snapshot gave no data verdict. */
+static void quic_public_after_replay(void) {
+    enum { FRESH, OLD_FLOW, WRONG_FLOW, WRONG_HOST, SAME_ECH, NOT_H3,
+           NO_EVIDENCE, CLEAR, NO_PORT, STALE, PLANNED, ALREADY_TRIED };
+    for(int mode=FRESH;mode<=ALREADY_TRIED;mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        const char *name="summary.example";
+        t->family=6;t->transport=17;t->port=443;t->state=T_RESTING;
+        strcpy(t->ip,"2001:db8::1");t->quic_ech=t->trig_snapped=1;
+        t->trigger_shape=D2K_LINK_SHAPE_QUIC;t->trigger_code=D2K_SUSPECT_QUIC_STALL;
+        t->trigger_planned=D2K_LINK_PLANNED_NO;
+        t->trig_len=summary_ech_flight(name,t->trig,sizeof t->trig,0);
+        t->res.verdict=mode==CLEAR?D2K_V_CLEAR:D2K_V_INCONCLUSIVE;
+        t->arm.data_cut=mode==NO_EVIDENCE?0:1;
+        t->trigger_flow=(d2k_flowkey){.transport=17,.family=6,.a_port=443,.b_port=46001};
+        inet_pton(AF_INET6,t->ip,t->trigger_flow.a_ip);
+        inet_pton(AF_INET6,"2001:db8::5",t->trigger_flow.b_ip);
+        s->meas_limit=0;
+        cooldown_record(s,t,mode==CLEAR?1:2);
+        target_cooldown *cool=cooldown_find(s,name,17,6);
+        CHECK(cool && cool->until_ms>s->now_ms);
+        if(mode==ALREADY_TRIED && cool)cool->quic_retried=1;
+        s->now_ms+=32000;
+        d2k_ev e={.kind=D2K_EV_SUSPECT,.transport=17,.family=6,.low_port=443,
+            .high_port=mode==OLD_FLOW?46001:46002,.client_side=D2K_CLIENT_SIDE_HIGH,
+            .client_shape=D2K_LINK_SHAPE_QUIC,.code=D2K_SUSPECT_QUIC_STALL,
+            .planned=mode==PLANNED?D2K_LINK_PLANNED_YES:D2K_LINK_PLANNED_NO};
+        memcpy(e.low_ip,t->trigger_flow.a_ip,16);memcpy(e.high_ip,t->trigger_flow.b_ip,16);
+        d2k_ev f=e;f.kind=D2K_EV_SHAPE;
+        if(mode==WRONG_FLOW)f.high_port++;
+        if(mode==NO_PORT)f.low_port=0;
+        uint8_t a[1500],b[1500];size_t n[2]={0};const uint8_t *parts[]={a,b};
+        CHECK(!d2k_test_pq_alpn(mode==WRONG_HOST?"another.example":name,
+              mode==NOT_H3?"not-h3":"h3",0,a,n,b,n+1));
+        f.shape_len=mode==SAME_ECH?summary_ech_flight(name,f.shape,sizeof f.shape,0):
+            d2k_qsnap_pack(parts,n,2,f.shape,sizeof f.shape);
+        on_shape(s,&f);
+        if(mode==STALE)s->quic_named[0].observed_ms=1;
+        CHECK(!queued_measurements(s));
+        on_suspect_as(s,&e,name,0);
+        task *next=task_of(s,name,17,6);
+        CHECK(queued_measurements(s)==(mode==FRESH));
+        if(mode==FRESH) {
+            CHECK(next && next->state==T_QUEUED && next->trig_snapped &&
+                  next->trig_len==f.shape_len && !memcmp(next->trig,f.shape,f.shape_len));
+            CHECK(cool && cool->quic_retried);
+            on_suspect_as(s,&e,name,0);
+            CHECK(queued_measurements(s)==1);
+        }
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
+static void quic_ech_watched_endpoint(void) {
+    enum { V6, V4, STALL, OTHER_PORT, AT_PREFIX, OVER_PREFIX, LATER_CLIENT, SAME, COVERED, NO_ECH, NO_SNAPSHOT, STALE, LEGACY,
+           WRONG_PORT, OTHER_SHAPE, PLAIN_WATCH, BUSY };
+    for (int mode=V6; mode<=BUSY; mode++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        task *t=fixture(s);
+        const char *name="summary.example";
+        const char *a=mode==V4?"192.0.2.1":"2001:db8::1";
+        const char *b=mode==SAME?a:mode==V4?"192.0.2.2":"2001:db8::2";
+        uint8_t family=mode==V4?4:6;
+        const char *plan="d2k-plan 1 1\nproto udp quic\n";
+        strcpy(t->ip,a);t->family=family;t->transport=17;
+        t->port=mode==OTHER_PORT?8443:443;
+        t->state=mode==BUSY?T_QUEUED:T_WATCHING;
+        t->quic_ech=mode!=PLAIN_WATCH;t->trig_snapped=1;
+        t->trigger_shape=D2K_LINK_SHAPE_QUIC;
+        s->meas_limit=0;
+        CHECK(!bind_confirmed(&cat,"ech","endpoint",plan,"quic",a,"addr",17,family,
+            D2K_LINK_SHAPE_QUIC,0,D2K_VERBY_REPLAY_HANDSHAKE,D2K_INPUT_CLIENT,1,NULL,NULL,NULL));
+        if(mode==COVERED)
+            CHECK(!bind_confirmed(&cat,"ech","endpoint",plan,"quic",b,"addr",17,family,
+                D2K_LINK_SHAPE_QUIC,0,D2K_VERBY_REPLAY_HANDSHAKE,D2K_INPUT_CLIENT,2,NULL,NULL,NULL));
+        d2k_ev e={.kind=D2K_EV_SUSPECT,.transport=17,.family=family,
+            .low_port=t->port,.high_port=51112,.client_side=D2K_CLIENT_SIDE_HIGH,
+            .client_shape=mode==OTHER_SHAPE?D2K_LINK_SHAPE_RAW:D2K_LINK_SHAPE_QUIC,
+            .planned=D2K_LINK_PLANNED_NO,
+            .code=mode==STALL?D2K_SUSPECT_QUIC_STALL:D2K_SUSPECT_SILENT};
+        inet_pton(family==4?AF_INET:AF_INET6,b,e.low_ip);
+        inet_pton(family==4?AF_INET:AF_INET6,family==4?"192.0.2.10":"2001:db8::10",e.high_ip);
+        d2k_ev flight=e;
+        flight.kind=D2K_EV_SHAPE;
+        size_t total=mode==AT_PREFIX?2048:mode==OVER_PREFIX?2049:0;
+        flight.shape_len=summary_ech_flight(name,flight.shape,sizeof flight.shape,total);
+        if(total) {
+            d2k_qsnap pack={0};
+            uint8_t ch[2150];
+            size_t len=0;
+            CHECK(!d2k_qsnap_parse(flight.shape,flight.shape_len,&pack) && pack.n==2);
+            CHECK(d2k_qsnap_client_hello(&pack,ch,total-1,&len)!=0);
+            CHECK(!d2k_qsnap_client_hello(&pack,ch,total,&len) && len==total);
+            pack.n=1;
+            CHECK(d2k_qsnap_client_hello(&pack,ch,sizeof ch,&len)!=0);
+        }
+        CHECK(flight.shape_len && quic_pack_ech(flight.shape,flight.shape_len));
+        if(mode!=NO_SNAPSHOT)on_shape(s,&flight);
+        if(mode==LEGACY)s->quic_named[0].endpoint.port=0;
+        if(mode==WRONG_PORT)s->quic_named[0].endpoint.port=8443;
+        if(mode==NO_ECH)s->quic_named[0].ech=0;
+        if(mode==STALE)s->now_ms+=600001;
+        on_suspect_as(s,&e,name,0);
+        task *next=task_of(s,name,17,family);
+        if(mode<=LATER_CLIENT) {
+            CHECK(next && next->state==T_QUEUED && !strcmp(next->ip,b) && next->port==e.low_port);
+            CHECK(next && next->trigger_flow.b_port==e.high_port && next->trigger_code==e.code);
+            on_suspect_as(s,&e,name,0);
+            CHECK(queued_measurements(s)==1);
+            if(mode==LATER_CLIENT) {
+                /* Another client connects to the same server while B is queued. */
+                d2k_ev other=flight;
+                other.high_port++;
+                other.high_ip[15]++;
+                uint8_t x[1500],y[1500];size_t len[2]={0};
+                const uint8_t *parts[]={x,y};
+                CHECK(!d2k_test_pq_initials(name,x,len,y,len+1));
+                other.shape_len=d2k_qsnap_pack(parts,len,2,other.shape,sizeof other.shape);
+                CHECK(other.shape_len && !quic_pack_ech(other.shape,other.shape_len));
+                on_shape(s,&other);
+            }
+            memset(s->quic_named,0,sizeof s->quic_named);
+            s->quic_shape_len[family==6]=0;
+            d2k_sched_quic_fn saved=d2k_sched_quic_hook;
+            d2k_sched_quic_hook=summary_quic_input;
+            s->meas_limit=1;
+            real_spawn=1;
+            CHECK(queued_release(s,s->now_ms));
+            if(next)finish_worker(next,0);
+            real_spawn=0;
+            d2k_sched_quic_hook=saved;
+            CHECK(next && next->state==T_ASKING && next->res_ready && next->res.probes==1);
+            CHECK(next && next->trig_snapped && next->quic_ech &&
+                  next->trig_len==flight.shape_len && !memcmp(next->trig,flight.shape,flight.shape_len));
+        } else CHECK(next==t && !strcmp(t->ip,a) && t->state==(mode==BUSY?T_QUEUED:T_WATCHING));
+        CHECK(cat.n_boxes==1 && cat.boxes[0].n_binds==(size_t)(1+(mode==COVERED)) &&
+            !strcmp(cat.boxes[0].binds[0].target,a) && !cat.boxes[0].binds[0].recheck_since &&
+            cat.boxes[0].binds[0].enabled && !s->confirms);
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
 }
 
 static void quic_cached_before_launch(void) {
@@ -6339,7 +6782,9 @@ int main(void) {
     snapshot_known_plan();
     snapshot_address_candidate();
     quic_silent_reconsider();
-    for(int mode=0;mode<=11;mode++)stalled_multi_case(mode);
+    cold_h3_reuse();
+    h3_name_roundtrip();
+    for(int mode=0;mode<=14;mode++)stalled_multi_case(mode);
     stalled_profile(H3_INSTALLED);
     stalled_profile(H3_COLD_CUT);
     stalled_profile(H3_HANDSHAKE_ONLY);
@@ -6347,6 +6792,8 @@ int main(void) {
     for(int mode=0;mode<4;mode++)repeated_quic_case(mode);
     fin_and_probe_alert();
     queued_late_observation();
+    planned_late_watch();
+    planned_close_verify();
     client_packet_boundary();
     for(int i=PRIORITY_LATE;i<=PRIORITY_LATE_DROP;i++)client_retry_during_probe(i);
     client_close_sample();
@@ -6364,6 +6811,9 @@ int main(void) {
     raw_snapshot_origin();
     client_snapshot_cases();
     quic_delayed_stall();
+    quic_ech_watched_endpoint();
+    quic_public_after_replay();
+    quic_address_history();
     quic_cached_before_launch();
     quic_silent_verification();
     late_execution_case(0);late_execution_case(1);

@@ -325,6 +325,9 @@ int  d2k_link_greeting(int fd, int wait_ms, d2k_ev *out, char *err, size_t errca
  * дедушкиному праву. Собственный кандидат QUIC-задачи был НЕВИДИМ для
  * датаграмм, ради которых он и ставился, и молча увеличивал shape_misses. */
 #define D2K_LINK_SHAPE_QUIC 3
+/* Confirmed name only. SNI in the first, incomplete Initial. The
+   controller's probe still occupies its own QUIC port slot. */
+#define D2K_LINK_SHAPE_QUIC_EARLY 10
 
 /* Форма и ярлык голоса Дискорда — те же значения, что D2K_PLAN_SHAPE_VOICE и
  * D2K_VOICE_CLASS в datapath/d2k_plans.h; почему ярлык класса, а не домен и не

@@ -629,6 +629,79 @@ static void multi_data_after_stall(void) {
     d2k_quic_arm_data_hook=saved;
 }
 
+/* At cold start the base can be silent or just ACK the Initial. Neither
+   authorises picking a plan which cannot carry a second HTTP/3 stream. */
+static int lifetime_ok, lifetime_count, lifetime_questions[16], lifetime_copies;
+static int snap_checks, mixed_first;
+static const uint8_t *cold_snap;
+static size_t cold_snap_len;
+static d2k_quic_arm_data cold_transfer(const d2k_quic_arm_question *q,
+    const char *sni,const char *path,uint16_t port,uint32_t wait,uint32_t mark) {
+    (void)wait;(void)mark;
+    CHECK(port==443 && !strcmp(sni,"target.example") && path && !strcmp(path,"/public"));
+    CHECK(q->form && q->form->n==2 && q->form->dgram_len==1200);
+    CHECK(q->need_complete && q->budget_pk==25);
+    if(q->snap || q->snap_len) {
+        CHECK(q->snap_len==cold_snap_len && q->snap && !memcmp(q->snap,cold_snap,cold_snap_len));
+        CHECK(q->copies==lifetime_copies && q->blob_len && lifetime_count &&
+              q->ttl==lifetime_questions[lifetime_count-1]);
+        snap_checks++;
+        if(q->ttl!=lifetime_ok) {
+            CHECK(q->ttl==5 && lifetime_ok==8);
+            int mixed=mixed_first && snap_checks==1;
+            return (d2k_quic_arm_data){.verdict=mixed ? D2K_QAD_MIXED : D2K_QAD_NO_HANDSHAKE,
+                .snap_sent=3,.snap_pass=mixed?2:0};
+        }
+        candidate_passed=1;
+        return (d2k_quic_arm_data){.verdict=D2K_QAD_SERVER_HELLO,.snap_sent=3,.snap_pass=3};
+    }
+    if(!q->blob_len && !q->udplen && !q->split && !q->frag) {
+        direct_data_calls++;
+        return (d2k_quic_arm_data){.verdict=D2K_QAD_NO_HANDSHAKE};
+    }
+    if(lifetime_count<16) lifetime_questions[lifetime_count++]=q->ttl;
+    /* Two full responses at TTL 5, yet the client's own Initial gets no
+       ServerHello there. Only the next question satisfies both clients. */
+    if(q->ttl && q->copies==lifetime_copies && (q->ttl==lifetime_ok || q->ttl==5)) {
+        return (d2k_quic_arm_data){.verdict=D2K_QAD_PASS,.requests=2,.app_bytes=194940,.packets=355};
+    }
+    return (d2k_quic_arm_data){.verdict=q->ttl?D2K_QAD_NO_HANDSHAKE:D2K_QAD_CUT};
+}
+static void cold_http3(int sni_first) {
+    uint8_t first[1500],second[1500],packed[3200],neutral[1500];
+    size_t n[2]={0},cn=0; const uint8_t *dg[]={first,second};
+    CHECK(!d2k_test_pq_alpn("target.example","h3",sni_first,first,n,second,n+1));
+    lifetime_copies=sni_first ? D2K_QUIC_COPIES_B : 2;
+    size_t len=d2k_qsnap_pack(dg,n,2,packed,sizeof packed);
+    CHECK(len && !d2k_quic_probe_initial("neutral.example",neutral,sizeof neutral,&cn));
+    cold_snap=packed; cold_snap_len=len;
+    d2k_quic_arm_data_wire_fn saved=d2k_quic_arm_data_hook;
+    d2k_quic_arm_data_hook=cold_transfer;
+    for(int i=0;i<4;i++) {
+        calls=direct_data_calls=lifetime_count=snap_checks=0;
+        candidate_passed=diagnostics_after_pass=0;
+        all_pass=i/2;lifetime_ok=(i%2)?8:3;
+        mixed_first=i==3;
+        d2k_quic_arm arm={.data_cut=1,.split_unfit=1,.budget_pk=25,.probe_path="/public"};
+        d2k_vres r=d2k_quic_run(i%2?"127.0.0.1":"::1",443,"target.example",
+            (d2k_hello){packed,len,NULL,0,0,0},(d2k_hello){neutral,cn,NULL,0,0,0},0,&arm);
+        CHECK(direct_data_calls==(all_pass?2:0));
+        CHECK(snap_checks==(lifetime_ok==8?2+mixed_first:1));
+        CHECK(r.verdict==D2K_V_OPAQUE && !arm.data_cut_seen);
+        CHECK(arm.kind==D2K_QA_TTL && arm.ttl==lifetime_ok && arm.copies==lifetime_copies);
+        CHECK(arm.probes==lifetime_count+3*snap_checks && arm.n_trace==(size_t)lifetime_count);
+        CHECK(candidate_passed && !diagnostics_after_pass);
+        CHECK(lifetime_count==(lifetime_ok==8?3+mixed_first:1) && lifetime_questions[0]==3);
+        if(lifetime_ok==8) {
+            CHECK(lifetime_questions[1]==5 && lifetime_questions[2+mixed_first]==8);
+            if(mixed_first) CHECK(lifetime_questions[2]==5 && arm.trace[1].data==D2K_QAD_MIXED);
+            CHECK(arm.trace[1+mixed_first].data==D2K_QAD_NO_HANDSHAKE);
+        }
+    }
+    cold_snap=NULL; cold_snap_len=0;
+    all_pass=candidate_passed=0;d2k_quic_arm_data_hook=saved;
+}
+
 static int cancel_profile(uint32_t *paused) { *paused=0;return -1; }
 int main(void) {
     d2k_quic_arm_data_hook=data_pass;
@@ -743,6 +816,8 @@ int main(void) {
     flaky_initial_keeps_data_question();
     initial_ack_without_handshake();
     multi_data_after_stall();
+    cold_http3(0);
+    cold_http3(1);
     d2k_quic_yield_hook=cancel_profile;
     memset(&arm,0,sizeof arm);
     r=d2k_quic_run("127.0.0.1",443,"target.example",

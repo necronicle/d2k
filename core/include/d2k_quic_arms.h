@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -110,9 +110,10 @@ int d2k_quic_actions_plan(const d2k_quic_actions *a, char *text, size_t cap);
 #define D2K_QUIC_BENIGN_LEN 16
 extern const uint8_t d2k_quic_benign[D2K_QUIC_BENIGN_LEN];
 
-/* Верхняя граница: benign/split/TTL/length — до двух опросов каждый;
-   адаптивное произведение fake×split — один опрос. Бюджет Run выводится
-   из этой границы, без изменения критерия 3/3. */
+/* При полной запасной лестнице: benign/split/TTL/length — до двух
+   опросов каждый, fake×split — один. Для нескольких Initial ещё три
+   TTL с повтором укладываются в пропущенные 6 одиночных и 2 коротких
+   вопроса лестницы. Общая граница Run не меняется. */
 #define D2K_QUIC_STRATEGY_ASKS_MAX 9u
 #define D2K_QUIC_LENGTH_INCREMENT 100u
 typedef d2k_tally (*d2k_quic_arm_probe_fn)(const d2k_quic_arm_question *, void *, int *);
@@ -139,6 +140,7 @@ typedef struct {
        D2K_QAD_CUT: плечо не прошло. 0 — направление не выяснено (обрыв был
        тишиной в обе стороны либо обрыва не было). */
     int oneway;
+    unsigned snap_sent, snap_pass; /* independent Initial attempts, no HTTP payload */
 } d2k_quic_arm_data;
 
 /* d2k_quic_arm_data_judge — d2k_quicprobe.h (одно правило с verify.c). */
@@ -187,7 +189,8 @@ typedef struct {
     const uint8_t *snap; /* QSN многодатаграммного приветствия, если есть */
     size_t snap_len;
     int split_failed; /* plain split measured NO, permits adaptive fake x split */
-    int ttl_pair_answered; /* post-handshake quic5 x2 TTL3 already measured */
+    unsigned ttl_pairs_answered; /* measured prefix of the same TTL sequence */
+    int name_in_first; /* named HTTP/3 flight already exposes the SNI in datagram 0 */
     /* Финальное ревью core, I1: разрез CRYPTO клиенту неприменим (ClientHello
        шире датаграммы) — вопрос о нём не задаётся, он не может стать планом. */
     int no_split;

@@ -103,12 +103,13 @@ static int ask_q(d2k_quic_arm_context *c, d2k_quic_arm *r, d2k_quic_arm_question
     /* Для обрыва Handshake на многодатаграммном ClientHello проверяем сразу
        полный обмен той же формы. Фильтр задаёт вопрос одним Initial и видит
        только ответ на него, который не различает это состояние. */
-    if (c->snap && c->snap_len && !q->control) {
+    int full_probe = c->need_complete && c->form &&
+                     c->form->n > 1 && !q->control && c->data;
+    int paired = full_probe && c->budget_pk && c->snap && c->snap_len;
+    if (!paired && c->snap && c->snap_len && !q->control) {
         q->snap = c->snap;
         q->snap_len = c->snap_len;
     }
-    int full_probe = c->need_complete && c->form &&
-                     c->form->n > 1 && !q->control && c->data;
     if (!full_probe) {
         int sent=0;
         d2k_tally t=c->probe(q,c->user,&sent);
@@ -139,13 +140,35 @@ static int ask_q(d2k_quic_arm_context *c, d2k_quic_arm *r, d2k_quic_arm_question
     q->budget_pk=c->budget_pk;
     q->form=c->form;
     d2k_quic_arm_data d=c->data(q,c->data_user);
-    clock_gettime(CLOCK_MONOTONIC,&t1);
     if (full_probe) {
-        r->probes++;
         step->sent = d.local_port || d.verdict != D2K_QAD_NOT_RUN;
         step->answered = d.verdict == D2K_QAD_PASS;
-        if (d2k_quic_progress_hook) d2k_quic_progress_hook(label,1);
+        int probes = step->sent;
+        /* A connection built to the right sizes can finish two requests
+           while the original Initial still stalls. Test that same question
+           and address before ending the measurement, without another pool
+           selection. Only the independent connection proves HTTP/3. */
+        if (paired && d.verdict == D2K_QAD_PASS) {
+            d2k_quic_arm_question check = *q;
+            check.snap = c->snap;
+            check.snap_len = c->snap_len;
+            d2k_quic_arm_data flight = c->data(&check,c->data_user);
+            step->sent = (int)flight.snap_sent;
+            step->answered = (int)flight.snap_pass;
+            probes += step->sent;
+            if (flight.verdict != D2K_QAD_SERVER_HELLO ||
+                step->sent != D2K_QUIC_REPEATS || step->answered != D2K_QUIC_REPEATS) {
+                d.verdict = flight.verdict == D2K_QAD_NO_HANDSHAKE ||
+                            flight.verdict == D2K_QAD_MIXED ? flight.verdict : D2K_QAD_NOT_RUN;
+                snprintf(d.reason,sizeof d.reason,"%s",flight.reason);
+                snprintf(d.note,sizeof d.note,"HTTP/3 зонда прошёл, снимок клиента не подтверждён");
+                if (retry && d.verdict == D2K_QAD_MIXED) *retry=1;
+            }
+        }
+        r->probes+=probes;
+        if (probes && d2k_quic_progress_hook) d2k_quic_progress_hook(label,probes);
     }
+    clock_gettime(CLOCK_MONOTONIC,&t1);
     if(c->spent) {
         int64_t ms=(int64_t)(t1.tv_sec-t0.tv_sec)*1000+(t1.tv_nsec-t0.tv_nsec)/1000000L;
         c->spent(c->limit_user,ms>0?(uint32_t)ms:0u);
@@ -235,6 +258,8 @@ static int ask(d2k_quic_arm_context *c, d2k_quic_arm *r, int blob, int copies,
     return ask_q(c,r,&q,label,measured,NULL);
 }
 
+static const int lifetime_steps[]={3,5,8,12};
+
 d2k_quic_arm d2k_quic_original_arms(d2k_quic_arm_context *c) {
     d2k_quic_arm r; memset(&r,0,sizeof r); r.kind=D2K_QA_NOT_FOUND; r.original=1;
     int chosen=-1, measured=0;
@@ -300,11 +325,9 @@ d2k_quic_arm d2k_quic_original_arms(d2k_quic_arm_context *c) {
     /* 3. No complete fake/repeat candidate: measure quic5 x2 with TTL. */
     int decoy=0;
     int ttl_copies=2;
-    const int ttls[]={3,5,8,12};
-    for(size_t i=0;i<4;i++) {
-        if(c && c->ttl_pair_answered && decoy==0 && ttl_copies==2 && ttls[i]==3) continue;
-        if(ask(c,&r,decoy,ttl_copies,ttls[i],0,0,&measured)) {
-        chosen=decoy; r.copies=ttl_copies; r.ttl=ttls[i]; goto selected;
+    for(size_t i=c?c->ttl_pairs_answered:0;i<sizeof lifetime_steps/sizeof lifetime_steps[0];i++) {
+        if(ask(c,&r,decoy,ttl_copies,lifetime_steps[i],0,0,&measured)) {
+            chosen=decoy; r.copies=ttl_copies; r.ttl=lifetime_steps[i]; goto selected;
         }
     }
     /* 4. Survival on control precedes every fragmentation arm. Уже заданные
@@ -385,20 +408,36 @@ d2k_quic_arm d2k_quic_strategy_arms(d2k_quic_arm_context *c) {
 
     int8_t ttl_asked=0;
     int8_t ttl_answer=D2K_PROP_UNKNOWN;
+    unsigned ttl_answered=0;
     if(c && c->need_complete && c->budget_pk) {
-        d2k_quic_arm_question q={.copies=2,.ttl=3};
+        /* Two equal-sized flights need not expose the name at the same
+           time. With a visible first SNI, measure the multi-flight repeat
+           count on the TTL axis. Neither the count nor TTL is published
+           before the plan passes both the actual flight and HTTP/3. */
+        d2k_quic_arm_question q={.copies=c->name_in_first ? D2K_QUIC_COPIES_B : 2};
         const char *name;
         q.blob=d2k_quic_original_blob(0,&q.blob_len,&name);
-        if((ttl_answer=strategy_ask(c,&r,&q,
-            "срок жизни после Initial: quic5 ×2 с TTL 3 перед приветствием",
-            &ttl_asked))==D2K_PROP_YES) {
-            memcpy(r.bytes,q.blob,q.blob_len); r.len=q.blob_len;
-            snprintf(r.blob_name,sizeof r.blob_name,"%s",name);
-            r.copies=2; r.ttl=3; r.kind=c->marked?D2K_QA_TTL:D2K_QA_FLAKY;
-            r.strategy=D2K_QS_TTL_LIFETIME; r.incomplete=0;
-            snprintf(r.reason,sizeof r.reason,
-                "пост-рукопожатный обрыв снят: quic5 ×2 TTL3; полный ответ и бюджет данных прошли");
-            return r;
+        for(size_t i=0;i<sizeof lifetime_steps/sizeof lifetime_steps[0];i++) {
+            char label[128];
+            q.ttl=lifetime_steps[i];
+            snprintf(label,sizeof label,"проверка HTTP/3 с %s ×%d и TTL %d",name,q.copies,q.ttl);
+            ttl_answer=strategy_ask(c,&r,&q,label,&ttl_asked);
+            if(ttl_answer==D2K_PROP_YES) {
+                memcpy(r.bytes,q.blob,q.blob_len); r.len=q.blob_len;
+                snprintf(r.blob_name,sizeof r.blob_name,"%s",name);
+                r.copies=q.copies; r.ttl=q.ttl; r.kind=c->marked?D2K_QA_TTL:D2K_QA_FLAKY;
+                r.strategy=D2K_QS_TTL_LIFETIME; r.incomplete=0;
+                snprintf(r.reason,sizeof r.reason,
+                    "%s ×%d TTL %d передало полные ответы HTTP/3 на одном соединении",name,q.copies,q.ttl);
+                return r;
+            }
+            if(ttl_answer!=D2K_PROP_NO) break;
+            if(q.copies==2) ttl_answered++;
+            /* The limited-hop packet may have expired too early. Move only
+               this variable while the shaped handshake itself is missing.
+               A data cut or an inconclusive experiment is a different case. */
+            if(!c->form || c->form->n<2 || !r.n_trace ||
+               r.trace[r.n_trace-1].data!=D2K_QAD_NO_HANDSHAKE) break;
         }
     }
 
@@ -492,7 +531,7 @@ d2k_quic_arm d2k_quic_strategy_arms(d2k_quic_arm_context *c) {
             d2k_quic_arm_context local=*c;
             local.benign_answered=r.clearance_asked;
             local.frag_answered=both_no;
-            local.ttl_pair_answered=ttl_answer==D2K_PROP_NO;
+            local.ttl_pairs_answered=ttl_answered;
             local.split_failed=r.split_crypto==D2K_PROP_NO;
             d2k_quic_arm l=d2k_quic_original_arms(&local);
             c->next=local.next; c->marked=local.marked;

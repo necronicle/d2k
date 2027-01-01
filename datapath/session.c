@@ -229,6 +229,8 @@ struct d2k_session {
        Семейства не делят снимок: опыт сохраняет контекст исходного потока. */
     uint8_t  last_hello[4][D2K_SHAPE_MAX];
     size_t   last_hello_len[4];
+    /* Ownership of the existing per-family UDP sample. No new payload cache. */
+    struct { d2k_key key; uint64_t at; } last_unpublished[2];
     /* Опции TCP пакета, с которого снят last_hello / shape (слоты TCP; у
        QUIC нули): набор клиента едет контроллеру рядом со снимком, чтобы
        зонд здоровался им, а не литералом (замысел 2026-10-23, п. 5.1). */
@@ -379,6 +381,16 @@ static size_t init_ring_pack(const d2k_session *s, const d2k_key *key,
         return 0;
     }
     return d2k_qsnap_pack(dg, len, n, out, cap);
+}
+
+static size_t init_pack_hello(const uint8_t *pack, size_t pack_len,
+                              uint8_t *ch, size_t cap, size_t *count) {
+    d2k_qsnap pk;
+    size_t n = 0;
+    if (!pack_len || d2k_qsnap_parse(pack, pack_len, &pk) != 0 ||
+        d2k_qsnap_client_hello(&pk, ch, cap, &n) != 0) return 0;
+    *count = pk.n;
+    return n;
 }
 
 /* Номер слота снимка по транспорту. Всё, кроме UDP, живёт в слоте TCP: других
@@ -1139,6 +1151,21 @@ static void suspect_num(d2k_session *s, uint64_t at_ns, const d2k_key *k,
     }
     fl->suspected = 1;
     s->suspects++;
+    /* The controller must see the input that makes an HTTP/3 check
+       possible before deciding whether this stall is a duplicate.
+       Never substitute a later client's flight, even at the same SNI. */
+    if (code==D2K_SUSPECT_QUIC_STALL && k->proto==17 && !fl->plan_done) {
+        unsigned f = k->family==6;
+        size_t i = shape_slot(17,k->family);
+        if (s->last_unpublished[f].at && s->last_unpublished[f].at>=fl->first_ns &&
+            d2k_key_equal(k,&s->last_unpublished[f].key)) {
+            size_t len = s->last_hello_len[i];
+            memcpy(s->shape[i],s->last_hello[i],len);
+            s->shape_len[i]=len; s->shape_key[i]=*k; s->shape_at[i]=at_ns;
+            s->last_unpublished[f].at=0;
+            d2k_journal_add(s->jrn,at_ns,k,D2K_JRN_SHAPE,0,(uint32_t)len,NULL,NULL,0,NULL);
+        }
+    }
     /* ПРИМЕНЯЛСЯ ЛИ ПЛАН К ЭТОМУ ПОТОКУ — говорим всегда (см. d_planned в
        d2k_journal.h). Знает это только датапат, и без его слова контроллер
        считает деградацией подтверждённой цели любое подозрение, в том числе
@@ -2465,6 +2492,9 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
     char name[256];
     int named = 1;
     int quic_complete = 0;
+    uint8_t pack[D2K_SHAPE_MAX];
+    static uint8_t rec[5 + D2K_SHAPE_MAX];
+    size_t pack_len = 0, chl = 0, n_initial = 0;
     if (discord_class) {
         snprintf(name, sizeof name, "%s", D2K_VOICE_CLASS);
     } else if (voice) {
@@ -2472,6 +2502,19 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
         name[0] = '\0';
     } else {
         int assembled = flow_quic_feed(fl, pkt + payload_off, payload_len, name, &quic_complete);
+        /* The fixed flow prefix can end inside server_name. Only the full
+           flight for this tuple and DCID can prove the bytes past it.
+           crypto_end alone cannot exclude a hole outside the prefix. */
+        if (assembled == 0 && quic_complete && !fl->controller_probe && !fl->qsnap_done &&
+            fl->quic_assembly->crypto_end > sizeof fl->quic_assembly->stream) {
+            pack_len = init_ring_pack(s, &key, pkt + payload_off, payload_len, pack, sizeof pack);
+            chl = init_pack_hello(pack, pack_len, rec + 5, sizeof rec - 5, &n_initial);
+            if (chl && d2k_quic_hello_name(rec + 5, chl, name, sizeof name) == 0) {
+                assembled = 1;
+                fl->quic_split_mid_valid =
+                    d2k_quic_hello_sni_mid(rec + 5, chl, &fl->quic_split_mid) == 0;
+            }
+        }
         if (assembled != 1) {
             named = 0;
             name[0] = '\0';
@@ -2480,6 +2523,11 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
     size_t name_len = strlen(name);
     uint8_t seen_shape = voice ? D2K_PLAN_SHAPE_VOICE : D2K_PLAN_SHAPE_QUIC;
     fl->client_shape = seen_shape;
+    /* Only select a different permanent name binding. Probe ports, ECH
+       addresses and the protocol reported in events retain QUIC identity. */
+    if (named && !voice && !fl->controller_probe && fl->quic_assembly &&
+        fl->quic_assembly->early_sni)
+        seen_shape = D2K_PLAN_SHAPE_QUIC_EARLY;
 
     /* БАЙТЫ КЛИЕНТА ДЛЯ ВОПРОСА ЧУЖОГО UDP (12.12.2026).
      *
@@ -2531,7 +2579,7 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
     }
 
     /* Внешний UDP hold уже сохранил эту датаграмму.  Пока ClientHello не
-       собран, только накапливаем состояние; когда имя появилось, сообщаем
+       собран, только накапливаем состояние; когда полёт готов, сообщаем
        владельцу hold, чтобы он взял нужную исходную датаграмму и повторил её
        через обычный plan path. Для обычного плана это первая датаграмма, для
        разреза CRYPTO — та, в кадре которой середина SNI: её координата
@@ -2540,13 +2588,14 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
         if (!named) {
             out->udp_hold_wait = 1;
             out->skipped = "QUIC ClientHello ещё не собран — датаграмма удерживается";
-        } else if (use && d2k_plan_qsplit(use) == 2 && !quic_complete) {
-            /* Имя могло найтись в ПЕРВОЙ датаграмме (SNI в начале кадра
-               CRYPTO), а разрез двумя датаграммами требует весь ClientHello:
-               без него вторая датаграмма ещё впереди. Держим пачку, пока
-               поток CRYPTO не собран целиком, а не выпускаем по имени. */
+        } else if (!voice && use && !quic_complete && plan_fits_transport(use, 17) &&
+                   !d2k_plan_quic_deny(use)) {
+            /* SNI can arrive in the first Initial. After replay, plan_done
+               would skip the rest of this ClientHello, leaving the controller
+               with a stale snapshot. Keep the planned flight together under
+               the existing hold deadline, including plans without a split. */
             out->udp_hold_wait = 1;
-            out->skipped = "QUIC ClientHello ещё не собран целиком — пара датаграмм удерживается";
+            out->skipped = "QUIC ClientHello ещё не собран целиком — датаграммы удерживаются";
         } else {
             if (use && d2k_plan_lowport(use) && s->lowport_gate &&
                 udp_lowport_flow_of(ip, u, &out->lowport_flow) == 0) {
@@ -2634,9 +2683,8 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
            постквантовым key_share едет двумя Initial. Пачка не собралась —
            кладём одну датаграмму, как прежде: контроллер отвергнет её как
            обрывок, и это честнее склейки наугад. */
-        uint8_t pack[D2K_SHAPE_MAX];
-        size_t pack_len = init_ring_pack(s, &key, pkt + payload_off, payload_len,
-                                         pack, sizeof pack);
+        if (!pack_len)
+            pack_len = init_ring_pack(s, &key, pkt + payload_off, payload_len, pack, sizeof pack);
         /* Полёт собран — записи этого потока кольцу больше не нужны. Без
            этого кольцо занимали уже ненужные полёты, и датаграмма цели, чьё
            имя ещё не собралось, вытеснялась: снимок оставался обрывком
@@ -2646,6 +2694,7 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
         const uint8_t *snap = pack_len ? pack : pkt + payload_off;
         size_t snap_len = pack_len ? pack_len : payload_len;
         if (snap_len <= sizeof s->last_hello[k]) {
+            s->last_unpublished[key.family==6].at=0;
             memcpy(s->last_hello[k], snap, snap_len);
             s->last_hello_len[k] = snap_len;
             s->last_name_len[k] = 0;
@@ -2661,12 +2710,8 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
            дожидаясь заказа, пока следующее соединение её не перекрыло. */
         int ech = 0, planned_multi = 0;
         if (pack_len) {
-            d2k_qsnap pk;
-            static uint8_t rec[5 + D2K_SHAPE_MAX];
-            size_t chl = 0;
-            if (d2k_qsnap_parse(pack, pack_len, &pk) == 0 &&
-                d2k_qsnap_client_hello(&pk, rec + 5, sizeof rec - 5, &chl) == 0 &&
-                chl > 0 && chl <= 0xffff) {
+            if (!chl) chl = init_pack_hello(pack, pack_len, rec + 5, sizeof rec - 5, &n_initial);
+            if (chl > 0 && chl <= 0xffff) {
                 rec[0] = 0x16; rec[1] = 0x03; rec[2] = 0x01;
                 rec[3] = (uint8_t)(chl >> 8); rec[4] = (uint8_t)chl;
                 d2k_tls_info ti;
@@ -2676,7 +2721,7 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
                 /* A stall may arrive long after another connection replaced
                    last_hello. Preserve the complete flight in the controller's
                    endpoint cache. This event is not proof of plan execution. */
-                planned_multi = pk.n > 1 && ti.is_client_hello && use &&
+                planned_multi = n_initial > 1 && ti.is_client_hello && use &&
                                 plan_fits_transport(use, 17);
             }
         }
@@ -2691,6 +2736,11 @@ static void handle_udp(d2k_session *s, const uint8_t *pkt, size_t len,
             if (requested) s->shape_armed[k] = 0;
             d2k_journal_add(s->jrn, now_ns, &key, D2K_JRN_SHAPE, 0,
                             (uint32_t)snap_len, NULL, NULL, 0, NULL);
+        } else if (n_initial>1 && name_len && !fl->plan_done &&
+                   snap_len<=sizeof s->last_hello[k]) {
+            unsigned f=key.family==6;
+            s->last_unpublished[f].key=key;
+            s->last_unpublished[f].at=now_ns;
         }
     }
 
@@ -5855,22 +5905,24 @@ void d2k_session_quic_tick(d2k_session *s, uint64_t now_ns) {
     s->quic_next_ns = d2k_track_run_scheduled(s->uflows, quic_tail_timer, &c);
 }
 
-/* LAN forwarding can switch to batched counters mid-response. On the
- * measured path the client increments are smaller than a full IP/UDP
- * datagram carrying a short header. The fine timer cannot time these
- * packets. Use only the ordinary one-second reads, with no extra queries.
+/* Forwarding can switch to batched counters mid-response. The fine
+ * timer cannot time these packets. Use only the ordinary one-second
+ * reads, with no extra queries.
  *
  * Require independent evidence in both directions. At least three reply updates
- * contain identical pairs, initially possibly several at once. Each pair
- * has one small client datagram. Client-only updates give the size of
+ * contain identical flights, initially possibly several at once. Each
+ * has small client replies. Client-only updates give the size of
  * a further pair which may have been batched with those datagrams.
  * Check this decomposition exactly, including the first merged update.
  * This is a reason to measure, never a verdict on the encrypted traffic. */
-static int quic_batch_match(const d2k_quic_batches *b) {
-    /* Five distinct changes, with pairs in at least three updates per
-       direction. Count each mixed update only once per direction. */
+static int quic_batch_match(const d2k_quic_batches *b, unsigned full) {
+    /* For triples, two merged flights can be checked separately by
+       requiring the exact same factor in both directions. */
     const unsigned n = b->steps;
-    if (n < 3 || !b->client_pair || n + b->solo_count < 5) return 0;
+    int triple = b->reply_width == 3;
+    if (n < 3 || !b->client_pair ||
+        n + b->solo_count + (triple && b->groups > 1 && b->last_solo_step == n) < 5)
+        return 0;
     unsigned pair_steps = b->solo_count, later_pairs = b->solo_count;
     for (unsigned i = 0; i < n; i++) {
         pair_steps += b->client_pairs[i] != 0;
@@ -5888,17 +5940,25 @@ static int quic_batch_match(const d2k_quic_batches *b) {
     int slower_tx = b->client_pairs[0] > 1 && b->last_solo_step == n &&
                     (b->client_pairs[0] - 1u) * span > later_pairs * width;
     if (!slower_rx && !slower_tx &&
-        !(n == 4 && b->lo[3] - b->hi[2] > b->hi[1] - b->lo[0])) return 0;
+        !((n == 4 || triple) && b->lo[n-1] - b->hi[n-2] > b->hi[1] - b->lo[0])) return 0;
     /* At least one isolated client response. Never fit two unknown sizes
        to a collection of undifferentiated totals. */
     unsigned one = 0;
     for (unsigned i = 1; i < b->steps; i++)
-        if (!b->client_pairs[i]) one = b->sent_step[i];
+        if (!b->client_pairs[i] && b->short_step != i+1) one = b->sent_step[i];
     if (!one || (b->split && b->split_bytes != one + b->client_pair)) return 0;
+    if (triple && (one < 2*21u || one >= 2*full ||
+                   b->client_pair <= one || b->client_pair >= b->reply_bytes)) return 0;
     for (unsigned i = 0; i < b->steps; i++) {
         unsigned groups = i ? 1 : b->groups - b->split;
-        if (b->sent_step[i] != groups * one + b->client_pairs[i] * b->client_pair)
-            return 0;
+        unsigned pairs = b->client_pairs[i] * b->client_pair;
+        if (b->short_step == i+1) {
+            /* At most one single reply instead of two. Require both
+               parts of the independently measured total to fit the
+               short counter format, with all other totals exact. */
+            unsigned a = b->sent_step[i] - pairs;
+            if (a < 21 || a >= full || one-a < 21 || one-a >= full) return 0;
+        } else if (b->sent_step[i] != groups * one + pairs) return 0;
     }
     return 1;
 }
@@ -5923,13 +5983,30 @@ static int quic_batch_step(const d2k_flow *f, d2k_quic_batches *b,
     b->tx = (uint32_t)ci->orig_pkts; b->rx = (uint32_t)ci->reply_pkts;
     b->sent = (uint32_t)ci->orig_bytes; b->received = (uint32_t)ci->reply_bytes;
     b->prev_ms = ms;
-    if (!b->steps && elapsed > 3 * pto + NS_PER_S) return 0;
-    /* Up to three merged pairs per direction. One client response per
-       server pair can share the same update with the client's pairs. */
+    if (!b->steps && elapsed > (3u + b->solo_count) * pto + NS_PER_S) return 0;
+    /* The accelerated counters omit headers for short replies. A
+       distinct client retry pair can be larger. Its byte count must
+       be measured separately before accepting any mixed totals. */
     enum { max_pairs = 3, max_tx = 3 * max_pairs, max_rx = 2 * max_pairs };
     const unsigned full = (f->key.family == 6 ? 48u : 28u) + 21u;
-    if (!b->steps && (!before || rx > max_rx || (rx % 2) || tx > max_tx ||
-                      (tx && sent >= tx * full))) {
+    const int large = tx && tx <= max_tx && sent >= tx * full;
+    /* If forwarding merged the first flights with the download, the
+       first distinct change can be the client's retry alone. Require
+       it to agree exactly with later retries before using this lead. */
+    if (!b->steps && !rx && tx == 2 && large && !b->solo_count &&
+        sent <= UINT16_MAX && sent < before / 3) {
+        b->client_pair = (uint16_t)sent;
+        b->solo_count = 1;
+        b->done = 0;
+        return 0;
+    }
+    /* Six datagrams can mean three pairs or two triples. Preserve
+       the pair interpretation whenever it fits the client counters. */
+    int triple = b->steps ? b->reply_width == 3 : rx == 3 || (rx == 6 && large);
+    unsigned width = triple ? 3u : 2u;
+    if (!b->steps && b->solo_count && (tx || rx) && !triple) return 0;
+    if (!b->steps && (!before || rx > max_rx || rx % width || tx > max_tx ||
+                      (large && !triple))) {
         /* A sweep can split the last ordinary datagrams from the first
            accelerated update. Both belong to the initial baseline.
            An incomplete leading group cannot establish a pair size. */
@@ -5938,28 +6015,36 @@ static int quic_batch_step(const d2k_flow *f, d2k_quic_batches *b,
     }
     /* Include one interval for batching and one for the sweep. */
     if (b->steps && (ms - b->hi[b->steps-1]) * NS_PER_MS >
-        (pto << (b->steps-1)) + 2 * NS_PER_S) return 0;
-    if (tx > max_tx || sent < tx * 21u || (tx && sent >= tx * full)) return 0;
+        (pto << (b->steps-1+triple)) + 2 * NS_PER_S) return 0;
+    if (tx > max_tx || sent < tx * 21u || sent > UINT16_MAX || (large && !triple)) return 0;
     if (rx) {
-        if (b->steps == 4 || rx % 2 || rx > max_rx || (b->steps && rx != 2)) return 0;
+        if (b->steps == 4 || rx % width || rx > max_rx || (b->steps && rx != width)) return 0;
         if (b->split && !b->split_bytes) return 0;
-        unsigned groups = rx / 2;
+        unsigned groups = rx / width;
         if (received % groups || received / groups > UINT16_MAX ||
             received <= sent || tx < groups) return 0;
         /* The update can split the first merged batch just before its
            last small response. Accept that boundary only if the very
            next change supplies the missing size plus one client pair.
            Verify both increments separately, not just their sum. */
-        unsigned split = (tx - groups) % 2;
+        unsigned replies = groups * (width - 1);
+        if (triple && (tx & 1)) {
+            if (groups != 1 || b->short_step) return 0;
+            b->short_step = b->steps + 1;
+            replies--;
+        }
+        if (tx < replies) return 0;
+        unsigned split = (tx - replies) % 2;
         if (split && (b->steps || groups < 2)) return 0;
-        unsigned pairs = (tx + split - groups) / 2;
+        unsigned pairs = (tx + split - replies) / 2;
         if (pairs > max_pairs) return 0;
         if (!b->steps) {
             if (before / 3 < received) return 0;
-            b->reply_pair = (uint16_t)(received / groups);
+            b->reply_width = (uint8_t)width;
+            b->reply_bytes = (uint16_t)(received / groups);
             b->groups = (uint8_t)groups;
             b->split = (uint8_t)split;
-        } else if (received != b->reply_pair) return 0;
+        } else if (received != b->reply_bytes) return 0;
         b->lo[b->steps] = prev;
         b->hi[b->steps] = ms;
         b->sent_step[b->steps] = (uint16_t)sent;
@@ -5979,7 +6064,7 @@ static int quic_batch_step(const d2k_flow *f, d2k_quic_batches *b,
         }
         /* Wait for one read after the last reply. A resumed response
            invalidates the entire sequence before a signal can escape. */
-        if (quic_batch_match(b)) return 1;
+        if (quic_batch_match(b,full)) return 1;
     }
     b->done = 0;
     return 0;

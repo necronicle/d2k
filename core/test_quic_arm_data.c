@@ -855,9 +855,10 @@ static void test_snap_frag_plan(uint16_t port) {
     d2k_quic_plan_send_hook = capture_plan_send;
     d2k_quic_arm_data d = d2k_quic_arm_data_hook(&q, TARGET, "/", port, 30, 0);
     d2k_quic_plan_send_hook = NULL;
-    CHECK(g_plan_calls >= 1 && strstr(g_plan_seen, "\nipfrag 1") != NULL,
+    CHECK(g_plan_calls == D2K_QUIC_REPEATS && strstr(g_plan_seen, "\nipfrag 1") != NULL,
           "этап данных пачки не собрал план ipfrag для головы");
-    CHECK(strstr(d.note, "приманка перед каждым Initial") != NULL,
+    CHECK(strstr(d.note, "план на первой датаграмме") != NULL &&
+          d.snap_sent == D2K_QUIC_REPEATS && !d.snap_pass,
           "пачка не пошла путём снимка клиента");
     CHECK(d.verdict == D2K_QAD_NO_HANDSHAKE || d.verdict == D2K_QAD_NOT_RUN,
           "без ответа сервера этап данных не объявил успех");
@@ -865,13 +866,15 @@ static void test_snap_frag_plan(uint16_t port) {
     g_mode = M_HELLO_ONLY;
     d = d2k_quic_arm_data_hook(&q, TARGET, "/", port, 100, 0);
     g_mode = M_SILENT;
-    CHECK(strstr(d.reason, "ServerHello 3/3") != NULL, "снимок получил три ServerHello");
+    CHECK(strstr(d.reason, "ServerHello 3/3") != NULL &&
+          strstr(d.note, "прямой повтор") && d.snap_sent == 3 && d.snap_pass == 3,
+          "снимок получил три ServerHello");
     CHECK(d.verdict == D2K_QAD_SERVER_HELLO && !d.app_bytes,
           "три ServerHello без HTTP/3 не доказывают передачу данных");
     g_mode = M_ONE_HELLO;
     d = d2k_quic_arm_data_hook(&q, TARGET, "/", port, 60, 0);
     g_mode = M_SILENT;
-    CHECK(d.verdict == D2K_QAD_MIXED && !d.app_bytes,
+    CHECK(d.verdict == D2K_QAD_MIXED && !d.app_bytes && d.snap_sent == 3 && d.snap_pass == 1,
           "один ServerHello из трёх не доказывает устойчивый срыв или успех");
     g_mode=M_TOGETHER;
     d=d2k_quic_arm_data_hook(&q,TARGET,"/",port,100,0);

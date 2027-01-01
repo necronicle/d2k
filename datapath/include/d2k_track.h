@@ -152,8 +152,9 @@ typedef union {
 typedef struct {
     uint32_t tx, rx, sent, received, prev_ms;
     uint32_t lo[4], hi[4];
-    uint16_t reply_pair, client_pair, sent_step[4], split_bytes;
+    uint16_t reply_bytes, client_pair, sent_step[4], split_bytes;
     uint8_t client_pairs[4], groups, steps, solo_count, last_solo_step, split, done;
+    uint8_t reply_width, short_step;
 } d2k_quic_batches;
 
 /* One direct QUIC startup. The sample times are milliseconds from the

@@ -711,7 +711,7 @@ static inline d2k_quic_arm_data_verdict d2k_quic_arm_data_judge3(int handshake, 
  * survival + 4 fragment shapes = 19 questions. The Run budget is derived
  * from it. */
 #define D2K_QUIC_ARM_QUESTIONS_MAX 19u
-/* 19 резервных вопросов плюс до 9 опросов стратегии, включая произведение. */
+/* Single Initial: at most 19 + 9. Multi: at most (19 - 8) + (9 + 6). */
 #define D2K_QUIC_ARM_STEPS 28
 typedef struct {
     char label[192];
@@ -805,6 +805,10 @@ typedef struct {
     unsigned          profile_blob; /* Input: measured original blob index + 1, once per snapshot. */
     unsigned          profile_copies;
 } d2k_quic_arm;
+
+/* A complete client offer for the named HTTP/3 origin. The outer ECH name
+   must never become the target of an application request. */
+int d2k_quic_offers_h3(const uint8_t *bytes, size_t len, const char *name);
 
 /* One original run: arm search happens before properties with the SAME pool.
  * arm is initialized even when the terminal diagnosis prevents arm search. */

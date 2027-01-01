@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -60,6 +60,7 @@
  * D2K_QUIC_MAX_DGRAM ниже.
  */
 #include <string.h>
+#include <strings.h>
 
 #include "d2k_quic.h"
 #include "d2k_quicwire.h"
@@ -251,7 +252,8 @@ static size_t collect_crypto_frames(const uint8_t *plain, size_t plen,
        прислать сотни однобайтовых CRYPTO в обратном порядке: прежние восемь
        слотов теряли SNI в совершенно корректном Initial. Карта занятости
        позволяет собрать все кадры за один проход без массива на каждый. */
-    if (cap > D2K_QUIC_ASSEMBLY_MAX) { cap = D2K_QUIC_ASSEMBLY_MAX; }
+    /* cap задаёт владелец stream и карты seen. У потока хранится лишь
+       префикс, а для проверки полной пачки выделен отдельный буфер. */
     size_t i = 0;
     while (i < plen) {
         uint8_t t = plain[i];
@@ -800,10 +802,25 @@ int d2k_quic_assembly_feed(d2k_quic_assembly *a, const uint8_t *p, size_t n,
     if (find_client_hello_sni(a->stream, filled, &sni_off, &sni_len) != 0) {
         return 0;
     }
+    /* A new DCID starts a fresh assembly. Later datagrams and hold replay
+       must preserve what the first Initial revealed on its own. */
+    if (fresh) {
+        size_t len = ((size_t)a->stream[1] << 16) | ((size_t)a->stream[2] << 8) | a->stream[3];
+        a->early_sni = HS_HDR + len > filled;
+    }
     if (sni_len + 1 > cap) { return -1; }
     memcpy(out, a->stream + sni_off, sni_len);
     out[sni_len] = '\0';
     return 1;
+}
+
+int d2k_quic_early_sni(const uint8_t *p, size_t n, const char *expected) {
+    d2k_quic_assembly first;
+    char name[256];
+    d2k_quic_assembly_init(&first);
+    return expected && *expected &&
+           d2k_quic_assembly_feed(&first,p,n,name,sizeof name)==1 &&
+           first.early_sni && !strcasecmp(name,expected);
 }
 
 int d2k_quic_assembly_complete(const d2k_quic_assembly *a) {

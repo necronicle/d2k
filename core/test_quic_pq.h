@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -63,6 +63,32 @@ static inline size_t d2k_test_pq_hello_order(uint8_t *ch, size_t cap, const char
     return n;
 }
 
+/* A synthetic ECH offer. Optional TLS padding moves the last extension
+   across the per-flow prefix without changing the datagram sizes. */
+static inline size_t d2k_test_pq_ech_hello(uint8_t *ch, size_t cap, const char *name,
+                                           size_t total, int sni_first) {
+    static const uint8_t ech[] = {0xfe,0x0d,0,11, 0,0,1,0,1,42,0,0,0,1,0};
+    const size_t off = 4 + 2 + 32 + 1 + 4 + 2; /* extension length in fixture */
+    size_t n = d2k_test_pq_hello_order(ch, cap, name, sni_first);
+    if (!n) return 0;
+    if (!total) total = n + sizeof ech;
+    if (total > cap || total > 65535 || total < n + sizeof ech) return 0;
+    size_t extra = total - n - sizeof ech;
+    if (extra && extra < 4) return 0;
+    uint8_t *p = ch + off + 2;
+    memmove(p + (total - n), p, n - off - 2);
+    memcpy(p, ech, sizeof ech);
+    if (extra) {
+        p += sizeof ech;
+        p[0] = 0; p[1] = 21;
+        p[2] = (uint8_t)((extra-4) >> 8); p[3] = (uint8_t)(extra-4);
+        memset(p+4, 0, extra-4);
+    }
+    ch[2] = (uint8_t)((total-4) >> 8); ch[3] = (uint8_t)(total-4);
+    ch[off] = (uint8_t)((total-off-2) >> 8); ch[off+1] = (uint8_t)(total-off-2);
+    return total;
+}
+
 /* Одна Initial-датаграмма с кадром CRYPTO [off, off+len), добитая до 1200. */
 static inline size_t d2k_test_pq_dgram(const uint8_t dcid[8], uint64_t pn, uint64_t off,
                                 const uint8_t *data, size_t len, uint8_t *out, size_t cap) {
@@ -92,6 +118,24 @@ static inline size_t d2k_test_pq_dgram(const uint8_t dcid[8], uint64_t pn, uint6
 static inline int d2k_test_pq_initials_order(const char *name, int sni_first,
                                       uint8_t *d1, size_t *l1,
                                       uint8_t *d2, size_t *l2);
+/* Normal browser QUIC flight with an explicit ALPN, including the length
+   prefix of the protocol list and of each protocol. */
+static inline int d2k_test_pq_alpn(const char *name, const char *proto, int sni_first,
+                                  uint8_t *a, size_t *na, uint8_t *b, size_t *nb) {
+    static const uint8_t dcid[8]={0xd1,0x2a,3,4,5,6,7,8};
+    uint8_t ch[2048];
+    const size_t off=4+2+32+1+4+2;
+    size_t n=d2k_test_pq_hello_order(ch,sizeof ch,name,sni_first), len=strlen(proto);
+    if (n<=D2K_TEST_PQ_CUT || !len || len>251 || n+7+len>sizeof ch) return -1;
+    ch[n++]=0;ch[n++]=16;ch[n++]=0;ch[n++]=(uint8_t)(len+3);
+    ch[n++]=0;ch[n++]=(uint8_t)(len+1);ch[n++]=(uint8_t)len;
+    memcpy(ch+n,proto,len);n+=len;
+    ch[off]=(uint8_t)((n-off-2)>>8);ch[off+1]=(uint8_t)(n-off-2);
+    ch[2]=(uint8_t)((n-4)>>8);ch[3]=(uint8_t)(n-4);
+    *na=d2k_test_pq_dgram(dcid,0,0,ch,D2K_TEST_PQ_CUT,a,1500);
+    *nb=d2k_test_pq_dgram(dcid,1,D2K_TEST_PQ_CUT,ch+D2K_TEST_PQ_CUT,n-D2K_TEST_PQ_CUT,b,1500);
+    return (*na && *nb) ? 0 : -1;
+}
 /* Обе датаграммы: первая без имени, вторая с ним. 0 — собрано. */
 static inline int d2k_test_pq_initials(const char *name, uint8_t *d1, size_t *l1,
                                 uint8_t *d2, size_t *l2) {
