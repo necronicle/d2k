@@ -1889,6 +1889,7 @@ typedef struct {
     uint64_t   execution_id;
     uint8_t    plan_id[D2K_PLAN_ID_LEN], trial_id[D2K_TRIAL_ID_LEN];
     d2k_binding_context binding;
+    int64_t    udp_reply_report_ms; /* one passive sample after direct UDP reply */
     int64_t    rx_progress_until;
     uint32_t   rx_progress_goal;
     int        rx_tail_kb; /* quiet sample immediately before a temporary trial closes */
@@ -3507,6 +3508,18 @@ static void flowwatch_tick(d2k_sched *s, int64_t now_ms) {
         w->orig_bytes = ci.orig_bytes; w->reply_bytes = ci.reply_bytes;
         w->samples++;
         w->sampled_ms = now_ms;
+        if(w->udp_reply_report_ms && now_ms>=w->udp_reply_report_ms) {
+            /* Diagnostic only. Existing counters include IP headers and do
+               not establish that the application completed a handshake. */
+            if(w->passive && !w->execution_id && w->transport==17 &&
+               now_ms-w->udp_reply_report_ms<=SCHED_FLOWWATCH_STEP_MS)
+                say(s,"по %s:%u UDP после ответа, счётчики потока tx_packets=%llu rx_packets=%llu "
+                      "tx_bytes=%llu rx_bytes=%llu application=unknown",
+                    w->target,(unsigned)w->port,(unsigned long long)ci.orig_pkts,
+                    (unsigned long long)ci.reply_pkts,(unsigned long long)ci.orig_bytes,
+                    (unsigned long long)ci.reply_bytes);
+            w->udp_reply_report_ms=0;
+        }
         if(w->recovery_search)recovery_sample(s,w,now_ms);
         int raw_observing=0;
         if(w->obs_asked_ms)for(size_t ti=0;ti<s->task_count;ti++) {
@@ -10011,6 +10024,15 @@ int d2k_sched_publish_live(d2k_sched *s, const char *path, const char *catalog_p
                          (long long)(left > 0 ? (left + 999) / 1000 : 0));
                 json_str(f, action);
             }
+        } else if(t->state==T_CLIENT_WAIT && t->rx_client_wait && t->rx_client_goal &&
+                  t->trigger_shape==D2K_SHAPE_LEGACY && d2k_binding_known(&t->challenge_binding)) {
+            int64_t left=t->blind_until_ms-s->now_ms;
+            char action[192];
+            snprintf(action,sizeof action,"%s, осталось %lld с",
+                     t->rx_client_applied?"план применён, ждём подтверждения передачи":
+                                          "ждём нового соединения с этим адресом",
+                     (long long)(left>0?(left+999)/1000:0));
+            json_str(f,action);
         } else {
             json_str(f, t->next_plan > 0 ? "план поставлен" : "");
         }
@@ -12225,8 +12247,13 @@ static int rx_client_arm(d2k_sched *s,task *t,int64_t now_ms,d2k_pf_scope scope,
        stamp_plan_id(wire,wid) || d2k_plan_text_to_hex(wire,hex,sizeof hex,err,sizeof err) ||
        fresh_trial_id(t->challenge_token))
         return 0;
+    /* #108. The game returned to this IP after 278 s. A pending
+       trial can wait through the existing ten-minute search cooldown.
+       APPLIED shortens the remaining window, never extends it. */
+    const uint32_t wait_ms=goal && scope.shape==D2K_SHAPE_LEGACY?
+        D2K_RX_LEGACY_WAIT_MS:SCHED_BLIND_CLIENT_WAIT_MS;
     if(goal) {
-        if(d2k_link_set_rx_trial(s->link_fd,&scope,SCHED_BLIND_CLIENT_WAIT_MS,goal,
+        if(d2k_link_set_rx_trial(s->link_fd,&scope,wait_ms,goal,
                                  hex,t->challenge_token,err,sizeof err))return 0;
     } else {
         if(d2k_link_set_preflight_lease(s->link_fd,&scope,SCHED_BLIND_CLIENT_WAIT_MS,
@@ -12245,7 +12272,7 @@ static int rx_client_arm(d2k_sched *s,task *t,int64_t now_ms,d2k_pf_scope scope,
     ver_close(t);
     t->rx_client_wait=1;
     t->blind_shape=scope.shape;
-    t->blind_until_ms=now_ms+SCHED_BLIND_CLIENT_WAIT_MS;
+    t->blind_until_ms=now_ms+wait_ms;
     t->state=T_CLIENT_WAIT;
     if(goal)
         say(s,"по %s после обрыва проверяю %s на следующем соединении клиента, исходный объём %u КиБ, жду подтверждения %u байт",
@@ -18243,6 +18270,9 @@ static void on_applied(d2k_sched *s, const d2k_ev *ev) {
             }
             if(low!=high && ev->low_port && ev->high_port && !t->rx_client_applied) {
                 t->rx_client_applied=1;
+                if(t->rx_client_goal && t->trigger_shape==D2K_SHAPE_LEGACY &&
+                   t->blind_until_ms-s->now_ms>D2K_RX_LEASE_MAX_MS)
+                    t->blind_until_ms=s->now_ms+D2K_RX_LEASE_MAX_MS;
                 t->rx_client_execution=ev->execution_id;
                 t->ver_flow=(d2k_flowkey){.family=t->family,.transport=6,
                     .a_port=ev->low_port,.b_port=ev->high_port};
@@ -18924,8 +18954,14 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
             if(!s->udp_ask[k].len || !ev_matches_flow(ev,&s->udp_ask[k].flow))continue;
             char ip[INET6_ADDRSTRLEN];uint16_t port;
             server_of(ev,ip,sizeof ip,&port);
-            say(s,"по %s:%u (UDP) сервер уже ответил клиенту, датаграмму не повторяю",
-                ip,(unsigned)port);
+            say(s,"по %s:%u (UDP) сервер уже ответил клиенту, датаграмму не повторяю, ответ UDP %u Б",
+                ip,(unsigned)port,(unsigned)ev->num);
+            /* #108. Reuse an existing watch only. No new query, payload
+               capture or replay. A new FLOW resets this deadline. */
+            flow_watch *w=flowwatch_find_ev(s,ev,NULL);
+            if(w && w->passive && ev->flow_incarnation && ev->flow_incarnation==w->flow_incarnation &&
+               d2k_rm_nonzero(ev->flow_epoch,16) && !memcmp(ev->flow_epoch,w->flow_epoch,16))
+                w->udp_reply_report_ms=s->now_ms+SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS;
             s->udp_ask[k].len=0;
         }
         task *t = udp_replay_for_flow(s, ev);
@@ -22920,7 +22956,10 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                «зонд опроверг»: собственного ответа у зонда не было вовсе. */
             if (now_ms >= t->blind_until_ms) {
                 if (t->rx_client_wait) {
-                    search_report(s,t,now_ms,"inconclusive",NULL,"окно загрузки истекло, полнота ответа неизвестна");
+                    search_report(s,t,now_ms,"inconclusive",NULL,
+                        t->trigger_shape==D2K_SHAPE_LEGACY && !t->rx_client_applied?
+                        "за время ожидания применение плана на подходящем соединении не подтверждено":
+                        "окно загрузки истекло, полнота ответа неизвестна");
                     task_done(s,t);
                     moved++;
                     continue;

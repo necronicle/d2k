@@ -110,7 +110,8 @@ static int early_lease_frame(int fd, const d2k_pf_scope *scope, int cmd, uint8_t
         memcmp(buf+off+18,"D2KP",4)))return 0;
     memcpy(token,buf+off,16);
     return n>(ssize_t)(off+16) && memcmp(token,(uint8_t[16]){0},16) &&
-           (((uint32_t)buf[46]<<24)|((uint32_t)buf[47]<<16)|(buf[48]<<8)|buf[49])==SCHED_BLIND_CLIENT_WAIT_MS;
+           (((uint32_t)buf[46]<<24)|((uint32_t)buf[47]<<16)|(buf[48]<<8)|buf[49])==
+           (cmd==D2K_CMD_SET_RX_TRIAL && scope->shape==D2K_SHAPE_LEGACY?600000:SCHED_BLIND_CLIENT_WAIT_MS);
 }
 
 static const char early_text[] =
@@ -2821,6 +2822,47 @@ static void same_server_udp_flows(void) {
     }
 }
 
+/* A direct UDP reply cancels replay. Report later traffic once from
+   existing conntrack samples, never from a replacement tuple. */
+static void udp_after_reply(void) {
+    for(int reset=0;reset<2;reset++) {
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        d2k_sched_set_say(s,collect,NULL);
+        d2k_sched_set_ct_query(s,game_ct);
+        d2k_sched_event_time(s,1000);
+        d2k_ev e={.kind=D2K_EV_FLOW,.transport=17,.family=4,.client_side=D2K_CLIENT_SIDE_LOW,
+            .low_port=52827,.high_port=3001,.flow_incarnation=8,.flow_epoch={42}};
+        inet_pton(AF_INET,"100.64.0.2",e.low_ip);
+        inet_pton(AF_INET,"192.0.2.8",e.high_ip);
+        flow_tuple_from_ev(&e,&game_tuple);
+        rows[0]=0;
+        d2k_sched_event(s,&e);
+        e.kind=D2K_EV_SHAPE;e.shape_len=131;e.shape[0]=1;
+        d2k_sched_event(s,&e);
+        e.kind=D2K_EV_EXCHANGE;e.code=D2K_UDP_PROOF_NONE;e.num=48;
+        e.planned=D2K_LINK_PLANNED_NO;e.client_side=0;
+        d2k_sched_event(s,&e);
+        CHECK(strstr(rows,"ответ UDP 48 Б") && !udp_ask_drain(s));
+        game_counters=(d2k_ct_info){.counters_known=1,.orig_bytes=159,.orig_pkts=1,.reply_bytes=76,.reply_pkts=1};
+        flowwatch_tick(s,2000);
+        if(reset) {
+            e.kind=D2K_EV_FLOW;e.client_side=D2K_CLIENT_SIDE_LOW;e.flow_incarnation++;
+            d2k_sched_event(s,&e);
+        }
+        game_counters.orig_pkts=9;game_counters.orig_bytes=1800;
+        flowwatch_tick(s,7000);
+        CHECK(!strstr(rows,"UDP после ответа"));
+        flowwatch_tick(s,12000);
+        const char *report=strstr(rows,"UDP после ответа");
+        CHECK(reset?!report:report && strstr(report,"tx_packets=9 rx_packets=1"));
+        flowwatch_tick(s,33000);
+        CHECK(!report || !strstr(report+1,"UDP после ответа"));
+        CHECK(!s->report_sequence && !queued_measurements(s));
+        d2k_sched_free(s);d2k_catalog_free(&cat);
+    }
+}
+
 /* A full queue has just one deferred slot. Different flows compete for it
    under the usual freshness rule instead of adding weight to each other. */
 static void deferred_udp_flows(void) {
@@ -3643,7 +3685,16 @@ static void short_cdn_reply(void) {
                 d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
                 continue;
             }
+            if(mode==LEGACY_STALL) {
+                /* Claiming the trial in its last second cannot extend it. */
+                d2k_sched_event_time(s,t->blind_until_ms-1000);
+            }
             if(mode==LEGACY_FIN) {
+                /* #108. Another IP answered in between. The original socket
+                   target returned 278 seconds after its trial was armed. */
+                CHECK(t->blind_until_ms==900+600000);
+                d2k_sched_tick(s,900+278000);
+                CHECK(t->state==T_CLIENT_WAIT && !t->rx_client_applied);
                 d2k_sched_set_ct_query(s,queue_no_counters);
                 ev.client_side=D2K_CLIENT_SIDE_LOW;
                 ev.flow_epoch[0]=1;ev.flow_incarnation=17;
@@ -3656,7 +3707,9 @@ static void short_cdn_reply(void) {
             ev.trial_id[0]^=1;
             d2k_sched_event(s,&ev);
             CHECK(strstr(rows,"порту клиента 55111") && t->rx_client_applied);
+            if(mode==LEGACY_STALL)CHECK(t->blind_until_ms==s->now_ms+1000);
             if(mode==LEGACY_FIN) {
+                CHECK(t->blind_until_ms==s->now_ms+120000);
                 /* #108. Replaying a ClientHello produces a second APPLIED on
                    the same socket before the first confirmed RX progress. */
                 d2k_ev replay=ev;
@@ -7039,6 +7092,7 @@ int main(void) {
     pending_udp_answer();
     pending_udp_pair();
     same_server_udp_flows();
+    udp_after_reply();
     deferred_udp_flows();
     udp_endpoint_admission();
     busy_udp_endpoint();

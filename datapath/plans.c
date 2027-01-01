@@ -98,6 +98,7 @@ typedef struct {
  * наложение запрещено и почему). */
 #include "d2k_preflight_lease.h"
 #include "d2k_capture.h"
+#include "d2k_ctl.h"
 #include <arpa/inet.h>
 typedef struct rx_entry {
     struct rx_entry *next;
@@ -488,6 +489,11 @@ const d2k_plan *d2k_rx_trial_find(d2k_plantab *t,const d2k_pf_scope *s,uint16_t 
            !area_bypassed(t,(const uint8_t *)s->name,strlen(s->name),s->shape,s->family) &&
            !area_bypassed(t,(const uint8_t *)s->name,strlen(s->name),D2K_PLAN_SHAPE_MODERN,s->family)) {
             if(!e->sport) {
+                /* Waiting for the right endpoint must not prolong packet
+                   observation. Clamp once, before arming the late watch. */
+                const uint64_t active=D2K_RX_LEASE_MAX_MS*1000000ull;
+                if(s->shape==D2K_PLAN_SHAPE_LEGACY && e->until-now>active)
+                    e->until=now+active;
                 e->sport=sport;
                 e->incarnation=incarnation;
                 memcpy(e->flow_epoch,epoch,16);

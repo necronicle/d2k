@@ -331,6 +331,8 @@ static inline int d2k_ctl_binding_read(d2k_binding_context *b,const uint8_t *p,s
 #define D2K_CMD_KEEP_RX_TRIAL 0x00A4 /* same scope + token, only after progress, one fixed reuse interval for Legacy */
 /* Local bound for an ordinary TLS plan carrying the lease scope below. */
 #define D2K_RX_LEASE_MAX_MS 120000u
+/* Legacy only, before a matching connection claims SET_RX_TRIAL. */
+#define D2K_RX_LEGACY_WAIT_MS 600000u
 #define D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN 46u /* family/client/server/shape/path/port/lease-ms/name-len */
 #define D2K_PREFLIGHT_LEASE_MAX_MS 86400000u /* local resource bound, not a network fact */
 #define D2K_CMD_SET_DNS_ENDPOINT 0x009D /* endpoint key(20), measured length u16 BE, Plan, request ID(16) */

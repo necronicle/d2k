@@ -1194,7 +1194,8 @@ int d2k_link_del_preflight_lease(int fd,const d2k_pf_scope *scope,const uint8_t 
 int d2k_link_set_rx_trial(int fd,const d2k_pf_scope *scope,uint32_t lease_ms,uint32_t goal,
     const char *plan,const uint8_t id[16],char *err,size_t cap) {
     if(!scope || scope->path || !goal || goal>INT32_MAX || !lease_ms ||
-       lease_ms>D2K_RX_LEASE_MAX_MS || !plan)return -1;
+       lease_ms>(scope->shape==D2K_PLAN_SHAPE_LEGACY?D2K_RX_LEGACY_WAIT_MS:D2K_RX_LEASE_MAX_MS) ||
+       !plan)return -1;
     d2k_pf_scope wire=*scope;
     wire.path=goal; /* only SET_RX_TRIAL uses this slot for the byte count */
     return lease_command(D2K_CMD_SET_RX_TRIAL,fd,&wire,lease_ms,plan,id,err,cap);
