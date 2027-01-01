@@ -688,6 +688,18 @@ D2K вырос из «Поиска по домену» проекта z2k и р�
 
 ## Поддержка проекта
 
+<p align="center">
+  <strong>CloudTips от Т-Банка</strong>
+</p>
+<p align="center">
+  <a href="https://pay.cloudtips.ru/p/729dcb68"><img src="docs/images/cloudtips.png" width="205" height="205" alt="QR-код для поддержки D2K через CloudTips"></a>
+</p>
+<p align="center">
+  <a href="https://pay.cloudtips.ru/p/729dcb68">https://pay.cloudtips.ru/p/729dcb68</a>
+</p>
+
+**Криптокошельки**
+
 - TON: `UQA6Y6Mf1Qge2dVSl3_vSqb29SKrhI8VgJtoRBjgp08oB8QY`
 - USDT (ERC20): `0xA1D6d7d339f05C1560ecAF0c5CB8c4dc80Dc46A9`
 - USDT (TRC20): `TVtWDryrowtb4MYGGtA8Q2yCAei4VFh5g5`
@@ -705,6 +717,7 @@ D2K вырос из «Поиска по домену» проекта z2k и р�
 > **Роман Борисович** · **zelenewruan** · **Den** · **WanTBeeR** · **Kurdt_Kobain** · **Сергей**<br>
 > **За нашу Советскую Родину** · **здесь был Серж** · **Jora** · **Bart555** · **RuGvid** · **Добродеятель**<br>
 > **Werter1** · **Джин Тоник** · **Phenomenon** · **Татарин**<br>
+> **Евгений** · **pro100AP** · **@Evgennijjj** · **ShielD**<br>
 
 ## Лицензия
 
