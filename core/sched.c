@@ -2074,6 +2074,17 @@ typedef struct {
     uint64_t tx_requests, rx_bodies;
 } tcp16_state;
 
+/* #108. Keep the receipt independently of the first TCP tuple. The
+   original game connection often disappears before the next login. */
+typedef struct {
+    d2k_pf_scope scope;
+    d2k_binding_context binding;
+    uint8_t token[D2K_TRIAL_ID_LEN];
+    uint64_t original_execution;
+    uint32_t goal;
+    int64_t until_ms;
+} legacy_receipt;
+
 struct d2k_sched {
     tcp16_state *tcp16;
     rank_sample history[SCHED_HISTORY];
@@ -2148,6 +2159,7 @@ struct d2k_sched {
     unknown_target  unknowns[SCHED_UNKNOWN_SLOTS];
     plan_obs        planobs[SCHED_PLANOBS_SLOTS];
     flow_watch      flowwatch[SCHED_FLOWWATCH_SLOTS];
+    legacy_receipt  legacy_kept[SCHED_FLOWWATCH_SLOTS];
     /* ПРИМЕТА ПОТОКА КЛИЕНТА НА ОДИН ВЫЗОВ on_suspect_as: late_silence кладёт
        сюда измеренную точку остановки, on_suspect_as переносит её в задачу и
        обнуляет. Отдельное поле, потому что событие датапата этой величины не
@@ -14980,13 +14992,20 @@ static int rx_endpoint_change(d2k_sched *s,const task *t,const d2k_ev *ev) {
     /* #108. A repeated FIN on a different IP can justify a new probe,
        never copying the old trial or its byte count to that address. */
     if(ev->code!=D2K_SUSPECT_FIN_RETRY || t->trigger_shape!=D2K_SHAPE_LEGACY ||
-       !t->rx_client_goal || ev->execution_id || !ev->flow_incarnation ||
-       !d2k_rm_nonzero(ev->flow_epoch,16))return 0;
+       !t->rx_client_goal || ev->execution_id)return 0;
     const flow_watch *w=flowwatch_find_ev(s,ev,NULL);
-    return w && !w->passive && !w->execution_id && !strcmp(w->target,t->name) &&
-           w->client_side==ev->client_side && w->flow_incarnation==ev->flow_incarnation &&
-           !memcmp(w->flow_epoch,ev->flow_epoch,16) &&
-           d2k_flow_cut_kb(w->reply_bytes,w->orig_bytes,w->sil_steps,w->had_reply,1)>0;
+    if(!w || w->passive || w->execution_id || strcmp(w->target,t->name) ||
+       w->client_side!=ev->client_side || w->flow_incarnation!=ev->flow_incarnation ||
+       memcmp(w->flow_epoch,ev->flow_epoch,16) ||
+       !d2k_flow_cut_kb(w->reply_bytes,w->orig_bytes,w->sil_steps,w->had_reply,1))return 0;
+    if(ev->flow_incarnation)return d2k_rm_nonzero(ev->flow_epoch,16);
+    /* TLS FIN_RETRY on wire v35 lacks an incarnation. Require a live
+       reading of the same quiet tuple, with no reset or new reply. */
+    d2k_ct_info ci={0};
+    return !d2k_rm_nonzero(ev->flow_epoch,16) && s->ct_query &&
+           !s->ct_query(&w->tuple,&ci) && ci.counters_known && w->reply_pkts && w->orig_pkts &&
+           ci.reply_pkts==w->reply_pkts && ci.reply_bytes==w->reply_bytes &&
+           ci.orig_pkts>=w->orig_pkts && ci.orig_bytes>=w->orig_bytes;
 }
 
 static int rx_stall_sample(const flow_watch *fw,const char *name,const d2k_ev *ev,
@@ -19460,6 +19479,69 @@ static int rx_client_repeated_cut(d2k_sched *s,task *t,const d2k_ev *ev) {
     return 1;
 }
 
+static int legacy_remember(d2k_sched *s,const task *t) {
+    if(t->trigger_shape!=D2K_SHAPE_LEGACY)return 1;
+    d2k_pf_scope scope;
+    if(!rx_client_scope(t,&scope))return 0;
+    for(size_t i=0;i<SCHED_FLOWWATCH_SLOTS;i++) {
+        legacy_receipt *r=&s->legacy_kept[i];
+        if(r->until_ms>s->now_ms)continue;
+        *r=(legacy_receipt){.scope=scope,.binding=t->challenge_binding,
+            .original_execution=t->rx_client_execution,.goal=t->rx_client_goal,
+            .until_ms=t->report_client_ms+D2K_RX_LEGACY_KEEP_MS};
+        memcpy(r->token,t->challenge_token,sizeof r->token);
+        return 1;
+    }
+    return 0; /* task_done withdraws a lease we cannot track */
+}
+
+/* A later connection must have its own APPLIED and fresh counters.
+   Never revoke on the first successful stream's teardown or on an IP
+   change. DEL is conditional on both the full endpoint and the token. */
+static void legacy_reuse_event(d2k_sched *s,const d2k_ev *ev) {
+    if(ev->transport!=6 || !ev->execution_id || !ev->execution_binding.temporary ||
+       ev->execution_binding.shape!=D2K_SHAPE_LEGACY)return;
+    /* APPLIED and TLS SUSPECT carry the unique execution ID on v35.
+       If a flow identity is present, require a complete matching pair. */
+    if(!!ev->flow_incarnation!=!!d2k_rm_nonzero(ev->flow_epoch,16))return;
+    if(ev->kind==D2K_EV_SUSPECT && (ev->planned!=D2K_LINK_PLANNED_YES ||
+       (ev->code!=D2K_SUSPECT_FIN_RETRY && ev->code!=D2K_SUSPECT_TCP_STALL &&
+        ev->code!=D2K_SUSPECT_RST_AFTER_APP)))return;
+    d2k_ct_tuple tuple;
+    flow_watch *w=flowwatch_find_ev(s,ev,&tuple);
+    for(size_t i=0;i<SCHED_FLOWWATCH_SLOTS;i++) {
+        legacy_receipt *r=&s->legacy_kept[i];
+        if(r->until_ms<=s->now_ms || ev->execution_id==r->original_execution ||
+           memcmp(ev->trial_id,r->token,sizeof r->token) ||
+           !d2k_binding_equal(&ev->execution_binding,&r->binding) ||
+           tuple.family!=r->scope.family || memcmp(tuple.src,r->scope.client,16) ||
+           memcmp(tuple.dst,r->scope.server,16) ||
+           memcmp(tuple.dport_be,&r->scope.server_port,2))continue;
+        if(!w || w->flow_incarnation!=ev->flow_incarnation ||
+           memcmp(w->flow_epoch,ev->flow_epoch,16) || strcmp(w->target,r->scope.name))return;
+        if(ev->kind==D2K_EV_APPLIED) {
+            flowwatch_identity(w,ev);
+            say(s,"по %s повторно применён временный план TLS 1.2 на порту клиента %u",
+                r->scope.name,(unsigned)(server_is_low(ev)?ev->high_port:ev->low_port));
+            return;
+        }
+        if(ev->execution_id!=w->execution_id || !d2k_binding_equal(&w->binding,&r->binding) ||
+           memcmp(w->trial_id,r->token,sizeof r->token) ||
+           memcmp(w->plan_id,ev->plan_id,sizeof w->plan_id))return;
+        int close_kb=0;
+        int kb=flowwatch_cut_kb(s,ev,NULL,&close_kb);
+        if(!kb)kb=close_kb;
+        if(kb<D2K_VOL_MIN_KB || (uint32_t)kb>=r->goal/1024u)return;
+        char err[160]={0};
+        if(!d2k_link_del_preflight_lease(s->link_fd,&r->scope,r->token,err,sizeof err)) {
+            say(s,"по %s повторный обрыв на %d КиБ, отправлена отмена временного плана TLS 1.2",
+                r->scope.name,kb);
+            memset(r,0,sizeof *r);
+        } else say(s,"по %s не удалось отменить временный план TLS 1.2, действует срок датапата",r->scope.name);
+        return;
+    }
+}
+
 /* A successful curl transfer can end with RST. Keep the receipt only on
    its own watch. A later connection on the same lease needs its own
    counters. A newly observed stall still goes through normal admission. */
@@ -19544,6 +19626,7 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
         return 0;
     }
     s->event_sequence++;
+    if(ev->kind==D2K_EV_SUSPECT || ev->kind==D2K_EV_APPLIED)legacy_reuse_event(s,ev);
     if(ev->kind==D2K_EV_SUSPECT && rx_client_finished(s,ev))return 0;
     if(ev->kind==D2K_EV_EXCHANGE && ev->code==D2K_TCP_RX_PROGRESS) {
         rx_client_progress(s,ev);
@@ -19557,7 +19640,8 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
            t->state==T_CLIENT_WAIT && t->rx_client_wait && t->rx_client_bytes &&
            !memcmp(ev->trial_id,t->challenge_token,D2K_TRIAL_ID_LEN)) {
             if(((ev->num>>8)&255u)==1 && s->now_ms<t->blind_until_ms &&
-               s->dropped_seen==t->ver_dropped0 && !binding_for(s,t->name,6,t->family)) {
+               s->dropped_seen==t->ver_dropped0 && !binding_for(s,t->name,6,t->family) &&
+               legacy_remember(s,t)) {
                 char why[240];
                 snprintf(why,sizeof why,"клиент подтвердил %u байт при исходном объёме %u КиБ, план временно оставлен этому клиенту, полнота файла неизвестна",
                          (unsigned)t->rx_client_bytes,(unsigned)(t->rx_client_goal/2048u));
@@ -19573,7 +19657,10 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
                         break;
                     }
                 }
-                t->rx_client_wait=0; /* retained only until the original absolute expiry */
+                if(t->trigger_shape==D2K_SHAPE_LEGACY)
+                    say(s,"по %s временный план TLS 1.2 для этого клиента и адреса %s сохранён на %u с",
+                        t->name,t->ip,D2K_RX_LEGACY_KEEP_MS/1000u);
+                t->rx_client_wait=0;
             } else search_report(s,t,s->now_ms,"inconclusive",NULL,"сохранение временной пробы не подтверждено");
             task_done(s,t);
             return 0;

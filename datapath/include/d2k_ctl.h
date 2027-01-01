@@ -328,7 +328,7 @@ static inline int d2k_ctl_binding_read(d2k_binding_context *b,const uint8_t *p,s
  * withdraws only the matching installation. All integers are big endian. */
 #define D2K_CMD_TCP16 0x00A5
 #define D2K_TCP16_FIXED 60u
-#define D2K_CMD_KEEP_RX_TRIAL 0x00A4 /* same scope + token, only after progress, no TTL extension */
+#define D2K_CMD_KEEP_RX_TRIAL 0x00A4 /* same scope + token, only after progress, one fixed reuse interval for Legacy */
 /* Local bound for an ordinary TLS plan carrying the lease scope below. */
 #define D2K_RX_LEASE_MAX_MS 120000u
 #define D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN 46u /* family/client/server/shape/path/port/lease-ms/name-len */

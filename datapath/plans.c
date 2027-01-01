@@ -525,11 +525,17 @@ int d2k_rx_trial_progress(d2k_plantab *t,const d2k_binding_context *b,const uint
 }
 
 /* The controller must have received the execution and the progress report.
-   Retain exactly the original scope and absolute expiry. */
+   Legacy may have only seconds left after a slow game login. Its first
+   KEEP starts a fixed reuse interval. Replays never move that deadline. */
 int d2k_rx_trial_keep(d2k_plantab *t,const d2k_pf_scope *s,const uint8_t id[16],uint64_t now) {
     for(rx_entry *e=t->rx;e;e=e->next)
         if(e->progress && now<e->until && rx_same(&e->scope,s) &&
            !memcmp(id,e->plan->binding_trial_id,16)) {
+            if(!e->kept && s->shape==D2K_PLAN_SHAPE_LEGACY) {
+                const uint64_t span=D2K_RX_LEGACY_KEEP_MS*1000000ull;
+                if(now>UINT64_MAX-span)return 0;
+                e->until=now+span;
+            }
             e->kept=1;
             return 1;
         }

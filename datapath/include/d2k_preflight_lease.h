@@ -21,6 +21,9 @@ typedef struct {
     uint16_t legacy_record_len; /* SET_RX_TRIAL only, not part of the deletion key */
 } d2k_pf_scope;
 
+/* One bounded reuse interval after the first acknowledged Legacy progress. */
+#define D2K_RX_LEGACY_KEEP_MS 600000u
+
 /* TLS download trials reuse the scope encoding only. No SYN changes. */
 typedef void (*d2k_rx_watch_fn)(const d2k_pf_scope *,uint16_t sport_be,const uint8_t id[16],uint64_t until);
 void d2k_rx_trial_watch(d2k_plantab *,d2k_rx_watch_fn);

@@ -3383,6 +3383,8 @@ static void plan_news_scope(void) {
 /* #75: same small refusal before and after an applied, known plan.
  * No observation from a real browser yet. */
 static int queue_no_counters(const d2k_ct_tuple *,d2k_ct_info *);
+static int client_at_close(const d2k_ct_tuple *,d2k_ct_info *);
+static d2k_ct_info close_counters;
 static void short_cdn_reply(void) {
     enum { SHORT_403, SHORT_404, UNKNOWN_PLAN, NON_CLIENT, PARTIAL_BODY,
            MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503,
@@ -3524,6 +3526,17 @@ static void short_cdn_reply(void) {
                     CHECK(!rx_endpoint_change(s,t,&move));
                     move.flow_incarnation--;
                     CHECK(rx_endpoint_change(s,t,&move));
+                    /* Ordinary TLS HELLO and FIN_RETRY omit the flow identity. */
+                    w->flow_incarnation=move.flow_incarnation=0;
+                    memset(w->flow_epoch,0,16);memset(move.flow_epoch,0,16);
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    w->reply_pkts=12;w->orig_pkts=17;
+                    close_counters=(d2k_ct_info){.counters_known=1,.reply_bytes=w->reply_bytes,
+                        .reply_pkts=13,.orig_bytes=w->orig_bytes,.orig_pkts=w->orig_pkts};
+                    d2k_sched_set_ct_query(s,client_at_close);
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    close_counters.reply_pkts=12;
+                    CHECK(rx_endpoint_change(s,t,&move));
                     captured_worker=NULL;capture_spawn=1;
                     on_suspect_as(s,&move,move.name,0);
                     capture_spawn=0;
@@ -3630,6 +3643,12 @@ static void short_cdn_reply(void) {
                 d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
                 continue;
             }
+            if(mode==LEGACY_FIN) {
+                d2k_sched_set_ct_query(s,queue_no_counters);
+                ev.client_side=D2K_CLIENT_SIDE_LOW;
+                ev.flow_epoch[0]=1;ev.flow_incarnation=17;
+                ev.kind=D2K_EV_HELLO;remember(s,&ev);
+            }
             ev.kind=D2K_EV_APPLIED;
             ev.trial_id[0]^=1;
             d2k_sched_event(s,&ev);
@@ -3651,6 +3670,41 @@ static void short_cdn_reply(void) {
                 ack.code=D2K_CMD_KEEP_RX_TRIAL;
                 d2k_sched_event(s,&ack);
                 CHECK(t->state==T_FREE && strstr(rows,"outcome=client-progress"));
+                if(mode==LEGACY_FIN) {
+                    uint8_t buf[8192];
+                    CHECK(recv(fd[1],buf,sizeof buf,MSG_DONTWAIT)>0);
+                    s->now_ms+=300000;
+                    ev.low_port++;ev.execution_id++;
+                    ev.flow_incarnation=0;memset(ev.flow_epoch,0,16);
+                    ev.kind=D2K_EV_HELLO;ev.code=0;ev.num=0;
+                    remember(s,&ev);
+                    ev.client_side=0;
+                    ev.kind=D2K_EV_APPLIED;d2k_sched_event(s,&ev);
+                    ev.client_side=D2K_CLIENT_SIDE_LOW;
+                    flow_watch *w=flowwatch_find_ev(s,&ev,NULL);
+                    CHECK(w && w->execution_id==ev.execution_id);
+                    if(w) {
+                        w->had_reply=1;w->sil_steps=4;w->orig_bytes=8903;w->reply_bytes=16384;
+                        ev.kind=D2K_EV_SUSPECT;ev.code=D2K_SUSPECT_FIN_RETRY;
+                        ev.flow_incarnation++;
+                        d2k_sched_event(s,&ev);
+                        CHECK(recv(fd[1],buf,sizeof buf,MSG_DONTWAIT)<0);
+                        ev.flow_incarnation--;
+                        ev.execution_id++;
+                        d2k_sched_event(s,&ev);
+                        CHECK(recv(fd[1],buf,sizeof buf,MSG_DONTWAIT)<0);
+                        ev.execution_id--;
+                        w->reply_bytes=60000;
+                        d2k_sched_event(s,&ev);
+                        CHECK(recv(fd[1],buf,sizeof buf,MSG_DONTWAIT)<0);
+                        w->reply_bytes=16384;
+                        d2k_sched_event(s,&ev);
+                        d2k_pf_scope scope={.family=4,.shape=D2K_SHAPE_LEGACY,.server_port=htons(443)};
+                        strcpy(scope.name,ev.name);
+                        memcpy(scope.client,ev.low_ip,16);memcpy(scope.server,ev.high_ip,16);
+                        CHECK(early_lease_frame(fd[1],&scope,D2K_CMD_DEL_PREFLIGHT_LEASE,ev.trial_id));
+                    }
+                }
             } else if(mode && mode!=LEGACY_TIMEOUT) {
                 ack.num=0;
                 d2k_sched_event(s,&ack);
@@ -3905,7 +3959,6 @@ static void fin_and_probe_alert(void) {
     }
 }
 
-static d2k_ct_info close_counters;
 static int client_at_close(const d2k_ct_tuple *tuple,d2k_ct_info *info) {
     (void)tuple;
     *info=close_counters;
