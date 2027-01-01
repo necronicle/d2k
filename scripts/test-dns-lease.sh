@@ -109,5 +109,5 @@ printf '27\n26\n25\n24\n23\n22\n0\n' | D2K_DNS_PILOT_LAN6=fe80::1 sh "$helper" b
 [ "$(grep -c '^ip6tables -t nat -I PREROUTING' "$LOG")" = 3 ]
 [ "$(grep -c '^ip6tables -t nat -I PREROUTING .* -p tcp ' "$LOG")" = 1 ]
 [ "$(grep -c '^ip6\{0,1\}tables -t nat -D PREROUTING' "$LOG")" = 4 ]
-! grep -q duplicate "$LOG"
+[ "$(grep -c 'duplicate' "$LOG")" = 0 ]
 echo 'DNS renewal repairs partial and full reloads without duplicates OK'
