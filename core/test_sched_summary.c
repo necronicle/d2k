@@ -3656,6 +3656,33 @@ static void short_cdn_reply(void) {
             ev.trial_id[0]^=1;
             d2k_sched_event(s,&ev);
             CHECK(strstr(rows,"порту клиента 55111") && t->rx_client_applied);
+            if(mode==LEGACY_FIN) {
+                /* #108. Replaying a ClientHello produces a second APPLIED on
+                   the same socket before the first confirmed RX progress. */
+                d2k_ev replay=ev;
+                replay.execution_id++;
+                replay.low_port++;
+                d2k_sched_event(s,&replay);
+                replay.low_port--;
+                replay.trial_id[0]^=1;
+                d2k_sched_event(s,&replay);
+                replay.trial_id[0]^=1;
+                replay.execution_binding.generation++;
+                d2k_sched_event(s,&replay);
+                replay.execution_binding.generation--;
+                CHECK(t->rx_client_execution==ev.execution_id);
+                int64_t expiry=t->blind_until_ms;
+                d2k_sched_event(s,&replay);
+                d2k_sched_event(s,&ev); /* stale delivery cannot roll back */
+                CHECK(t->rx_client_execution==replay.execution_id && t->blind_until_ms==expiry);
+                flow_watch *watch=flowwatch_find_ev(s,&ev,NULL);
+                CHECK(watch && watch->execution_id==replay.execution_id);
+                ev.kind=D2K_EV_EXCHANGE;ev.code=D2K_TCP_RX_PROGRESS;
+                ev.server_hello=1;ev.num=t->rx_client_goal;
+                d2k_sched_event(s,&ev);
+                CHECK(!t->rx_client_bytes);
+                ev=replay;
+            }
             ev.kind=D2K_EV_EXCHANGE;
             on_exchange(s,&ev);
             CHECK(t->state==T_CLIENT_WAIT && !s->confirms);
@@ -3667,6 +3694,12 @@ static void short_cdn_reply(void) {
                 ev.num++;
                 d2k_sched_event(s,&ev);
                 CHECK(t->rx_client_bytes==ev.num && !s->confirms && !cat.n_boxes);
+                if(mode==LEGACY_FIN) {
+                    d2k_ev late=ev;
+                    late.kind=D2K_EV_APPLIED;late.execution_id++;
+                    d2k_sched_event(s,&late);
+                    CHECK(t->rx_client_execution==ev.execution_id);
+                }
                 ack.code=D2K_CMD_KEEP_RX_TRIAL;
                 d2k_sched_event(s,&ack);
                 CHECK(t->state==T_FREE && strstr(rows,"outcome=client-progress"));

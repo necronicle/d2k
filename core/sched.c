@@ -18229,6 +18229,18 @@ static void on_applied(d2k_sched *s, const d2k_ev *ev) {
                     !memcmp(ev->high_ip,scope.client,16);
             int high=ev->high_port==t->port && !memcmp(ev->high_ip,scope.server,16) &&
                      !memcmp(ev->low_ip,scope.client,16);
+            /* A replayed Legacy ClientHello can complete another send on
+               this same trial socket. Progress carries the latest execution.
+               Do not rearm the window or replace a pending KEEP receipt. */
+            if(low!=high && t->rx_client_applied && t->trigger_shape==D2K_SHAPE_LEGACY &&
+               t->rx_client_goal && !t->rx_client_bytes && t->state==T_CLIENT_WAIT &&
+               ev->execution_id>t->rx_client_execution && ev_matches_flow(ev,&t->ver_flow)) {
+                say(s,"по %s повторное применение плана на порту клиента %u, исполнение %llu → %llu",
+                    t->name,(unsigned)(low?ev->high_port:ev->low_port),
+                    (unsigned long long)t->rx_client_execution,(unsigned long long)ev->execution_id);
+                t->rx_client_execution=ev->execution_id;
+                flowwatch_add(s,ev,t->name,0);
+            }
             if(low!=high && ev->low_port && ev->high_port && !t->rx_client_applied) {
                 t->rx_client_applied=1;
                 t->rx_client_execution=ev->execution_id;

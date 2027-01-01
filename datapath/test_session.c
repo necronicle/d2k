@@ -695,8 +695,9 @@ static void rx_progress_shape(int legacy) {
     size_t hl=build_hello(hello);
     const uint8_t versions[]={0,43,0,3,2,3,4};
     const uint8_t client_plan[]={
-        'D','2','K','P', 0,1,0,5,0,0,0,4,
-        0,2,0,2,6,1, 1,0,0,4,0,0,0,1, 1,3,0,1,0, 1,9,0,1,1
+        'D','2','K','P', 0,1,0,5,0,0,0,5,
+        0,2,0,2,6,1, 1,10,0,0, /* input tls-sni enables the replay path */
+        1,0,0,4,0,0,0,1, 1,3,0,1,0, 1,9,0,1,1
     };
     size_t at=5+4+2+32;
     at+=1+hello[at];
@@ -752,6 +753,16 @@ static void rx_progress_shape(int legacy) {
         CHECK(r.applied && r.trial_id[0]==86,"rx applied to client");
         uint64_t execution=r.execution_id;
         if(mode!=2)for(size_t i=0;i<=r.n_out;i++)d2k_session_sent(s,4,&r.key,execution);
+        if(legacy && mode==0) {
+            /* #108. Same sequence and bytes, before the server replies.
+               The progress event below must carry the replay execution. */
+            n=cut_seq(pkt,build_pkt(pkt,port,0x18,hello,hl),1000,base);
+            d2k_session_packet(s,pkt,n,4,buf,sizeof buf,&r);
+            CHECK(r.applied && r.replay_tls_bytes==hl && r.trial_id[0]==86 &&
+                  r.execution_id>execution,"Legacy replay advances the execution on the same trial");
+            execution=r.execution_id;
+            for(size_t i=0;i<=r.n_out;i++)d2k_session_sent(s,4,&r.key,execution);
+        }
         uint32_t cl=1000+(uint32_t)hl;
         n=cut_seq(pkt,build_rev_pkt(pkt,port,0x18,sh,sizeof sh),base,cl);
         d2k_session_packet(s,pkt,n,5,buf,sizeof buf,&r);
