@@ -20,6 +20,9 @@
  * Здесь сперва задаются ВОПРОСЫ, по одному на свойство, а стратегия
  * СОБИРАЕТСЯ из ответов. Перебор остаётся, но уже запасным путём.
  */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif

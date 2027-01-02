@@ -42,7 +42,7 @@ bridge.o: ../synthesis/provider.h ../synthesis/path_work.h ../synthesis/stream.h
 OBJ = $(SRC:.c=.o)
 HDR = include/d2k_preflight_probe.h ../synthesis/verification_status.h include/d2k_detect.h ../core/include/d2k_hello.h ../core/include/d2k_arm.h
 
-HDR += ../core/include/d2k_boxprops.h
+HDR += ../core/include/d2k_boxprops.h ../core/include/d2k_run_cache.h
 raw.o: ../datapath/include/d2k_tls_record_boundary.h ../datapath/include/d2k_capture.h ../synthesis/raw_tls.h
 
 .PHONY: all check cross clean FORCE

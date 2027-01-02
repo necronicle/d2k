@@ -67,6 +67,7 @@ HDR += ../datapath/include/d2k_rawmeasure.h ../datapath/include/d2k_rawmeasure_w
 HDR += ../datapath/include/d2k_dns_family.h ../datapath/include/d2k_capture.h
 HDR += ../datapath/include/d2k_http_response.h ../datapath/include/d2k_http_request_stream.h
 HDR += ../synthesis/verification_status.h
+HDR += include/d2k_run_cache.h
 HDR += include/d2k_boxprops.h include/d2k_shadow_queue.h include/d2k_doh_contract.h include/d2k_shadow_workers.h
 HDR += include/d2k_quicconn.h
 HDR += include/d2k_stunprobe.h

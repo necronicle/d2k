@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -22,9 +22,22 @@ static void *test_calloc(size_t count, size_t size) {
 #include <sys/mman.h>
 #include <errno.h>
 static int refuse_mapping;
+#ifdef __linux__
+static size_t mapped_bytes;
+static int test_munmap(void *address, size_t size) {
+    int rc = munmap(address, size);
+    if (!rc) mapped_bytes -= size;
+    return rc;
+}
+#define munmap test_munmap
+#endif
 static void *test_mmap(void *address, size_t size, int prot, int flags, int fd, off_t offset) {
     if (refuse_mapping) { errno=ENOMEM; return MAP_FAILED; }
-    return mmap(address,size,prot,flags,fd,offset);
+    void *p = mmap(address,size,prot,flags,fd,offset);
+#ifdef __linux__
+    if (p != MAP_FAILED) mapped_bytes += size;
+#endif
+    return p;
 }
 int accounting_join(pthread_t, void **);
 int accounting_create(pthread_t *,const pthread_attr_t *,void *(*)(void *),void *);
@@ -37,6 +50,7 @@ int accounting_madvise(void *,size_t,int);
 #define calloc test_calloc
 #include "sched.c"
 #undef mmap
+#undef munmap
 #undef calloc
 #include "test_task_slots.h"
 #undef pthread_create
@@ -93,7 +107,37 @@ static int refuse_spawn(void) {return -1;}
 static d2k_diag_counts counts(d2k_sched *s) {
     d2k_diag_counts c={0};d2k_sched_diagnostic_counts(s,&c);return c;
 }
+#ifdef __linux__
+static void *fill_checkpoint(void *arg) {
+    d2k_run_cache *cache = arg;
+    unsigned char input[4800] = {1};
+    assert(d2k_run_cache_bind(cache, input, sizeof input));
+    for (int i = 0; i < 24; i++)
+        d2k_run_cache_put(cache, &i, sizeof i, input, 1700, 1, 0);
+    return NULL;
+}
+static void checkpoint_lifetime(void) {
+    d2k_run_cache cache = {0};
+    unsigned char input[4800] = {1};
+    for (int n = 0; n < 16; n++) {
+        pthread_t worker;
+        assert(!pthread_create(&worker, NULL, fill_checkpoint, &cache));
+        assert(!pthread_join(worker, NULL));
+        assert(mapped_bytes >= sizeof input + 24 * 1700);
+        for (int i = 0; i < 24; i++)
+            assert(d2k_run_cache_get(&cache, &i, sizeof i, input, 1700));
+        refuse_mapping = 1;
+        assert(d2k_run_cache_bind(&cache, input, sizeof input));
+        assert(!d2k_run_cache_bind(&cache, "changed", 7));
+        assert(!cache.context && !cache.entries && !mapped_bytes);
+        refuse_mapping = 0;
+    }
+}
+#endif
 int main(void) {
+#ifdef __linux__
+    checkpoint_lifetime();
+#endif
     d2k_catalog cat={0};
     refuse_mapping=1;
     assert(!d2k_sched_new(&cat,-1,0) && errno==ENOMEM);
