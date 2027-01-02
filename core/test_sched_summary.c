@@ -2827,6 +2827,103 @@ static void same_server_udp_flows(void) {
     }
 }
 
+static unsigned startup_queries;
+static int64_t startup_since;
+static int startup_snapshot(const d2k_ct_tuple *tuple,int64_t since,d2k_ct_info *ci) {
+    CHECK(since==startup_since);
+    startup_since+=2000;
+    startup_queries++;
+    return game_ct(tuple,ci);
+}
+
+/* #108. With counters visible past packet 31, the first exchange
+   still received data after sample one. The second started sampling
+   just past five seconds. Both clients kept sending for ~12 s. */
+static void udp_startup_burst(void) {
+    enum { FIRST, SECOND, HEALTHY, IDLE, MISSING, RESET, REUSED, FEW, PLANNED, OLD, LATE_CHECK };
+    for(int mode=FIRST;mode<=LATE_CHECK;mode++) {
+        int fd[2];
+        if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)){CHECK(0);return;}
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+        d2k_sched_set_say(s,collect,NULL);
+        d2k_sched_set_ct_query(s,game_ct);
+        d2k_sched_set_udp_snapshot_query(s,startup_snapshot);
+        startup_queries=0;
+        d2k_sched_event_time(s,1000);
+        d2k_ev e={.kind=D2K_EV_FLOW,.transport=17,.family=4,.client_side=D2K_CLIENT_SIDE_LOW,
+            .low_port=52827,.high_port=mode==FIRST?3000:41234,.flow_incarnation=8,.flow_epoch={42}};
+        inet_pton(AF_INET,"100.64.0.2",e.low_ip);
+        inet_pton(AF_INET,"192.0.2.8",e.high_ip);
+        flow_tuple_from_ev(&e,&game_tuple);
+        rows[0]=0;
+        d2k_sched_event(s,&e);
+        e.kind=D2K_EV_SHAPE;e.shape_len=131;e.shape[0]=1;
+        d2k_sched_event(s,&e);
+        e.kind=D2K_EV_EXCHANGE;e.code=D2K_UDP_PROOF_NONE;e.num=48;
+        e.planned=D2K_LINK_PLANNED_NO;e.client_side=0;
+        d2k_sched_event(s,&e);
+        CHECK(!udp_ask_drain(s));
+        flow_watch *w=&s->flowwatch[0];
+        /* Intermediate counters approximate the two-second checkpoints
+           from adjacent router snapshots, not exact packet timestamps. */
+        int64_t first=1000+(mode==FIRST?1516:mode==OLD?6001:5187);
+        startup_since=first;
+        game_counters=mode==FIRST?
+            (d2k_ct_info){.counters_known=1,.orig_pkts=5,.reply_pkts=9,.orig_bytes=1141,.reply_bytes=5121}:
+            (d2k_ct_info){.counters_known=1,.orig_pkts=99,.reply_pkts=19,.orig_bytes=46855,.reply_bytes=15096};
+        d2k_sched_event_time(s,first);
+        flowwatch_tick(s,first);
+        CHECK(!w->obs_asked_ms && w->samples==1);
+        CHECK(d2k_sched_queue_wait_ms(s,first)==(mode==OLD?-1:2000));
+        if(mode==FIRST) {
+            s->receipt_wakeup_ms=first+120;
+            CHECK(d2k_sched_queue_wait_ms(s,first)==120);
+            s->receipt_wakeup_ms=0;
+        }
+        flowwatch_tick(s,first+1999);
+        CHECK(!startup_queries);
+        if(mode!=IDLE)game_counters=mode==FIRST?
+            (d2k_ct_info){.counters_known=1,.orig_pkts=49,.reply_pkts=20,.orig_bytes=22282,.reply_bytes=16930}:
+            (d2k_ct_info){.counters_known=1,.orig_pkts=183,.reply_pkts=19,.orig_bytes=87530,.reply_bytes=15096};
+        if(mode==MISSING)game_counters.counters_known=0;
+        d2k_sched_event_time(s,first+2000);
+        flowwatch_tick(s,first+2000);
+        CHECK(!w->obs_asked_ms && w->samples==1);
+        CHECK(startup_queries==(mode==OLD?0u:1u));
+        int again=mode!=OLD && mode!=IDLE && mode!=MISSING;
+        CHECK(d2k_sched_queue_wait_ms(s,first+2000)==(again?2000:-1));
+        game_counters=mode==FIRST?
+            (d2k_ct_info){.counters_known=1,.orig_pkts=112,.reply_pkts=20,.orig_bytes=53113,.reply_bytes=16930}:
+            (d2k_ct_info){.counters_known=1,.orig_pkts=248,.reply_pkts=19,.orig_bytes=109106,.reply_bytes=15096};
+        if(mode==HEALTHY){game_counters.reply_pkts++;game_counters.reply_bytes+=400;}
+        if(mode==FEW)game_counters.orig_pkts=185;
+        if(mode==RESET)game_counters.orig_bytes=123;
+        if(mode==PLANNED)w->execution_id=123;
+        if(mode==REUSED) {
+            e.kind=D2K_EV_FLOW;e.client_side=D2K_CLIENT_SIDE_LOW;e.flow_incarnation++;
+            d2k_sched_event(s,&e);
+        }
+        int64_t now=first+(mode==LATE_CHECK?4900:4000);
+        d2k_sched_event_time(s,now);
+        flowwatch_tick(s,now);
+        if(mode==FIRST || mode==SECOND) {
+            CHECK(w->obs_asked_ms==now && w->escalated && w->samples==1);
+            task *owner=task_of(s,"192.0.2.8",17,4);
+            CHECK(owner && owner->state==T_RAW_MEASURE_ACK && !owner->trial_installed &&
+                  owner->raw_measure_request.generation==8 &&
+                  !memcmp(owner->raw_measure_request.token,w->obs_token,16));
+            CHECK(strstr(rows,mode==FIRST?"elapsed_ms=5516 silent_tx=63":"elapsed_ms=9187 silent_tx=65"));
+            CHECK(d2k_sched_queue_wait_ms(s,now)==(mode==FIRST?1000:-1));
+            d2k_sched_event_time(s,first+5000);
+            flowwatch_tick(s,first+5000);
+            CHECK(w->obs_asked_ms==now && w->samples==2 && startup_queries==2);
+        } else CHECK(!w->obs_asked_ms && !w->escalated);
+        CHECK(!s->confirms && !queued_measurements(s));
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+    }
+}
+
 /* A direct UDP reply cancels replay. Only a continued exchange gets
    follow-up samples. Never report counters for a replacement tuple. */
 static void udp_after_reply(void) {
@@ -7228,6 +7325,7 @@ int main(void) {
     pending_udp_pair();
     same_server_udp_flows();
     udp_after_reply();
+    udp_startup_burst();
     deferred_udp_flows();
     udp_endpoint_admission();
     busy_udp_endpoint();

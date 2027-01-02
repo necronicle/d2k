@@ -242,6 +242,7 @@ static int measure_start_gap_ms(const d2k_sched *s);
 #define SCHED_TCP_INPUT_MS 600000
 #define SCHED_LATE_OBS_S 120
 #define SCHED_FLOWWATCH_STEP_MS 5000
+#define SCHED_UDP_CHECK_MS 2000
 #define SCHED_FLOWWATCH_KEEP_MS (30LL * 60 * 1000)
 #define SCHED_FLOWWATCH_STALL_STEPS 2
 #define SCHED_RX_BOUNDARY_MS (SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS)
@@ -1858,6 +1859,11 @@ typedef struct {
    conntrack не видит. */
 enum { FW_UNKNOWN = 0, FW_MOVING, FW_STALLED, FW_IDLE, FW_NODATA, FW_ACTIVE };
 typedef struct {
+    int64_t since;
+    uint64_t tx,tx_bytes,rx,rx_bytes;
+} udp_checkpoint;
+
+typedef struct {
     char       target[256];
     char       known_service[256]; /* address history when this connection appeared */
     uint16_t   port;        /* порт сервера для адресной цели; 0 — по имени */
@@ -1891,6 +1897,7 @@ typedef struct {
     d2k_binding_context binding;
     int64_t    udp_reply_ms; /* first direct reply on this exact passive UDP flow */
     unsigned   udp_reply_samples;
+    udp_checkpoint udp_check;
     int64_t    rx_progress_until;
     uint32_t   rx_progress_goal;
     int        rx_tail_kb; /* quiet sample immediately before a temporary trial closes */
@@ -2172,7 +2179,7 @@ struct d2k_sched {
     d2k_voice_reply_fn voice_reply_query;
     d2k_sched_peers_fn ct_peers;
     int64_t         flowwatch_ms;
-    int64_t         udp_sample_due_ms;
+    int64_t         udp_sample_due_ms, udp_check_due_ms;
     /* Факты появления без свободного места: вытеснили давний пассивный поток
        или не встали (всё занято именными/плановыми) — предел наблюдения
        виден числом (этап 42). */
@@ -3424,9 +3431,61 @@ static int counter_reply(int proto,int family,uint64_t bytes,uint64_t packets) {
 static void tcp16_sample(d2k_sched *,flow_watch *,const d2k_ct_info *);
 static void recovery_sample(d2k_sched *,flow_watch *,int64_t);
 
+static void udp_checkpoint_arm(d2k_sched *s,flow_watch *w,const d2k_ct_info *ci,int64_t now_ms) {
+    w->udp_check=(udp_checkpoint){now_ms,ci->orig_pkts,ci->orig_bytes,ci->reply_pkts,ci->reply_bytes};
+    /* All eligible watches share the same tick and deadline. */
+    s->udp_check_due_ms=now_ms+SCHED_UDP_CHECK_MS;
+}
+
+/* #108. Client sends continued for about 12 s. Some first samples still
+   saw a growing reply, others arrived just past 5 s. Take at most two
+   fresh snapshots of this tuple between ordinary ticks. Neither changes
+   the regular rate, stall, rearm or reporting baselines. */
+static int udp_startup_eligible(const flow_watch *w) {
+    return w->transport==17 && raw_late_eligible(w) && !w->execution_id &&
+           w->udp_reply_ms && w->udp_reply_samples==1 && w->had_reply &&
+           !w->obs_asked_ms && !w->escalated && !w->obs_fails;
+}
+
+static void udp_startup_tick(d2k_sched *s,int64_t now_ms) {
+    if(!s->udp_check_due_ms || now_ms<s->udp_check_due_ms)return;
+    s->udp_check_due_ms=0;
+    if(!s->udp_snapshot_query)return;
+    for(size_t i=0;i<SCHED_FLOWWATCH_SLOTS;i++) {
+        flow_watch *w=&s->flowwatch[i];
+        int64_t since=w->udp_check.since;
+        if(!w->used || !since || since<s->flowwatch_ms || !udp_startup_eligible(w))continue;
+        w->udp_check.since=0;
+        int64_t age=now_ms-w->udp_reply_ms;
+        if(age<0 || age>SCHED_RX_BOUNDARY_MS)continue;
+        d2k_ct_info ci={0};
+        if(s->udp_snapshot_query(&w->tuple,since,&ci)!=0 || !ci.counters_known ||
+           ci.orig_pkts<=w->udp_check.tx || ci.orig_bytes<=w->udp_check.tx_bytes ||
+           ci.reply_pkts<w->udp_check.rx || ci.reply_bytes<w->udp_check.rx_bytes)continue;
+        uint64_t sent=ci.orig_pkts-w->udp_check.tx;
+        if(sent<3 || !counter_reply(17,w->family,ci.orig_bytes-w->udp_check.tx_bytes,sent))continue;
+        if(since==w->sampled_ms) {
+            /* The initial response can finish during this interval.
+               Require fresh sends again in the following quiet interval. */
+            if(age+SCHED_UDP_CHECK_MS>SCHED_RX_BOUNDARY_MS ||
+               now_ms+SCHED_UDP_CHECK_MS>=s->flowwatch_ms+SCHED_FLOWWATCH_STEP_MS)continue;
+            udp_checkpoint_arm(s,w,&ci,now_ms);
+        } else if(ci.reply_pkts==w->udp_check.rx && ci.reply_bytes==w->udp_check.rx_bytes) {
+            say(s,"по %s:%u UDP после ответа, ранняя пауза flow=%llu elapsed_ms=%lld silent_tx=%llu application=unknown",
+                w->target,(unsigned)w->port,(unsigned long long)w->flow_incarnation,
+                (long long)age,(unsigned long long)sent);
+            late_observe_ask(s,w);
+        }
+    }
+}
+
 static void flowwatch_tick(d2k_sched *s, int64_t now_ms) {
     if (!s->ct_query) return;
-    if (s->flowwatch_ms && now_ms - s->flowwatch_ms < SCHED_FLOWWATCH_STEP_MS) return;
+    if (s->flowwatch_ms && now_ms - s->flowwatch_ms < SCHED_FLOWWATCH_STEP_MS) {
+        udp_startup_tick(s,now_ms);
+        return;
+    }
+    s->udp_check_due_ms=0;
     s->flowwatch_ms = now_ms ? now_ms : 1;
     s->udp_sample_due_ms = 0;
     for (size_t i = 0; i < SCHED_FLOWWATCH_SLOTS; i++) {
@@ -3533,10 +3592,13 @@ static void flowwatch_tick(d2k_sched *s, int64_t now_ms) {
                 w->udp_reply_samples++;
                 /* #108: periodic ticks sampled at +2645 and +10512 ms,
                    missing the startup window. Share one wakeup at the next
-                   allowed sample. All evidence checks stay in late_silence_due. */
-                if(multi && w->udp_reply_samples==1 && age<=SCHED_FLOWWATCH_STEP_MS &&
-                   raw_late_eligible(w) && !w->obs_asked_ms && !w->escalated && !w->obs_fails)
-                    s->udp_sample_due_ms=now_ms+SCHED_FLOWWATCH_STEP_MS;
+                   allowed sample, even if the shorter checks find nothing. */
+                if(multi && udp_startup_eligible(w)) {
+                    if(age<=SCHED_FLOWWATCH_STEP_MS)
+                        s->udp_sample_due_ms=now_ms+SCHED_FLOWWATCH_STEP_MS;
+                    if(s->udp_snapshot_query && age+2*SCHED_UDP_CHECK_MS<=SCHED_RX_BOUNDARY_MS)
+                        udp_checkpoint_arm(s,w,&ci,now_ms);
+                }
                 say(s,"по %s:%u UDP после ответа, счётчики потока tx_packets=%llu rx_packets=%llu "
                       "tx_bytes=%llu rx_bytes=%llu flow=%llu sample=%u elapsed_ms=%lld "
                       "silent_tx=%llu application=unknown",
@@ -19017,8 +19079,8 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
             server_of(ev,ip,sizeof ip,&port);
             say(s,"по %s:%u (UDP) сервер уже ответил клиенту, датаграмму не повторяю, ответ UDP %u Б",
                 ip,(unsigned)port,(unsigned)ev->num);
-            /* #108. Reuse an existing watch only. No new query, payload
-               capture or replay. A new FLOW resets this deadline. */
+            /* #108. Reuse an existing watch. The first regular sample
+               decides whether to recheck. A new FLOW resets the watch. */
             flow_watch *w=flowwatch_find_ev(s,ev,NULL);
             if(w && w->passive && ev->flow_incarnation && ev->flow_incarnation==w->flow_incarnation &&
                d2k_rm_nonzero(ev->flow_epoch,16) && !memcmp(ev->flow_epoch,w->flow_epoch,16)) {
@@ -20390,6 +20452,8 @@ int d2k_sched_queue_wait_ms(d2k_sched *s, int64_t now_ms) {
     int64_t due=s->receipt_wakeup_ms;
     if(s->ct_query && s->udp_sample_due_ms && (!due || s->udp_sample_due_ms<due))
         due=s->udp_sample_due_ms;
+    if(s->ct_query && s->udp_snapshot_query && s->udp_check_due_ms && (!due || s->udp_check_due_ms<due))
+        due=s->udp_check_due_ms;
     if(!due)return wait;
     int64_t left=due-now_ms;
     if(left<=0)return 0;
