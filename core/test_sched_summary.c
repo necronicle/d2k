@@ -2830,10 +2830,12 @@ static void same_server_udp_flows(void) {
 /* A direct UDP reply cancels replay. Only a continued exchange gets
    follow-up samples. Never report counters for a replacement tuple. */
 static void udp_after_reply(void) {
-    enum { SINGLE, REPLACED, QUIET, MOVING, RESET_LATE };
-    for(int mode=SINGLE;mode<=RESET_LATE;mode++) {
+    enum { SINGLE, REPLACED, QUIET, MOVING, RESET_LATE, EARLY, FEW, ACTIVE, NO_ID, NO_COUNTERS, LATE };
+    for(int mode=SINGLE;mode<=LATE;mode++) {
+        int fd[2];
+        if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)){CHECK(0);return;}
         d2k_catalog cat={0};
-        d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
+        d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
         d2k_sched_set_say(s,collect,NULL);
         d2k_sched_set_ct_query(s,game_ct);
         d2k_sched_event_time(s,1000);
@@ -2848,8 +2850,40 @@ static void udp_after_reply(void) {
         d2k_sched_event(s,&e);
         e.kind=D2K_EV_EXCHANGE;e.code=D2K_UDP_PROOF_NONE;e.num=48;
         e.planned=D2K_LINK_PLANNED_NO;e.client_side=0;
+        if(mode==NO_ID)e.flow_incarnation=0;
         d2k_sched_event(s,&e);
         CHECK(strstr(rows,"ответ UDP 48 Б") && !udp_ask_drain(s));
+        if(mode>=EARLY) {
+            /* #108. Disconnect at +10 s. Two ordinary silence steps
+               only asked for observation at +14 s. No port-specific rule. */
+            game_counters=(d2k_ct_info){.counters_known=1,.orig_pkts=35,.orig_bytes=16000,
+                .reply_pkts=20,.reply_bytes=14165};
+            d2k_sched_event_time(s,4000);
+            flowwatch_tick(s,4000);
+            CHECK(!s->flowwatch[0].obs_asked_ms);
+            if(mode!=NO_ID)CHECK(strstr(rows,"flow=8 sample=1") && strstr(rows,"rx_bytes=14165"));
+            game_counters.orig_pkts=mode==FEW?37:46;game_counters.orig_bytes=20753;
+            if(mode==ACTIVE){game_counters.reply_pkts++;game_counters.reply_bytes+=400;}
+            if(mode==NO_COUNTERS)game_counters.counters_known=0;
+            int64_t now=mode==LATE?15000:9000;
+            d2k_sched_event_time(s,now);
+            flowwatch_tick(s,now);
+            flow_watch *w=&s->flowwatch[0];
+            if(mode==EARLY) {
+                CHECK(w->obs_asked_ms==now && w->escalated && strstr(rows,"flow=8 sample=2"));
+                CHECK(strstr(rows,"tx_packets=46 rx_packets=20") && strstr(rows,"silent_tx=11"));
+                task *owner=task_of(s,"192.0.2.8",17,4);
+                CHECK(owner && owner->state==T_RAW_MEASURE_ACK && !owner->trial_installed &&
+                      owner->raw_measure_request.generation==8 &&
+                      !memcmp(owner->raw_measure_request.token,w->obs_token,16));
+                d2k_sched_event_time(s,15000);
+                flowwatch_tick(s,15000);
+                CHECK(w->obs_asked_ms==now && strstr(rows,"flow=8 sample=3"));
+            } else CHECK(!w->obs_asked_ms && !w->escalated);
+            CHECK(!s->confirms && !queued_measurements(s));
+            d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+            continue;
+        }
         game_counters=(d2k_ct_info){.counters_known=1,.orig_bytes=159,.orig_pkts=1,.reply_bytes=76,.reply_pkts=1};
         flowwatch_tick(s,2000);
         if(mode==REPLACED) {
@@ -2860,16 +2894,16 @@ static void udp_after_reply(void) {
         if(mode>=QUIET)game_counters=(d2k_ct_info){.counters_known=1,
             .orig_pkts=40,.orig_bytes=18125,.reply_pkts=20,.reply_bytes=16785};
         flowwatch_tick(s,7000);
-        CHECK(!strstr(rows,"UDP после ответа"));
+        CHECK(!!strstr(rows,"UDP после ответа")==(mode>=QUIET));
+        if(mode==RESET_LATE) {
+            e.kind=D2K_EV_FLOW;e.client_side=D2K_CLIENT_SIDE_LOW;e.flow_incarnation++;
+            d2k_sched_event(s,&e);
+        }
         flowwatch_tick(s,12000);
         const char *report=strstr(rows,"UDP после ответа");
         if(mode==REPLACED)CHECK(!report);
         else if(mode==SINGLE)CHECK(report && strstr(report,"tx_packets=9 rx_packets=1"));
         else CHECK(report && strstr(report,"tx_packets=40 rx_packets=20"));
-        if(mode==RESET_LATE) {
-            e.kind=D2K_EV_FLOW;e.client_side=D2K_CLIENT_SIDE_LOW;e.flow_incarnation++;
-            d2k_sched_event(s,&e);
-        }
         game_counters.orig_pkts+=4;game_counters.orig_bytes+=432;
         if(mode==MOVING){game_counters.reply_pkts++;game_counters.reply_bytes+=400;}
         flowwatch_tick(s,17000);
@@ -2883,7 +2917,7 @@ static void udp_after_reply(void) {
             CHECK(last && strstr(last,"flow=8 sample=3") && !strstr(last+1,"UDP после ответа"));
         } else CHECK(!next);
         CHECK(!s->report_sequence && !queued_measurements(s));
-        d2k_sched_free(s);d2k_catalog_free(&cat);
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
     }
 }
 
@@ -3350,7 +3384,10 @@ static void game_flow_report(void) {
     ev.raw_measure.request=t->raw_measure_request;
     ev.raw_measure.code=D2K_RM_SERVER_PRESENT;
     ev.raw_measure.server_packets=3;
+    ev.raw_measure.client_data=2;
+    ev.raw_measure.smallest_data=ev.raw_measure.largest_data=64;
     raw_measure_result(s,&ev);
+    CHECK(strstr(rows,"flow=1 client_data=2"));
     CHECK(t->state==T_FREE && !s->confirms);
     CHECK(strstr(rows,"192.0.2.8:7784") && strstr(rows,"подключение приложения не подтверждено"));
     d2k_sched_free(s);d2k_catalog_free(&cat);

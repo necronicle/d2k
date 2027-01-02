@@ -1889,7 +1889,7 @@ typedef struct {
     uint64_t   execution_id;
     uint8_t    plan_id[D2K_PLAN_ID_LEN], trial_id[D2K_TRIAL_ID_LEN];
     d2k_binding_context binding;
-    int64_t    udp_reply_report_ms; /* passive samples after direct UDP reply */
+    int64_t    udp_reply_ms; /* first direct reply on this exact passive UDP flow */
     unsigned   udp_reply_samples;
     int64_t    rx_progress_until;
     uint32_t   rx_progress_goal;
@@ -3138,7 +3138,7 @@ static void flowwatch_identity(flow_watch *w, const d2k_ev *ev) {
             memcmp(w->flow_epoch, ev->flow_epoch, sizeof w->flow_epoch)) {
             w->queued_search = 0;
             w->recovery_search = 0;
-            w->udp_reply_report_ms=0;
+            w->udp_reply_ms=0;
             w->direct_tls=0;
             if(w->pending_rx.search) {
                 w->pending_rx.search=0;
@@ -3281,9 +3281,18 @@ static int late_silence_due(const flow_watch *w, const d2k_ct_info *ci, int64_t 
     int protocol=w->transport==6 ? ci->tcp_state_known && ci->tcp_state==D2K_CT_TCP_ESTABLISHED
                                 : w->transport==17 && raw_late_eligible(w);
     if (!protocol || !w->had_reply || w->escalated || w->obs_asked_ms ||
-        w->sil_steps<SCHED_FLOWWATCH_STALL_STEPS ||
         (w->obs_fails && now_ms<w->rearm_ms) || ci->orig_pkts<=from) return 0;
     uint64_t n=ci->orig_pkts-from;
+    /* #108. The client disconnected 10 s after the direct UDP reply.
+       Two quiet steps only opened observation at +14 s. During startup
+       allow one full quiet step after multiple replies and fresh sends.
+       This asks the existing observer for evidence, never installs a plan. */
+    if(w->sil_steps<SCHED_FLOWWATCH_STALL_STEPS)
+        return w->transport==17 && ci->counters_known && !w->execution_id && !w->obs_fails &&
+               w->udp_reply_ms && w->sil_steps==1 && w->sil_ms>=w->udp_reply_ms &&
+               now_ms-w->sil_ms>=SCHED_FLOWWATCH_STEP_MS &&
+               now_ms-w->udp_reply_ms<=SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS &&
+               ci->reply_pkts>1 && n>=3 && ci->orig_bytes>w->sil_orig_bytes;
     if (n>=3) return 1;
     /* With exponential retransmission delays the third packet can arrive
        too late to observe the same data twice. On a planned HTTPS stream
@@ -3510,25 +3519,26 @@ static void flowwatch_tick(d2k_sched *s, int64_t now_ms) {
         w->orig_bytes = ci.orig_bytes; w->reply_bytes = ci.reply_bytes;
         w->samples++;
         w->sampled_ms = now_ms;
-        if(w->udp_reply_report_ms && now_ms>=w->udp_reply_report_ms) {
-            /* Diagnostic only. Existing counters include IP headers and do
-               not establish that the application completed a handshake. */
-            if(w->passive && !w->execution_id && w->transport==17 &&
-               now_ms-w->udp_reply_report_ms<=SCHED_FLOWWATCH_STEP_MS) {
+        if(w->udp_reply_ms) {
+            /* The first report used to arrive after the disconnect.
+               Use existing ticks from the first multi-packet exchange.
+               A single request/reply still gets only one delayed report. */
+            int64_t age=now_ms-w->udp_reply_ms;
+            int multi=ci.orig_pkts>1 && ci.reply_pkts>1;
+            if(!w->passive || w->execution_id || w->transport!=17 || age<0 ||
+               age>4*SCHED_FLOWWATCH_STEP_MS)w->udp_reply_ms=0;
+            else if(multi || age>=SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS) {
                 w->udp_reply_samples++;
                 say(s,"по %s:%u UDP после ответа, счётчики потока tx_packets=%llu rx_packets=%llu "
-                      "tx_bytes=%llu rx_bytes=%llu flow=%llu sample=%u application=unknown",
+                      "tx_bytes=%llu rx_bytes=%llu flow=%llu sample=%u elapsed_ms=%lld "
+                      "silent_tx=%llu application=unknown",
                     w->target,(unsigned)w->port,(unsigned long long)ci.orig_pkts,
                     (unsigned long long)ci.reply_pkts,(unsigned long long)ci.orig_bytes,
                     (unsigned long long)ci.reply_bytes,(unsigned long long)w->flow_incarnation,
-                    w->udp_reply_samples);
-                /* #108. One snapshot at 20 replies and 16785 IP bytes
-                   could be a plateau or an ongoing transfer. Compare two
-                   later snapshots only for multi-packet conversations. */
-                if(ci.orig_pkts>1 && ci.reply_pkts>1 && w->udp_reply_samples<3)
-                    w->udp_reply_report_ms+=SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS;
-                else w->udp_reply_report_ms=0;
-            } else w->udp_reply_report_ms=0;
+                    w->udp_reply_samples,(long long)age,
+                    (unsigned long long)(w->sil_steps?ci.orig_pkts-w->sil_orig:0));
+                if(!multi || w->udp_reply_samples==3)w->udp_reply_ms=0;
+            }
         }
         if(w->recovery_search)recovery_sample(s,w,now_ms);
         int raw_observing=0;
@@ -14705,8 +14715,10 @@ static void raw_measure_result(d2k_sched *s,const d2k_ev *ev) {
             const char *why=r->code==D2K_RM_SERVER_PRESENT
                 ? "ответ сервера есть, подключение приложения не подтверждено"
                 : "наблюдение не подтвердило причину остановки";
-            say(s,"по %s:%u наблюдение UDP завершено: пакетов сервера %u, точных повторов %u, %s",
-                t->ip,(unsigned)t->port,(unsigned)r->server_packets,(unsigned)r->exact_repeats,why);
+            say(s,"по %s:%u наблюдение UDP завершено: пакетов сервера %u, точных повторов %u, "
+                  "flow=%llu client_data=%u, %s",
+                t->ip,(unsigned)t->port,(unsigned)r->server_packets,(unsigned)r->exact_repeats,
+                (unsigned long long)q->generation,(unsigned)r->client_data,why);
             search_report(s,t,s->now_ms,"inconclusive","none",why);
         }
         if(r->code==D2K_RM_UNINFORMATIVE && r->request.tuple.proto==17 &&
@@ -19003,7 +19015,7 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
             if(w && w->passive && ev->flow_incarnation && ev->flow_incarnation==w->flow_incarnation &&
                d2k_rm_nonzero(ev->flow_epoch,16) && !memcmp(ev->flow_epoch,w->flow_epoch,16)) {
                 w->udp_reply_samples=0;
-                w->udp_reply_report_ms=s->now_ms+SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS;
+                w->udp_reply_ms=s->now_ms?s->now_ms:1;
             }
             s->udp_ask[k].len=0;
         }
