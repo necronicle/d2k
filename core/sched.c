@@ -242,6 +242,7 @@ static int measure_start_gap_ms(const d2k_sched *s);
 #define SCHED_TCP_INPUT_MS 600000
 #define SCHED_LATE_OBS_S 120
 #define SCHED_FLOWWATCH_STEP_MS 5000
+#define SCHED_UDP_CHECK_MS 2000
 #define SCHED_FLOWWATCH_KEEP_MS (30LL * 60 * 1000)
 #define SCHED_FLOWWATCH_STALL_STEPS 2
 #define SCHED_RX_BOUNDARY_MS (SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS)
@@ -1858,6 +1859,11 @@ typedef struct {
    conntrack не видит. */
 enum { FW_UNKNOWN = 0, FW_MOVING, FW_STALLED, FW_IDLE, FW_NODATA, FW_ACTIVE };
 typedef struct {
+    int64_t since;
+    uint64_t tx,tx_bytes,rx,rx_bytes;
+} udp_checkpoint;
+
+typedef struct {
     char       target[256];
     char       known_service[256]; /* address history when this connection appeared */
     uint16_t   port;        /* порт сервера для адресной цели; 0 — по имени */
@@ -1889,6 +1895,9 @@ typedef struct {
     uint64_t   execution_id;
     uint8_t    plan_id[D2K_PLAN_ID_LEN], trial_id[D2K_TRIAL_ID_LEN];
     d2k_binding_context binding;
+    int64_t    udp_reply_ms; /* first direct reply on this exact passive UDP flow */
+    unsigned   udp_reply_samples;
+    udp_checkpoint udp_check;
     int64_t    rx_progress_until;
     uint32_t   rx_progress_goal;
     int        rx_tail_kb; /* quiet sample immediately before a temporary trial closes */
@@ -2074,6 +2083,17 @@ typedef struct {
     uint64_t tx_requests, rx_bodies;
 } tcp16_state;
 
+/* #108. Keep the receipt independently of the first TCP tuple. The
+   original game connection often disappears before the next login. */
+typedef struct {
+    d2k_pf_scope scope;
+    d2k_binding_context binding;
+    uint8_t token[D2K_TRIAL_ID_LEN];
+    uint64_t original_execution;
+    uint32_t goal;
+    int64_t until_ms;
+} legacy_receipt;
+
 struct d2k_sched {
     tcp16_state *tcp16;
     rank_sample history[SCHED_HISTORY];
@@ -2148,6 +2168,7 @@ struct d2k_sched {
     unknown_target  unknowns[SCHED_UNKNOWN_SLOTS];
     plan_obs        planobs[SCHED_PLANOBS_SLOTS];
     flow_watch      flowwatch[SCHED_FLOWWATCH_SLOTS];
+    legacy_receipt  legacy_kept[SCHED_FLOWWATCH_SLOTS];
     /* ПРИМЕТА ПОТОКА КЛИЕНТА НА ОДИН ВЫЗОВ on_suspect_as: late_silence кладёт
        сюда измеренную точку остановки, on_suspect_as переносит её в задачу и
        обнуляет. Отдельное поле, потому что событие датапата этой величины не
@@ -2158,6 +2179,7 @@ struct d2k_sched {
     d2k_voice_reply_fn voice_reply_query;
     d2k_sched_peers_fn ct_peers;
     int64_t         flowwatch_ms;
+    int64_t         udp_sample_due_ms, udp_check_due_ms;
     /* Факты появления без свободного места: вытеснили давний пассивный поток
        или не встали (всё занято именными/плановыми) — предел наблюдения
        виден числом (этап 42). */
@@ -3124,6 +3146,7 @@ static void flowwatch_identity(flow_watch *w, const d2k_ev *ev) {
             memcmp(w->flow_epoch, ev->flow_epoch, sizeof w->flow_epoch)) {
             w->queued_search = 0;
             w->recovery_search = 0;
+            w->udp_reply_ms=0;
             w->direct_tls=0;
             if(w->pending_rx.search) {
                 w->pending_rx.search=0;
@@ -3266,9 +3289,18 @@ static int late_silence_due(const flow_watch *w, const d2k_ct_info *ci, int64_t 
     int protocol=w->transport==6 ? ci->tcp_state_known && ci->tcp_state==D2K_CT_TCP_ESTABLISHED
                                 : w->transport==17 && raw_late_eligible(w);
     if (!protocol || !w->had_reply || w->escalated || w->obs_asked_ms ||
-        w->sil_steps<SCHED_FLOWWATCH_STALL_STEPS ||
         (w->obs_fails && now_ms<w->rearm_ms) || ci->orig_pkts<=from) return 0;
     uint64_t n=ci->orig_pkts-from;
+    /* #108. The client disconnected 10 s after the direct UDP reply.
+       Two quiet steps only opened observation at +14 s. During startup
+       allow one full quiet step after multiple replies and fresh sends.
+       This asks the existing observer for evidence, never installs a plan. */
+    if(w->sil_steps<SCHED_FLOWWATCH_STALL_STEPS)
+        return w->transport==17 && ci->counters_known && !w->execution_id && !w->obs_fails &&
+               w->udp_reply_ms && w->sil_steps==1 && w->sil_ms>=w->udp_reply_ms &&
+               now_ms-w->sil_ms>=SCHED_FLOWWATCH_STEP_MS &&
+               now_ms-w->udp_reply_ms<=SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS &&
+               ci->reply_pkts>1 && n>=3 && ci->orig_bytes>w->sil_orig_bytes;
     if (n>=3) return 1;
     /* With exponential retransmission delays the third packet can arrive
        too late to observe the same data twice. On a planned HTTPS stream
@@ -3399,10 +3431,63 @@ static int counter_reply(int proto,int family,uint64_t bytes,uint64_t packets) {
 static void tcp16_sample(d2k_sched *,flow_watch *,const d2k_ct_info *);
 static void recovery_sample(d2k_sched *,flow_watch *,int64_t);
 
+static void udp_checkpoint_arm(d2k_sched *s,flow_watch *w,const d2k_ct_info *ci,int64_t now_ms) {
+    w->udp_check=(udp_checkpoint){now_ms,ci->orig_pkts,ci->orig_bytes,ci->reply_pkts,ci->reply_bytes};
+    /* All eligible watches share the same tick and deadline. */
+    s->udp_check_due_ms=now_ms+SCHED_UDP_CHECK_MS;
+}
+
+/* #108. Client sends continued for about 12 s. Some first samples still
+   saw a growing reply, others arrived just past 5 s. Take at most two
+   fresh snapshots of this tuple between ordinary ticks. Neither changes
+   the regular rate, stall, rearm or reporting baselines. */
+static int udp_startup_eligible(const flow_watch *w) {
+    return w->transport==17 && raw_late_eligible(w) && !w->execution_id &&
+           w->udp_reply_ms && w->udp_reply_samples==1 && w->had_reply &&
+           !w->obs_asked_ms && !w->escalated && !w->obs_fails;
+}
+
+static void udp_startup_tick(d2k_sched *s,int64_t now_ms) {
+    if(!s->udp_check_due_ms || now_ms<s->udp_check_due_ms)return;
+    s->udp_check_due_ms=0;
+    if(!s->udp_snapshot_query)return;
+    for(size_t i=0;i<SCHED_FLOWWATCH_SLOTS;i++) {
+        flow_watch *w=&s->flowwatch[i];
+        int64_t since=w->udp_check.since;
+        if(!w->used || !since || since<s->flowwatch_ms || !udp_startup_eligible(w))continue;
+        w->udp_check.since=0;
+        int64_t age=now_ms-w->udp_reply_ms;
+        if(age<0 || age>SCHED_RX_BOUNDARY_MS)continue;
+        d2k_ct_info ci={0};
+        if(s->udp_snapshot_query(&w->tuple,since,&ci)!=0 || !ci.counters_known ||
+           ci.orig_pkts<=w->udp_check.tx || ci.orig_bytes<=w->udp_check.tx_bytes ||
+           ci.reply_pkts<w->udp_check.rx || ci.reply_bytes<w->udp_check.rx_bytes)continue;
+        uint64_t sent=ci.orig_pkts-w->udp_check.tx;
+        if(sent<3 || !counter_reply(17,w->family,ci.orig_bytes-w->udp_check.tx_bytes,sent))continue;
+        if(since==w->sampled_ms) {
+            /* The initial response can finish during this interval.
+               Require fresh sends again in the following quiet interval. */
+            if(age+SCHED_UDP_CHECK_MS>SCHED_RX_BOUNDARY_MS ||
+               now_ms+SCHED_UDP_CHECK_MS>=s->flowwatch_ms+SCHED_FLOWWATCH_STEP_MS)continue;
+            udp_checkpoint_arm(s,w,&ci,now_ms);
+        } else if(ci.reply_pkts==w->udp_check.rx && ci.reply_bytes==w->udp_check.rx_bytes) {
+            say(s,"по %s:%u UDP после ответа, ранняя пауза flow=%llu elapsed_ms=%lld silent_tx=%llu application=unknown",
+                w->target,(unsigned)w->port,(unsigned long long)w->flow_incarnation,
+                (long long)age,(unsigned long long)sent);
+            late_observe_ask(s,w);
+        }
+    }
+}
+
 static void flowwatch_tick(d2k_sched *s, int64_t now_ms) {
     if (!s->ct_query) return;
-    if (s->flowwatch_ms && now_ms - s->flowwatch_ms < SCHED_FLOWWATCH_STEP_MS) return;
+    if (s->flowwatch_ms && now_ms - s->flowwatch_ms < SCHED_FLOWWATCH_STEP_MS) {
+        udp_startup_tick(s,now_ms);
+        return;
+    }
+    s->udp_check_due_ms=0;
     s->flowwatch_ms = now_ms ? now_ms : 1;
+    s->udp_sample_due_ms = 0;
     for (size_t i = 0; i < SCHED_FLOWWATCH_SLOTS; i++) {
         flow_watch *w = &s->flowwatch[i];
         if (!w->used) continue;
@@ -3495,6 +3580,36 @@ static void flowwatch_tick(d2k_sched *s, int64_t now_ms) {
         w->orig_bytes = ci.orig_bytes; w->reply_bytes = ci.reply_bytes;
         w->samples++;
         w->sampled_ms = now_ms;
+        if(w->udp_reply_ms) {
+            /* The first report used to arrive after the disconnect.
+               Use existing ticks from the first multi-packet exchange.
+               A single request/reply still gets only one delayed report. */
+            int64_t age=now_ms-w->udp_reply_ms;
+            int multi=ci.orig_pkts>1 && ci.reply_pkts>1;
+            if(!w->passive || w->execution_id || w->transport!=17 || age<0 ||
+               age>4*SCHED_FLOWWATCH_STEP_MS)w->udp_reply_ms=0;
+            else if(multi || age>=SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS) {
+                w->udp_reply_samples++;
+                /* #108: periodic ticks sampled at +2645 and +10512 ms,
+                   missing the startup window. Share one wakeup at the next
+                   allowed sample, even if the shorter checks find nothing. */
+                if(multi && udp_startup_eligible(w)) {
+                    if(age<=SCHED_FLOWWATCH_STEP_MS)
+                        s->udp_sample_due_ms=now_ms+SCHED_FLOWWATCH_STEP_MS;
+                    if(s->udp_snapshot_query && age+2*SCHED_UDP_CHECK_MS<=SCHED_RX_BOUNDARY_MS)
+                        udp_checkpoint_arm(s,w,&ci,now_ms);
+                }
+                say(s,"по %s:%u UDP после ответа, счётчики потока tx_packets=%llu rx_packets=%llu "
+                      "tx_bytes=%llu rx_bytes=%llu flow=%llu sample=%u elapsed_ms=%lld "
+                      "silent_tx=%llu application=unknown",
+                    w->target,(unsigned)w->port,(unsigned long long)ci.orig_pkts,
+                    (unsigned long long)ci.reply_pkts,(unsigned long long)ci.orig_bytes,
+                    (unsigned long long)ci.reply_bytes,(unsigned long long)w->flow_incarnation,
+                    w->udp_reply_samples,(long long)age,
+                    (unsigned long long)(w->sil_steps?ci.orig_pkts-w->sil_orig:0));
+                if(!multi || w->udp_reply_samples==3)w->udp_reply_ms=0;
+            }
+        }
         if(w->recovery_search)recovery_sample(s,w,now_ms);
         int raw_observing=0;
         if(w->obs_asked_ms)for(size_t ti=0;ti<s->task_count;ti++) {
@@ -6980,7 +7095,8 @@ static int trigger_scope(const task *t,d2k_pf_scope *scope) {
 
 static int rx_client_scope(const task *t,d2k_pf_scope *scope) {
     return t->transport==6 &&
-           (t->trigger_shape==D2K_SHAPE_MODERN || t->trigger_shape==D2K_LINK_SHAPE_ECH_TCP) &&
+           (t->trigger_shape==D2K_SHAPE_MODERN || t->trigger_shape==D2K_LINK_SHAPE_ECH_TCP ||
+            (t->trigger_shape==D2K_SHAPE_LEGACY && t->rx_client_wait && t->rx_client_goal)) &&
            trigger_scope(t,scope);
 }
 
@@ -9820,8 +9936,13 @@ static const char *task_phase(const task *t) {
     case T_VERIFY_WAIT:   return t->next_plan <= t->n_known
                                      ? "проверяем готовое узнанной коробки"
                                      : "проверяем выведенный план";
-    case T_CLIENT_WAIT:   return t->challenge_wait ? "сайт запросил проверку Cloudflare"
-                                                  : "ждём ответа на клиентском потоке";
+    case T_CLIENT_WAIT:
+        if(t->challenge_wait)return "сайт запросил проверку Cloudflare";
+        if(t->rx_client_wait && t->rx_client_goal && t->trigger_shape==D2K_SHAPE_LEGACY) {
+            if(!d2k_binding_known(&t->challenge_binding))return "ждём установки временного плана";
+            return t->rx_client_applied?"ждём подтверждения передачи":"ждём нового соединения с этим адресом";
+        }
+        return "ждём ответа на клиентском потоке";
     case T_DOH_HEALTH:    return "проверка работоспособности DoH";
     case T_DNS_PLAIN_TRIAL:return "изолированная проба обычного DNS";
     case T_WATCHING:      return "подтверждено, смотрим живой трафик";
@@ -9998,6 +10119,14 @@ int d2k_sched_publish_live(d2k_sched *s, const char *path, const char *catalog_p
                          (long long)(left > 0 ? (left + 999) / 1000 : 0));
                 json_str(f, action);
             }
+        } else if(t->state==T_CLIENT_WAIT && t->rx_client_wait && t->rx_client_goal &&
+                  t->trigger_shape==D2K_SHAPE_LEGACY && d2k_binding_known(&t->challenge_binding)) {
+            int64_t left=t->blind_until_ms-s->now_ms;
+            char action[192];
+            snprintf(action,sizeof action,"%s, осталось %lld с",
+                     t->rx_client_applied?"план применён":"повторите подключение с того же устройства",
+                     (long long)(left>0?(left+999)/1000:0));
+            json_str(f,action);
         } else {
             json_str(f, t->next_plan > 0 ? "план поставлен" : "");
         }
@@ -12212,8 +12341,13 @@ static int rx_client_arm(d2k_sched *s,task *t,int64_t now_ms,d2k_pf_scope scope,
        stamp_plan_id(wire,wid) || d2k_plan_text_to_hex(wire,hex,sizeof hex,err,sizeof err) ||
        fresh_trial_id(t->challenge_token))
         return 0;
+    /* #108. The game returned to this IP after 278 s. A pending
+       trial can wait through the existing ten-minute search cooldown.
+       APPLIED shortens the remaining window, never extends it. */
+    const uint32_t wait_ms=goal && scope.shape==D2K_SHAPE_LEGACY?
+        D2K_RX_LEGACY_WAIT_MS:SCHED_BLIND_CLIENT_WAIT_MS;
     if(goal) {
-        if(d2k_link_set_rx_trial(s->link_fd,&scope,SCHED_BLIND_CLIENT_WAIT_MS,goal,
+        if(d2k_link_set_rx_trial(s->link_fd,&scope,wait_ms,goal,
                                  hex,t->challenge_token,err,sizeof err))return 0;
     } else {
         if(d2k_link_set_preflight_lease(s->link_fd,&scope,SCHED_BLIND_CLIENT_WAIT_MS,
@@ -12232,7 +12366,7 @@ static int rx_client_arm(d2k_sched *s,task *t,int64_t now_ms,d2k_pf_scope scope,
     ver_close(t);
     t->rx_client_wait=1;
     t->blind_shape=scope.shape;
-    t->blind_until_ms=now_ms+SCHED_BLIND_CLIENT_WAIT_MS;
+    t->blind_until_ms=now_ms+wait_ms;
     t->state=T_CLIENT_WAIT;
     if(goal)
         say(s,"по %s после обрыва проверяю %s на следующем соединении клиента, исходный объём %u КиБ, жду подтверждения %u байт",
@@ -12246,19 +12380,40 @@ static int rx_client_arm(d2k_sched *s,task *t,int64_t now_ms,d2k_pf_scope scope,
  * trial on EXCHANGE, even when the client receives a full TLS record. */
 static int rx_client_trial(d2k_sched *s,task *t,int64_t now_ms) {
     d2k_pf_scope scope;
+    int legacy=t->trigger_shape==D2K_SHAPE_LEGACY;
     if(!s->cat || t->transport!=6 || t->by_addr || t->ech_offer || encrypted_dns_task(t) ||
        !t->vol.rx_cut || !t->vol.rx_from_client || !t->vol.rx_short || t->vol.rx_direct_complete ||
        t->flow_cut_kb<D2K_VOL_MIN_KB || !is_late_volume_suspicion(t->trigger_code) ||
        t->trigger_planned!=D2K_LINK_PLANNED_NO || t->vol.rx_short_status!=t->ver.status ||
-       !t->trial_installed || t->trial_shape!=D2K_SHAPE_MODERN || t->unsent_code || t->exec_nak ||
+       !t->trial_installed || t->unsent_code || t->exec_nak ||
+       t->trial_shape!=(legacy?D2K_SHAPE_LEGACY:D2K_SHAPE_MODERN) ||
        !t->next_plan || t->next_plan>t->n_known || t->next_plan>t->n_plans ||
        !t->ver.local_port || t->ver.unsupported || t->ver.peer_auth_failed || t->ver.name_ok!=1 ||
-       t->ver.negotiated_tls!=0x0304 || !t->ver.body_complete ||
+       t->ver.negotiated_tls!=(legacy?0x0303:0x0304) || !t->ver.body_complete ||
        t->ver.body_bytes>=(uint64_t)D2K_VOL_MIN_KB*1024 ||
        t->ver.http_outcome==D2K_HTTP_BLOCKED || t->ver.http_outcome==D2K_HTTP_LEGAL_DENIAL ||
        t->ver.status<400 || t->ver.status>599 ||
        !(t->state==T_VERIFY_WAIT ? t->ver_ok : verify_flow_applied(t)) ||
-       binding_for(s,t->name,6,t->family) || !rx_client_scope(t,&scope))return 0;
+       binding_for(s,t->name,6,t->family))return 0;
+
+    /* #108. Matching short 404s at / say nothing about the encrypted
+       resource. Only try the already observed plan on the original
+       client's exact TLS 1.2 endpoint, with a measured ACK byte goal. */
+    if(legacy) {
+        if(t->port!=443 || !t->vol_done || !t->vol_tls12 || t->vol_port!=t->port ||
+           strcmp(t->vol_ip,t->ip) || t->vol_path[0] || t->measure_path[0] || t->measure_contract ||
+           t->ver.status!=404 || t->ver.cloudflare_challenge || t->vol.rx_challenge ||
+           t->vol.rx_alert || t->ech_replay ||
+           !t->trig_own || !t->trig_snapped || probe_shape(t)!=D2K_SHAPE_LEGACY ||
+           !t->trig_len || t->trig_len>D2K_CAPTURE_BYTES ||
+           t->flow_cut_kb>INT32_MAX/2048 || !trigger_scope(t,&scope))return 0;
+        trial_retire(s,t);
+        scope.legacy_record_len=(uint16_t)t->trig_len;
+        say(s,"по %s проба TLS 1.2 только для ClientHello %u байт на %s",
+            t->name,(unsigned)scope.legacy_record_len,t->ip);
+        return rx_client_arm(s,t,now_ms,scope,(uint32_t)t->flow_cut_kb*2048u);
+    }
+    if(!rx_client_scope(t,&scope))return 0;
 
     return rx_client_arm(s,t,now_ms,scope,0);
 }
@@ -14630,8 +14785,10 @@ static void raw_measure_result(d2k_sched *s,const d2k_ev *ev) {
             const char *why=r->code==D2K_RM_SERVER_PRESENT
                 ? "ответ сервера есть, подключение приложения не подтверждено"
                 : "наблюдение не подтвердило причину остановки";
-            say(s,"по %s:%u наблюдение UDP завершено: пакетов сервера %u, точных повторов %u, %s",
-                t->ip,(unsigned)t->port,(unsigned)r->server_packets,(unsigned)r->exact_repeats,why);
+            say(s,"по %s:%u наблюдение UDP завершено: пакетов сервера %u, точных повторов %u, "
+                  "flow=%llu client_data=%u, %s",
+                t->ip,(unsigned)t->port,(unsigned)r->server_packets,(unsigned)r->exact_repeats,
+                (unsigned long long)q->generation,(unsigned)r->client_data,why);
             search_report(s,t,s->now_ms,"inconclusive","none",why);
         }
         if(r->code==D2K_RM_UNINFORMATIVE && r->request.tuple.proto==17 &&
@@ -14936,13 +15093,38 @@ static int name_hard_excluded(const char *name) {
 }
 
 
+/* #108. Sibling TLS 1.2 sockets can stall on a different IP while a
+ * client trial is pending. Apply the same record-length distinction as
+ * the datapath before retiring the original window. Like pin_tcp_input,
+ * only consider the newest observation of the exact triggering socket. */
+static int legacy_move_input(d2k_sched *s,const task *t,const d2k_ev *ev) {
+    size_t i=s->tcp_input_next;
+    for(size_t left=SCHED_FLOWWATCH_SLOTS;left;left--) {
+        i=(i+SCHED_FLOWWATCH_SLOTS-1)%SCHED_FLOWWATCH_SLOTS;
+        const tcp_observation *in=&s->tcp_inputs[i];
+        if(!in->len || !tcp_origin_matches(ev,&in->flow))continue;
+        if(!tcp_input_fresh(s,in->observed_ms))return 0;
+        if(in->len!=t->trig_len) {
+            say_quiet(s,t->name,"по %s на другом адресе ClientHello %zu байт, сохраняю ожидание %zu байт на %s",
+                      t->name,in->len,t->trig_len,t->ip);
+            return 0;
+        }
+        const uint8_t *bytes=s->tcp_records[i];
+        size_t off,len;
+        return tcp_hello_kind(bytes,in->len)==D2K_SHAPE_LEGACY &&
+               !d2k_hello_sni(bytes,in->len,&off,&len) && len==strlen(t->name) &&
+               !memcmp(bytes+off,t->name,len);
+    }
+    return 0;
+}
+
 /* #78: a second measured stall can supersede one unused client window.
  * Never carry a lease, a plan or a measurement across CDN addresses. */
 static int rx_endpoint_change(d2k_sched *s,const task *t,const d2k_ev *ev) {
     if(!t || t->state!=T_CLIENT_WAIT || !t->rx_client_wait || t->rx_client_applied ||
        t->rx_endpoint_changed || s->now_ms>=t->blind_until_ms ||
        !d2k_binding_known(&t->challenge_binding) || ev->transport!=6 ||
-       ev->code!=D2K_SUSPECT_TCP_STALL || !ev->num || ev->planned!=D2K_LINK_PLANNED_NO ||
+       ev->planned!=D2K_LINK_PLANNED_NO ||
        ev->client_shape!=t->trigger_shape || ev->family!=t->family ||
        (ev->client_side!=D2K_CLIENT_SIDE_LOW && ev->client_side!=D2K_CLIENT_SIDE_HIGH) ||
        binding_for(s,t->name,6,t->family))return 0;
@@ -14950,10 +15132,30 @@ static int rx_endpoint_change(d2k_sched *s,const task *t,const d2k_ev *ev) {
     if(!rx_client_scope(t,&scope))return 0;
     int low=server_is_low(ev);
     size_t len=t->family==4?4:16;
-    return (low?ev->low_port:ev->high_port)==t->port &&
-           !memcmp(low?ev->high_ip:ev->low_ip,scope.client,len) &&
-           memcmp(low?ev->low_ip:ev->high_ip,scope.server,len) &&
-           tcp_stall_in_name_band(s,t->name,ev);
+    if((low?ev->low_port:ev->high_port)!=t->port ||
+       memcmp(low?ev->high_ip:ev->low_ip,scope.client,len) ||
+       !memcmp(low?ev->low_ip:ev->high_ip,scope.server,len))return 0;
+    if(t->trigger_shape==D2K_SHAPE_LEGACY && t->rx_client_goal &&
+       !legacy_move_input(s,t,ev))return 0;
+    if(ev->code==D2K_SUSPECT_TCP_STALL)
+        return ev->num && tcp_stall_in_name_band(s,t->name,ev);
+    /* #108. A repeated FIN on a different IP can justify a new probe,
+       never copying the old trial or its byte count to that address. */
+    if(ev->code!=D2K_SUSPECT_FIN_RETRY || t->trigger_shape!=D2K_SHAPE_LEGACY ||
+       !t->rx_client_goal || ev->execution_id)return 0;
+    const flow_watch *w=flowwatch_find_ev(s,ev,NULL);
+    if(!w || w->passive || w->execution_id || strcmp(w->target,t->name) ||
+       w->client_side!=ev->client_side || w->flow_incarnation!=ev->flow_incarnation ||
+       memcmp(w->flow_epoch,ev->flow_epoch,16) ||
+       !d2k_flow_cut_kb(w->reply_bytes,w->orig_bytes,w->sil_steps,w->had_reply,1))return 0;
+    if(ev->flow_incarnation)return d2k_rm_nonzero(ev->flow_epoch,16);
+    /* TLS FIN_RETRY on wire v35 lacks an incarnation. Require a live
+       reading of the same quiet tuple, with no reset or new reply. */
+    d2k_ct_info ci={0};
+    return !d2k_rm_nonzero(ev->flow_epoch,16) && s->ct_query &&
+           !s->ct_query(&w->tuple,&ci) && ci.counters_known && w->reply_pkts && w->orig_pkts &&
+           ci.reply_pkts==w->reply_pkts && ci.reply_bytes==w->reply_bytes &&
+           ci.orig_pkts>=w->orig_pkts && ci.orig_bytes>=w->orig_bytes;
 }
 
 static int rx_stall_sample(const flow_watch *fw,const char *name,const d2k_ev *ev,
@@ -15424,11 +15626,17 @@ static int on_suspect_input(d2k_sched *s, const d2k_ev *ev, const char *found,
     int blocked=cooldown_blocks(s,name,ev->transport,ev->family,ev->code,ev,&cooldown_left_ms);
     int public_slot = blocked ? fresh_h3_slot(s,name,ev) : -1;
     if (public_slot>=0) blocked=0;
-    if (ev->transport==6 && ev->code==D2K_SUSPECT_TCP_STALL) {
+    if (ev->transport==6 && (ev->code==D2K_SUSPECT_TCP_STALL || ev->code==D2K_SUSPECT_FIN_RETRY)) {
         task *waiting=task_of(s,name,ev->transport,ev->family);
         int move=0;
         if(rx_endpoint_change(s,waiting,ev)) {
-            if(blocked) {
+            if(ev->code==D2K_SUSPECT_FIN_RETRY) {
+                int close_kb=0;
+                target_cooldown *previous=cooldown_find(s,name,ev->transport,ev->family);
+                move=(!blocked || (previous && previous->late_rst_only &&
+                      !previous->challenge && !previous->denied)) &&
+                     flowwatch_cut_kb(s,ev,NULL,&close_kb)>0;
+            } else if(blocked) {
                 target_cooldown *previous=cooldown_find(s,name,ev->transport,ev->family);
                 move=previous && previous->late_rst_only && !previous->challenge;
             } else if(waiting->rx_client_goal && s->ct_query) {
@@ -18171,8 +18379,23 @@ static void on_applied(d2k_sched *s, const d2k_ev *ev) {
                     !memcmp(ev->high_ip,scope.client,16);
             int high=ev->high_port==t->port && !memcmp(ev->high_ip,scope.server,16) &&
                      !memcmp(ev->low_ip,scope.client,16);
+            /* A replayed Legacy ClientHello can complete another send on
+               this same trial socket. Progress carries the latest execution.
+               Do not rearm the window or replace a pending KEEP receipt. */
+            if(low!=high && t->rx_client_applied && t->trigger_shape==D2K_SHAPE_LEGACY &&
+               t->rx_client_goal && !t->rx_client_bytes && t->state==T_CLIENT_WAIT &&
+               ev->execution_id>t->rx_client_execution && ev_matches_flow(ev,&t->ver_flow)) {
+                say(s,"по %s повторное применение плана на порту клиента %u, исполнение %llu → %llu",
+                    t->name,(unsigned)(low?ev->high_port:ev->low_port),
+                    (unsigned long long)t->rx_client_execution,(unsigned long long)ev->execution_id);
+                t->rx_client_execution=ev->execution_id;
+                flowwatch_add(s,ev,t->name,0);
+            }
             if(low!=high && ev->low_port && ev->high_port && !t->rx_client_applied) {
                 t->rx_client_applied=1;
+                if(t->rx_client_goal && t->trigger_shape==D2K_SHAPE_LEGACY &&
+                   t->blind_until_ms-s->now_ms>D2K_RX_LEASE_MAX_MS)
+                    t->blind_until_ms=s->now_ms+D2K_RX_LEASE_MAX_MS;
                 t->rx_client_execution=ev->execution_id;
                 t->ver_flow=(d2k_flowkey){.family=t->family,.transport=6,
                     .a_port=ev->low_port,.b_port=ev->high_port};
@@ -18854,8 +19077,16 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
             if(!s->udp_ask[k].len || !ev_matches_flow(ev,&s->udp_ask[k].flow))continue;
             char ip[INET6_ADDRSTRLEN];uint16_t port;
             server_of(ev,ip,sizeof ip,&port);
-            say(s,"по %s:%u (UDP) сервер уже ответил клиенту, датаграмму не повторяю",
-                ip,(unsigned)port);
+            say(s,"по %s:%u (UDP) сервер уже ответил клиенту, датаграмму не повторяю, ответ UDP %u Б",
+                ip,(unsigned)port,(unsigned)ev->num);
+            /* #108. Reuse an existing watch. The first regular sample
+               decides whether to recheck. A new FLOW resets the watch. */
+            flow_watch *w=flowwatch_find_ev(s,ev,NULL);
+            if(w && w->passive && ev->flow_incarnation && ev->flow_incarnation==w->flow_incarnation &&
+               d2k_rm_nonzero(ev->flow_epoch,16) && !memcmp(ev->flow_epoch,w->flow_epoch,16)) {
+                w->udp_reply_samples=0;
+                w->udp_reply_ms=s->now_ms?s->now_ms:1;
+            }
             s->udp_ask[k].len=0;
         }
         task *t = udp_replay_for_flow(s, ev);
@@ -19421,6 +19652,69 @@ static int rx_client_repeated_cut(d2k_sched *s,task *t,const d2k_ev *ev) {
     return 1;
 }
 
+static int legacy_remember(d2k_sched *s,const task *t) {
+    if(t->trigger_shape!=D2K_SHAPE_LEGACY)return 1;
+    d2k_pf_scope scope;
+    if(!rx_client_scope(t,&scope))return 0;
+    for(size_t i=0;i<SCHED_FLOWWATCH_SLOTS;i++) {
+        legacy_receipt *r=&s->legacy_kept[i];
+        if(r->until_ms>s->now_ms)continue;
+        *r=(legacy_receipt){.scope=scope,.binding=t->challenge_binding,
+            .original_execution=t->rx_client_execution,.goal=t->rx_client_goal,
+            .until_ms=t->report_client_ms+D2K_RX_LEGACY_KEEP_MS};
+        memcpy(r->token,t->challenge_token,sizeof r->token);
+        return 1;
+    }
+    return 0; /* task_done withdraws a lease we cannot track */
+}
+
+/* A later connection must have its own APPLIED and fresh counters.
+   Never revoke on the first successful stream's teardown or on an IP
+   change. DEL is conditional on both the full endpoint and the token. */
+static void legacy_reuse_event(d2k_sched *s,const d2k_ev *ev) {
+    if(ev->transport!=6 || !ev->execution_id || !ev->execution_binding.temporary ||
+       ev->execution_binding.shape!=D2K_SHAPE_LEGACY)return;
+    /* APPLIED and TLS SUSPECT carry the unique execution ID on v35.
+       If a flow identity is present, require a complete matching pair. */
+    if(!!ev->flow_incarnation!=!!d2k_rm_nonzero(ev->flow_epoch,16))return;
+    if(ev->kind==D2K_EV_SUSPECT && (ev->planned!=D2K_LINK_PLANNED_YES ||
+       (ev->code!=D2K_SUSPECT_FIN_RETRY && ev->code!=D2K_SUSPECT_TCP_STALL &&
+        ev->code!=D2K_SUSPECT_RST_AFTER_APP)))return;
+    d2k_ct_tuple tuple;
+    flow_watch *w=flowwatch_find_ev(s,ev,&tuple);
+    for(size_t i=0;i<SCHED_FLOWWATCH_SLOTS;i++) {
+        legacy_receipt *r=&s->legacy_kept[i];
+        if(r->until_ms<=s->now_ms || ev->execution_id==r->original_execution ||
+           memcmp(ev->trial_id,r->token,sizeof r->token) ||
+           !d2k_binding_equal(&ev->execution_binding,&r->binding) ||
+           tuple.family!=r->scope.family || memcmp(tuple.src,r->scope.client,16) ||
+           memcmp(tuple.dst,r->scope.server,16) ||
+           memcmp(tuple.dport_be,&r->scope.server_port,2))continue;
+        if(!w || w->flow_incarnation!=ev->flow_incarnation ||
+           memcmp(w->flow_epoch,ev->flow_epoch,16) || strcmp(w->target,r->scope.name))return;
+        if(ev->kind==D2K_EV_APPLIED) {
+            flowwatch_identity(w,ev);
+            say(s,"по %s повторно применён временный план TLS 1.2 на порту клиента %u",
+                r->scope.name,(unsigned)(server_is_low(ev)?ev->high_port:ev->low_port));
+            return;
+        }
+        if(ev->execution_id!=w->execution_id || !d2k_binding_equal(&w->binding,&r->binding) ||
+           memcmp(w->trial_id,r->token,sizeof r->token) ||
+           memcmp(w->plan_id,ev->plan_id,sizeof w->plan_id))return;
+        int close_kb=0;
+        int kb=flowwatch_cut_kb(s,ev,NULL,&close_kb);
+        if(!kb)kb=close_kb;
+        if(kb<D2K_VOL_MIN_KB || (uint32_t)kb>=r->goal/1024u)return;
+        char err[160]={0};
+        if(!d2k_link_del_preflight_lease(s->link_fd,&r->scope,r->token,err,sizeof err)) {
+            say(s,"по %s повторный обрыв на %d КиБ, отправлена отмена временного плана TLS 1.2",
+                r->scope.name,kb);
+            memset(r,0,sizeof *r);
+        } else say(s,"по %s не удалось отменить временный план TLS 1.2, действует срок датапата",r->scope.name);
+        return;
+    }
+}
+
 /* A successful curl transfer can end with RST. Keep the receipt only on
    its own watch. A later connection on the same lease needs its own
    counters. A newly observed stall still goes through normal admission. */
@@ -19505,6 +19799,7 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
         return 0;
     }
     s->event_sequence++;
+    if(ev->kind==D2K_EV_SUSPECT || ev->kind==D2K_EV_APPLIED)legacy_reuse_event(s,ev);
     if(ev->kind==D2K_EV_SUSPECT && rx_client_finished(s,ev))return 0;
     if(ev->kind==D2K_EV_EXCHANGE && ev->code==D2K_TCP_RX_PROGRESS) {
         rx_client_progress(s,ev);
@@ -19518,7 +19813,8 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
            t->state==T_CLIENT_WAIT && t->rx_client_wait && t->rx_client_bytes &&
            !memcmp(ev->trial_id,t->challenge_token,D2K_TRIAL_ID_LEN)) {
             if(((ev->num>>8)&255u)==1 && s->now_ms<t->blind_until_ms &&
-               s->dropped_seen==t->ver_dropped0 && !binding_for(s,t->name,6,t->family)) {
+               s->dropped_seen==t->ver_dropped0 && !binding_for(s,t->name,6,t->family) &&
+               legacy_remember(s,t)) {
                 char why[240];
                 snprintf(why,sizeof why,"клиент подтвердил %u байт при исходном объёме %u КиБ, план временно оставлен этому клиенту, полнота файла неизвестна",
                          (unsigned)t->rx_client_bytes,(unsigned)(t->rx_client_goal/2048u));
@@ -19534,7 +19830,10 @@ int d2k_sched_event(d2k_sched *s, const d2k_ev *ev) {
                         break;
                     }
                 }
-                t->rx_client_wait=0; /* retained only until the original absolute expiry */
+                if(t->trigger_shape==D2K_SHAPE_LEGACY)
+                    say(s,"по %s временный план TLS 1.2 для этого клиента и адреса %s сохранён на %u с",
+                        t->name,t->ip,D2K_RX_LEGACY_KEEP_MS/1000u);
+                t->rx_client_wait=0;
             } else search_report(s,t,s->now_ms,"inconclusive",NULL,"сохранение временной пробы не подтверждено");
             task_done(s,t);
             return 0;
@@ -20149,8 +20448,14 @@ static int admission_wait_ms(d2k_sched *s, int64_t now_ms) {
 
 int d2k_sched_queue_wait_ms(d2k_sched *s, int64_t now_ms) {
     int wait=admission_wait_ms(s,now_ms);
-    if(!s || !s->receipt_wakeup_ms)return wait;
-    int64_t left=s->receipt_wakeup_ms-now_ms;
+    if(!s)return wait;
+    int64_t due=s->receipt_wakeup_ms;
+    if(s->ct_query && s->udp_sample_due_ms && (!due || s->udp_sample_due_ms<due))
+        due=s->udp_sample_due_ms;
+    if(s->ct_query && s->udp_snapshot_query && s->udp_check_due_ms && (!due || s->udp_check_due_ms<due))
+        due=s->udp_check_due_ms;
+    if(!due)return wait;
+    int64_t left=due-now_ms;
     if(left<=0)return 0;
     return wait<0 || left<wait ? (int)left : wait;
 }
@@ -22782,7 +23087,10 @@ int d2k_sched_tick(d2k_sched *s, int64_t now_ms) {
                «зонд опроверг»: собственного ответа у зонда не было вовсе. */
             if (now_ms >= t->blind_until_ms) {
                 if (t->rx_client_wait) {
-                    search_report(s,t,now_ms,"inconclusive",NULL,"окно загрузки истекло, полнота ответа неизвестна");
+                    search_report(s,t,now_ms,"inconclusive",NULL,
+                        t->trigger_shape==D2K_SHAPE_LEGACY && !t->rx_client_applied?
+                        "за время ожидания применение плана на подходящем соединении не подтверждено":
+                        "окно загрузки истекло, полнота ответа неизвестна");
                     task_done(s,t);
                     moved++;
                     continue;

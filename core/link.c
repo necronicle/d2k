@@ -1144,6 +1144,11 @@ static int lease_command(uint16_t command,int fd,const d2k_pf_scope *scope,uint3
     for(unsigned i=0;i<4;i++)g_scratch[o++]=(uint8_t)(lease_ms>>(24-8*i));
     g_scratch[o++]=(uint8_t)(name_len>>8);g_scratch[o++]=(uint8_t)name_len;
     memcpy(g_scratch+o,scope->name,name_len);o+=name_len;memcpy(g_scratch+o,id,16);o+=16;
+    if(command==D2K_CMD_SET_RX_TRIAL && scope->shape==D2K_PLAN_SHAPE_LEGACY) {
+        if(!scope->legacy_record_len)return -1;
+        g_scratch[o++]=(uint8_t)(scope->legacy_record_len>>8);
+        g_scratch[o++]=(uint8_t)scope->legacy_record_len;
+    }
     if(plan_hex) {
         long n=hex_decode(plan_hex,g_scratch+o,sizeof g_scratch-o);
         if(n<0){say(err,cap,"preflight lease plan is not hex");return -1;}o+=(size_t)n;
@@ -1189,7 +1194,8 @@ int d2k_link_del_preflight_lease(int fd,const d2k_pf_scope *scope,const uint8_t 
 int d2k_link_set_rx_trial(int fd,const d2k_pf_scope *scope,uint32_t lease_ms,uint32_t goal,
     const char *plan,const uint8_t id[16],char *err,size_t cap) {
     if(!scope || scope->path || !goal || goal>INT32_MAX || !lease_ms ||
-       lease_ms>D2K_RX_LEASE_MAX_MS || !plan)return -1;
+       lease_ms>(scope->shape==D2K_PLAN_SHAPE_LEGACY?D2K_RX_LEGACY_WAIT_MS:D2K_RX_LEASE_MAX_MS) ||
+       !plan)return -1;
     d2k_pf_scope wire=*scope;
     wire.path=goal; /* only SET_RX_TRIAL uses this slot for the byte count */
     return lease_command(D2K_CMD_SET_RX_TRIAL,fd,&wire,lease_ms,plan,id,err,cap);

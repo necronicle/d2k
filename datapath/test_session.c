@@ -690,24 +690,28 @@ static const d2k_jrn_entry *last_exchange(const d2k_session *s) {
     return NULL;
 }
 
-static void test_rx_client_progress(void) {
+static void rx_progress_shape(int legacy) {
     uint8_t hello[512],pkt[1700],buf[8192];
     size_t hl=build_hello(hello);
     const uint8_t versions[]={0,43,0,3,2,3,4};
     const uint8_t client_plan[]={
-        'D','2','K','P', 0,1,0,5,0,0,0,4,
-        0,2,0,2,6,1, 1,0,0,4,0,0,0,1, 1,3,0,1,0, 1,9,0,1,1
+        'D','2','K','P', 0,1,0,5,0,0,0,5,
+        0,2,0,2,6,1, 1,10,0,0, /* input tls-sni enables the replay path */
+        1,0,0,4,0,0,0,1, 1,3,0,1,0, 1,9,0,1,1
     };
     size_t at=5+4+2+32;
     at+=1+hello[at];
     at+=2+((size_t)hello[at]<<8|hello[at+1]);
     at+=1+hello[at];
-    memcpy(hello+hl,versions,sizeof versions);
-    hl+=sizeof versions;
+    if(!legacy) {
+        memcpy(hello+hl,versions,sizeof versions);
+        hl+=sizeof versions;
+    }
     wr16(hello+at,(uint16_t)(hl-at-2));
     wr16(hello+7,(uint16_t)(hl-9));
     wr16(hello+3,(uint16_t)(hl-5));
-    const uint8_t sh[47]={22,3,3,0,42,2,0,0,38,3,3,[44]=0x13,[45]=1};
+    uint8_t sh[47]={22,3,3,0,42,2,0,0,38,3,3,[44]=0x13,[45]=1};
+    if(legacy){sh[44]=0xc0;sh[45]=0x2f;}
     const uint8_t rec[1400]={23,3,3,5,115};
     const uint8_t req[37]={23,3,3,0,32};
     for(int mode=0;mode<7;mode++) {
@@ -715,12 +719,31 @@ static void test_rx_client_progress(void) {
         d2k_plan *p=NULL;char err[160];
         CHECK(!d2k_plan_load(client_plan,sizeof client_plan,&p,err,sizeof err),"rx test plan");
         d2k_pf_scope scope={.family=4,.client={192,168,1,67},.server={1,2,3,4},
-            .name="hetzner.com",.server_port=htons16(443),.shape=D2K_PLAN_SHAPE_MODERN};
+            .name="hetzner.com",.server_port=htons16(443),.shape=legacy?D2K_PLAN_SHAPE_LEGACY:D2K_PLAN_SHAPE_MODERN};
+        if(legacy)scope.legacy_record_len=(uint16_t)hl;
+        if(legacy && mode==3) {
+            CHECK(d2k_rx_trial_set(d2k_session_plans(s),&scope,0,1000,
+                  (uint8_t[16]){86},p)<0,"legacy client trial requires a byte goal");
+            d2k_session_free(s);
+            continue;
+        }
         CHECK(!d2k_rx_trial_set_goal(d2k_session_plans(s),&scope,0,1000,
                 (uint8_t[16]){86},p,mode==3 ? 0 : 45056),"rx measured client setup");
         const uint16_t port=47786;
         uint32_t base=mode==1 ? UINT32_MAX-10000u : 5000;
         d2k_result r;
+        if(legacy && mode==0) {
+            /* A longer sibling ClientHello must not claim this trial. */
+            uint8_t sibling[512]={0};
+            memcpy(sibling,hello,hl);
+            memcpy(sibling+hl,(uint8_t[]){0,21,0,166},4);
+            wr16(sibling+at,(uint16_t)(hl+170-at-2));
+            wr16(sibling+7,(uint16_t)(hl+170-9));
+            wr16(sibling+3,(uint16_t)(hl+170-5));
+            size_t other=cut_seq(pkt,build_pkt(pkt,port-1,0x18,sibling,hl+170),1000,base);
+            d2k_session_packet(s,pkt,other,1,buf,sizeof buf,&r);
+            CHECK(!r.applied && !r.trial_id[0],"longer Legacy hello leaves trial available");
+        }
         size_t n=cut_seq(pkt,build_pkt(pkt,port,2,NULL,0),999,0);
         d2k_session_packet(s,pkt,n,1,buf,sizeof buf,&r);
         n=cut_seq(pkt,build_rev_pkt(pkt,port,0x12,NULL,0),base-1u,1000);
@@ -730,6 +753,16 @@ static void test_rx_client_progress(void) {
         CHECK(r.applied && r.trial_id[0]==86,"rx applied to client");
         uint64_t execution=r.execution_id;
         if(mode!=2)for(size_t i=0;i<=r.n_out;i++)d2k_session_sent(s,4,&r.key,execution);
+        if(legacy && mode==0) {
+            /* #108. Same sequence and bytes, before the server replies.
+               The progress event below must carry the replay execution. */
+            n=cut_seq(pkt,build_pkt(pkt,port,0x18,hello,hl),1000,base);
+            d2k_session_packet(s,pkt,n,4,buf,sizeof buf,&r);
+            CHECK(r.applied && r.replay_tls_bytes==hl && r.trial_id[0]==86 &&
+                  r.execution_id>execution,"Legacy replay advances the execution on the same trial");
+            execution=r.execution_id;
+            for(size_t i=0;i<=r.n_out;i++)d2k_session_sent(s,4,&r.key,execution);
+        }
         uint32_t cl=1000+(uint32_t)hl;
         n=cut_seq(pkt,build_rev_pkt(pkt,port,0x18,sh,sizeof sh),base,cl);
         d2k_session_packet(s,pkt,n,5,buf,sizeof buf,&r);
@@ -784,6 +817,11 @@ static void test_rx_client_progress(void) {
         CHECK(reports==(mode<2),"one report after acknowledged progress, also across sequence wrap");
         d2k_session_free(s);
     }
+}
+
+static void test_rx_client_progress(void) {
+    rx_progress_shape(0);
+    rx_progress_shape(1);
 }
 
 static void test_exchange_carries_execution(void) {

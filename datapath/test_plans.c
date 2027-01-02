@@ -585,6 +585,24 @@ static void rx_trial(void) {
     CHECK(!d2k_rx_trial_find(t,&b,22,epoch,3,26) && !d2k_rx_trial_goal(t,p),"no other client or new watch");
     CHECK(!d2k_rx_trial_keep(t,&a,id,30) && !d2k_rx_trial_find(t,&a,22,epoch,2,30),"never extend");
     CHECK(rx_watch_adds==1 && rx_watch_dels==1,"no duplicate capture");
+    /* #108. Progress near expiry must survive a later login, without
+       making duplicate KEEP or ordinary use a sliding renewal. */
+    d2k_rx_trial_watch(t,NULL);
+    a.shape=D2K_PLAN_SHAPE_LEGACY;a.legacy_record_len=226;
+    p=mktcp();
+    CHECK(!d2k_rx_trial_set_goal(t,&a,40,100,id,p,32768),"legacy setup");
+    CHECK(d2k_rx_trial_find(t,&a,21,epoch,1,50)==p && d2k_plantab_binding(t,p,&ctx),"legacy owner");
+    CHECK(!d2k_rx_trial_keep(t,&a,id,80) && d2k_rx_trial_progress(t,&ctx,id,epoch,1,34385,90),"legacy proof");
+    CHECK(!d2k_rx_trial_keep(t,&a,other,91) && d2k_rx_trial_keep(t,&a,id,95),"legacy keep");
+    uint64_t deadline=95+600000000000ull;
+    b=a;b.server[3]++;
+    CHECK(!d2k_rx_trial_find(t,&b,22,epoch,2,101),"new address needs separate measurement");
+    b=a;b.legacy_record_len=396;
+    CHECK(!d2k_rx_trial_find(t,&b,22,epoch,2,102),"no sibling reuse");
+    CHECK(d2k_rx_trial_find(t,&a,22,epoch,2,300000000000ull)==p,"reuse after five minutes");
+    CHECK(d2k_rx_trial_keep(t,&a,id,deadline-2),"duplicate keep is idempotent");
+    CHECK(d2k_rx_trial_find(t,&a,23,epoch,3,deadline-1)==p &&
+          !d2k_rx_trial_find(t,&a,24,epoch,4,deadline),"absolute legacy expiry");
     d2k_plantab_free(t);
 }
 

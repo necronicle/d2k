@@ -97,6 +97,8 @@ typedef struct {
  * не наложение структуры на чужую память (см. d2k_track.h про то, где такое
  * наложение запрещено и почему). */
 #include "d2k_preflight_lease.h"
+#include "d2k_capture.h"
+#include "d2k_ctl.h"
 #include <arpa/inet.h>
 typedef struct rx_entry {
     struct rx_entry *next;
@@ -417,7 +419,9 @@ int d2k_rx_trial_set_goal(d2k_plantab *t,const d2k_pf_scope *s,uint64_t now,uint
        !id || !memcmp(id,zero,16) || until<=now || s->path || !s->server_port || goal>INT32_MAX ||
        (s->family!=4 && s->family!=6) || !memcmp(s->client,zero,s->family==4?4:16) ||
        !memcmp(s->server,zero,s->family==4?4:16) ||
-       (s->shape!=D2K_PLAN_SHAPE_MODERN && s->shape!=D2K_PLAN_SHAPE_ECH_TCP) ||
+       (s->shape!=D2K_PLAN_SHAPE_MODERN && s->shape!=D2K_PLAN_SHAPE_ECH_TCP &&
+        !(goal && s->shape==D2K_PLAN_SHAPE_LEGACY && s->legacy_record_len &&
+          s->legacy_record_len<=D2K_CAPTURE_BYTES)) ||
        !memchr(s->name,0,sizeof s->name) ||
        !area_name_valid((const uint8_t *)s->name,strlen(s->name)))goto bad;
     for(rx_entry **slot=&t->rx;*slot;) {
@@ -479,10 +483,17 @@ const d2k_plan *d2k_rx_trial_find(d2k_plantab *t,const d2k_pf_scope *s,uint16_t 
     for(rx_entry **slot=&t->rx;*slot;) {
         rx_entry *e=*slot;
         if(e->until<=now){rx_remove(t,slot);continue;}
-        if(rx_same(&e->scope,s) && rx_flow_matches(e,sport,epoch,incarnation) &&
+        if(rx_same(&e->scope,s) &&
+           (s->shape!=D2K_PLAN_SHAPE_LEGACY || e->scope.legacy_record_len==s->legacy_record_len) &&
+           rx_flow_matches(e,sport,epoch,incarnation) &&
            !area_bypassed(t,(const uint8_t *)s->name,strlen(s->name),s->shape,s->family) &&
            !area_bypassed(t,(const uint8_t *)s->name,strlen(s->name),D2K_PLAN_SHAPE_MODERN,s->family)) {
             if(!e->sport) {
+                /* Waiting for the right endpoint must not prolong packet
+                   observation. Clamp once, before arming the late watch. */
+                const uint64_t active=D2K_RX_LEASE_MAX_MS*1000000ull;
+                if(s->shape==D2K_PLAN_SHAPE_LEGACY && e->until-now>active)
+                    e->until=now+active;
                 e->sport=sport;
                 e->incarnation=incarnation;
                 memcpy(e->flow_epoch,epoch,16);
@@ -520,11 +531,17 @@ int d2k_rx_trial_progress(d2k_plantab *t,const d2k_binding_context *b,const uint
 }
 
 /* The controller must have received the execution and the progress report.
-   Retain exactly the original scope and absolute expiry. */
+   Legacy may have only seconds left after a slow game login. Its first
+   KEEP starts a fixed reuse interval. Replays never move that deadline. */
 int d2k_rx_trial_keep(d2k_plantab *t,const d2k_pf_scope *s,const uint8_t id[16],uint64_t now) {
     for(rx_entry *e=t->rx;e;e=e->next)
         if(e->progress && now<e->until && rx_same(&e->scope,s) &&
            !memcmp(id,e->plan->binding_trial_id,16)) {
+            if(!e->kept && s->shape==D2K_PLAN_SHAPE_LEGACY) {
+                const uint64_t span=D2K_RX_LEGACY_KEEP_MS*1000000ull;
+                if(now>UINT64_MAX-span)return 0;
+                e->until=now+span;
+            }
             e->kept=1;
             return 1;
         }

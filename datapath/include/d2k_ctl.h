@@ -319,15 +319,20 @@ static inline int d2k_ctl_binding_read(d2k_binding_context *b,const uint8_t *p,s
 #define D2K_CMD_SET_PREFLIGHT_TRIAL 0x009E /* endpoint key, verifier source port, plan, request ID */
 #define D2K_CMD_SET_PREFLIGHT_LEASE 0x00A1 /* scoped client/server/name/path/form + expiry + lease ID + Plan */
 #define D2K_CMD_DEL_PREFLIGHT_LEASE 0x00A2 /* scope + lease ID; wrong/absent ID is a no-op */
+/* Legacy only: after the 16-byte trial id, before the plan, a required
+ * big-endian uint16 length of the original complete ClientHello record.
+ * Other shapes and KEEP/DEL keep their existing layouts. */
 #define D2K_CMD_SET_RX_TRIAL 0x00A3 /* lease format, bytes 34..37 = measured RX goal, no preflight path */
 /* v35. family, shape, controller sport (or zero), source/destination,
  * ASN, lifetime in ms, installation ID, optional Plan. A zero lifetime
  * withdraws only the matching installation. All integers are big endian. */
 #define D2K_CMD_TCP16 0x00A5
 #define D2K_TCP16_FIXED 60u
-#define D2K_CMD_KEEP_RX_TRIAL 0x00A4 /* same scope + token, only after progress, no TTL extension */
+#define D2K_CMD_KEEP_RX_TRIAL 0x00A4 /* same scope + token, only after progress, one fixed reuse interval for Legacy */
 /* Local bound for an ordinary TLS plan carrying the lease scope below. */
 #define D2K_RX_LEASE_MAX_MS 120000u
+/* Legacy only, before a matching connection claims SET_RX_TRIAL. */
+#define D2K_RX_LEGACY_WAIT_MS 600000u
 #define D2K_PREFLIGHT_LEASE_SCOPE_WIRE_LEN 46u /* family/client/server/shape/path/port/lease-ms/name-len */
 #define D2K_PREFLIGHT_LEASE_MAX_MS 86400000u /* local resource bound, not a network fact */
 #define D2K_CMD_SET_DNS_ENDPOINT 0x009D /* endpoint key(20), measured length u16 BE, Plan, request ID(16) */

@@ -105,9 +105,13 @@ static int early_lease_frame(int fd, const d2k_pf_scope *scope, int cmd, uint8_t
         memcmp(buf+44,&scope->server_port,2) || memcmp(buf+52,scope->name,strlen(scope->name))) return 0;
     if (cmd == D2K_CMD_DEL_PREFLIGHT_LEASE)
         return n==(ssize_t)(off+16) && !memcmp(buf+off,token,16);
+    if(cmd==D2K_CMD_SET_RX_TRIAL && scope->shape==D2K_SHAPE_LEGACY &&
+       (n<(ssize_t)(off+22) || buf[off+16]*256+buf[off+17]!=scope->legacy_record_len ||
+        memcmp(buf+off+18,"D2KP",4)))return 0;
     memcpy(token,buf+off,16);
     return n>(ssize_t)(off+16) && memcmp(token,(uint8_t[16]){0},16) &&
-           (((uint32_t)buf[46]<<24)|((uint32_t)buf[47]<<16)|(buf[48]<<8)|buf[49])==SCHED_BLIND_CLIENT_WAIT_MS;
+           (((uint32_t)buf[46]<<24)|((uint32_t)buf[47]<<16)|(buf[48]<<8)|buf[49])==
+           (cmd==D2K_CMD_SET_RX_TRIAL && scope->shape==D2K_SHAPE_LEGACY?600000:SCHED_BLIND_CLIENT_WAIT_MS);
 }
 
 static const char early_text[] =
@@ -207,7 +211,12 @@ static void early_tcp_client_wait_cases(void) {
             CHECK(t->blind_until_ms==until);
             for(size_t i=1;i<=3 && mode==BUSY;i++)test_task_at(s,i)->th_live=0;
             capture_spawn=1;
+            /* NO_SLOT exercises the gap between starts. A second sample
+               of real runner load could change it to 45 s mid-test. */
+            d2k_sched_cpu_fn saved_cpu=d2k_sched_cpu_hook;
+            if(mode==NO_SLOT)d2k_sched_cpu_hook=NULL;
             (void)d2k_sched_tick(s,mode==BUSY?until:4000);
+            d2k_sched_cpu_hook=saved_cpu;
             CHECK(t->state==T_ASKING && captured_worker && captured_worker->t==t);
             CHECK(!!t->blind_wait==(mode!=BUSY));
             goto finish;
@@ -2818,6 +2827,223 @@ static void same_server_udp_flows(void) {
     }
 }
 
+static unsigned startup_queries;
+static int64_t startup_since;
+static int startup_snapshot(const d2k_ct_tuple *tuple,int64_t since,d2k_ct_info *ci) {
+    CHECK(since==startup_since);
+    startup_since+=2000;
+    startup_queries++;
+    return game_ct(tuple,ci);
+}
+
+/* #108. With counters visible past packet 31, the first exchange
+   still received data after sample one. The second started sampling
+   just past five seconds. Both clients kept sending for ~12 s. */
+static void udp_startup_burst(void) {
+    enum { FIRST, SECOND, HEALTHY, IDLE, MISSING, RESET, REUSED, FEW, PLANNED, OLD, LATE_CHECK };
+    for(int mode=FIRST;mode<=LATE_CHECK;mode++) {
+        int fd[2];
+        if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)){CHECK(0);return;}
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+        d2k_sched_set_say(s,collect,NULL);
+        d2k_sched_set_ct_query(s,game_ct);
+        d2k_sched_set_udp_snapshot_query(s,startup_snapshot);
+        startup_queries=0;
+        d2k_sched_event_time(s,1000);
+        d2k_ev e={.kind=D2K_EV_FLOW,.transport=17,.family=4,.client_side=D2K_CLIENT_SIDE_LOW,
+            .low_port=52827,.high_port=mode==FIRST?3000:41234,.flow_incarnation=8,.flow_epoch={42}};
+        inet_pton(AF_INET,"100.64.0.2",e.low_ip);
+        inet_pton(AF_INET,"192.0.2.8",e.high_ip);
+        flow_tuple_from_ev(&e,&game_tuple);
+        rows[0]=0;
+        d2k_sched_event(s,&e);
+        e.kind=D2K_EV_SHAPE;e.shape_len=131;e.shape[0]=1;
+        d2k_sched_event(s,&e);
+        e.kind=D2K_EV_EXCHANGE;e.code=D2K_UDP_PROOF_NONE;e.num=48;
+        e.planned=D2K_LINK_PLANNED_NO;e.client_side=0;
+        d2k_sched_event(s,&e);
+        CHECK(!udp_ask_drain(s));
+        flow_watch *w=&s->flowwatch[0];
+        /* Intermediate counters approximate the two-second checkpoints
+           from adjacent router snapshots, not exact packet timestamps. */
+        int64_t first=1000+(mode==FIRST?1516:mode==OLD?6001:5187);
+        startup_since=first;
+        game_counters=mode==FIRST?
+            (d2k_ct_info){.counters_known=1,.orig_pkts=5,.reply_pkts=9,.orig_bytes=1141,.reply_bytes=5121}:
+            (d2k_ct_info){.counters_known=1,.orig_pkts=99,.reply_pkts=19,.orig_bytes=46855,.reply_bytes=15096};
+        d2k_sched_event_time(s,first);
+        flowwatch_tick(s,first);
+        CHECK(!w->obs_asked_ms && w->samples==1);
+        CHECK(d2k_sched_queue_wait_ms(s,first)==(mode==OLD?-1:2000));
+        if(mode==FIRST) {
+            s->receipt_wakeup_ms=first+120;
+            CHECK(d2k_sched_queue_wait_ms(s,first)==120);
+            s->receipt_wakeup_ms=0;
+        }
+        flowwatch_tick(s,first+1999);
+        CHECK(!startup_queries);
+        if(mode!=IDLE)game_counters=mode==FIRST?
+            (d2k_ct_info){.counters_known=1,.orig_pkts=49,.reply_pkts=20,.orig_bytes=22282,.reply_bytes=16930}:
+            (d2k_ct_info){.counters_known=1,.orig_pkts=183,.reply_pkts=19,.orig_bytes=87530,.reply_bytes=15096};
+        if(mode==MISSING)game_counters.counters_known=0;
+        d2k_sched_event_time(s,first+2000);
+        flowwatch_tick(s,first+2000);
+        CHECK(!w->obs_asked_ms && w->samples==1);
+        CHECK(startup_queries==(mode==OLD?0u:1u));
+        int again=mode!=OLD && mode!=IDLE && mode!=MISSING;
+        CHECK(d2k_sched_queue_wait_ms(s,first+2000)==(again?2000:-1));
+        game_counters=mode==FIRST?
+            (d2k_ct_info){.counters_known=1,.orig_pkts=112,.reply_pkts=20,.orig_bytes=53113,.reply_bytes=16930}:
+            (d2k_ct_info){.counters_known=1,.orig_pkts=248,.reply_pkts=19,.orig_bytes=109106,.reply_bytes=15096};
+        if(mode==HEALTHY){game_counters.reply_pkts++;game_counters.reply_bytes+=400;}
+        if(mode==FEW)game_counters.orig_pkts=185;
+        if(mode==RESET)game_counters.orig_bytes=123;
+        if(mode==PLANNED)w->execution_id=123;
+        if(mode==REUSED) {
+            e.kind=D2K_EV_FLOW;e.client_side=D2K_CLIENT_SIDE_LOW;e.flow_incarnation++;
+            d2k_sched_event(s,&e);
+        }
+        int64_t now=first+(mode==LATE_CHECK?4900:4000);
+        d2k_sched_event_time(s,now);
+        flowwatch_tick(s,now);
+        if(mode==FIRST || mode==SECOND) {
+            CHECK(w->obs_asked_ms==now && w->escalated && w->samples==1);
+            task *owner=task_of(s,"192.0.2.8",17,4);
+            CHECK(owner && owner->state==T_RAW_MEASURE_ACK && !owner->trial_installed &&
+                  owner->raw_measure_request.generation==8 &&
+                  !memcmp(owner->raw_measure_request.token,w->obs_token,16));
+            CHECK(strstr(rows,mode==FIRST?"elapsed_ms=5516 silent_tx=63":"elapsed_ms=9187 silent_tx=65"));
+            CHECK(d2k_sched_queue_wait_ms(s,now)==(mode==FIRST?1000:-1));
+            d2k_sched_event_time(s,first+5000);
+            flowwatch_tick(s,first+5000);
+            CHECK(w->obs_asked_ms==now && w->samples==2 && startup_queries==2);
+        } else CHECK(!w->obs_asked_ms && !w->escalated);
+        CHECK(!s->confirms && !queued_measurements(s));
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+    }
+}
+
+/* A direct UDP reply cancels replay. Only a continued exchange gets
+   follow-up samples. Never report counters for a replacement tuple. */
+static void udp_after_reply(void) {
+    enum { SINGLE, REPLACED, QUIET, MOVING, RESET_LATE, EARLY, DELAYED, FEW, ACTIVE, NO_ID, NO_COUNTERS, LATE };
+    for(int mode=SINGLE;mode<=LATE;mode++) {
+        int fd[2];
+        if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)){CHECK(0);return;}
+        d2k_catalog cat={0};
+        d2k_sched *s=d2k_sched_new(&cat,fd[0],0x2d);
+        d2k_sched_set_say(s,collect,NULL);
+        d2k_sched_set_ct_query(s,game_ct);
+        d2k_sched_event_time(s,1000);
+        d2k_ev e={.kind=D2K_EV_FLOW,.transport=17,.family=4,.client_side=D2K_CLIENT_SIDE_LOW,
+            .low_port=52827,.high_port=3001,.flow_incarnation=8,.flow_epoch={42}};
+        inet_pton(AF_INET,"100.64.0.2",e.low_ip);
+        inet_pton(AF_INET,"192.0.2.8",e.high_ip);
+        flow_tuple_from_ev(&e,&game_tuple);
+        rows[0]=0;
+        d2k_sched_event(s,&e);
+        e.kind=D2K_EV_SHAPE;e.shape_len=131;e.shape[0]=1;
+        d2k_sched_event(s,&e);
+        e.kind=D2K_EV_EXCHANGE;e.code=D2K_UDP_PROOF_NONE;e.num=48;
+        e.planned=D2K_LINK_PLANNED_NO;e.client_side=0;
+        if(mode==NO_ID)e.flow_incarnation=0;
+        d2k_sched_event(s,&e);
+        CHECK(strstr(rows,"ответ UDP 48 Б") && !udp_ask_drain(s));
+        if(mode>=EARLY) {
+            /* #108. Disconnect at +10 s. Two ordinary silence steps
+               only asked for observation at +14 s. No port-specific rule. */
+            game_counters=(d2k_ct_info){.counters_known=1,.orig_pkts=35,.orig_bytes=16000,
+                .reply_pkts=20,.reply_bytes=14165};
+            /* The field samples were at +2645 and +10512 ms. A normal
+               tick between them must not discard the earlier deadline. */
+            int64_t first=mode==DELAYED?3645:4000;
+            if(mode==DELAYED)game_counters=(d2k_ct_info){.counters_known=1,
+                .orig_pkts=6,.orig_bytes=1588,.reply_pkts=18,.reply_bytes=15424};
+            d2k_sched_event_time(s,first);
+            flowwatch_tick(s,first);
+            CHECK(!s->flowwatch[0].obs_asked_ms);
+            if(mode==NO_ID)CHECK(d2k_sched_queue_wait_ms(s,first)==-1);
+            else CHECK(strstr(rows,"flow=8 sample=1") &&
+                       strstr(rows,mode==DELAYED?"rx_bytes=15424":"rx_bytes=14165"));
+            game_counters.orig_pkts=mode==FEW?37:46;game_counters.orig_bytes=20753;
+            if(mode==ACTIVE){game_counters.reply_pkts++;game_counters.reply_bytes+=400;}
+            if(mode==NO_COUNTERS)game_counters.counters_known=0;
+            int64_t now=mode==LATE?15000:9000;
+            if(mode==DELAYED) {
+                game_counters.orig_pkts=31;game_counters.orig_bytes=13472;
+                CHECK(d2k_sched_queue_wait_ms(s,first)==5000);
+                d2k_sched_set_ct_query(s,NULL);
+                CHECK(d2k_sched_queue_wait_ms(s,first)==-1);
+                d2k_sched_set_ct_query(s,game_ct);
+                s->receipt_wakeup_ms=first+7000;
+                CHECK(d2k_sched_queue_wait_ms(s,first)==5000);
+                s->receipt_wakeup_ms=first+120;
+                CHECK(d2k_sched_queue_wait_ms(s,first)==120);
+                s->receipt_wakeup_ms=0;
+                flowwatch_tick(s,first+3000);
+                int wait=d2k_sched_queue_wait_ms(s,first+3000);
+                CHECK(wait==2000);
+                now=wait>=0?first+3000+wait:11512;
+                CHECK(d2k_sched_queue_wait_ms(s,now)==0);
+            }
+            d2k_sched_event_time(s,now);
+            flowwatch_tick(s,now);
+            flow_watch *w=&s->flowwatch[0];
+            if(mode==EARLY || mode==DELAYED) {
+                CHECK(w->obs_asked_ms==now && w->escalated && strstr(rows,"flow=8 sample=2"));
+                CHECK(d2k_sched_queue_wait_ms(s,now)==-1);
+                if(mode==DELAYED)CHECK(strstr(rows,"elapsed_ms=7645 silent_tx=25"));
+                else CHECK(strstr(rows,"tx_packets=46 rx_packets=20") && strstr(rows,"silent_tx=11"));
+                task *owner=task_of(s,"192.0.2.8",17,4);
+                CHECK(owner && owner->state==T_RAW_MEASURE_ACK && !owner->trial_installed &&
+                      owner->raw_measure_request.generation==8 &&
+                      !memcmp(owner->raw_measure_request.token,w->obs_token,16));
+                d2k_sched_event_time(s,15000);
+                flowwatch_tick(s,15000);
+                CHECK(w->obs_asked_ms==now && strstr(rows,"flow=8 sample=3"));
+            } else CHECK(!w->obs_asked_ms && !w->escalated);
+            CHECK(!s->confirms && !queued_measurements(s));
+            d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+            continue;
+        }
+        game_counters=(d2k_ct_info){.counters_known=1,.orig_bytes=159,.orig_pkts=1,.reply_bytes=76,.reply_pkts=1};
+        flowwatch_tick(s,2000);
+        if(mode==REPLACED) {
+            e.kind=D2K_EV_FLOW;e.client_side=D2K_CLIENT_SIDE_LOW;e.flow_incarnation++;
+            d2k_sched_event(s,&e);
+        }
+        game_counters.orig_pkts=9;game_counters.orig_bytes=1800;
+        if(mode>=QUIET)game_counters=(d2k_ct_info){.counters_known=1,
+            .orig_pkts=40,.orig_bytes=18125,.reply_pkts=20,.reply_bytes=16785};
+        flowwatch_tick(s,7000);
+        CHECK(!!strstr(rows,"UDP после ответа")==(mode>=QUIET));
+        if(mode==RESET_LATE) {
+            e.kind=D2K_EV_FLOW;e.client_side=D2K_CLIENT_SIDE_LOW;e.flow_incarnation++;
+            d2k_sched_event(s,&e);
+        }
+        flowwatch_tick(s,12000);
+        const char *report=strstr(rows,"UDP после ответа");
+        if(mode==REPLACED)CHECK(!report);
+        else if(mode==SINGLE)CHECK(report && strstr(report,"tx_packets=9 rx_packets=1"));
+        else CHECK(report && strstr(report,"tx_packets=40 rx_packets=20"));
+        game_counters.orig_pkts+=4;game_counters.orig_bytes+=432;
+        if(mode==MOVING){game_counters.reply_pkts++;game_counters.reply_bytes+=400;}
+        flowwatch_tick(s,17000);
+        flowwatch_tick(s,22000);
+        flowwatch_tick(s,32000);
+        flowwatch_tick(s,42000);
+        const char *next=report?strstr(report+1,"UDP после ответа"):NULL;
+        if(mode==QUIET || mode==MOVING) {
+            CHECK(next && strstr(next,mode==QUIET?"tx_packets=44 rx_packets=20":"tx_packets=44 rx_packets=21"));
+            const char *last=next?strstr(next+1,"UDP после ответа"):NULL;
+            CHECK(last && strstr(last,"flow=8 sample=3") && !strstr(last+1,"UDP после ответа"));
+        } else CHECK(!next);
+        CHECK(!s->report_sequence && !queued_measurements(s));
+        d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+    }
+}
+
 /* A full queue has just one deferred slot. Different flows compete for it
    under the usual freshness rule instead of adding weight to each other. */
 static void deferred_udp_flows(void) {
@@ -3281,7 +3507,10 @@ static void game_flow_report(void) {
     ev.raw_measure.request=t->raw_measure_request;
     ev.raw_measure.code=D2K_RM_SERVER_PRESENT;
     ev.raw_measure.server_packets=3;
+    ev.raw_measure.client_data=2;
+    ev.raw_measure.smallest_data=ev.raw_measure.largest_data=64;
     raw_measure_result(s,&ev);
+    CHECK(strstr(rows,"flow=1 client_data=2"));
     CHECK(t->state==T_FREE && !s->confirms);
     CHECK(strstr(rows,"192.0.2.8:7784") && strstr(rows,"подключение приложения не подтверждено"));
     d2k_sched_free(s);d2k_catalog_free(&cat);
@@ -3379,11 +3608,18 @@ static void plan_news_scope(void) {
 
 /* #75: same small refusal before and after an applied, known plan.
  * No observation from a real browser yet. */
+static int queue_no_counters(const d2k_ct_tuple *,d2k_ct_info *);
+static int client_at_close(const d2k_ct_tuple *,d2k_ct_info *);
+static d2k_ct_info close_counters;
 static void short_cdn_reply(void) {
     enum { SHORT_403, SHORT_404, UNKNOWN_PLAN, NON_CLIENT, PARTIAL_BODY,
-           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503, XBOX_403, CDN_MOVE,
+           MISSING_RECEIPT, PLANNED_TRIGGER, LATE_404, LATE_503, TIMEOUT_503,
+           LEGACY_FIN, LEGACY_STALL, LEGACY_VERSION, LEGACY_SHAPE, LEGACY_SNAPSHOT,
+           LEGACY_NAME, LEGACY_STATUS, LEGACY_IP, LEGACY_PATH, LEGACY_NO_ACK, LEGACY_MOVE, LEGACY_TIMEOUT, XBOX_403, CDN_MOVE,
            RX_UNFIT, RX_UNFIT_LAST, CASES };
     for (int mode=0; mode<CASES; ++mode) {
+        const int legacy=mode>=LEGACY_FIN && mode<=LEGACY_TIMEOUT;
+        const int measured=mode==LEGACY_FIN || mode==LEGACY_STALL || mode==LEGACY_MOVE || mode==LEGACY_TIMEOUT;
         const int challenge=mode==SHORT_403 || mode==LATE_503 || mode==TIMEOUT_503;
         const int delayed=mode==LATE_404 || mode==LATE_503 || mode==TIMEOUT_503;
         int fd[2]; if (socketpair(AF_UNIX,SOCK_STREAM,0,fd)) { CHECK(0); return; }
@@ -3436,6 +3672,23 @@ static void short_cdn_reply(void) {
                                                      t->plans[i],sizeof t->plans[i]));
             }
         }
+        /* #108. The game gateway returns nine bytes at / even when
+           the original TLS 1.2 transfer stopped at 16 or 18 KiB. */
+        if(legacy) {
+            t->trigger_shape=t->trial_shape=D2K_SHAPE_LEGACY;
+            t->vol_done=t->vol_tls12=1;t->vol_port=t->port;
+            strcpy(t->vol_ip,mode==LEGACY_IP?"192.0.2.9":t->ip);
+            if(mode==LEGACY_PATH)strcpy(t->vol_path,"/other");
+            if(mode==LEGACY_NO_ACK){t->ver_seen=0;t->receipt_due_ms=899;}
+            t->trigger_code=mode==LEGACY_FIN?D2K_SUSPECT_FIN_RETRY:D2K_SUSPECT_TCP_STALL;
+            t->vol.rx_at_kb=t->flow_cut_kb=mode==LEGACY_FIN?18:16;
+            t->trig_own=mode!=LEGACY_SNAPSHOT;t->trig_snapped=1;
+            CHECK(!d2k_hello_from_profile(D2K_SHAPE_LEGACY,t->name,t->trig,sizeof t->trig,&t->trig_len));
+            t->ver.negotiated_tls=mode==LEGACY_VERSION?0x0304:0x0303;
+            if(mode==LEGACY_SHAPE)t->trial_shape=D2K_SHAPE_MODERN;
+            if(mode==LEGACY_NAME)t->ver.name_ok=0;
+            if(mode==LEGACY_STATUS)t->vol.rx_short_status=t->ver.status=403;
+        }
         if(mode==PLANNED_TRIGGER)t->trigger_planned=D2K_LINK_PLANNED_YES;
         if(mode==MISSING_RECEIPT || mode==LATE_404)t->receipt_due_ms=899;
         if(delayed) {
@@ -3460,15 +3713,114 @@ static void short_cdn_reply(void) {
             if(mode==LATE_404)CHECK(t->ver_ok);
             d2k_sched_tick(s,901);
         }
-        CHECK((t->state==T_CLIENT_WAIT)==(mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 || mode==LATE_503 || mode>=XBOX_403));
+        CHECK((t->state==T_CLIENT_WAIT)==(measured || mode==SHORT_403 || mode==SHORT_404 || mode==LATE_404 || mode==LATE_503 || mode>=XBOX_403));
         if(t->state==T_CLIENT_WAIT) {
             CHECK(t->rx_client_wait && !t->challenge_wait);
             d2k_ev ack={.kind=D2K_EV_ACK,.code=D2K_CMD_SET_PREFLIGHT_LEASE,.num=256};
             ack.execution_binding=(d2k_binding_context){.kind=D2K_BIND_NAME,.family=4,
                 .shape=t->trigger_shape,.generation=8,.temporary=1,.epoch={1}};
+            if(measured) {
+                CHECK(!t->trial_installed && t->rx_client_goal==(mode==LEGACY_FIN?36864u:32768u));
+                ack.code=D2K_CMD_SET_RX_TRIAL;
+            }
             memcpy(ack.trial_id,t->challenge_token,16);
             d2k_sched_event(s,&ack);
             CHECK(t->challenge_binding.generation==8);
+            if(mode==LEGACY_MOVE) {
+                d2k_pf_scope sent={0};
+                uint8_t token[16]={0};
+                CHECK(rx_client_scope(t,&sent));
+                sent.legacy_record_len=(uint16_t)t->trig_len;
+                CHECK(early_lease_frame(fd[1],&sent,D2K_CMD_SET_RX_TRIAL,token));
+                CHECK(!memcmp(token,t->challenge_token,16));
+                d2k_sched_set_ct_query(s,queue_no_counters);
+                d2k_ev move={.kind=D2K_EV_HELLO,.family=4,.transport=6,.low_port=58187,.high_port=443,
+                    .client_side=D2K_CLIENT_SIDE_LOW,.client_shape=D2K_SHAPE_LEGACY,
+                    .planned=D2K_LINK_PLANNED_NO,.flow_incarnation=8,.flow_epoch={42}};
+                strcpy(move.name,t->name);
+                inet_pton(AF_INET,"192.0.2.9",move.high_ip);
+                memcpy(move.low_ip,t->trigger_flow.a_ip,16);
+                flowwatch_add(s,&move,move.name,0);
+                flow_watch *w=flowwatch_find_ev(s,&move,NULL);
+                CHECK(w!=NULL);
+                if(w) {
+                    w->orig_bytes=8903;w->reply_bytes=12127;w->sil_steps=4;w->had_reply=1;
+                    move.kind=D2K_EV_SUSPECT;move.code=D2K_SUSPECT_FIN_RETRY;
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    w->reply_bytes=14*1024;
+                    /* #108. A sibling on another IP closed after 28 KiB.
+                       Only a fresh hello for that exact socket can replace
+                       the unused trial for a matching record length. */
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    d2k_ev snap=move;
+                    snap.kind=D2K_EV_SHAPE;
+                    snap.shape_len=t->trig_len;
+                    memcpy(snap.shape,t->trig,t->trig_len);
+                    snap.low_port++;
+                    on_shape(s,&snap);
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    snap.low_port--;
+                    size_t off=0,namelen=0;
+                    CHECK(!d2k_hello_sni(snap.shape,snap.shape_len,&off,&namelen));
+                    snap.shape[off]^=1;
+                    on_shape(s,&snap);
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    snap.shape[off]^=1;
+                    on_shape(s,&snap);
+                    move.flow_incarnation++;
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    move.flow_incarnation--;
+                    CHECK(rx_endpoint_change(s,t,&move));
+                    /* Ordinary TLS HELLO and FIN_RETRY omit the flow identity. */
+                    w->flow_incarnation=move.flow_incarnation=0;
+                    memset(w->flow_epoch,0,16);memset(move.flow_epoch,0,16);
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    w->reply_pkts=12;w->orig_pkts=17;
+                    close_counters=(d2k_ct_info){.counters_known=1,.reply_bytes=w->reply_bytes,
+                        .reply_pkts=13,.orig_bytes=w->orig_bytes,.orig_pkts=w->orig_pkts};
+                    d2k_sched_set_ct_query(s,client_at_close);
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    close_counters.reply_pkts=12;
+                    CHECK(rx_endpoint_change(s,t,&move));
+                    int64_t expiry=t->blind_until_ms;
+                    /* Add 170 bytes of TLS padding (226 -> 396 in the field)
+                       without changing the SNI or the TLS version. */
+                    uint8_t *b=snap.shape;
+                    size_t p=43;
+                    p+=1+b[p];
+                    p+=2+((size_t)b[p]<<8 | b[p+1]);
+                    p+=1+b[p];
+                    memcpy(b+snap.shape_len,(uint8_t[170]){0,21,0,166},170);
+                    snap.shape_len+=170;
+                    size_t offsets[]={3,7,p};
+                    for(size_t j=0;j<3;j++) {
+                        size_t k=offsets[j],len=((size_t)b[k]<<8 | b[k+1])+170;
+                        b[k]=(uint8_t)(len>>8);b[k+1]=(uint8_t)len;
+                    }
+                    CHECK(tcp_hello_kind(b,snap.shape_len)==D2K_SHAPE_LEGACY);
+                    w->reply_bytes=close_counters.reply_bytes=28*1024;
+                    on_shape(s,&snap);
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    captured_worker=NULL;capture_spawn=1;
+                    on_suspect_as(s,&move,move.name,0);
+                    CHECK(t->state==T_CLIENT_WAIT && t->blind_until_ms==expiry &&
+                          !memcmp(token,t->challenge_token,16) && !t->rx_endpoint_changed);
+                    w->reply_bytes=close_counters.reply_bytes=14*1024;
+                    snap.shape_len=t->trig_len;
+                    memcpy(snap.shape,t->trig,t->trig_len);
+                    on_shape(s,&snap);
+                    CHECK(rx_endpoint_change(s,t,&move));
+                    on_suspect_as(s,&move,move.name,0);
+                    capture_spawn=0;
+                    t=task_of(s,move.name,6,4);
+                    CHECK(t && t->rx_endpoint_changed && !t->rx_client_wait && !t->rx_client_goal &&
+                          !strcmp(t->ip,"192.0.2.9") && t->flow_cut_kb==14 && !s->confirms);
+                    if(t && captured_worker)t->th_live=0;
+                    captured_worker=NULL;
+                }
+                d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
+                continue;
+            }
             if(mode==CDN_MOVE) {
                 d2k_ev move={.kind=D2K_EV_SUSPECT,.family=4,.transport=6,.low_port=58187,.high_port=443,
                              .client_side=D2K_CLIENT_SIDE_LOW,.client_shape=D2K_SHAPE_MODERN,
@@ -3563,6 +3915,22 @@ static void short_cdn_reply(void) {
                 d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
                 continue;
             }
+            if(mode==LEGACY_STALL) {
+                /* Claiming the trial in its last second cannot extend it. */
+                d2k_sched_event_time(s,t->blind_until_ms-1000);
+            }
+            if(mode==LEGACY_FIN) {
+                /* #108. Another IP answered in between. The original socket
+                   target returned 278 seconds after its trial was armed. */
+                CHECK(strstr(task_phase(t),"нового соединения"));
+                CHECK(t->blind_until_ms==900+600000);
+                d2k_sched_tick(s,900+278000);
+                CHECK(t->state==T_CLIENT_WAIT && !t->rx_client_applied);
+                d2k_sched_set_ct_query(s,queue_no_counters);
+                ev.client_side=D2K_CLIENT_SIDE_LOW;
+                ev.flow_epoch[0]=1;ev.flow_incarnation=17;
+                ev.kind=D2K_EV_HELLO;remember(s,&ev);
+            }
             ev.kind=D2K_EV_APPLIED;
             ev.trial_id[0]^=1;
             d2k_sched_event(s,&ev);
@@ -3570,14 +3938,97 @@ static void short_cdn_reply(void) {
             ev.trial_id[0]^=1;
             d2k_sched_event(s,&ev);
             CHECK(strstr(rows,"порту клиента 55111") && t->rx_client_applied);
+            if(mode==LEGACY_STALL)CHECK(t->blind_until_ms==s->now_ms+1000);
+            if(mode==LEGACY_FIN) {
+                CHECK(strstr(task_phase(t),"подтверждения передачи"));
+                CHECK(t->blind_until_ms==s->now_ms+120000);
+                /* #108. Replaying a ClientHello produces a second APPLIED on
+                   the same socket before the first confirmed RX progress. */
+                d2k_ev replay=ev;
+                replay.execution_id++;
+                replay.low_port++;
+                d2k_sched_event(s,&replay);
+                replay.low_port--;
+                replay.trial_id[0]^=1;
+                d2k_sched_event(s,&replay);
+                replay.trial_id[0]^=1;
+                replay.execution_binding.generation++;
+                d2k_sched_event(s,&replay);
+                replay.execution_binding.generation--;
+                CHECK(t->rx_client_execution==ev.execution_id);
+                int64_t expiry=t->blind_until_ms;
+                d2k_sched_event(s,&replay);
+                d2k_sched_event(s,&ev); /* stale delivery cannot roll back */
+                CHECK(t->rx_client_execution==replay.execution_id && t->blind_until_ms==expiry);
+                flow_watch *watch=flowwatch_find_ev(s,&ev,NULL);
+                CHECK(watch && watch->execution_id==replay.execution_id);
+                ev.kind=D2K_EV_EXCHANGE;ev.code=D2K_TCP_RX_PROGRESS;
+                ev.server_hello=1;ev.num=t->rx_client_goal;
+                d2k_sched_event(s,&ev);
+                CHECK(!t->rx_client_bytes);
+                ev=replay;
+            }
             ev.kind=D2K_EV_EXCHANGE;
             on_exchange(s,&ev);
             CHECK(t->state==T_CLIENT_WAIT && !s->confirms);
-            if(mode) {
+            if(measured && mode!=LEGACY_TIMEOUT) {
+                ev.code=D2K_TCP_RX_PROGRESS;ev.flow_epoch[0]=1;ev.flow_incarnation=17;
+                ev.server_hello=1;ev.num=t->rx_client_goal-1;
+                d2k_sched_event(s,&ev);
+                CHECK(!t->rx_client_bytes);
+                ev.num++;
+                d2k_sched_event(s,&ev);
+                CHECK(t->rx_client_bytes==ev.num && !s->confirms && !cat.n_boxes);
+                if(mode==LEGACY_FIN) {
+                    d2k_ev late=ev;
+                    late.kind=D2K_EV_APPLIED;late.execution_id++;
+                    d2k_sched_event(s,&late);
+                    CHECK(t->rx_client_execution==ev.execution_id);
+                }
+                ack.code=D2K_CMD_KEEP_RX_TRIAL;
+                d2k_sched_event(s,&ack);
+                CHECK(t->state==T_FREE && strstr(rows,"outcome=client-progress"));
+                if(mode==LEGACY_FIN) {
+                    uint8_t buf[8192];
+                    CHECK(recv(fd[1],buf,sizeof buf,MSG_DONTWAIT)>0);
+                    s->now_ms+=300000;
+                    ev.low_port++;ev.execution_id++;
+                    ev.flow_incarnation=0;memset(ev.flow_epoch,0,16);
+                    ev.kind=D2K_EV_HELLO;ev.code=0;ev.num=0;
+                    remember(s,&ev);
+                    ev.client_side=0;
+                    ev.kind=D2K_EV_APPLIED;d2k_sched_event(s,&ev);
+                    ev.client_side=D2K_CLIENT_SIDE_LOW;
+                    flow_watch *w=flowwatch_find_ev(s,&ev,NULL);
+                    CHECK(w && w->execution_id==ev.execution_id);
+                    if(w) {
+                        w->had_reply=1;w->sil_steps=4;w->orig_bytes=8903;w->reply_bytes=16384;
+                        ev.kind=D2K_EV_SUSPECT;ev.code=D2K_SUSPECT_FIN_RETRY;
+                        ev.flow_incarnation++;
+                        d2k_sched_event(s,&ev);
+                        CHECK(recv(fd[1],buf,sizeof buf,MSG_DONTWAIT)<0);
+                        ev.flow_incarnation--;
+                        ev.execution_id++;
+                        d2k_sched_event(s,&ev);
+                        CHECK(recv(fd[1],buf,sizeof buf,MSG_DONTWAIT)<0);
+                        ev.execution_id--;
+                        w->reply_bytes=60000;
+                        d2k_sched_event(s,&ev);
+                        CHECK(recv(fd[1],buf,sizeof buf,MSG_DONTWAIT)<0);
+                        w->reply_bytes=16384;
+                        d2k_sched_event(s,&ev);
+                        d2k_pf_scope scope={.family=4,.shape=D2K_SHAPE_LEGACY,.server_port=htons(443)};
+                        strcpy(scope.name,ev.name);
+                        memcpy(scope.client,ev.low_ip,16);memcpy(scope.server,ev.high_ip,16);
+                        CHECK(early_lease_frame(fd[1],&scope,D2K_CMD_DEL_PREFLIGHT_LEASE,ev.trial_id));
+                    }
+                }
+            } else if(mode && mode!=LEGACY_TIMEOUT) {
                 ack.num=0;
                 d2k_sched_event(s,&ack);
             } else d2k_sched_tick(s,t->blind_until_ms+1);
-            CHECK(t->state==T_FREE && strstr(rows,"outcome=inconclusive"));
+            if(!measured || mode==LEGACY_TIMEOUT)
+                CHECK(t->state==T_FREE && strstr(rows,"outcome=inconclusive"));
         }
         CHECK(!cat.n_boxes && !s->confirms);
         d2k_sched_free(s);d2k_catalog_free(&cat);close(fd[0]);close(fd[1]);
@@ -3826,7 +4277,6 @@ static void fin_and_probe_alert(void) {
     }
 }
 
-static d2k_ct_info close_counters;
 static int client_at_close(const d2k_ct_tuple *tuple,d2k_ct_info *info) {
     (void)tuple;
     *info=close_counters;
@@ -6874,6 +7324,8 @@ int main(void) {
     pending_udp_answer();
     pending_udp_pair();
     same_server_udp_flows();
+    udp_after_reply();
+    udp_startup_burst();
     deferred_udp_flows();
     udp_endpoint_admission();
     busy_udp_endpoint();
