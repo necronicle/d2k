@@ -211,7 +211,12 @@ static void early_tcp_client_wait_cases(void) {
             CHECK(t->blind_until_ms==until);
             for(size_t i=1;i<=3 && mode==BUSY;i++)test_task_at(s,i)->th_live=0;
             capture_spawn=1;
+            /* NO_SLOT exercises the gap between starts. A second sample
+               of real runner load could change it to 45 s mid-test. */
+            d2k_sched_cpu_fn saved_cpu=d2k_sched_cpu_hook;
+            if(mode==NO_SLOT)d2k_sched_cpu_hook=NULL;
             (void)d2k_sched_tick(s,mode==BUSY?until:4000);
+            d2k_sched_cpu_hook=saved_cpu;
             CHECK(t->state==T_ASKING && captured_worker && captured_worker->t==t);
             CHECK(!!t->blind_wait==(mode!=BUSY));
             goto finish;
