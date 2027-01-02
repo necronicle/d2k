@@ -2172,6 +2172,7 @@ struct d2k_sched {
     d2k_voice_reply_fn voice_reply_query;
     d2k_sched_peers_fn ct_peers;
     int64_t         flowwatch_ms;
+    int64_t         udp_sample_due_ms;
     /* Факты появления без свободного места: вытеснили давний пассивный поток
        или не встали (всё занято именными/плановыми) — предел наблюдения
        виден числом (этап 42). */
@@ -3427,6 +3428,7 @@ static void flowwatch_tick(d2k_sched *s, int64_t now_ms) {
     if (!s->ct_query) return;
     if (s->flowwatch_ms && now_ms - s->flowwatch_ms < SCHED_FLOWWATCH_STEP_MS) return;
     s->flowwatch_ms = now_ms ? now_ms : 1;
+    s->udp_sample_due_ms = 0;
     for (size_t i = 0; i < SCHED_FLOWWATCH_SLOTS; i++) {
         flow_watch *w = &s->flowwatch[i];
         if (!w->used) continue;
@@ -3529,6 +3531,12 @@ static void flowwatch_tick(d2k_sched *s, int64_t now_ms) {
                age>4*SCHED_FLOWWATCH_STEP_MS)w->udp_reply_ms=0;
             else if(multi || age>=SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS) {
                 w->udp_reply_samples++;
+                /* #108: periodic ticks sampled at +2645 and +10512 ms,
+                   missing the startup window. Share one wakeup at the next
+                   allowed sample. All evidence checks stay in late_silence_due. */
+                if(multi && w->udp_reply_samples==1 && age<=SCHED_FLOWWATCH_STEP_MS &&
+                   raw_late_eligible(w) && !w->obs_asked_ms && !w->escalated && !w->obs_fails)
+                    s->udp_sample_due_ms=now_ms+SCHED_FLOWWATCH_STEP_MS;
                 say(s,"по %s:%u UDP после ответа, счётчики потока tx_packets=%llu rx_packets=%llu "
                       "tx_bytes=%llu rx_bytes=%llu flow=%llu sample=%u elapsed_ms=%lld "
                       "silent_tx=%llu application=unknown",
@@ -20378,8 +20386,12 @@ static int admission_wait_ms(d2k_sched *s, int64_t now_ms) {
 
 int d2k_sched_queue_wait_ms(d2k_sched *s, int64_t now_ms) {
     int wait=admission_wait_ms(s,now_ms);
-    if(!s || !s->receipt_wakeup_ms)return wait;
-    int64_t left=s->receipt_wakeup_ms-now_ms;
+    if(!s)return wait;
+    int64_t due=s->receipt_wakeup_ms;
+    if(s->ct_query && s->udp_sample_due_ms && (!due || s->udp_sample_due_ms<due))
+        due=s->udp_sample_due_ms;
+    if(!due)return wait;
+    int64_t left=due-now_ms;
     if(left<=0)return 0;
     return wait<0 || left<wait ? (int)left : wait;
 }

@@ -559,7 +559,7 @@ void d2k_sched_set_ct_peers(d2k_sched *s, d2k_sched_peers_fn fn);
 int d2k_sched_sync_pending(const d2k_sched *s);
 /* До следующего шага каталога, мс. 0 — готов, -1 — прохода нет. */
 int d2k_sched_sync_wait_ms(const d2k_sched *s, int64_t now_ms);
-/* Next admission or execution receipt deadline in ms, or -1 if none. */
+/* Next admission, execution receipt or early UDP sample deadline in ms, or -1 if none. */
 int d2k_sched_queue_wait_ms(d2k_sched *s, int64_t now_ms);
 
 /* Время поступления пачки событий. Не запускает таймеры и обход задач. */

@@ -2830,7 +2830,7 @@ static void same_server_udp_flows(void) {
 /* A direct UDP reply cancels replay. Only a continued exchange gets
    follow-up samples. Never report counters for a replacement tuple. */
 static void udp_after_reply(void) {
-    enum { SINGLE, REPLACED, QUIET, MOVING, RESET_LATE, EARLY, FEW, ACTIVE, NO_ID, NO_COUNTERS, LATE };
+    enum { SINGLE, REPLACED, QUIET, MOVING, RESET_LATE, EARLY, DELAYED, FEW, ACTIVE, NO_ID, NO_COUNTERS, LATE };
     for(int mode=SINGLE;mode<=LATE;mode++) {
         int fd[2];
         if(socketpair(AF_UNIX,SOCK_STREAM,0,fd)){CHECK(0);return;}
@@ -2858,20 +2858,46 @@ static void udp_after_reply(void) {
                only asked for observation at +14 s. No port-specific rule. */
             game_counters=(d2k_ct_info){.counters_known=1,.orig_pkts=35,.orig_bytes=16000,
                 .reply_pkts=20,.reply_bytes=14165};
-            d2k_sched_event_time(s,4000);
-            flowwatch_tick(s,4000);
+            /* The field samples were at +2645 and +10512 ms. A normal
+               tick between them must not discard the earlier deadline. */
+            int64_t first=mode==DELAYED?3645:4000;
+            if(mode==DELAYED)game_counters=(d2k_ct_info){.counters_known=1,
+                .orig_pkts=6,.orig_bytes=1588,.reply_pkts=18,.reply_bytes=15424};
+            d2k_sched_event_time(s,first);
+            flowwatch_tick(s,first);
             CHECK(!s->flowwatch[0].obs_asked_ms);
-            if(mode!=NO_ID)CHECK(strstr(rows,"flow=8 sample=1") && strstr(rows,"rx_bytes=14165"));
+            if(mode==NO_ID)CHECK(d2k_sched_queue_wait_ms(s,first)==-1);
+            else CHECK(strstr(rows,"flow=8 sample=1") &&
+                       strstr(rows,mode==DELAYED?"rx_bytes=15424":"rx_bytes=14165"));
             game_counters.orig_pkts=mode==FEW?37:46;game_counters.orig_bytes=20753;
             if(mode==ACTIVE){game_counters.reply_pkts++;game_counters.reply_bytes+=400;}
             if(mode==NO_COUNTERS)game_counters.counters_known=0;
             int64_t now=mode==LATE?15000:9000;
+            if(mode==DELAYED) {
+                game_counters.orig_pkts=31;game_counters.orig_bytes=13472;
+                CHECK(d2k_sched_queue_wait_ms(s,first)==5000);
+                d2k_sched_set_ct_query(s,NULL);
+                CHECK(d2k_sched_queue_wait_ms(s,first)==-1);
+                d2k_sched_set_ct_query(s,game_ct);
+                s->receipt_wakeup_ms=first+7000;
+                CHECK(d2k_sched_queue_wait_ms(s,first)==5000);
+                s->receipt_wakeup_ms=first+120;
+                CHECK(d2k_sched_queue_wait_ms(s,first)==120);
+                s->receipt_wakeup_ms=0;
+                flowwatch_tick(s,first+3000);
+                int wait=d2k_sched_queue_wait_ms(s,first+3000);
+                CHECK(wait==2000);
+                now=wait>=0?first+3000+wait:11512;
+                CHECK(d2k_sched_queue_wait_ms(s,now)==0);
+            }
             d2k_sched_event_time(s,now);
             flowwatch_tick(s,now);
             flow_watch *w=&s->flowwatch[0];
-            if(mode==EARLY) {
+            if(mode==EARLY || mode==DELAYED) {
                 CHECK(w->obs_asked_ms==now && w->escalated && strstr(rows,"flow=8 sample=2"));
-                CHECK(strstr(rows,"tx_packets=46 rx_packets=20") && strstr(rows,"silent_tx=11"));
+                CHECK(d2k_sched_queue_wait_ms(s,now)==-1);
+                if(mode==DELAYED)CHECK(strstr(rows,"elapsed_ms=7645 silent_tx=25"));
+                else CHECK(strstr(rows,"tx_packets=46 rx_packets=20") && strstr(rows,"silent_tx=11"));
                 task *owner=task_of(s,"192.0.2.8",17,4);
                 CHECK(owner && owner->state==T_RAW_MEASURE_ACK && !owner->trial_installed &&
                       owner->raw_measure_request.generation==8 &&
