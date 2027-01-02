@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -11,6 +11,157 @@
 #include <assert.h>
 #include <stdio.h>
 #include "src/tunnel.c"
+
+static long resident_kib(void) {
+#ifdef __linux__
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return -1;
+    long pages = 0;
+    int ok = fscanf(f, "%*s %ld", &pages);
+    fclose(f);
+    return ok == 1 ? pages * (sysconf(_SC_PAGESIZE) / 1024) : -1;
+#else
+    return -1;
+#endif
+}
+
+static void check_rss(const char *name, long before, long limit_kib) {
+    long after = resident_kib();
+    if (before < 0 || after < 0) return;
+    fprintf(stderr, "%s RSS (KiB): %ld -> %ld\n", name, before, after);
+    assert(after - before < limit_kib);
+}
+
+/* Each wave holds the same 8 MiB. The router must not keep a high-water
+ * allocation for every frame size after all streams have drained. */
+static void test_incoming_frames_release_memory(void) {
+    enum { clients = 8, volume = 1024 * 1024 };
+    const size_t sizes[] = {14120, 7400, 3900, 1920, 960};
+    uint8_t data[14120], out[4093];
+    tg_stream_table t;
+    tg_stream_table_init(&t, clients, TG_STREAM_MEMORY_LIMIT, 2 * volume);
+    size_t base = t.memory_bytes;
+    long before = resident_kib();
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        tg_stream *s[clients];
+        for (unsigned j = 0; j < clients; j++) {
+            s[j] = tg_stream_open(&t);
+            assert(s[j]);
+        }
+        for (size_t pos = 0; pos < volume; pos += sizes[i]) {
+            size_t len = volume - pos < sizes[i] ? volume - pos : sizes[i];
+            for (unsigned j = 0; j < clients; j++) {
+                memset(data, (int)(pos / sizes[i] + j), len);
+                assert(tg_stream_queue_remote_data(s[j], data, len) == 0);
+            }
+        }
+        assert(t.queued_bytes == clients * volume && t.memory_bytes <= t.memory_cap);
+        for (unsigned j = 0; j < clients; j++) {
+            assert(tg_stream_remote_close(s[j]) == 0);
+            for (size_t pos = 0; pos < volume;) {
+                size_t n = 0, left = sizes[i] - pos % sizes[i];
+                if (left > volume - pos) left = volume - pos;
+                assert(tg_stream_pop_local(s[j], out, sizeof out, &n) == 0);
+                assert(n == (left > sizeof out ? sizeof out : left));
+                memset(data, (int)(pos / sizes[i] + j), n);
+                assert(!memcmp(out, data, n));
+                pos += n;
+            }
+            assert(tg_stream_ready_to_close(s[j]));
+            tg_stream_remove(&t, s[j]);
+        }
+        assert(t.queued_bytes == 0 && t.memory_bytes == base && t.count == 0);
+    }
+    check_rss("drained queue", before, clients * volume / 1024);
+    tg_stream_table_destroy(&t);
+}
+
+/* Short connections have no second frame. Both the first frame and the
+ * stream's local pending buffer must be released after a burst of clients. */
+static void test_single_frame_streams(void) {
+    enum { clients = 256 };
+    tg_stream_table t;
+    tg_stream_table_init(&t, clients, TG_STREAM_MEMORY_LIMIT, 0);
+    tg_stream *s[clients];
+    uint8_t data[16384] = {1};
+    size_t base = t.memory_bytes;
+    long before = resident_kib();
+    for (size_t len = sizeof data; len >= 1024; len /= 2) {
+        for (unsigned i = 0; i < clients; ++i) {
+            s[i] = tg_stream_open(&t);
+            assert(s[i] && tg_stream_queue_remote_data(s[i], data, len) == 0);
+        }
+        for (unsigned i = 0; i < clients; ++i) {
+            size_t n;
+            assert(tg_stream_pop_local(s[i], s[i]->local_pending, sizeof data, &n) == 0);
+            assert(n == len && !memcmp(data, s[i]->local_pending, n));
+            tg_stream_remove(&t, s[i]);
+        }
+        assert(t.count == 0 && !t.queued_bytes && t.memory_bytes == base);
+    }
+    check_rss("single frames", before, clients * sizeof data / 1024);
+    tg_stream_table_destroy(&t);
+}
+
+/* A small unread tail on each connection must not pin the entire burst
+ * that preceded it. Leave the last bytes pending through session loss. */
+static void test_many_short_tails(void) {
+    enum { clients = 128 };
+    tg_stream_table t;
+    tg_stream_table_init(&t, clients, TG_STREAM_MEMORY_LIMIT, 0);
+    size_t base = t.memory_bytes;
+    tg_stream *s[clients];
+    for (unsigned i = 0; i < clients; ++i) {
+        s[i] = tg_stream_open(&t);
+        assert(s[i]);
+    }
+    long before = resident_kib();
+    uint8_t data[14120], out[sizeof data];
+    for (unsigned i = 0; i < clients; ++i) {
+        memset(data, (int)i, sizeof data);
+        for (unsigned k = 0; k < 5; ++k)
+            assert(tg_stream_queue_remote_data(s[i], data, sizeof data) == 0);
+        assert(tg_stream_queue_remote_data(s[i], data, 30) == 0);
+        for (unsigned k = 0; k < 5; ++k) {
+            size_t n;
+            assert(tg_stream_pop_local(s[i], out, sizeof out, &n) == 0);
+            assert(n == sizeof data && !memcmp(data, out, n));
+        }
+    }
+    assert(t.queued_bytes == 30 * clients);
+    /* Even 30 bytes take a page. Some router kernels use 64 KiB pages. */
+    long page_kib = sysconf(_SC_PAGESIZE) / 1024;
+    check_rss("short tails", before, clients * (page_kib > 16 ? 2 * page_kib : 32));
+    for (unsigned i = 0; i < clients; ++i) {
+        size_t n;
+        assert(tg_stream_pop_local(s[i], out, 1, &n) == 0 && n == 1 && out[0] == i);
+    }
+    tg_stream_table_session_lost(&t);
+    assert(!t.count && !t.queued_bytes && t.memory_bytes == base);
+    tg_stream_table_destroy(&t);
+}
+
+/* Exercise the opposite direction separately. Warm up the websocket
+ * encoder before measuring so OpenSSL initialisation is outside the test. */
+static void test_outgoing_frames_release_memory(void) {
+    const size_t sizes[] = {14120, 7400, 3900, 1920, 960};
+    uint8_t data[14120] = {1};
+    tg_ws_pump pump = {0};
+    assert(tg_ws_pump_queue_binary(&pump, data, 128) == 0);
+    tg_ws_pump_destroy(&pump);
+    long before = resident_kib();
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        for (size_t left = 3u * 1024 * 1024; left >= sizes[i]; left -= sizes[i])
+            assert(tg_ws_pump_queue_binary(&pump, data, sizes[i]) == 0);
+        size_t memory = pump.tx_memory_bytes, wire = pump.tx_bytes;
+        assert(wire > 0 && memory <= 4u * 1024 * 1024);
+        assert(tg_ws_pump_queue_ping(&pump, data, 126) != 0);
+        assert(pump.tx_memory_bytes == memory && pump.tx_bytes == wire);
+        tg_ws_pump_destroy(&pump);
+        assert(!pump.tx_head && !pump.tx_tail && !pump.tx_bytes && !pump.tx_memory_bytes);
+    }
+    check_rss("destroyed websocket", before, 3 * 1024);
+}
 
 /* Exercise the event handler with real socketpairs and real queue ownership.
  * Including tunnel.c keeps its private handler out of the production API. */
@@ -203,6 +354,10 @@ static void test_progress(void) {
 }
 
 int main(void) {
+    test_single_frame_streams();
+    test_incoming_frames_release_memory();
+    test_outgoing_frames_release_memory();
+    test_many_short_tails();
     test_retry_open(0);
     test_retry_open(1);
     test_throttle_no_retry();

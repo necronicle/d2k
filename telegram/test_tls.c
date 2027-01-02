@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -137,6 +137,12 @@ static void *serve_fake_tunnel(void *opaque) {
 }
 
 static void *serve_one(void *opaque) {
+    /* The validation client can close as soon as the handshake returns.
+     * Keep a late TLS write on this fixture socket local to this thread. */
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    assert(pthread_sigmask(SIG_BLOCK, &blocked, NULL) == 0);
     server_args *a = opaque;
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     int fd = accept(a->listener, NULL, NULL);
@@ -487,6 +493,14 @@ static void test_websocket_partial_write_retains_memory_budget(void) {
     assert(pump.tx_memory_bytes==memory);
     assert(tg_ws_pump_queue_binary(&pump,payload,TG_WS_MAX_MESSAGE)!=0);
     assert(pump.tx_memory_bytes==memory);
+    /* Append several blocks while the first TLS write is incomplete.
+     * Every frame owns its contents until its final byte goes out. */
+    enum { frames = 17, chunk = 8191 };
+    for (size_t i = 0; i < frames; ++i) {
+        memset(payload, (int)i + 2, chunk);
+        assert(tg_ws_pump_queue_binary(&pump, payload, chunk) == 0);
+    }
+    queued += frames * (chunk + 8);
     uint8_t *wire=malloc(queued);assert(wire);size_t received=0;
     for(unsigned i=0;i<1000 && (pump.tx_bytes||received<queued);i++){
         assert(tg_ws_pump_process(&pump,POLLOUT,NULL,NULL)==0);
@@ -500,6 +514,13 @@ static void test_websocket_partial_write_retains_memory_budget(void) {
     uint8_t length[10]={0x82,0xff,0,0,0,0,0,0x20,0,0};
     assert(memcmp(wire,length,sizeof(length))==0);
     for(size_t i=0;i<TG_WS_MAX_MESSAGE;i++)assert((uint8_t)(wire[14+i]^wire[10+(i&3)])==1);
+    for (size_t i = 0; i < frames; ++i) {
+        const uint8_t *frame = wire + 14 + TG_WS_MAX_MESSAGE + i * (chunk + 8);
+        assert(frame[0] == 0x82 && frame[1] == 0xfe);
+        assert(((unsigned)frame[2] << 8 | frame[3]) == chunk);
+        for (size_t j = 0; j < chunk; ++j)
+            assert((size_t)(frame[8 + j] ^ frame[4 + (j & 3)]) == i + 2);
+    }
     assert(tg_ws_pump_queue_binary(&pump,payload,TG_WS_MAX_MESSAGE)==0);
     tg_ws_pump_destroy(&pump);free(payload);free(wire);
     SSL_free(client);SSL_free(server);SSL_CTX_free(client_ctx);SSL_CTX_free(server_ctx);

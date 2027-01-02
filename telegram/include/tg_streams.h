@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -29,6 +29,8 @@ typedef struct {
     /* Requested storage, including the table, items, streams and queue nodes.
      * Separate from remaining payload; allocator metadata is not included. */
     size_t memory_bytes,memory_cap;
+    /* At most one empty block per open stream, up to 1 MiB per table. */
+    struct tg_queue_block *spares;
 } tg_stream_table;
 
 typedef struct {

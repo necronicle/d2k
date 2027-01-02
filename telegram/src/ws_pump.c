@@ -1,13 +1,14 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
 #define _POSIX_C_SOURCE 200809L
 #include "tg_ws.h"
+#include "queue_internal.h"
 
 #include <fcntl.h>
 #include <openssl/crypto.h>
@@ -16,11 +17,25 @@
 #include <unistd.h>
 
 #define TG_WS_PUMP_TX_LIMIT (4u*1024u*1024u)
-struct tg_ws_tx_frame { struct tg_ws_tx_frame *next; uint8_t *bytes; size_t len,offset,allocated; };
+struct tg_ws_tx_frame {
+    tg_ws_tx_frame *next;
+    tg_queue_block *block;
+    size_t len, offset, allocated;
+    uint8_t bytes[];
+};
+
+static void free_frame(tg_ws_pump *p, tg_ws_tx_frame *frame) {
+    OPENSSL_cleanse(frame->bytes, frame->allocated);
+    tg_frame_free(frame->block, &p->tx_spare, 1);
+}
 
 static void release_frames(tg_ws_pump *p,tg_ws_tx_frame *frame) {
-    while(frame){tg_ws_tx_frame *next=frame->next;p->tx_memory_bytes-=frame->allocated+sizeof(*frame);
-        OPENSSL_clear_free(frame->bytes,frame->allocated);free(frame);frame=next;}
+    while (frame) {
+        tg_ws_tx_frame *next = frame->next;
+        p->tx_memory_bytes -= frame->allocated + sizeof(*frame);
+        free_frame(p, frame);
+        frame = next;
+    }
 }
 
 int tg_ws_pump_init(tg_ws_pump *p,SSL *ssl) {
@@ -35,7 +50,9 @@ int tg_ws_pump_init(tg_ws_pump *p,SSL *ssl) {
 
 void tg_ws_pump_destroy(tg_ws_pump *p) {
     if(!p) { return; }
-    release_frames(p,p->tx_head);free(p->rx);memset(p,0,sizeof(*p));p->fd=-1;
+    release_frames(p,p->tx_head);
+    tg_queue_trim(&p->tx_spare, 0);
+    free(p->rx);memset(p,0,sizeof(*p));p->fd=-1;
 }
 
 static int queue_opcode(tg_ws_pump *p,uint8_t opcode,const uint8_t *data,size_t len) {
@@ -43,10 +60,18 @@ static int queue_opcode(tg_ws_pump *p,uint8_t opcode,const uint8_t *data,size_t 
     size_t alloc=len+14,written=0;
     if(p->tx_memory_bytes>TG_WS_PUMP_TX_LIMIT||
        alloc+sizeof(tg_ws_tx_frame)>TG_WS_PUMP_TX_LIMIT-p->tx_memory_bytes)return -1;
-    tg_ws_tx_frame *f=calloc(1,sizeof(*f));if(!f)return -1;
-    f->bytes=OPENSSL_malloc(alloc);if(!f->bytes){free(f);return -1;}
-    if(tg_ws_encode_client_frame(f->bytes,alloc,opcode,data,len,&written)!=0){OPENSSL_clear_free(f->bytes,alloc);free(f);return -1;}
-    f->len=written;f->allocated=alloc;
+    tg_queue_block *block = p->tx_tail ? p->tx_tail->block : NULL;
+    tg_ws_tx_frame *f = tg_frame_alloc(&block, sizeof(*f) + alloc, &p->tx_spare, 1);
+    if (!f) return -1;
+    f->next = NULL;
+    f->block = block;
+    f->offset = 0;
+    f->allocated = alloc;
+    if (tg_ws_encode_client_frame(f->bytes, alloc, opcode, data, len, &written) != 0) {
+        free_frame(p, f);
+        return -1;
+    }
+    f->len = written;
     if(p->tx_tail) { p->tx_tail->next=f; }
     else { p->tx_head=f; }
     p->tx_tail=f;p->tx_bytes+=written;

@@ -1,8 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Necronicle
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND LicenseRef-D2K-PL-1.1
  * D2K (Dynamic2Keenetic) | https://github.com/necronicle/d2k
- * MIT through f0c91ff3. New D2K material only: LicenseRef-D2K-PL-1.0.
+ * MIT through f0c91ff3. D2K changes after a1e60f12: LicenseRef-D2K-PL-1.1.
  * See LICENSE and THIRD_PARTY_NOTICES.md.
  */
 
@@ -42,6 +42,7 @@ typedef struct {
      * buffer and node charges until free, excluding allocator metadata. */
     SSL *ssl; int fd; uint8_t *rx; size_t rx_len,rx_cap,tx_bytes,tx_memory_bytes;
     tg_ws_tx_frame *tx_head,*tx_tail; int failed,closed,protocol_error,read_wants_write,write_wants_read;
+    struct tg_queue_block *tx_spare;
 } tg_ws_pump;
 typedef int (*tg_ws_message_cb)(void *ctx,const uint8_t *payload,size_t payload_len);
 int tg_ws_pump_init(tg_ws_pump *pump,SSL *ssl);
