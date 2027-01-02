@@ -1889,7 +1889,8 @@ typedef struct {
     uint64_t   execution_id;
     uint8_t    plan_id[D2K_PLAN_ID_LEN], trial_id[D2K_TRIAL_ID_LEN];
     d2k_binding_context binding;
-    int64_t    udp_reply_report_ms; /* one passive sample after direct UDP reply */
+    int64_t    udp_reply_report_ms; /* passive samples after direct UDP reply */
+    unsigned   udp_reply_samples;
     int64_t    rx_progress_until;
     uint32_t   rx_progress_goal;
     int        rx_tail_kb; /* quiet sample immediately before a temporary trial closes */
@@ -3137,6 +3138,7 @@ static void flowwatch_identity(flow_watch *w, const d2k_ev *ev) {
             memcmp(w->flow_epoch, ev->flow_epoch, sizeof w->flow_epoch)) {
             w->queued_search = 0;
             w->recovery_search = 0;
+            w->udp_reply_report_ms=0;
             w->direct_tls=0;
             if(w->pending_rx.search) {
                 w->pending_rx.search=0;
@@ -3512,13 +3514,21 @@ static void flowwatch_tick(d2k_sched *s, int64_t now_ms) {
             /* Diagnostic only. Existing counters include IP headers and do
                not establish that the application completed a handshake. */
             if(w->passive && !w->execution_id && w->transport==17 &&
-               now_ms-w->udp_reply_report_ms<=SCHED_FLOWWATCH_STEP_MS)
+               now_ms-w->udp_reply_report_ms<=SCHED_FLOWWATCH_STEP_MS) {
+                w->udp_reply_samples++;
                 say(s,"по %s:%u UDP после ответа, счётчики потока tx_packets=%llu rx_packets=%llu "
-                      "tx_bytes=%llu rx_bytes=%llu application=unknown",
+                      "tx_bytes=%llu rx_bytes=%llu flow=%llu sample=%u application=unknown",
                     w->target,(unsigned)w->port,(unsigned long long)ci.orig_pkts,
                     (unsigned long long)ci.reply_pkts,(unsigned long long)ci.orig_bytes,
-                    (unsigned long long)ci.reply_bytes);
-            w->udp_reply_report_ms=0;
+                    (unsigned long long)ci.reply_bytes,(unsigned long long)w->flow_incarnation,
+                    w->udp_reply_samples);
+                /* #108. One snapshot at 20 replies and 16785 IP bytes
+                   could be a plateau or an ongoing transfer. Compare two
+                   later snapshots only for multi-packet conversations. */
+                if(ci.orig_pkts>1 && ci.reply_pkts>1 && w->udp_reply_samples<3)
+                    w->udp_reply_report_ms+=SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS;
+                else w->udp_reply_report_ms=0;
+            } else w->udp_reply_report_ms=0;
         }
         if(w->recovery_search)recovery_sample(s,w,now_ms);
         int raw_observing=0;
@@ -9846,8 +9856,13 @@ static const char *task_phase(const task *t) {
     case T_VERIFY_WAIT:   return t->next_plan <= t->n_known
                                      ? "проверяем готовое узнанной коробки"
                                      : "проверяем выведенный план";
-    case T_CLIENT_WAIT:   return t->challenge_wait ? "сайт запросил проверку Cloudflare"
-                                                  : "ждём ответа на клиентском потоке";
+    case T_CLIENT_WAIT:
+        if(t->challenge_wait)return "сайт запросил проверку Cloudflare";
+        if(t->rx_client_wait && t->rx_client_goal && t->trigger_shape==D2K_SHAPE_LEGACY) {
+            if(!d2k_binding_known(&t->challenge_binding))return "ждём установки временного плана";
+            return t->rx_client_applied?"ждём подтверждения передачи":"ждём нового соединения с этим адресом";
+        }
+        return "ждём ответа на клиентском потоке";
     case T_DOH_HEALTH:    return "проверка работоспособности DoH";
     case T_DNS_PLAIN_TRIAL:return "изолированная проба обычного DNS";
     case T_WATCHING:      return "подтверждено, смотрим живой трафик";
@@ -10029,8 +10044,7 @@ int d2k_sched_publish_live(d2k_sched *s, const char *path, const char *catalog_p
             int64_t left=t->blind_until_ms-s->now_ms;
             char action[192];
             snprintf(action,sizeof action,"%s, осталось %lld с",
-                     t->rx_client_applied?"план применён, ждём подтверждения передачи":
-                                          "ждём нового соединения с этим адресом",
+                     t->rx_client_applied?"план применён":"повторите подключение с того же устройства",
                      (long long)(left>0?(left+999)/1000:0));
             json_str(f,action);
         } else {
@@ -14997,6 +15011,31 @@ static int name_hard_excluded(const char *name) {
 }
 
 
+/* #108. Sibling TLS 1.2 sockets can stall on a different IP while a
+ * client trial is pending. Apply the same record-length distinction as
+ * the datapath before retiring the original window. Like pin_tcp_input,
+ * only consider the newest observation of the exact triggering socket. */
+static int legacy_move_input(d2k_sched *s,const task *t,const d2k_ev *ev) {
+    size_t i=s->tcp_input_next;
+    for(size_t left=SCHED_FLOWWATCH_SLOTS;left;left--) {
+        i=(i+SCHED_FLOWWATCH_SLOTS-1)%SCHED_FLOWWATCH_SLOTS;
+        const tcp_observation *in=&s->tcp_inputs[i];
+        if(!in->len || !tcp_origin_matches(ev,&in->flow))continue;
+        if(!tcp_input_fresh(s,in->observed_ms))return 0;
+        if(in->len!=t->trig_len) {
+            say_quiet(s,t->name,"по %s на другом адресе ClientHello %zu байт, сохраняю ожидание %zu байт на %s",
+                      t->name,in->len,t->trig_len,t->ip);
+            return 0;
+        }
+        const uint8_t *bytes=s->tcp_records[i];
+        size_t off,len;
+        return tcp_hello_kind(bytes,in->len)==D2K_SHAPE_LEGACY &&
+               !d2k_hello_sni(bytes,in->len,&off,&len) && len==strlen(t->name) &&
+               !memcmp(bytes+off,t->name,len);
+    }
+    return 0;
+}
+
 /* #78: a second measured stall can supersede one unused client window.
  * Never carry a lease, a plan or a measurement across CDN addresses. */
 static int rx_endpoint_change(d2k_sched *s,const task *t,const d2k_ev *ev) {
@@ -15014,6 +15053,8 @@ static int rx_endpoint_change(d2k_sched *s,const task *t,const d2k_ev *ev) {
     if((low?ev->low_port:ev->high_port)!=t->port ||
        memcmp(low?ev->high_ip:ev->low_ip,scope.client,len) ||
        !memcmp(low?ev->low_ip:ev->high_ip,scope.server,len))return 0;
+    if(t->trigger_shape==D2K_SHAPE_LEGACY && t->rx_client_goal &&
+       !legacy_move_input(s,t,ev))return 0;
     if(ev->code==D2K_SUSPECT_TCP_STALL)
         return ev->num && tcp_stall_in_name_band(s,t->name,ev);
     /* #108. A repeated FIN on a different IP can justify a new probe,
@@ -18960,8 +19001,10 @@ static void on_exchange(d2k_sched *s, const d2k_ev *ev) {
                capture or replay. A new FLOW resets this deadline. */
             flow_watch *w=flowwatch_find_ev(s,ev,NULL);
             if(w && w->passive && ev->flow_incarnation && ev->flow_incarnation==w->flow_incarnation &&
-               d2k_rm_nonzero(ev->flow_epoch,16) && !memcmp(ev->flow_epoch,w->flow_epoch,16))
+               d2k_rm_nonzero(ev->flow_epoch,16) && !memcmp(ev->flow_epoch,w->flow_epoch,16)) {
+                w->udp_reply_samples=0;
                 w->udp_reply_report_ms=s->now_ms+SCHED_FLOWWATCH_STEP_MS*SCHED_FLOWWATCH_STALL_STEPS;
+            }
             s->udp_ask[k].len=0;
         }
         task *t = udp_replay_for_flow(s, ev);

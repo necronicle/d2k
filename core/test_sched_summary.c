@@ -2822,10 +2822,11 @@ static void same_server_udp_flows(void) {
     }
 }
 
-/* A direct UDP reply cancels replay. Report later traffic once from
-   existing conntrack samples, never from a replacement tuple. */
+/* A direct UDP reply cancels replay. Only a continued exchange gets
+   follow-up samples. Never report counters for a replacement tuple. */
 static void udp_after_reply(void) {
-    for(int reset=0;reset<2;reset++) {
+    enum { SINGLE, REPLACED, QUIET, MOVING, RESET_LATE };
+    for(int mode=SINGLE;mode<=RESET_LATE;mode++) {
         d2k_catalog cat={0};
         d2k_sched *s=d2k_sched_new(&cat,-1,0x2d);
         d2k_sched_set_say(s,collect,NULL);
@@ -2846,18 +2847,36 @@ static void udp_after_reply(void) {
         CHECK(strstr(rows,"ответ UDP 48 Б") && !udp_ask_drain(s));
         game_counters=(d2k_ct_info){.counters_known=1,.orig_bytes=159,.orig_pkts=1,.reply_bytes=76,.reply_pkts=1};
         flowwatch_tick(s,2000);
-        if(reset) {
+        if(mode==REPLACED) {
             e.kind=D2K_EV_FLOW;e.client_side=D2K_CLIENT_SIDE_LOW;e.flow_incarnation++;
             d2k_sched_event(s,&e);
         }
         game_counters.orig_pkts=9;game_counters.orig_bytes=1800;
+        if(mode>=QUIET)game_counters=(d2k_ct_info){.counters_known=1,
+            .orig_pkts=40,.orig_bytes=18125,.reply_pkts=20,.reply_bytes=16785};
         flowwatch_tick(s,7000);
         CHECK(!strstr(rows,"UDP после ответа"));
         flowwatch_tick(s,12000);
         const char *report=strstr(rows,"UDP после ответа");
-        CHECK(reset?!report:report && strstr(report,"tx_packets=9 rx_packets=1"));
-        flowwatch_tick(s,33000);
-        CHECK(!report || !strstr(report+1,"UDP после ответа"));
+        if(mode==REPLACED)CHECK(!report);
+        else if(mode==SINGLE)CHECK(report && strstr(report,"tx_packets=9 rx_packets=1"));
+        else CHECK(report && strstr(report,"tx_packets=40 rx_packets=20"));
+        if(mode==RESET_LATE) {
+            e.kind=D2K_EV_FLOW;e.client_side=D2K_CLIENT_SIDE_LOW;e.flow_incarnation++;
+            d2k_sched_event(s,&e);
+        }
+        game_counters.orig_pkts+=4;game_counters.orig_bytes+=432;
+        if(mode==MOVING){game_counters.reply_pkts++;game_counters.reply_bytes+=400;}
+        flowwatch_tick(s,17000);
+        flowwatch_tick(s,22000);
+        flowwatch_tick(s,32000);
+        flowwatch_tick(s,42000);
+        const char *next=report?strstr(report+1,"UDP после ответа"):NULL;
+        if(mode==QUIET || mode==MOVING) {
+            CHECK(next && strstr(next,mode==QUIET?"tx_packets=44 rx_packets=20":"tx_packets=44 rx_packets=21"));
+            const char *last=next?strstr(next+1,"UDP после ответа"):NULL;
+            CHECK(last && strstr(last,"flow=8 sample=3") && !strstr(last+1,"UDP после ответа"));
+        } else CHECK(!next);
         CHECK(!s->report_sequence && !queued_measurements(s));
         d2k_sched_free(s);d2k_catalog_free(&cat);
     }
@@ -3564,6 +3583,25 @@ static void short_cdn_reply(void) {
                     move.kind=D2K_EV_SUSPECT;move.code=D2K_SUSPECT_FIN_RETRY;
                     CHECK(!rx_endpoint_change(s,t,&move));
                     w->reply_bytes=14*1024;
+                    /* #108. A sibling on another IP closed after 28 KiB.
+                       Only a fresh hello for that exact socket can replace
+                       the unused trial for a matching record length. */
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    d2k_ev snap=move;
+                    snap.kind=D2K_EV_SHAPE;
+                    snap.shape_len=t->trig_len;
+                    memcpy(snap.shape,t->trig,t->trig_len);
+                    snap.low_port++;
+                    on_shape(s,&snap);
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    snap.low_port--;
+                    size_t off=0,namelen=0;
+                    CHECK(!d2k_hello_sni(snap.shape,snap.shape_len,&off,&namelen));
+                    snap.shape[off]^=1;
+                    on_shape(s,&snap);
+                    CHECK(!rx_endpoint_change(s,t,&move));
+                    snap.shape[off]^=1;
+                    on_shape(s,&snap);
                     move.flow_incarnation++;
                     CHECK(!rx_endpoint_change(s,t,&move));
                     move.flow_incarnation--;
@@ -3579,7 +3617,34 @@ static void short_cdn_reply(void) {
                     CHECK(!rx_endpoint_change(s,t,&move));
                     close_counters.reply_pkts=12;
                     CHECK(rx_endpoint_change(s,t,&move));
+                    int64_t expiry=t->blind_until_ms;
+                    /* Add 170 bytes of TLS padding (226 -> 396 in the field)
+                       without changing the SNI or the TLS version. */
+                    uint8_t *b=snap.shape;
+                    size_t p=43;
+                    p+=1+b[p];
+                    p+=2+((size_t)b[p]<<8 | b[p+1]);
+                    p+=1+b[p];
+                    memcpy(b+snap.shape_len,(uint8_t[170]){0,21,0,166},170);
+                    snap.shape_len+=170;
+                    size_t offsets[]={3,7,p};
+                    for(size_t j=0;j<3;j++) {
+                        size_t k=offsets[j],len=((size_t)b[k]<<8 | b[k+1])+170;
+                        b[k]=(uint8_t)(len>>8);b[k+1]=(uint8_t)len;
+                    }
+                    CHECK(tcp_hello_kind(b,snap.shape_len)==D2K_SHAPE_LEGACY);
+                    w->reply_bytes=close_counters.reply_bytes=28*1024;
+                    on_shape(s,&snap);
+                    CHECK(!rx_endpoint_change(s,t,&move));
                     captured_worker=NULL;capture_spawn=1;
+                    on_suspect_as(s,&move,move.name,0);
+                    CHECK(t->state==T_CLIENT_WAIT && t->blind_until_ms==expiry &&
+                          !memcmp(token,t->challenge_token,16) && !t->rx_endpoint_changed);
+                    w->reply_bytes=close_counters.reply_bytes=14*1024;
+                    snap.shape_len=t->trig_len;
+                    memcpy(snap.shape,t->trig,t->trig_len);
+                    on_shape(s,&snap);
+                    CHECK(rx_endpoint_change(s,t,&move));
                     on_suspect_as(s,&move,move.name,0);
                     capture_spawn=0;
                     t=task_of(s,move.name,6,4);
@@ -3692,6 +3757,7 @@ static void short_cdn_reply(void) {
             if(mode==LEGACY_FIN) {
                 /* #108. Another IP answered in between. The original socket
                    target returned 278 seconds after its trial was armed. */
+                CHECK(strstr(task_phase(t),"нового соединения"));
                 CHECK(t->blind_until_ms==900+600000);
                 d2k_sched_tick(s,900+278000);
                 CHECK(t->state==T_CLIENT_WAIT && !t->rx_client_applied);
@@ -3709,6 +3775,7 @@ static void short_cdn_reply(void) {
             CHECK(strstr(rows,"порту клиента 55111") && t->rx_client_applied);
             if(mode==LEGACY_STALL)CHECK(t->blind_until_ms==s->now_ms+1000);
             if(mode==LEGACY_FIN) {
+                CHECK(strstr(task_phase(t),"подтверждения передачи"));
                 CHECK(t->blind_until_ms==s->now_ms+120000);
                 /* #108. Replaying a ClientHello produces a second APPLIED on
                    the same socket before the first confirmed RX progress. */
